@@ -22,6 +22,7 @@ from services.research.adapters.taiwan_market_client import MopsRouteSpec, Taiwa
 
 from .connectors.alpha_db import ExternalAlphaDbAdapter
 from .connectors.base import SourceConnector, SourceEvidenceError, SourceRecord
+from .scheduler import release_collector_delivery
 from .security_listing import hosted_listing
 from .connectors.crypto_coingecko import CoinGeckoSpotMarketAdapter, _coin_ids_from_symbols
 from .connectors.finmind_taiwan import (
@@ -179,21 +180,28 @@ def execute_provider_owned_adapter(
         raise SourceEvidenceError("fetch.max_records must be > 0 for provider_owned_adapter")
     request[EFFECTIVE_MAX_RECORDS_KEY] = max_records
     result = spec.handler(adapter, request, trace_id)
-    records = result.records if isinstance(result, CollectorPullResult) else result
-    if chip:
-        if len(records) > max_records:
-            raise SourceEvidenceError(
-                f"{request.get('dataset')} exceeds max_records {max_records}; refusing to truncate a chip batch"
-            )
-    else:
-        records = records[:max_records]
-    source_dated = chip or isinstance(adapter, TdccShareholdingDistributionAdapter)
-    records = tuple(
-        _attach_run_metadata(record, token=token, request=request, source_dated=source_dated) for record in records
-    )
-    if preserve_collector_outcome and isinstance(result, CollectorPullResult):
-        return replace(result, records=records)
-    return records
+    try:
+        records = result.records if isinstance(result, CollectorPullResult) else result
+        if chip:
+            if len(records) > max_records:
+                raise SourceEvidenceError(
+                    f"{request.get('dataset')} exceeds max_records {max_records}; refusing to truncate a chip batch"
+                )
+        else:
+            records = records[:max_records]
+        source_dated = chip or isinstance(adapter, TdccShareholdingDistributionAdapter)
+        records = tuple(
+            _attach_run_metadata(record, token=token, request=request, source_dated=source_dated) for record in records
+        )
+        if preserve_collector_outcome and isinstance(result, CollectorPullResult):
+            return replace(result, records=records)
+        return records
+    except BaseException:
+        # A configured delivery holds the components store lock until it is acknowledged or released,
+        # and no caller has it yet; the traceback would otherwise keep it, and the lock, alive.
+        if isinstance(result, CollectorPullResult):
+            release_collector_delivery(result.delivery)
+        raise
 
 
 def _mapping(value: Any) -> dict[str, Any]:

@@ -3269,6 +3269,567 @@ def test_answer_shape_retry_runs_after_fresh_and_bypasses_cached_answer(tmp_path
 
 
 # ---------------------------------------------------------------------------
+# L2-CARD-ANSWER-SHAPE-RETRY-TIMEOUT-20261230 (RC2 / #8137 timeout replay)
+# ---------------------------------------------------------------------------
+
+
+def _run_8137_probe(queue_path: Path, ledger_path: Path, *, start_iso: str, expected_sha: str = "sha-test") -> dict[str, Any]:
+    import subprocess
+    import sys
+
+    evidence_path = (
+        Path(__file__).resolve().parents[3]
+        / "docs/deployment/evidence/L2-CARD-ANSWER-SHAPE-RETRY-ONCE-20261130/evidence.json"
+    )
+    probe_code = json.loads(evidence_path.read_text())["hosted_acceptance"]["read_only_python"]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            probe_code,
+            "--queue",
+            str(queue_path),
+            "--ledger",
+            str(ledger_path),
+            "--start",
+            start_iso,
+            "--expected-sha",
+            expected_sha,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.stdout.strip(), f"probe produced no stdout; stderr={proc.stderr!r}"
+    return json.loads(proc.stdout)
+
+
+def _answer_shape_probe_clock() -> tuple[list[float], str]:
+    from datetime import datetime, timedelta, timezone
+
+    # Start 1h before real UTC now so queue selection timestamps (fake clock)
+    # and ledger event timestamps (real UTC now) both land inside the 24h probe window.
+    base = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=1)
+    start_iso = (base - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+    return [base.timestamp()], start_iso
+
+
+def _answer_shape_restart_worker(
+    tmp_path: Path,
+    transport: Any,
+    clock: list[float],
+    *,
+    cap: int = DEFAULT_DAILY_CALL_CAP,
+    reserve_compile_slot: bool = True,
+):
+    queue = DistillationJobQueue(tmp_path / "q.sqlite", now=lambda: clock[0])
+    ledger = ExtractionLedger(
+        tmp_path / "l.sqlite", daily_cap=cap, reserve_compile_slot=reserve_compile_slot,
+    )
+    client = SemanticExtractionClient(transport_fn=transport)
+    extractor = HypothesisExtractor(client, ledger)
+    worker = DistillationWorker(
+        queue,
+        StrategySpecSeedStore(tmp_path / "s.jsonl"),
+        hypothesis_extractor=extractor,
+        lease_seconds=30.0,
+        retry_base_seconds=5.0,
+    )
+    return worker, queue, ledger
+
+
+@pytest.mark.parametrize("code", ["OPENCLAW_TOOL_ARGS_INVALID_JSON", "OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH"])
+def test_answer_shape_retry_timeout_does_not_reenter_backoff_or_double_count(tmp_path, code):
+    from services.source_ingestion.hypothesis_card import MODEL_ANSWER_SHAPE_RETRY
+    from services.source_ingestion.semantic_extraction import ExtractionFailureCode
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClientError
+
+    clock, start_iso = _answer_shape_probe_clock()
+    calls: list[dict[str, Any]] = []
+    errors = iter([
+        SemanticExtractionClientError(f"{code}: bad answer 1", ExtractionFailureCode.INVALID_SCHEMA, 422),
+        SemanticExtractionClientError("HTTP request timed out", ExtractionFailureCode.TIMEOUT, 504),
+        SemanticExtractionClientError(f"{code}: bad answer 2", ExtractionFailureCode.INVALID_SCHEMA, 422),
+    ])
+
+    def transport(payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(payload)
+        raise next(errors)
+
+    worker, queue, ledger, _ = _queue_worker(tmp_path, transport, clock=clock)
+    ledger.enable_compile_reserve(True)
+    worker.enqueue_from_source_record(_source("src-1"))
+
+    # Pass 1: initial answer-shape failure closes skipped (1 call).
+    r1 = worker.run_pending()
+    assert r1.skipped == 1 and r1.model_answer_shape_retried == 0
+    assert queue.get("src-1").status == "skipped"
+    assert ledger.calls_today() == 1 and len(calls) == 1
+    clock[0] += 700
+
+    # Pass 2: single answer-shape retry times out -> closed skipped, NOT retry_wait (2 calls).
+    r2 = worker.run_pending()
+    assert (r2.model_answer_shape_retried, r2.skipped, r2.extraction_retried, r2.retried) == (1, 1, 0, 0)
+    job = queue.get("src-1")
+    assert job.status == "skipped"
+    assert (job.skip_reason or "").startswith("hypothesis_extraction_unavailable: timeout:")
+    assert ledger.calls_today() == 2 and len(calls) == 2
+    assert ledger.summary()["timeout_calls"] == 1
+    clock[0] += 700
+
+    # Passes 3 & 4 (+700s each): no further selection or transport call.
+    for _ in range(2):
+        rn = worker.run_pending()
+        assert rn.processed == 0 and rn.model_answer_shape_retried == 0
+        assert len(calls) == 2 and ledger.calls_today() == 2
+        clock[0] += 700
+
+    # Fresh restarted queue/ledger/worker still refuses a second retry.
+    worker2, queue2, ledger2 = _answer_shape_restart_worker(tmp_path, transport, clock)
+    r_restart = worker2.run_pending()
+    assert r_restart.processed == 0 and len(calls) == 2 and ledger2.calls_today() == 2
+    assert MODEL_ANSWER_SHAPE_RETRY in queue2.get("src-1").defect_reattempts
+    assert queue2.reattempt_model_answer_shape_records(requested_by="test", ledger=ledger2) == []
+
+    # Unmodified #8137 probe confirms exactly 1 paid retry and 0 duplicates.
+    probe = _run_8137_probe(queue2.path, tmp_path / "l.sqlite", start_iso=start_iso)
+    assert probe["retries_made"] == 1
+    assert probe["rows_retried_twice"] == {}
+    assert probe["selected_without_paid_outcome"] == []
+    assert probe["retry_outcomes"] == {"unavailable": 1}
+    assert probe["answer_shape_failures"] == {code: 1}
+    assert sum(r["n"] for r in probe["calls_by_utc_day"]) == 2
+    assert sum(r["timeouts"] for r in probe["calls_by_utc_day"]) == 1
+
+
+def test_answer_shape_prefix_inflight_retry_wait_closes_without_second_call_on_restart(tmp_path):
+    from services.source_ingestion.hypothesis_card import MODEL_ANSWER_SHAPE_RETRY
+
+    clock, start_iso = _answer_shape_probe_clock()
+    calls: list[dict[str, Any]] = []
+
+    def transport(payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(payload)
+        raise AssertionError("transport must not be called for already-tagged retry_wait row")
+
+    worker, queue, ledger = _answer_shape_restart_worker(tmp_path, transport, clock)
+    job = queue.enqueue_source_record(_source("src-1"))
+    ledger.record("src-1", "failed", "invalid_schema: OPENCLAW_TOOL_ARGS_INVALID_JSON: bad 1")
+    ev2 = ledger.record("src-1", "unavailable", "timeout: HTTP request timed out")
+    assert ev2 is not None
+    ledger.tag_model_answer_shape_retry(ev2, job.job_id)
+    assert ledger.reserve_attempt("src-1", job.source_digest) == hypothesis_card.RESERVED
+    assert ledger.reserve_attempt("src-1", job.source_digest) == hypothesis_card.RESERVED
+    priority_reason = (
+        "fixed_defect_reattempt_history:"
+        + json.dumps({"fixes": {MODEL_ANSWER_SHAPE_RETRY: clock[0]}, "priority": None}, separators=(",", ":"))
+    )
+    with sqlite3.connect(queue.path) as conn:
+        conn.execute(
+            """UPDATE distillation_outbox
+                  SET status='retry_wait', available_at=?, attempts=1, defect_reattempted=1,
+                      priority_reason=?, last_error='hypothesis_extraction_unavailable: timeout: HTTP request timed out'
+                WHERE job_id=?""",
+            (clock[0], priority_reason, job.job_id),
+        )
+    clock[0] += 700
+
+    restarted, queue2, ledger2 = _answer_shape_restart_worker(tmp_path, transport, clock)
+    res = restarted.run_pending()
+    assert res.skipped == 1 and res.extraction_retried == 0
+    assert calls == [] and ledger2.calls_today() == 2
+    after = queue2.get("src-1")
+    assert after.status == "skipped"
+    assert after.skip_reason == "hypothesis_extraction_unavailable: timeout: HTTP request timed out"
+
+    probe = _run_8137_probe(queue2.path, tmp_path / "l.sqlite", start_iso=start_iso)
+    assert probe["retries_made"] == 1
+    assert probe["rows_retried_twice"] == {}
+    assert probe["selected_without_paid_outcome"] == []
+    assert probe["retry_outcomes"] == {"unavailable": 1}
+
+
+@pytest.mark.parametrize("second_outcome", ["card", "same_code", "cross_code", "unavailable_503", "billing"])
+def test_answer_shape_retry_outcome_matrix_is_single_shot_and_probe_clean(tmp_path, second_outcome):
+    from services.source_ingestion.semantic_extraction import ExtractionFailureCode
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClientError
+
+    clock, start_iso = _answer_shape_probe_clock()
+    calls: list[dict[str, Any]] = []
+
+    def transport(payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(payload)
+        if len(calls) == 1:
+            raise SemanticExtractionClientError(
+                "OPENCLAW_TOOL_ARGS_INVALID_JSON: bad json", ExtractionFailureCode.INVALID_SCHEMA, 422,
+            )
+        if second_outcome == "card":
+            return _answer()
+        if second_outcome == "same_code":
+            raise SemanticExtractionClientError(
+                "OPENCLAW_TOOL_ARGS_INVALID_JSON: bad json again", ExtractionFailureCode.INVALID_SCHEMA, 422,
+            )
+        if second_outcome == "cross_code":
+            raise SemanticExtractionClientError(
+                "OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH: missing claim", ExtractionFailureCode.INVALID_SCHEMA, 422,
+            )
+        if second_outcome == "unavailable_503":
+            raise RuntimeError("HTTP Error 503: Service Unavailable")
+        raise RuntimeError("all providers failed: anthropic billing error; openai insufficient_quota")
+
+    worker, queue, ledger, _ = _queue_worker(tmp_path, transport, clock=clock)
+    ledger.enable_compile_reserve(True)
+    worker.enqueue_from_source_record(_source("src-1"))
+    assert worker.run_pending().skipped == 1
+    clock[0] += 700
+    r2 = worker.run_pending()
+    assert r2.model_answer_shape_retried == 1
+    assert len(calls) == ledger.calls_today() == 2
+
+    job = queue.get("src-1")
+    if second_outcome == "card":
+        assert job.status == "done" and r2.created == 1
+        expected_outcomes = {"card:needs_data:monthly_revenue": 1}
+    elif second_outcome == "same_code":
+        assert job.status == "skipped" and "OPENCLAW_TOOL_ARGS_INVALID_JSON: bad json again" in (job.skip_reason or "")
+        expected_outcomes = {"failed_again": 1}
+    elif second_outcome == "cross_code":
+        assert job.status == "skipped" and "OPENCLAW_TOOL_ARGS_SCHEMA_MISMATCH: missing claim" in (job.skip_reason or "")
+        expected_outcomes = {"failed_again": 1}
+    elif second_outcome == "unavailable_503":
+        assert job.status == "skipped" and (job.skip_reason or "").startswith("hypothesis_extraction_unavailable:")
+        assert ledger.summary()["unavailable_calls"] == 1
+        expected_outcomes = {"unavailable": 1}
+    else:
+        assert job.status == "skipped" and "provider_billing" in (job.skip_reason or "")
+        assert ledger.summary()["billing_failed_calls"] == 1
+        expected_outcomes = {"unavailable": 1}
+
+    clock[0] += 700
+    assert worker.run_pending().processed == 0
+    assert len(calls) == ledger.calls_today() == 2
+
+    probe = _run_8137_probe(queue.path, tmp_path / "l.sqlite", start_iso=start_iso)
+    assert probe["retries_made"] == 1
+    assert probe["rows_retried_twice"] == {}
+    assert probe["selected_without_paid_outcome"] == []
+    assert probe["retry_outcomes"] == expected_outcomes
+
+
+def test_answer_shape_retry_unsent_refunds_and_retries_once_when_reachable(tmp_path):
+    from services.source_ingestion.semantic_extraction import ExtractionFailureCode
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClientError
+
+    clock, start_iso = _answer_shape_probe_clock()
+    calls: list[dict[str, Any]] = []
+
+    def transport(payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(payload)
+        if len(calls) == 1:
+            raise SemanticExtractionClientError(
+                "OPENCLAW_TOOL_ARGS_INVALID_JSON: bad json", ExtractionFailureCode.INVALID_SCHEMA, 422,
+            )
+        if len(calls) == 2:
+            raise SemanticExtractionClientError(
+                "refused", ExtractionFailureCode.TRANSPORT_ERROR, 503, unsent_reason="connection_refused",
+            )
+        return _answer()
+
+    worker, queue, ledger, _ = _queue_worker(tmp_path, transport, clock=clock)
+    ledger.enable_compile_reserve(True)
+    worker.enqueue_from_source_record(_source("src-1"))
+    assert worker.run_pending().skipped == 1
+    clock[0] += 700
+    r2 = worker.run_pending()
+    assert r2.model_answer_shape_retried == 1 and r2.deferred == 1
+    assert ledger.calls_today() == 1 and ledger.summary()["unsent_calls"] == 1
+    assert queue.get("src-1").status == "retry_wait"
+
+    clock[0] += 700
+    r3 = worker.run_pending()
+    assert r3.created == 1 and r3.model_answer_shape_retried == 0
+    assert queue.get("src-1").status == "done"
+    assert len(calls) == 3 and ledger.calls_today() == 2 and ledger.summary()["unsent_calls"] == 1
+
+    probe = _run_8137_probe(queue.path, tmp_path / "l.sqlite", start_iso=start_iso)
+    assert probe["retries_made"] == 1
+    assert probe["rows_retried_twice"] == {}
+    assert probe["selected_without_paid_outcome"] == []
+
+
+@pytest.mark.parametrize("third_is_success", [False, True])
+def test_timeout_before_format_error_keeps_normal_backoff_then_caps_answer_shape_retry(tmp_path, third_is_success):
+    from services.source_ingestion.semantic_extraction import ExtractionFailureCode
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClientError
+
+    clock, start_iso = _answer_shape_probe_clock()
+    calls: list[dict[str, Any]] = []
+
+    def transport(payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(payload)
+        if len(calls) == 1:
+            raise SemanticExtractionClientError("HTTP request timed out", ExtractionFailureCode.TIMEOUT, 504)
+        if len(calls) == 2:
+            raise SemanticExtractionClientError(
+                "OPENCLAW_TOOL_ARGS_INVALID_JSON: bad json", ExtractionFailureCode.INVALID_SCHEMA, 422,
+            )
+        if third_is_success:
+            return _answer()
+        raise SemanticExtractionClientError("HTTP request timed out", ExtractionFailureCode.TIMEOUT, 504)
+
+    worker, queue, ledger, _ = _queue_worker(tmp_path, transport, clock=clock)
+    ledger.enable_compile_reserve(True)
+    worker.enqueue_from_source_record(_source("src-1"))
+
+    # Call 1: ordinary timeout stays in retry_wait.
+    r1 = worker.run_pending()
+    assert r1.extraction_retried == 1 and queue.get("src-1").status == "retry_wait"
+    clock[0] += 700
+    # Call 2: format error closes skipped.
+    r2 = worker.run_pending()
+    assert r2.skipped == 1 and queue.get("src-1").status == "skipped"
+    assert ledger.calls_today() == 2
+    clock[0] += 700
+    # Call 3: single answer-shape retry either succeeds or closes skipped on timeout.
+    r3 = worker.run_pending()
+    assert r3.model_answer_shape_retried == 1 and len(calls) == ledger.calls_today() == 3
+    if third_is_success:
+        assert r3.created == 1 and queue.get("src-1").status == "done"
+        expected_outcomes = {"card:needs_data:monthly_revenue": 1}
+    else:
+        assert r3.skipped == 1 and r3.extraction_retried == 0
+        assert queue.get("src-1").status == "skipped"
+        expected_outcomes = {"unavailable": 1}
+
+    clock[0] += 700
+    assert worker.run_pending().processed == 0 and len(calls) == ledger.calls_today() == 3
+
+    probe = _run_8137_probe(queue.path, tmp_path / "l.sqlite", start_iso=start_iso)
+    assert probe["retries_made"] == 1
+    assert probe["rows_retried_twice"] == {}
+    assert probe["selected_without_paid_outcome"] == []
+    assert probe["retry_outcomes"] == expected_outcomes
+
+
+@pytest.mark.parametrize("kind", ["timeout", "unavailable_503", "billing"])
+def test_general_non_answer_shape_failures_keep_backoff_and_compile_reserve_limits(tmp_path, kind):
+    from services.source_ingestion.semantic_extraction import ExtractionFailureCode
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClientError
+
+    clock, _ = _answer_shape_probe_clock()
+    calls: list[dict[str, Any]] = []
+
+    def transport(payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(payload)
+        if kind == "timeout":
+            raise SemanticExtractionClientError("HTTP request timed out", ExtractionFailureCode.TIMEOUT, 504)
+        if kind == "unavailable_503":
+            raise RuntimeError("HTTP Error 503: Service Unavailable")
+        raise RuntimeError("all providers failed: anthropic billing error; openai insufficient_quota")
+
+    worker, queue, ledger, _ = _queue_worker(tmp_path, transport, clock=clock)
+    ledger.enable_compile_reserve(True)
+    worker.enqueue_from_source_record(_source("src-1"))
+    for step in range(3):
+        res = worker.run_pending()
+        assert res.extraction_retried == 1 and res.model_answer_shape_retried == 0
+        assert queue.get("src-1").status == "retry_wait"
+        assert len(calls) == ledger.calls_today() == step + 1
+        clock[0] += 700
+    # Fourth run hits per-source daily limit (3/day) and defers.
+    r4 = worker.run_pending()
+    assert r4.deferred == 1 and len(calls) == ledger.calls_today() == 3
+
+
+def test_subsequent_independent_fixed_defect_keeps_timeout_backoff(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from services.source_ingestion.semantic_extraction import ExtractionFailureCode
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClientError
+
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    monkeypatch.setattr(hypothesis_card, "_today", lambda: day)
+    clock, start_iso = _answer_shape_probe_clock()
+    calls: list[dict[str, Any]] = []
+
+    def transport(payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(payload)
+        if len(calls) == 1:
+            raise SemanticExtractionClientError(
+                "OPENCLAW_TOOL_ARGS_INVALID_JSON: bad json", ExtractionFailureCode.INVALID_SCHEMA, 422,
+            )
+        if len(calls) == 2:
+            # Answer-shape retry returns first-run ritual abstention (eligible for a separate fixed defect).
+            return {
+                "output": {
+                    "structured_data": {
+                        "is_abstained": True,
+                        "abstention_reason": "Who am I? Who are you?",
+                        "hypothesis_card": None,
+                    }
+                }
+            }
+        if len(calls) == 3:
+            # Fixed-defect retry hits ordinary timeout -> MUST still back off in retry_wait.
+            raise SemanticExtractionClientError("HTTP request timed out", ExtractionFailureCode.TIMEOUT, 504)
+        return _answer()
+
+    worker, queue, ledger, _ = _queue_worker(tmp_path, transport, clock=clock)
+    ledger.enable_compile_reserve(True)
+    worker.enqueue_from_source_record(_source("src-1"))
+
+    assert worker.run_pending().skipped == 1
+    clock[0] += 700
+    # Same Phase-2 pass selects model_answer_shape_retry (call #2: ritual abstention -> skipped),
+    # then selects the independent fixed-defect retry (call #3: timeout -> normal retry_wait).
+    r2 = worker.run_pending()
+    assert (r2.model_answer_shape_retried, r2.defect_reattempted, r2.skipped, r2.extraction_retried) == (1, 1, 1, 1)
+    job = queue.get("src-1")
+    assert job.status == "retry_wait"
+    assert list(job.defect_reattempts) == [
+        hypothesis_card.MODEL_ANSWER_SHAPE_RETRY,
+        "openclaw_workspace_first_run_ritual",
+    ]
+    assert len(calls) == 3 and ledger.record_attempts("src-1")["today"] == 3
+    # Still on the same UTC day: 3/day cap defers call #4 without dropping retry_wait.
+    clock[0] += 700
+    assert worker.run_pending().deferred == 1 and len(calls) == 3
+    # Call 4 (next UTC day since 3/day already spent on src-1): succeeds.
+    day = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
+    clock[0] += 86400
+    r4 = worker.run_pending()
+    assert r4.created == 1 and queue.get("src-1").status == "done"
+    assert len(calls) == 4
+
+    probe = _run_8137_probe(queue.path, tmp_path / "l.sqlite", start_iso=start_iso)
+    assert probe["retries_made"] == 1
+    assert probe["rows_retried_twice"] == {}
+    assert probe["selected_without_paid_outcome"] == []
+
+
+def test_new_source_version_gets_its_own_single_answer_shape_retry_within_limits(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from services.source_ingestion.semantic_extraction import ExtractionFailureCode
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClientError
+
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    monkeypatch.setattr(hypothesis_card, "_today", lambda: day)
+    clock, start_iso = _answer_shape_probe_clock()
+    calls: list[dict[str, Any]] = []
+
+    def transport(payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(payload)
+        if len(calls) in (1, 3):
+            raise SemanticExtractionClientError(
+                "OPENCLAW_TOOL_ARGS_INVALID_JSON: bad json", ExtractionFailureCode.INVALID_SCHEMA, 422,
+            )
+        raise SemanticExtractionClientError("HTTP request timed out", ExtractionFailureCode.TIMEOUT, 504)
+
+    worker, queue, ledger, _ = _queue_worker(tmp_path, transport, clock=clock)
+    ledger.enable_compile_reserve(True)
+    v1 = _source("src-1", body=BODY)
+    v2 = _source("src-1", body=BODY + " Revised note.")
+    worker.enqueue_from_source_record(v1)
+    assert worker.run_pending().skipped == 1
+    clock[0] += 700
+    assert worker.run_pending().model_answer_shape_retried == 1
+    assert queue.get("src-1").status == "skipped" and len(calls) == 2
+
+    # Version 2 gets its own initial extraction call (call #3 today), but hits 3/day cap before retry.
+    clock[0] += 60
+    worker.enqueue_from_source_record(v2)
+    assert worker.run_pending().skipped == 1
+    assert len(calls) == 3 and ledger.record_attempts("src-1")["today"] == 3
+    clock[0] += 60
+    assert worker.run_pending().model_answer_shape_retried == 0 and len(calls) == 3
+
+    # Next UTC day: v2 gets its own single answer-shape retry (call #4 total), then stops on timeout.
+    day = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
+    r_next = worker.run_pending()
+    assert r_next.model_answer_shape_retried == 1 and r_next.skipped == 1 and r_next.extraction_retried == 0
+    assert len(calls) == 4 and ledger.record_attempts("src-1")["total"] == 4
+    clock[0] += 700
+    assert worker.run_pending().processed == 0 and len(calls) == 4
+
+    probe = _run_8137_probe(queue.path, tmp_path / "l.sqlite", start_iso=start_iso)
+    assert probe["retries_made"] == 2
+    assert probe["rows_retried_twice"] == {}
+    assert probe["selected_without_paid_outcome"] == []
+
+
+def test_answer_shape_retry_respects_daily_cap_record_daily_and_compile_reserve_limits(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from services.source_ingestion.hypothesis_card import MAX_EXTRACTION_ATTEMPTS_WITH_COMPILER
+    from services.source_ingestion.semantic_extraction import ExtractionFailureCode
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClientError
+
+    assert DEFAULT_DAILY_CALL_CAP == 400
+    assert MAX_RECORD_ATTEMPTS_PER_DAY == 3
+    assert MAX_RECORD_ATTEMPTS_TOTAL == 6
+    assert MAX_EXTRACTION_ATTEMPTS_WITH_COMPILER == 5
+
+    # 1. Global daily cap reached (cap=1).
+    t1_calls: list[dict[str, Any]] = []
+    def t1(payload: dict[str, Any]) -> dict[str, Any]:
+        t1_calls.append(payload)
+        raise SemanticExtractionClientError(
+            "OPENCLAW_TOOL_ARGS_INVALID_JSON: bad json", ExtractionFailureCode.INVALID_SCHEMA, 422,
+        )
+    w1, q1, l1, c1 = _queue_worker(tmp_path / "cap1", t1, cap=1)
+    l1.enable_compile_reserve(True)
+    w1.enqueue_from_source_record(_source("src-cap"))
+    assert w1.run_pending().skipped == 1
+    c1[0] += 700
+    assert w1.run_pending().model_answer_shape_retried == 0
+    assert len(t1_calls) == l1.calls_today() == 1
+
+    # 2. Per-source daily limit (3/day) and lifetime extraction limit with compile reserve (5/6).
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    monkeypatch.setattr(hypothesis_card, "_today", lambda: day)
+    t2_calls: list[dict[str, Any]] = []
+    def t2(payload: dict[str, Any]) -> dict[str, Any]:
+        t2_calls.append(payload)
+        if len(t2_calls) in (1, 2, 4, 5):
+            raise SemanticExtractionClientError("HTTP request timed out", ExtractionFailureCode.TIMEOUT, 504)
+        raise SemanticExtractionClientError(
+            "OPENCLAW_TOOL_ARGS_INVALID_JSON: bad json", ExtractionFailureCode.INVALID_SCHEMA, 422,
+        )
+    w2, q2, l2, c2 = _queue_worker(tmp_path / "lim", t2, cap=400)
+    l2.enable_compile_reserve(True)
+    w2.enqueue_from_source_record(_source("src-daily"))
+    assert w2.run_pending().extraction_retried == 1
+    c2[0] += 700
+    assert w2.run_pending().extraction_retried == 1
+    c2[0] += 700
+    assert w2.run_pending().skipped == 1  # call #3 today is format error
+    assert l2.record_attempts("src-daily")["today"] == 3
+    c2[0] += 700
+    assert w2.run_pending().model_answer_shape_retried == 0 and len(t2_calls) == 3
+
+    # Next day: 1 answer-shape retry allowed (call #4 total).
+    day = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
+    r_d2 = w2.run_pending()
+    assert r_d2.model_answer_shape_retried == 1 and r_d2.skipped == 1 and len(t2_calls) == 4
+
+    # Fresh source at 5 extraction calls (compile reserve protects slot #6): no answer-shape retry.
+    assert l2.reserve_attempt("src-life", "d0", step="extraction") == hypothesis_card.RESERVED
+    assert l2.reserve_attempt("src-life", "d0", step="extraction") == hypothesis_card.RESERVED
+    day = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%Y-%m-%d")
+    for _ in range(3):
+        assert l2.reserve_attempt("src-life", "d0", step="extraction") == hypothesis_card.RESERVED
+    j_life = q2.enqueue_source_record(_source("src-life"))
+    with sqlite3.connect(q2.path) as conn:
+        conn.execute(
+            "UPDATE distillation_outbox SET status='skipped', skip_reason=? WHERE job_id=?",
+            ("hypothesis_extraction_failed: invalid_schema: OPENCLAW_TOOL_ARGS_INVALID_JSON: bad", j_life.job_id),
+        )
+    assert l2.record_attempts("src-life")["total"] == 5
+    day = (datetime.now(timezone.utc) + timedelta(days=3)).strftime("%Y-%m-%d")
+    assert w2.run_pending().model_answer_shape_retried == 0
+    assert l2.can_attempt("src-life", "d0", step="extraction") == hypothesis_card.RECORD_TOTAL_LIMIT
+    assert l2.can_attempt("src-life", "d0", step="compile") == hypothesis_card.RESERVED
+
+
+# ---------------------------------------------------------------------------
 # DISCOVERY-W2-COMMUNITY-THEME-HANDOFF-20261204 (SD §8.2 / §8.5)
 # ---------------------------------------------------------------------------
 

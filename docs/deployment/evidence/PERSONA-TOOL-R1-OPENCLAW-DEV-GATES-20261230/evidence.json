@@ -1,0 +1,46 @@
+{
+  "task_id": "PERSONA-TOOL-R1-OPENCLAW-DEV-GATES-20261230",
+  "root_cause_class": "RC2",
+  "follow_up_of": "CI-EVERY-TEST-FILE-RUNS-20261119",
+  "base_sha": "772958aba0f65d7ab4776c84102c3c86d8fcf7fe",
+  "scope": "Local deterministic verification of the six existing OpenClaw development gates and their selection for Test sweep. No service, deployment, or workflow edits.",
+  "gap": {
+    "reference": "The residual from PR #9534 matches the 2026-11-19 domain:integrations exemption in docs/operations/ci-test-inventory.json.",
+    "command": "python -m pytest -q -p no:cacheprovider integrations/openclaw/test_dev_gates.py --tb=short",
+    "environment": "Separate processes with empty HOME, env -i retaining PATH and a worker TMPDIR, PYTHONDONTWRITEBYTECODE=1, and a checkout-scoped interpreter from scripts/dev/provision_python_distribution.py.",
+    "no_dsn": "Exit 2 during collection. Bare main imported the BFF composition root, which constructed the ranking reader and raised ValueError: Postgres DSN is required.",
+    "unreachable_socket": "With RANKING_STORE_BOOTSTRAP=0 and RANKING_STORE_DSN pointing at a nonexistent private Unix socket directory, exit 1, 4 passed and 2 failed. Line 187 saw memory_plane_tenant_unbound before transport. Line 362 had zero created agents because the fake returned {} for config get agents.list --json.",
+    "previous_selection": "load_inventory contained the gate file. Neither covered_files nor sweep_files selected it."
+  },
+  "contracts": {
+    "memory": "Mount create_personas_router with PersonaService and in-memory persona ports. A local signed tenant-alpha operator JWT passes strict authentication. Unconfigured and tenant-beta requests make zero transport calls. The tenant-alpha request forwards the same bearer and tenant once, with scoped persona IDs and no asserted query roles. HTTP 500 yields memory_plane_http_error, distinct from the tenant refusal (403). All three return empty degraded results without fallback.",
+    "sync": "Check hard-pin drift refusal without mutations. Model the CLI add, list readback and strict replacement. Assert the stored primary, empty fallback chain, workspace and SOUL content. Non-list readback and failed config write both prevent success and SOUL publication.",
+    "isolation": "Use package imports for BFF and scope bare adapter imports to the provider test. Inject fake provider and OODA transports. Registry and metadata paths are test-local."
+  },
+  "validation": {
+    "standalone": "Re-ran the gap command with no DSN, credentials or service configuration. Exit 0, 6 passed.",
+    "isolation": "6 passed with a temporary pytest hook (--import-mode=importlib) comparing os.environ, sys.path and module identities around collection and each test including teardown. Seeded sentinel main and ports modules and ambient Memory URL, auth stub and model chain. Checked assistant, assistant.redaction, assistant_codex_provider, assistant_provider_usage, assistant_credential_mounts and services.control_plane.bff.main aliases. A Python audit hook rejected socket.connect, socket.getaddrinfo and subprocess.Popen. Initialized the repo root as for python -m pytest to account for conftest.py's _activate_import_roots.",
+    "inventory": "python scripts/ci_test_inventory.py check exited 0. python -m pytest -p no:cacheprovider -q scripts/test_ci_test_inventory.py --tb=short passed 38 tests. Compared parsed JSON to origin/dev after deleting exactly this exemption, with no other differences.",
+    "selection": "covered_files returned sweep. Filtered sweep_files with shard_of(path, 3) == 2 and used plan_batches with batch_size=10, as in branch-ci.yml.",
+    "batch": "scripts.ci_test_inventory.run_batch ran all three selected files together without fallback. test_dev_gates.py 6 passed, test_governed_mcp_registration.py 89 passed and test_persona_ooda_runtime.py 53 passed, all exit 0.",
+    "neighbors": "8 passed in one offline pytest process with the same isolation hook. Ran test_registers_only_activated_servers_without_credentials, all six dev gates, then test_run_turn_posts_to_persona_agent_and_parses_decision.",
+    "openclaw": "python -m pytest -p no:cacheprovider -q integrations/openclaw --tb=short. The first run timed out at 120 seconds (exit 124). A fresh run with a 360-second limit exited 0 with 347 passed and 11 warnings in 120.12 seconds."
+  },
+  "runtime_budget": {
+    "change": "No new or changed hosted jobs, emitters or persistent writers. Pytest uses its existing temporary workspace and registry lock cleanup.",
+    "hosted_count": 0,
+    "hosted_bytes": 0,
+    "daily_growth_bytes": 0
+  },
+  "manifest_sync_required": false,
+  "residual_findings_outside_scope": [
+    {
+      "owner": "domain:bff",
+      "class": "RC2",
+      "command": "python -m pytest -p no:cacheprovider -q services/control-plane/bff/tests/test_bff_b2_list_detail_facade.py -k test_bff_persona_memory --tb=short",
+      "result": "Independent process, exit 1. Four failures (found, reads_canonical_memory_plane, denied_stays_explicit, unbound_tenant_never_calls_memory), two passes. This separately exempt BFF suite failed in the persona seed POST before the Memory GET.",
+      "counterexample": "test_bff_b2_list_detail_facade.py:452 sets record.references = [] despite ProvisioningRecord.references being a dict (persona_provisioning.py:57). The seed at line 726 reaches personas/service.py:7688 where references.get raises AttributeError. BFF sources and tests are unchanged from origin/dev.",
+      "follow_up": "Route the stale provisioning fixture to the BFF owner under the existing CI inventory class. This run does not establish a product defect."
+    }
+  ]
+}

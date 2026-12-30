@@ -385,10 +385,9 @@ services:
       # file name pattern, or !pattern to leave names out. Missing or unreadable evidence blocks every deletion.
       SOURCE_INGEST_PIN_EVIDENCE_PATHS: >-
         ${SOURCE_INGEST_PIN_EVIDENCE_PATHS:-/data/research-orchestrator/alpha-replication/backtest_runs.json:/data/research-orchestrator/alpha-replication/replication_admissions.jsonl:/data/research-orchestrator/alpha-replication/alpha_replication_queue.jsonl:/data/research-orchestrator/alpha-replication/alpha_revalidation_loop_records.json:/data/runtime/paper-performance/paper-account-*.json:/data/runtime/paper-performance/rb-*.json:/data/runtime/paper-performance/member-books/*.json:/data/runtime/paper-performance/*.member-books.json:!*.lifecycle-outbox.json}
-      # Both deletion switches stay off: the sweeper only reports, and 0 keeps every ingest receipt (a resolved
-      # pin source would otherwise start dropping receipts older than 30 days). Enforcing is an operator decision.
-      SOURCE_INGEST_RETENTION_SWEEP_MODE: dry_run
-      SOURCE_INGEST_RECEIPT_RETENTION_DAYS: "0"
+      # Operator approved 2026-12-26. Both paths require resolved pins. Roll back together to dry_run and 0.
+      SOURCE_INGEST_RETENTION_SWEEP_MODE: enforce
+      SOURCE_INGEST_RECEIPT_RETENTION_DAYS: "30"
       # Shared queue with strategy-distillation-worker for normalized SourceRecord commits.
       DISTILLATION_JOB_QUEUE_PATH: /data/source-ingest/distill_job_queue.jsonl
       STRATEGY_SPEC_SEED_STORE_PATH: /data/source-ingest/distill_seeds.jsonl

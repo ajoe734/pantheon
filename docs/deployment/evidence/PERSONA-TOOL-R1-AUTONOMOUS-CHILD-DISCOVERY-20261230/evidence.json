@@ -1,0 +1,95 @@
+{
+  "task_id": "PERSONA-TOOL-R1-AUTONOMOUS-CHILD-DISCOVERY-20261230",
+  "register_class": "RC2 WP2.3 Persona tools R1, follow-up to #9484",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "source_base": "be18614f91b72aa885ada2933c8cf28f8c6e0542",
+  "source_under_test": "7b634d4007d9d9469dfc73a12d2beaac91ea6ef3",
+  "reproduction": [
+    "At 03c80b6fd911439e9c5fcb19dc90139884af1054 an owned runnable ticket in both daily and CaseFile prompts mentioned sessions_spawn but omitted discovery.tool_describe, discovery.recheck and approved_child_agent_id. The new child_discovery test initially failed both raw and projected cases (pytest -k child_discovery, exit 1). Earlier retained packets predate #9484 and cannot establish its effect.",
+    "An intermediate prompt failed the Dec 23 revision regression with a 66034-byte minimum. Compact capability and consultation wording restored the fit. The neutral-turn raw byte expectations were corrected to the measured lengths after an intermediate two-byte mismatch. No budget or citation assertion was relaxed.",
+    "The combined intermediate OODA, agent sync and controller run was 383 passed and 1 failed at that Dec 23 boundary. It is not counted as passing. The compact prompt passed the Dec 23 test and final selected suites below. The first Gateway collection skipped absent images. After pulling the pinned image all three selected cases ran."
+  ],
+  "contract": [
+    "The shared prompt adds ticket-specific discovery only for nonempty meeting_actions.runnable. The model assesses useful independent counter-evidence or parallel comparison, and may work alone. Data and descriptions confer no authority.",
+    "Use the matching native description and same-run snapshot recheck. Only an effective, invocable sessions_spawn with verified schema, budget and its own approved_child_agent_id is a candidate. Live broker checks remain authoritative.",
+    "Wait for native announce without model polling, duplicate spawns or wrapped yield. Child text cannot substitute for original-ticket owner readback. Memory, citation, proposal-only and consultation boundaries remain in force."
+  ],
+  "validation_environment": "Local worker. $PY is the checkout-scoped interpreter provisioned by scripts/dev/provision_python_distribution.py --venv-dir under a mktemp directory. No hosted operations, trading, deployment or live model invocation.",
+  "gateway_image": "ghcr.io/openclaw/openclaw:2026.7.1@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c",
+  "validation": [
+    {
+      "command": "timeout 160 \"$PY\" -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py integrations/openclaw/test_persona_agent_sync.py --tb=short --disable-warnings -rs",
+      "exit_code": 0,
+      "result": "129 passed",
+      "scope": "Daily OODA, raw and projected CaseFile prompts, no runnable work, untrusted IDs, four returns with nonempty excerpts, memory and proposal rules, SOUL and tool profiles."
+    },
+    {
+      "command": "timeout 360 \"$PY\" -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py acceptance/test_persona_day.py -k 'native_spawn_snapshot or wrapped_spawn or runtime_schema_probe or persona_day or test_r1_native or test_p0c or test_prereq_p0b or other_native_tools or daily_cycle_refuses_proposal' --tb=short --disable-warnings -rs",
+      "exit_code": 0,
+      "result": "160 passed, 82 deselected",
+      "scope": "Unchanged #9484 broker, schema and persona-day tests. Directory only, stale, unrelated or revoked identity, wrong child, quota exhaustion and unavailable schema stay non-invocable. Verified same-run description, wrapped call correlation, refusal and recovery are covered."
+    },
+    {
+      "command": "timeout 470 \"$PY\" -m pytest -q services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py -k 'research_child or tool_search_records_one_proposal' --tb=short --disable-warnings -rs",
+      "exit_code": 0,
+      "result": "3 passed, 10 deselected",
+      "scope": "Pinned local Gateway and plugin with scripted provider, fixture owners and isolated broker. One unauthorized child and wrapped yield refused while recall and proposal succeed. Both wait and refused_yield flows asserted the same run, one correlated spawn, one announce, one completion and one ticket/checksum readback each. The script explicitly drives discovery and uses tool_search during its wait. These cases do not establish autonomous decisions or model compliance with the no-poll instruction."
+    },
+    {
+      "command": "timeout 270 \"$PY\" -m pytest -q services/persona/test_meeting_action_execution.py -k 'budget or returned or citation or long_research_note or return_source' --tb=short --disable-warnings -rs",
+      "result": "17 passed, 128 deselected",
+      "exit_code": 0,
+      "scope": "Returned work, owner read limits, long notes, private citations and ticket references."
+    },
+    {
+      "command": "timeout 540 \"$PY\" -m pytest -q services/persona/test_persona_cycle_controller.py -k 'prompt or neutral_turn or advisory_tier or updated_guidance or live_telemetry or growing_full_case_files or decision_floor or child or citation or budget or tool_experience or tool_use or daily_multi_action or case_file or returned_page or research_readonly or exact_utf8' --tb=short --disable-warnings -rs",
+      "result": "102 passed, 153 deselected",
+      "exit_code": 0,
+      "scope": "Final controller selection after correcting both raw lengths. Includes draft/preview/revision, Dec 23 advisory cuts, citations, unverified and legacy sessions, read-only isolation, already-started child and no-child scenarios."
+    }
+  ],
+  "additional_transport_check": {
+    "result": "1 passed (exit 0)",
+    "method": "Temporary local pytest fixture around test_research_child_through_tool_call_returns_once[wait]. Replaced only the controller input 'Delegate one check and propose.' with build_case_file_prompt for the fixture momentum ticket rt-42 and CaseFile cf-42. Captured the first scripted provider request and asserted its user content included the complete rendered prompt. Kept the existing scripted decisions and all Gateway assertions.",
+    "scope": "Transport and protocol only. The regular Gateway tests use a short fixed instruction."
+  },
+  "runtime_budget": {
+    "new_or_changed_jobs_emitters_or_writers": 0,
+    "additional_scheduled_calls_per_day": 0,
+    "additional_retained_rows_or_files_per_day": 0,
+    "additional_persistent_capacity_bytes": 0,
+    "cleanup": "No new storage. Existing owner quotas, ticket retention and cleanup are unchanged. Optional calls remain within the existing run budget.",
+    "prompt_bytes": {
+      "limit": 65536,
+      "empty_before": 5900,
+      "empty_after": 5338,
+      "runnable_instruction_delta": 362,
+      "neutral_11_raw": 115947,
+      "neutral_14_raw": 116162,
+      "dec_23_draft": 65532,
+      "dec_23_revision": 65535
+    },
+    "notes": "The Dec 23 fixture used the existing advisory reduction tiers. Its revision omitted advisory sections to retain mandatory decision inputs and ticket references."
+  },
+  "manifest_sync_required": false,
+  "hosted_follow_up": {
+    "owner": "Coordinator",
+    "status": "Not run by this worker",
+    "availability": "Use python3 services/openclaw-gateway-adapter/tests/persona_tool_runtime_schema_probe.py --mode hosted-readonly with exact deployment and owner inputs plus trusted same-run snapshot per --help. Missing inputs or exit 77 do not establish acceptance.",
+    "observation": "Use acceptance/persona_day.py on ordinary post-deploy cycles for server-side child_spawn, child_announce, child_completion and child_artifact_readback_ok. Do not infer delegation from allow lists, scripts or text. Natural samples are non-blocking monitoring."
+  },
+  "residual_findings": [
+    {
+      "path": "integrations/openclaw/test_persona_agent_sync.py:819",
+      "finding": "Existing test_registry_lock_read_only_existing_file_still_shared_across_processes observed 0.466 seconds against a 0.5-second minimum on one concurrent run. The child remained blocked while the lock was held. Its timer starts after imports while the parent sleeps a fixed second. Both the earlier suite and the rebased 129-test rerun passed.",
+      "disposition": "Report for test reliability triage. Lock code and its test are outside this task."
+    }
+  ],
+  "source_blobs": {
+    "docs/04/pantheon_persona_tool_autonomy_2026-12-01/03_PROMPT_SPECIFICATIONS.md": "b973acc035f65b8f054c69730c1adccb469110fe",
+    "integrations/openclaw/persona_ooda_runtime.py": "719ecf3cce51f9721250852d7484476bd4e76f59",
+    "integrations/openclaw/test_persona_ooda_runtime.py": "5fe0e0be5ff35df14ddb70e6e58a905f385f197b",
+    "services/persona/test_persona_cycle_controller.py": "9e1d9f5b3d718803b8837c9a232b5faabca1516e"
+  }
+}
