@@ -65,6 +65,16 @@
       "command": "PYTHONHASHSEED=17 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -W ignore services/persona/test_tool_experience.py services/persona/test_tool_capability_requests.py services/persona/test_tool_profile_revisions.py",
       "exit_code": 0,
       "summary": "74 passed"
+    },
+    {
+      "command": "on the tree after merging origin/dev (70bb86e4b7): same flags, services/persona/test_persona_cycle_controller.py",
+      "exit_code": 0,
+      "summary": "255 passed in 454.84s"
+    },
+    {
+      "command": "on the same tree: services/persona/test_tool_usage_measurements.py",
+      "exit_code": 0,
+      "summary": "49 passed"
     }
   ],
   "residual_findings": [
