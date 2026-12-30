@@ -2741,6 +2741,251 @@ def test_close_pause_keeps_an_unproven_book_out_of_the_total(break_one):
         assert group["value"] == pytest.approx(1316.522438)
 
 
+def _close_b_binding(store):
+    return next(b for b in store.runtime_bindings if b["persona_id"] == "close-b")
+
+
+def _close_b_sample(store):
+    return store.summaries["rt-close-b"]["quarter_equity_observations"][-1]
+
+
+def _tie_close_b_sample(store, index, **change):
+    samples = store.summaries["rt-close-b"]["quarter_equity_observations"]
+    samples.insert(len(samples) if index is None else index, {**samples[-1], **change})
+
+
+def _close_b_account(store):
+    return store.summaries["rt-close-b"]["ledger_book"]["paper_account"]
+
+
+def _close_b_stand_in_trades(total, *, nested=False):
+    """No ledger_fill_count: the supplied total_trades is the count readers show."""
+    def apply(store):
+        summary = store.summaries["rt-close-b"]
+        summary.pop("ledger_fill_count")
+        (summary.setdefault("metrics", {}) if nested else summary)["total_trades"] = total
+    return apply
+
+
+def _close_b_book_facts(store):
+    return store.summaries["rt-close-b"]["ledger_book"]["account_facts"]
+
+
+def _close_b_start_after_last_fill(store):
+    summary = store.summaries["rt-close-b"]
+    summary["last_fill"]["at"] = "2026-12-29T02:00:00Z"
+    summary["pnl_period_start_at"] = _close_b_sample(store)["period_start_at"] = "2026-12-29T02:00:01Z"
+
+
+@pytest.mark.parametrize("contradict", [
+    lambda store: store.summaries["rt-close-b"].update(ledger_cash_fill_count=3),
+    lambda store: _close_b_binding(store).update(deployment_mode="live"),
+    lambda store: store.summaries["rt-close-b"].update(currency="TWD", ledger_currency="USD"),
+    lambda store: store.summaries["rt-close-b"].pop("ledger_cash_fill_count"),
+    lambda store: store.summaries["rt-close-b"].pop("ledger_cash"),
+    lambda store: store.summaries["rt-close-b"].update(ledger_cash_fill_count=2.0),
+    lambda store: store.summaries["rt-close-b"].update(deployment_mode="live"),
+    lambda store: store.summaries["rt-close-b"]["last_fill"].update(at="2026-12-29T03:01:00Z"),
+    lambda store: store.summaries["rt-close-b"].update(ledger_cash=1),
+    lambda store: store.summaries["rt-close-b"].update(cash=1),
+    lambda store: store.summaries["rt-close-b"].update(account_facts={"cash": 1}),
+    lambda store: store.summaries["rt-close-b"].update(metrics={"cash": 1}),
+    lambda store: _close_b_sample(store).update(cash="unknown"),
+    lambda store: _close_b_sample(store).update(ledger_cash=1),
+    lambda store: _close_b_sample(store).update(portfolio_value=1),
+    lambda store: _close_b_sample(store).update(currency="TWD", pnl_currency="USD"),
+    lambda store: store.summaries["rt-close-b"]["ledger_book"]["account_facts"].update(currency="USD"),
+    lambda store: _tie_close_b_sample(store, 0, cash=1),
+    lambda store: _tie_close_b_sample(store, None, cash=1),
+    lambda store: store.summaries["rt-close-b"].update(ledger_cash_as_of="2099-01-01T00:00:00Z"),
+    lambda store: store.summaries["rt-close-b"].update(ledger_cash_as_of="invalid"),
+    _close_b_start_after_last_fill,
+    lambda store: store.summaries["rt-close-b"].update(_counted_fill_total=9),
+    lambda store: store.summaries["rt-close-b"].update(executed_trade_count=1),
+    lambda store: store.summaries["rt-close-b"]["ledger_book"]["account_facts"].update(total_costs="invalid"),
+    lambda store: store.summaries["rt-close-b"]["ledger_book"]["account_facts"].update(realized_pnl="invalid"),
+    lambda store: _close_b_binding(store).update(deploymentStage="live"),
+    lambda store: store.summaries["rt-close-b"].update(deploymentStage="live"),
+    lambda store: _close_b_binding(store).update(deployment_mode=False),
+    lambda store: store.summaries["rt-close-b"].update(deployment_mode=False),
+    lambda store: store.summaries["rt-close-b"].update(ledger_fill_count=1),
+    lambda store: store.summaries["rt-close-b"].update(ledger_fill_count=0),
+    _close_b_stand_in_trades(3),
+    _close_b_stand_in_trades(1),
+    _close_b_stand_in_trades(3, nested=True),
+    _close_b_stand_in_trades(2.0),
+    _close_b_stand_in_trades(2.0, nested=True),
+    lambda store: _close_b_book_facts(store).update(total_costs=1),
+    lambda store: _close_b_book_facts(store).update(realized_pnl=0),
+    lambda store: _close_b_sample(store).update(deployment_mode="live"),
+    lambda store: _close_b_sample(store).update(deployment_stage="live"),
+    lambda store: _close_b_account(store).update(deployment_stage="live"),
+    lambda store: _tie_close_b_sample(store, 0, deploymentStage="live"),
+    lambda store: _tie_close_b_sample(store, None, deploymentStage="live"),
+    lambda store: _close_b_account(store).update(currency="USD"),
+    lambda store: _close_b_account(store).update(base_currency="USD"),
+    lambda store: store.summaries["rt-close-b"].update(equity=1),
+], ids=["cash_fill_count", "deployment_mode", "currency", "cash_without_count", "count_without_cash",
+        "float_cash_count", "raw_mode", "fill_after_valuation", "ledger_cash", "raw_cash",
+        "raw_facts_cash", "raw_metrics_cash", "sample_cash", "sample_ledger_cash", "sample_value",
+        "sample_currency", "book_currency", "tied_sample_first", "tied_sample_last",
+        "cash_seen_after_book", "cash_seen_invalid", "start_after_last_fill", "counted_total_above_book",
+        "executed_below_book", "invalid_total_costs", "invalid_realized_pnl",
+        "binding_camel_stage", "raw_camel_stage", "binding_mode_false", "raw_mode_false",
+        "served_count_below_book", "served_count_zero", "stand_in_trades_above_book",
+        "stand_in_trades_below_book", "stand_in_metric_trades_above_book", "stand_in_trades_float",
+        "stand_in_metric_trades_float", "flat_costs_not_in_pnl", "flat_realized_not_in_pnl",
+        "sample_mode_live", "sample_stage_live", "account_stage_live", "tied_stage_first",
+        "tied_stage_last", "account_currency", "account_base_currency", "raw_equity"])
+@pytest.mark.parametrize("alive_at", ["2026-12-29T05:30:00Z", "2026-12-29T06:12:30Z"], ids=["expired", "fresh"])
+def test_close_pause_excludes_a_self_contradicting_book(contradict, alive_at, tmp_path):
+    store = _ClosePauseStore()
+    store.summaries = {f"rt-{n}": _close_summary(n, pnl, alive_at=alive_at) for n, pnl in _CLOSE_PNL.items()}
+    contradict(store)
+    pulse = _close_pulse(store)
+    group, = pulse["summary"]["pnl_groups"]
+    assert pulse["summary"]["total_pnl"] is None
+    assert group["covered_runtime_count"] == 2
+    assert group["value"] == pytest.approx(16072.837509)
+    assert not any(r.get("ranking_eligible") for r in pulse["rankings"] if r["persona_id"] == "close-b")
+    ranked = {i["persona_id"]: i for i in _close_ranking(store, tmp_path)["items"]}
+    assert ranked["close-b"]["eligible"] is False and ranked["close-b"]["rank"] is None
+
+
+_CLOSE_STAGE_FIELDS = ("deployment_stage", "deployment_mode", "deploymentStage")
+
+
+def _claim_close_b_stage(alive_at, claims):
+    store = _ClosePauseStore()
+    store.summaries = {f"rt-{n}": _close_summary(n, pnl, alive_at=alive_at) for n, pnl in _CLOSE_PNL.items()}
+    for target, field, value in claims:
+        record = _close_b_binding(store) if target == "binding" else store.summaries["rt-close-b"]
+        record.pop(field, None) if value is _OMITTED else record.update({field: value})
+    return _close_pulse(store)["summary"]
+
+
+_OMITTED = object()
+
+
+def _paper_subtotal(summary):
+    return sum(g["value"] or 0 for g in summary["pnl_groups"] if g["stage"] == "paper")
+
+
+# A binding's deployment_stage is read by scope admission, ahead of the paused proof:
+# it decides which stage (if any) the binding belongs to, and so what total_pnl covers.
+
+
+@pytest.mark.parametrize("value", ["live", False, 0, " ", "unknown"], ids=["live", "false", "zero", "blank", "unknown"])
+@pytest.mark.parametrize("field", _CLOSE_STAGE_FIELDS)
+@pytest.mark.parametrize("target", ["binding", "raw"])
+@pytest.mark.parametrize("alive_at", ["2026-12-29T05:30:00Z", "2026-12-29T06:12:30Z"], ids=["expired", "fresh"])
+def test_close_pause_refuses_a_stage_claim_other_than_paper(alive_at, target, field, value):
+    summary = _claim_close_b_stage(alive_at, [(target, field, value)])
+    assert _paper_subtotal(summary) == pytest.approx(16072.837509)
+    if (target, field) != ("binding", "deployment_stage"):
+        assert summary["total_pnl"] is None
+
+
+@pytest.mark.parametrize("field,value", [
+    (field, value) for field in _CLOSE_STAGE_FIELDS
+    for value in ("paper", " Paper ", "paper_running", None, "", _OMITTED)
+    # Admission and record matching compare deployment_stage literally (see the evidence residuals).
+    if not (field == "deployment_stage" and value in (" Paper ", "paper_running"))
+], ids=lambda v: "omitted" if v is _OMITTED else repr(v))
+@pytest.mark.parametrize("target", ["binding", "raw"])
+@pytest.mark.parametrize("alive_at", ["2026-12-29T05:30:00Z", "2026-12-29T06:12:30Z"], ids=["expired", "fresh"])
+def test_close_pause_sums_a_book_whose_stage_claim_is_paper_or_omitted(alive_at, target, field, value):
+    summary = _claim_close_b_stage(alive_at, [(target, field, value)])
+    assert summary["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+@pytest.mark.parametrize("other", ["live", False], ids=["live", "false"])
+@pytest.mark.parametrize("raw_field", _CLOSE_STAGE_FIELDS)
+@pytest.mark.parametrize("binding_field", _CLOSE_STAGE_FIELDS)
+@pytest.mark.parametrize("alive_at", ["2026-12-29T05:30:00Z", "2026-12-29T06:12:30Z"], ids=["expired", "fresh"])
+def test_close_pause_checks_every_stage_claim_of_binding_and_summary(alive_at, binding_field, raw_field, other):
+    for binding_value, raw_value in (("paper", other), (other, "paper")):
+        summary = _claim_close_b_stage(
+            alive_at, [("binding", binding_field, binding_value), ("raw", raw_field, raw_value)])
+        assert _paper_subtotal(summary) == pytest.approx(16072.837509)
+        if (binding_field, binding_value) != ("deployment_stage", other):
+            assert summary["total_pnl"] is None
+
+
+@pytest.mark.parametrize("field", ["pnl_currency", "currency", "ledger_currency"])
+def test_close_pause_sums_a_book_naming_one_currency(field):
+    store = _ClosePauseStore()
+    store.summaries["rt-close-b"][field] = "TWD"
+    assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+def test_close_pause_sums_a_book_whose_supplied_claims_all_agree():
+    store = _ClosePauseStore()
+    summary, sample = store.summaries["rt-close-b"], _close_b_sample(store)
+    cash, currency = summary["ledger_book"]["account_facts"]["cash"], "TWD"
+    seen_at = datetime.fromisoformat(summary["ledger_book"]["event_time"].replace("Z", "+00:00"))
+    summary.update(deployment_mode="paper", cash=cash, metrics={"cash": cash, "currency": currency},
+                   account_facts={"cash": cash, "currency": currency},
+                   ledger_cash_as_of=(seen_at - timedelta(seconds=1)).isoformat())
+    sample.update(cash=cash, ledger_cash=cash, portfolio_value=sample["equity"], pnl_currency=currency,
+                  deployment_mode="paper", deployment_stage="paper_running")
+    _close_b_account(store).update(deployment_stage="paper", currency=currency, base_currency=currency)
+    summary["equity"] = sample["equity"]
+    _tie_close_b_sample(store, None)
+    assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: s.pop("ledger_fill_count"),
+    lambda s: (s.pop("ledger_fill_count"), s.pop("total_trades", None), s.pop("executed_trade_count", None)),
+    lambda s: s.update(_counted_fill_total=1, _counted_fill_through=0, _counted_fill_ahead="1"),
+], ids=["stand_in_trades_match", "no_served_count", "fewer_counted_events"])
+@pytest.mark.parametrize("alive_at", ["2026-12-29T05:30:00Z", "2026-12-29T06:12:30Z"], ids=["expired", "fresh"])
+def test_close_pause_sums_a_book_whose_served_counts_do_not_contradict_it(alive_at, change):
+    store = _ClosePauseStore()
+    store.summaries = {f"rt-{n}": _close_summary(n, pnl, alive_at=alive_at) for n, pnl in _CLOSE_PNL.items()}
+    change(store.summaries["rt-close-b"])
+    assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["raw", "metrics"])
+@pytest.mark.parametrize("total,covered", [(1, 1), (True, 0), (1.0, 0)], ids=["int", "bool", "float"])
+def test_close_pause_stand_in_trade_count_must_be_an_integer(total, covered, nested):
+    """A one-fill book, where True == 1 would pass an equality check alone."""
+    store = _ClosePauseStore()
+    summary = store.summaries["rt-close-b"]
+    summary["ledger_book"]["account_facts"]["fill_count"] = summary["ledger_cash_fill_count"] = 1
+    for sample in summary["quarter_equity_observations"]:
+        sample["fill_count"] = 1
+    for key in ("ledger_fill_count", "executed_trade_count", "total_trades",
+                "_counted_fill_through", "_counted_fill_total", "_counted_fill_ahead", "_fills_since_book"):
+        summary.pop(key, None)
+    (summary.setdefault("metrics", {}) if nested else summary)["total_trades"] = total
+    group, = _close_pulse(store)["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 2 + covered
+
+
+@pytest.mark.parametrize("change", [
+    lambda facts: facts.update(total_costs=1, realized_pnl=facts["realized_pnl"] + 1),
+    lambda facts: facts.update(total_costs=0, realized_pnl=facts["realized_pnl"] + 4e-6),
+    lambda facts: facts.pop("total_costs"),
+    lambda facts: facts.pop("realized_pnl"),
+], ids=["costs_netted", "within_precision", "no_total_costs", "no_realized_pnl"])
+def test_close_pause_sums_a_flat_book_whose_realized_and_costs_do_not_contradict_it(change):
+    store = _ClosePauseStore()
+    change(_close_b_book_facts(store))
+    assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+def test_close_pause_sums_a_book_publishing_no_ledger_cash_pair():
+    store = _ClosePauseStore()
+    summary = store.summaries["rt-close-b"]
+    summary["cash"] = summary.pop("ledger_cash")
+    summary.pop("ledger_cash_fill_count")
+    summary.pop("ledger_cash_as_of", None)
+    assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
 @pytest.mark.parametrize("booked_by", ["rb-close-a", "rb-old"], ids=["current_book", "covered_predecessor"])
 def test_close_pause_sums_a_book_whose_lineage_covers_both_bindings(booked_by):
     store = _ClosePauseStore()
@@ -2798,7 +3043,7 @@ def test_close_pause_carries_a_book_that_covers_the_last_fill():
         summary = store.summaries[f"rt-{name}"]
         assert summary["ledger_fill_count"] == summary["ledger_book"]["account_facts"]["fill_count"]
         summary.update(runtime_binding_id=f"rb-{name}", _fills_since_book=[],
-                       last_fill={"symbol": "2330", "at": "2026-12-29T03:00:00Z"})
+                       last_fill={"symbol": "2330", "at": summary["pnl_at"]})
         summary["ledger_book"]["paper_account"] = {"tenant_id": "pantheon-dev", "deployment_mode": "paper"}
     assert _close_pulse(store)["summary"]["total_pnl"] is not None
 

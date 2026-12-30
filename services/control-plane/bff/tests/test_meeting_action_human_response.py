@@ -98,10 +98,10 @@ def research_stack(monkeypatch):
         if patch.get("action") != "provide_input" or not patch.get("evidence_refs"):
             return 400, {"detail": "Explicit evidence command required"}
         state["replays"][patch["idempotency_key"]] = True
-        state["ticket"].update(revision=4, action_state="in_progress", required_actor="persona-alpha",
+        state["ticket"].update(revision=state["ticket"]["revision"] + 1, action_state="in_progress", required_actor="persona-alpha",
             human_input={"evidence_refs": patch["evidence_refs"], "provided_by": payload["actor_id"],
                          "provided_at": "2026-11-23T02:00:00Z"})
-        state["ticket"]["lifecycle_history"].append({"action": "provide_input", "revision": 4})
+        state["ticket"]["lifecycle_history"].append({"action": "provide_input", "revision": state["ticket"]["revision"]})
         return 200, copy.deepcopy(state["ticket"])
 
     owner = ResearchServiceClient(base_url="http://research.test", http_request=transport)
@@ -1080,3 +1080,107 @@ def test_operator_inbox_real_research_recipient_recovery_and_response(
     assert client.patch(path, headers=write_auth, json=response_command).json() == resumed
     reloaded = client.get("/bff/management/human-inbox", headers=auth).json()
     assert not any(r.get("ticket_id") == original["ticket_id"] for r in reloaded["data"]["items"])
+
+
+def _hold_research_list(monkeypatch, owner, mode):
+    """Fail, or delay past the write, only the Research list; other calls pass."""
+    transport = owner.http_request
+
+    def held(method, url, *args, **kwargs):
+        if method == "GET" and urlsplit(url).path == "/api/research/tickets":
+            if mode == "timeout":
+                raise TimeoutError("only the Research list is slow")
+            response = transport(method, url, *args, **kwargs)  # Pre-write page.
+            mode()
+            return response
+        return transport(method, url, *args, **kwargs)
+
+    monkeypatch.setattr(owner, "http_request", held)
+
+
+@pytest.mark.parametrize("kind,action", [("human", "submit"), ("persona", "provide_input")])
+def test_successful_reply_leaves_no_stale_fallback(human_delivery_stack, research_stack, monkeypatch, kind, action):
+    client, state = human_delivery_stack
+    owner = research_stack[2]
+    row = state["ticket"]
+    row.update(reviewer_id="chair-reviewer", description="Human must supply evidence")
+    row["meeting_action"]["assignee_kind"] = kind
+    if kind == "human":
+        row.update(owner="op-inbox", assignee="op-inbox", assignee_kind="human", action_state="open")
+    tid, other = row["ticket_id"], "rt-second-action"
+    state["extra_tickets"] = [dict(copy.deepcopy(row), ticket_id=other)]
+    replier = _human_headers(role="operator" if kind == "persona" else "approver")
+    peer = _human_headers("op-inbox-2", "admin")
+    path = "/bff/management/human-inbox"
+    detail_path = path + "/meeting_action:" + tid
+    ticket_path = "/api/v1/research/tickets/" + tid
+
+    def listed(headers):
+        response = client.get(path, headers=headers)
+        assert response.status_code == 200, response.text
+        return {i["ticket_id"]: i["revision"] for i in response.json()["data"]["items"]
+                if i.get("kind") == "meeting_action"}
+
+    for headers in (replier, peer):
+        assert listed(headers) == {tid: 3, other: 3}
+    command = {"action": action, "expected_revision": 3,
+               "evidence_refs": [{"kind": "research_artifact", "artifact_id": "verified-result"}]}
+    # A refused and a conflicting command keep the legitimate fallback row.
+    refused = client.patch(ticket_path, headers={**replier, "Idempotency-Key": "refused"},
+                           json={**command, "evidence_refs": []})
+    conflict = client.patch(ticket_path, headers={**replier, "Idempotency-Key": "conflict"},
+                            json={**command, "expected_revision": 2})
+    assert (refused.status_code, conflict.status_code) == (400, 409)
+    with monkeypatch.context() as mp:
+        _hold_research_list(mp, owner, "timeout")
+        assert listed(replier) == {tid: 3, other: 3}
+    for _ in range(2):  # Second pass is the same-key replay.
+        response = client.patch(ticket_path, headers={**replier, "Idempotency-Key": "same-work"}, json=command)
+        assert response.status_code == 200 and response.json()["revision"] == 4, response.text
+        with monkeypatch.context() as mp:
+            _hold_research_list(mp, owner, "timeout")
+            for headers in (replier, peer):
+                assert listed(headers) == {other: 3}
+                missing = client.get(detail_path, headers=headers)
+                assert missing.status_code == 503, missing.text
+                assert missing.json()["error"]["details"]["precondition_failed"] == "human_inbox_partial_read"
+                assert client.get(path + "/meeting_action:" + other, headers=headers).status_code == 200
+    assert row["revision"] == 4
+    assert client.get(detail_path, headers=replier).status_code == 404
+    # A later return is a newer revision: visible, cacheable and answerable.
+    row.update(action_state="returned" if kind == "human" else "waiting_for_input", revision=5,
+               required_actor="op-inbox")
+    assert client.get(detail_path, headers=replier).json()["data"]["revision"] == 5
+    with monkeypatch.context() as mp:
+        _hold_research_list(mp, owner, "timeout")
+        assert listed(replier) == {tid: 5, other: 3}
+    replay = client.patch(ticket_path, headers={**replier, "Idempotency-Key": "same-work"}, json=command)
+    assert replay.status_code == 200 and replay.json()["revision"] == 5
+    again = client.patch(ticket_path, headers={**replier, "Idempotency-Key": "after-return"},
+                         json={**command, "expected_revision": 5})
+    assert again.status_code == 200 and again.json()["revision"] == 6, again.text
+
+
+def test_read_started_before_reply_cannot_restore_stale_fallback(human_delivery_stack, research_stack, monkeypatch):
+    client, state = human_delivery_stack
+    owner = research_stack[2]
+    tid = state["ticket"]["ticket_id"]
+    headers = _human_headers(role="operator")
+    path = "/bff/management/human-inbox?source_type=meeting"
+    command = {"action": "provide_input", "expected_revision": 3, "idempotency_key": "during-read",
+               "evidence_refs": [{"kind": "research_artifact", "artifact_id": "verified-result"}]}
+    writes = []
+
+    def write_while_page_is_in_flight():
+        writes.append(client.patch("/api/v1/research/tickets/" + tid, headers=headers, json=command))
+
+    with monkeypatch.context() as mp:
+        _hold_research_list(mp, owner, write_while_page_is_in_flight)
+        assert client.get(path, headers=headers).status_code == 200
+    assert [w.status_code for w in writes] == [200]
+    with monkeypatch.context() as mp:
+        _hold_research_list(mp, owner, "timeout")
+        fallback = client.get(path, headers=headers).json()
+    assert not [i for i in fallback["data"]["items"] if i.get("ticket_id") == tid]
+    research = fallback["meta"]["surfaces"]["meetings"]["surfaces"]["research"]
+    assert research["staleness"]["served_from"] == "cache"
