@@ -2939,3 +2939,33 @@ def test_controller_warm_tick_slow_downstream_319s_stays_within_health_window(
     assert res["reconcile"]["processed"] == 9  # Stopped immediately instead of 91-job defer churn
     assert queue.metrics()["leased"] == 0
     assert config.alive_path.exists()
+
+
+def test_controller_reserves_time_for_skip_blocks_and_their_expiry(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from services.source_ingestion import distillation_controller as controller
+    from services.source_ingestion import distillation_worker as storage
+
+    monkeypatch.setattr(storage, "COMPACT_AFTER_PRUNED_BYTES", 1)
+    config = SimpleNamespace(terminal_retention_seconds=7*86400, dead_letter_retention_seconds=30*86400)
+    clock = [1_000_000.]
+    queue = DistillationJobQueue(tmp_path / "controller", now=lambda: clock[0])
+    src = _normalized_source(source_type="market", tenant_id="t")
+    job = queue.enqueue_source_record(src)
+    queue.mark_skipped(job.job_id, reason=MARKET_SOURCE_SKIP_REASON)
+    clock[0] += 86401
+    assert controller._prune_due(queue, config)
+    assert controller._maintenance_reserve_seconds(queue, 210, config) > 0
+    result = {}
+    assert not controller._maintain_queue(queue, config, result, 30., lambda: 0.)
+    assert result["pruned"]["folded"] == 1
+    assert not controller._prune_due(queue, config)
+    assert queue.source_for_job(job).to_dict() == src.to_dict()
+    clock[0] += 6*86400
+    assert controller._prune_due(queue, config)
+    result = {}
+    assert not controller._maintain_queue(queue, config, result, 30., lambda: 0.)
+    assert result["pruned"]["payloads"] == 1
+    assert not controller._prune_due(queue, config)
+    assert queue.source_for_job(job) is None
+    assert queue.enqueue_source_record(src).status == "skipped"

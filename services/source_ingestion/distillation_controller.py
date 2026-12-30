@@ -800,6 +800,10 @@ def _prune_due(
                 (cutoff,),
             ).fetchone() is not None:
                 return True
+            if queue._skip_pack_due(connection, effective_now) or connection.execute(
+                "SELECT 1 FROM distillation_skip_blocks WHERE oldest < ? LIMIT 1", (cutoff,),
+            ).fetchone():
+                return True
             cursor = connection.execute(
                 "SELECT dl_time, dl_rowid FROM distillation_compaction"
             ).fetchone()
@@ -874,7 +878,7 @@ def _maintain_queue(
         reconcile["pruned"] = pruned
         stats = queue.compaction_status()
         reconcile["queue_storage"] = stats
-        full = max(pruned["payloads"], pruned["dead_letters"]) >= PRUNE_BATCH
+        full = max(pruned["payloads"], pruned["dead_letters"], pruned.get("folded", 0)) >= PRUNE_BATCH
         vacuum = queue.vacuum_due(stats, full_batch=full)
         checkpoint = _checkpoint_due(stats)
         if vacuum or checkpoint:
