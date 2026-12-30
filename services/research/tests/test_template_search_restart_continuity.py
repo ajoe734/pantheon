@@ -145,3 +145,105 @@ def test_legacy_retry_after_last_possible_deadline(replay):
     assert result["attempts"] == original and result["templates_attempted"] == 7
     assert result["reason"] == "run_time_budget_exhausted" and not r.probes
     assert len(r.calls) == 13
+
+
+@pytest.mark.parametrize("fault,count", [("dns", 13), ("denial", 1), ("malformed", 1)])
+def test_failed_startup_keeps_partial_and_does_not_retry_permanent(replay, monkeypatch, fault, count):
+    r = replay
+    held = r.interrupt()
+    r.now[0] = at("10:34:00")
+
+    def fail(url, timeout):
+        r.probes.append(r.now[0])
+        if fault == "denial":
+            raise urllib.error.HTTPError(url, 403, "denied", {}, io.BytesIO())
+        if fault == "malformed":
+            return io.BytesIO(b"invalid")
+        raise urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, "DNS"))
+
+    monkeypatch.setattr(r.service.urllib.request, "urlopen", fail)
+    r.service.resume_retrain_runs()
+    join(r.rid)
+    failed = r.service.get_run(r.rid)
+    result = failed["template_search"]
+    assert failed["status"] == "failed" and len(r.probes) == count
+    assert result["reason"].startswith("template_search_unavailable:persona_startup:")
+    assert result["reason"] == failed["rejection"]["detail"]
+    for key in ("run_at", "run_attempt_ids", "templates_attempted", "attempts"):
+        assert result[key] == held[key]
+    assert len(r.calls) == 13 and r.now[0] <= at("10:34:50")
+
+
+def test_cancel_during_wait_and_concurrent_reselection(replay):
+    r = replay
+    held = r.interrupt()
+    r.now[0] = at("10:35:27")
+    entered, release = threading.Event(), threading.Event()
+
+    def wait(seconds):
+        entered.set()
+        assert release.wait(10)
+
+    r.service.time.sleep = wait
+    r.service.resume_retrain_runs()
+    try:
+        assert entered.wait(10)
+        r.service.resume_retrain_runs()
+        r.service.cancel_run(r.rid)
+    finally:
+        release.set()
+        join(r.rid)
+    assert len(r.probes) == 1 and r.service.get_run(r.rid)["status"] == "canceled"
+    assert snapshot(r.service._search_demand(r.params)) == held and len(r.calls) == 13
+
+
+@pytest.mark.parametrize("new_day", [False, True])
+def test_operator_retry_from_interrupted_run(replay, new_day):
+    r = replay
+    held = r.interrupt()
+    r.now[0] = at("10:35:27")
+    r.service._trigger_retrain_execution(r.rid, r.params)
+    join(r.rid)
+    failed = r.service.get_run(r.rid)
+    assert failed["status"] == "failed" and not r.probes
+    assert failed["template_search"]["attempts"] == held["attempts"]
+    r.now[0] = at("10:35:57") + timedelta(days=int(new_day))
+    actor = r.service._authenticated_run_retry_actor("Bearer operator-1:operator", "tenant-a")
+    body = r.service.RetryRunBody(reason="retry after recovery", idempotency_key="one")
+    child = r.service.retry_run(r.rid, body, verified_actor=actor)
+    join(child["run_id"])
+    assert r.service.retry_run(r.rid, body, verified_actor=actor)["run_id"] == child["run_id"]
+    result = r.service.get_run(child["run_id"])["template_search"]
+    assert result["templates_attempted"] == 10 and result["reason"] == "run_budget_exhausted"
+    assert len(r.calls) == len(set(r.calls)) == (23 if new_day else 16)
+    assert {item["attempt_day"] for item in result["attempts"].values()} == {r.now[0].date().isoformat()}
+    assert len(result["run_attempt_ids"]) == (10 if new_day else 16)
+    assert not r.probes and sum(r.search.gate.counts.values()) == len(r.calls)
+
+
+def test_worker_scope_and_daily_budget_are_distinct_from_logical_counter(replay):
+    r = replay
+    held = r.interrupt()
+    other = {**r.service.get_run(r.rid), "status": "queued", "root_run_id": "other", "run_id": "other"}
+    r.service.store.put_run(other)
+    r.now[0] = at("10:40:00")
+    r.service._trigger_retrain_execution("other", r.params)
+    join("other")
+    result = r.service.get_run("other")["template_search"]
+    assert result["templates_attempted"] == 3 and len(r.calls) == 16
+    assert set(held["attempts"]).isdisjoint(result["run_attempt_ids"])
+    assert result["reason"] == "run_budget_exhausted"
+    assert snapshot(r.service._search_demand(r.params))["attempts"].items() >= held["attempts"].items()
+
+
+def test_day_receipt_scope(replay):
+    from services.research.template_demand_search import day_receipts
+
+    r = replay
+    r.interrupt()
+    row = r.service._search_demand(r.params)
+    attempts = snapshot(row)["attempts"]
+    fresh = next(x for x in attempts.values() if "reused_from" not in x)
+    for key in ("demand_ref", "persona_id", "tenant_id", "attempt_day"):
+        attempts[key] = {**fresh, key: "wrong"}
+    assert len(day_receipts(row, "2026-12-30")) == 13
