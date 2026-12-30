@@ -7416,7 +7416,7 @@
     "contains": "CLOSED_COMPACT_AFTER = timedelta(days=60)",
     "file": "services/research/research_demand.py"
    },
-   "cadence": "one search per open demand per daily persona cycle; at most 10 fresh evaluations per demand per UTC day across restarts (RUN_BUDGET) and starts no new evaluation once 600 s have passed since it began (RUN_TIME_BUDGET_SECONDS); child timeout 1200 s. The file is rewritten whole after each new receipt (again after registering a passing one) and at run end. Same-day reused receipts and retried registrations are written too and are not counted in the 10",
+   "cadence": "One search per open demand per daily persona cycle. At most 10 fresh evaluations per demand per UTC day across restarts (RUN_BUDGET). No new evaluation starts after 600 s (RUN_TIME_BUDGET_SECONDS), including readiness. Child timeout 1200 s. Rewrite after each new receipt, again after successful registration and at run end. Same-day reuse and retried registrations also write outside the fresh evaluation count.",
    "cap": "an attempt is kept per template at most once per demand, so at most the 171 registered time-series templates per demand: 171 x 29092 B = about 4974732 B at the measured mean (catalogue scale, no whole-file byte limit); a demand lives 30 days (DEMAND_TTL); the per-run excluded list is replaced on each run, not accumulated (about 100 B x 171 = 17 KB)",
    "cleanup": "ResearchDemandStore._expire: a closed (expired or satisfied) demand drops the gate and artifact bodies of its attempts 60 days after expires_at (CLOSED_COMPACT_AFTER) and keeps the readable receipt fields; demand rows themselves are not deleted (a few hundred bytes each without attempts)",
    "count_at_hosted_scale": "4 open demands as assumed by TEMPLATE-SEARCH-RUN-BUDGET-20261224 evidence (the earlier entry assumed 3 personas x 1 open demand); at most one open demand per (tenant, persona, short_measure), so about 12 for 3 personas x 4 measures; the original receipt estimate was offline. The discovery.last_run budget records the shared file measurement",
@@ -7438,7 +7438,11 @@
      "file": "services/research/template_demand_search.py",
      "contains": "spent + new_attempts >= self.run_budget"
     }
-   }
+   },
+   "readers": [
+    "services/research/research_demand.py",
+    "services/research/template_demand_search.py"
+   ]
   },
   {
    "bound_proof": {
@@ -8628,7 +8632,7 @@
     "file": "services/research/store.py"
    },
    "bound_status": "unbounded",
-   "cadence": "Event-driven, one rewrite per research run create/update; P2-C persona tools are off on hosted, other research flows are low volume; no timer; regime_classifier_fit (daily persona cycle, POST /api/research/regime-models/fit; DEV-FIX-337A13588D85AA49): at most 1 run per tenant, market and UTC day; 0 writes on replay or not_due. Next due: 1 day after unavailable, failed or canceled, 30 days after candidates only, 182 days after an approved model. On dev 2f16ed411e the Registry refuses the research approval (caller-supplied approver, HTTP 400), so a fit with a model that passes validation ends registry_rejected and is due again the next day; template_search (TEMPLATE-SEARCH-RUN-BUDGET-20261224): one run per open demand per daily persona cycle, at most 10 new evaluations and none started after 600 s",
+   "cadence": "Event-driven, one rewrite per research run create/update; P2-C persona tools are off on hosted, other research flows are low volume; no timer; regime_classifier_fit (daily persona cycle, POST /api/research/regime-models/fit; DEV-FIX-337A13588D85AA49): at most 1 run per tenant, market and UTC day; 0 writes on replay or not_due. Next due: 1 day after unavailable, failed or canceled, 30 days after candidates only, 182 days after an approved model. On dev 2f16ed411e the Registry refuses the research approval (caller-supplied approver, HTTP 400), so a fit with a model that passes validation ends registry_rejected and is due again the next day; template_search (TEMPLATE-SEARCH-RUN-BUDGET-20261224): one run per open demand per daily persona cycle, at most 10 fresh evaluations per demand per UTC day across restarts and none started after 600 s",
    "cap": "RESEARCH_STORE_MAX_RUNS defaults to a pruning target of 5000 records. Active records are protected even if they alone exceed the target. No whole-file byte cap (RC3 WP3.1).",
    "cleanup": "_put_record calls prune_record_map, which drops the oldest terminal (or status-less) records beyond the cap, ordered by updated/completed/created time then id",
    "count_at_hosted_scale": "One file plus one transient .tmp sibling, target RESEARCH_STORE_MAX_RUNS (default 5000), subject to active records.",
@@ -8701,7 +8705,7 @@
    "cadence": "rewritten only when a persona's governed tool profile, revision, tenant or grants change (sync, grant, revoke, rollback) or an ensure finds the stored record differs; an unchanged ensure writes 0 bytes. Includes V3 reconciliation and revision drift repair at ordinary daily ensure.",
    "cap": "One current record per agent ID. Up to four distinct unpublished_mcp keys with fixed reasons per record. No whole-file byte quota.",
    "cleanup": "Recompute on sync, omit empty unpublished_mcp, replace the keyed record without history. fsync and os.replace consume the temporary sibling on success.",
-   "count_at_hosted_scale": "One file in the OpenClaw state directory with seven agent records observed on Dev, including the three-persona planning population. One transient sibling under the registry lock.",
+   "count_at_hosted_scale": "One file in the OpenClaw state directory with seven agent records observed on Dev. Model grant changes for three ordinary personas. One transient sibling under the registry lock.",
    "growth_per_day": "0 net bytes per day without a grant change; overwrite only, no history",
    "kind": "atomic_json_sidecar",
    "name": "pantheon-agent-governance-metadata.json",

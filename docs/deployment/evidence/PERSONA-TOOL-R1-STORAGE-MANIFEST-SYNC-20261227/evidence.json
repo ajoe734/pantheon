@@ -1,0 +1,374 @@
+{
+  "task_id": "PERSONA-TOOL-R1-STORAGE-MANIFEST-SYNC-20261227",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "base": "fd09155061c82d46252c7cd31e431548944aa2e3",
+  "manifest": "docs/operations/storage-manifest.json",
+  "manifest_blob": "562ab557de4c7a59e7611e1c22381d5bdfec8927",
+  "manifest_sync_required": false,
+  "scope": "Storage registration only. No runtime, service, configuration, quota, schedule, retention, hosted read or hosted mutation in this task.",
+  "serialization": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226 archived done, #9522 03c80b6fd911439e9c5fcb19dc90139884af1054. #9533 is also on this base. Preserve unrelated owner fields and all existing keys.",
+  "source_lookup": "For each merged source read docs/deployment/evidence/<task>/evidence.json at merge and base. Both git rev-parse <revision>:<path> results must equal evidence_blob. Flags include nested budget paths. Destinations use kind:name for discovered entries and runtime_budgets/name for manual records.",
+  "original_sources": [
+    {
+      "task": "PERSONA-TOOL-P02-EXPERIENCE-WIRING-20261221",
+      "pr": 9112,
+      "merge": "74d970f75ea62dd4b20648c98d5c61c3e35f5d2f",
+      "evidence_blob": "904ea9932c7f050accf78a6babc937c913fa6a35",
+      "flags": {
+        "manifest_sync_required": true,
+        "runtime_budget.storage_manifest_registration_deferred.manifest_sync_required": true,
+        "runtime_budget.manifest_sync_required": true
+      },
+      "destinations": [
+        "schema_table:memory.persona_memory_entries",
+        "runtime_budgets/persona_memory_entries.json",
+        "schema_table:persona.personas",
+        "compose_path:/data/bff/ooda_packets.json",
+        "jsonl:ooda_loop_packets.jsonl",
+        "jsonl:ooda_packets.jsonl"
+      ],
+      "decision": "One private memory writer with alternative backends. Account for physical history and bursts separately from synthesis. Outbox, delivered FIFO and queued events share the persona row. JSON and JSONL are alternative packet paths. No durable readback cache (3 typical RAM entries, 256 FIFO maximum, cleared before readback)."
+    },
+    {
+      "task": "PERSONA-TOOL-P03-LIFECYCLE-PRODUCER-20261221",
+      "pr": 9114,
+      "merge": "a13e0126408a13085e2e2691dbe8abc9a47c9baf",
+      "evidence_blob": "f23217a8efe90eecef846bbe9ead927b81f07636",
+      "flags": {
+        "manifest_sync_required": true,
+        "runtime_budget.manifest_sync_required": true
+      },
+      "destinations": [
+        "runtime_budgets/Persona versioned tool_profile_state (key metadata.tool_profile_state inside persona.personas)",
+        "schema_table:persona.personas"
+      ],
+      "decision": "Nest lifecycle_recommendations under the existing profile. Its 50 items are separate from the revision window. Optional reconciliation has no global byte limit."
+    },
+    {
+      "task": "PERSONA-TOOL-PROFILE-V3-RETAIN-20261222",
+      "pr": 9143,
+      "merge": "04ea69d89d78d8a67d439a385104802180dce1c5",
+      "evidence_blob": "c236c05f1b666a0c3e718903e3bb538865eb8851",
+      "flags": {
+        "runtime_budget.manifest_sync_required": true,
+        "manifest_sync_required": true
+      },
+      "destinations": [
+        "runtime_budgets/Persona versioned tool_profile_state (key metadata.tool_profile_state inside persona.personas)",
+        "runtime_budgets/Persona capability_snapshots (PersistentCapabilitySnapshotOwner: persona.capability_snapshots / capability_snapshots.json)",
+        "runtime_budgets/pantheon-agent-governance-metadata.json"
+      ],
+      "decision": "One V3 correction per stale profile at stable policy. Update the existing revision, snapshot and sidecar estimates without adding a periodic writer."
+    },
+    {
+      "task": "PERSONA-MEETING-ORIGINAL-SOURCE-RECOVERY-20261226",
+      "pr": 9404,
+      "merge": "5f9ac7b7bd98c175c846807ac557bb5977e80bcc",
+      "evidence_blob": "4608cadb5c8f6de4ee6adbd4170cae5123eb1833",
+      "flags": {
+        "manifest_sync_required": true
+      },
+      "destinations": [
+        "compose_path:/data/bff/ooda_packets.json",
+        "schema_table:research.research_tickets",
+        "schema_table:research.research_notes"
+      ],
+      "decision": "One original-source recovery budget per affected store. Existing tickets, immutable correction notes and OODA action copies. No cache persists after Observe."
+    },
+    {
+      "task": "PERSONA-TOOL-R1-GRANTED-MCP-DISCOVERY-20261226",
+      "pr": 9425,
+      "merge": "5315764898cc80fc6b2aff7c9a87c3c23392d626",
+      "evidence_blob": "fe5350fdef43ddeab0b87b5c999cbd501a1dc013",
+      "flags": {
+        "manifest_sync_required": true
+      },
+      "destinations": [
+        "runtime_budgets/openclaw.json (mcp.servers and agents.list[].tools)",
+        "runtime_budgets/pantheon-agent-governance-metadata.json",
+        "table:calls",
+        "table:runs",
+        "table:authorizations"
+      ],
+      "decision": "Register governed server and tool mappings once. Use the same revision sidecar and broker audit rows. Existing runs TTL and count protections already cover this path."
+    },
+    {
+      "task": "CONSULT-WAIT-RECOVERY-20261227",
+      "pr": 9403,
+      "merge": "de2b309fbc440222bdbf4b0faf10623ead64ea2f",
+      "evidence_blob": "cce4bab9b3619ae1e0f677e409bdda14eea1469d",
+      "flags": {
+        "manifest_sync_required": true
+      },
+      "destinations": [
+        "sqlite:consult_workflow_state.sqlite3",
+        "jsonl:consult_lifecycle_events.jsonl",
+        "jsonl:consult_outbox.jsonl"
+      ],
+      "decision": "Redrive existing workflow keys. Append only actual lifecycle and outbox changes. Estimates include ordinary close, so they overlap baseline meeting traffic."
+    },
+    {
+      "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
+      "pr": 9365,
+      "merge": null,
+      "child_pr": 9452,
+      "child_merge": null,
+      "flags": null,
+      "destinations": [
+        "runtime_budgets/PoolRiskSnapshot rows (key _pool_risk_snapshot_rows inside the telemetry runtime summary store runtime_summaries.json)"
+      ],
+      "decision": "Operator decision 2026-12-30 (90e6558d). #9452 closed unmerged at 21:28:48Z. #9365 supplies no code. Existing PAPER-POOL-RISK-SNAPSHOT-20261125 stays unchanged. Neither _pre_quarantine_policy nor _pool_risk_older_writer_binding_bounds exists under services on this base. Exclude all withdrawn simulations. Human/Ops observation of existing rows adds no writer or dependency."
+    }
+  ],
+  "additional_sources": [
+    {
+      "task": "PERSONA-TOOL-R1-PROPOSAL-CITATION-GUIDANCE-20261226",
+      "pr": 9423,
+      "merge": "385ce8689ee7a91628855105098872723218b854",
+      "evidence_blob": "16a869ecfbd4de00cc65916a3cd62d7b5bd959a8",
+      "flags": {
+        "manifest_sync_required": false,
+        "runtime_budget.manifest_sync_required": false
+      },
+      "destinations": [],
+      "decision": "Static prompt changes only."
+    },
+    {
+      "task": "PERSONA-TOOL-R1-P3B-MEMORY-PROBE-20261227",
+      "pr": 9426,
+      "merge": "9f0d95a5b1d8dd092d2ae9660467685d7d812ae9",
+      "evidence_blob": "b4d8124152c6ea5a3b02669dfea48e0de89b6314",
+      "flags": {
+        "manifest_sync_required": false
+      },
+      "destinations": [],
+      "decision": "Read-only probe, no cache mutation."
+    },
+    {
+      "task": "PERSONA-TOOL-R1-P2C-BACKTEST-COLD-START-20261226",
+      "pr": 9418,
+      "merge": "f31283e4d4048ad8d9d097740488b272cfffd9f1",
+      "evidence_blob": "5d20e01a820c82d337836a4363de6156174ff9fa",
+      "flags": {
+        "manifest_sync_required": true
+      },
+      "destinations": [
+        "runtime_budgets//opt/research-http/uvicorn"
+      ],
+      "decision": "One fixed launcher in the shared image, no runtime bytes."
+    },
+    {
+      "task": "PERSONA-TOOL-R1-STATS-MCP-ISOLATION-20261226",
+      "pr": 9411,
+      "merge": "6b51c652884635a9cc05ae6ebeba24c349dfcffd",
+      "evidence_blob": "95dd4a32a89aaaa9b2b90028996eaf4c4d7040a0",
+      "flags": {
+        "runtime_budget_and_storage.manifest_sync_required": false
+      },
+      "destinations": [],
+      "decision": "Isolation reuses the existing compute limits and adds no persistent writer."
+    },
+    {
+      "task": "NATIVE-ROLLOUT-STARVED-AND-VN-BRANCH-20261226",
+      "pr": 9384,
+      "merge": "a4a78ca963fdf0469929a6cde1064c03547a5b66",
+      "evidence_blob": "cdfc5014680e51249064de82040cdad7ff023376",
+      "flags": {
+        "manifest_sync_required": true
+      },
+      "destinations": [
+        "runtime_budgets/~/.local/state/pantheon-native-rollout/wait.json"
+      ],
+      "decision": "Development-host scheduler state only. Existing 180 s timer, one replacement while waiting, no product-host copy."
+    },
+    {
+      "task": "PERSONA-TOOL-R1-NATIVE-CHILD-AVAILABILITY-20261229",
+      "pr": 9484,
+      "merge": "b2827a6430982f45a55617a095a8ecc3e00f11f0",
+      "evidence_blob": "cc05376d0598792cf26459991877b6f2a9bec226",
+      "flags": {
+        "manifest_sync_required": true
+      },
+      "destinations": [
+        "table:authorizations"
+      ],
+      "decision": "Enrich the existing single-use row. The metadata cap excludes SQLite overhead. Plugin descriptions remain in RAM (500 entries, 16384 B/schema, 300 s usable receipts, oldest evicted)."
+    },
+    {
+      "task": "POOL-REFILL-DISCOVERY-READ-RESUME-20261229",
+      "pr": 9493,
+      "merge": "cf4152fbeae5700b7b0aa00305f5e61f9631d74a",
+      "evidence_blob": "e7f07cb66b8387b135d3b05f88abab4c0e9ef273",
+      "flags": {
+        "manifest_sync_required": true
+      },
+      "destinations": [
+        "runtime_budgets/research_demands.json discovery.last_run seed_read and read_resume"
+      ],
+      "decision": "Separate record_discovery last_run from template receipts, missing datasets and case files. All share one atomic demand file."
+    },
+    {
+      "task": "POOL-REFILL-DISCOVERY-READ-RESUME-20261229-DEV-2",
+      "pr": 9501,
+      "merge": "8af40b8681799c5d31a189bd8329ba826dee5861",
+      "evidence_blob": "226c79001071bc92f6793b93b1628b5d91930ed7",
+      "flags": {
+        "manifest_sync_required": true
+      },
+      "destinations": [
+        "runtime_budgets/research_demands.json discovery.last_run seed_read and read_resume"
+      ],
+      "decision": "Same proposed record as #9493, including transient failure cursor reuse. No second allocation."
+    },
+    {
+      "task": "LESSON-ENDORSED-RISK-REVIEW-STEP-20261229",
+      "pr": 9512,
+      "merge": "c4417f9d009af8ee1a2d5209b012df040d92524e",
+      "evidence_blob": "7aabcec345b124f684752d47baa606f49dc8c03f",
+      "flags": {
+        "manifest_sync_required": true
+      },
+      "destinations": [
+        "runtime_budgets/trade_lesson_risk_reviews.json",
+        "runtime_budgets/trade_lesson_candidates.json",
+        "runtime_budgets/persona_memory_entries.json",
+        "schema_table:memory.persona_memory_entries"
+      ],
+      "decision": "Record the two lesson files. Use the existing persona entry owner for endorsed merges, with no duplicate SQL cost or institutional write."
+    },
+    {
+      "task": "RC3-STORAGE-POST-9483-DISTILL-AND-TEMP-20261229",
+      "pr": 9517,
+      "merge": "6c8ce73c9786c6661b3680b70c0284235f563919",
+      "evidence_blob": "3c82261d042bdd93df3d91c231dd1c1afcaa81aa",
+      "flags": {
+        "manifest_sync_required": true,
+        "runtime_budget.manifest_sync_required": true
+      },
+      "destinations": [
+        "compose_path:/data/source-ingest/distill_job_queue.jsonl",
+        "runtime_budgets/Hosted mount metadata scan"
+      ],
+      "decision": "Update the existing SQLite family and report artifact. Protected paper temp attribution is separate. The later #9533 assessment supersedes the proposed bounded flag."
+    },
+    {
+      "task": "RC3-DISTILL-PERM-INDEX-COMPACTION-DESIGN-20261230",
+      "pr": 9533,
+      "merge": "178cba0c9fe590eea2c471a55a255ddd1dcccb47",
+      "evidence_blob": "371005305bc7aee70a1e5488d72d08d790eb08f6",
+      "flags": {
+        "manifest_sync_required": true,
+        "runtime_budget.manifest_sync_required": true
+      },
+      "destinations": [
+        "compose_path:/data/source-ingest/distill_job_queue.jsonl",
+        "table:distillation_skip_blocks",
+        "table:distillation_skip_lookup"
+      ],
+      "decision": "Serial predecessor. Preserve both registered skip tables byte-for-byte as internal queue allocations. vacuum_due tests a reclaim threshold and cannot evict arbitrary identities. Keep the RC3 WP3.1 owner and both numeric alarms."
+    },
+    {
+      "task": "FIX-PERSONA-TOOL-GATEWAY-REVISION-DRIFT-20261230",
+      "pr": 9546,
+      "merge": "856db3f1577328cad339b3919bb77ec2720a777b",
+      "evidence_blob": "2c88803d17e6f491e5c98790db7d909262059b23",
+      "flags": {
+        "manifest_sync_required": true
+      },
+      "destinations": [
+        "runtime_budgets/pantheon-agent-governance-metadata.json"
+      ],
+      "decision": "Same agent key as V3 and grant discovery. The observed one-time difference replaces the earlier projection."
+    },
+    {
+      "task": "COLLECTOR-TAIEX-BUNDLE-PROVENANCE-REPLAY-20261230",
+      "pr": 9551,
+      "merge": "35489d829db1e31364a4560eac2bc4a34f44c324",
+      "evidence_blob": "5f5347f20286bbaaa0cb662aee17415025b8acc5",
+      "flags": {
+        "manifest_sync_required": true
+      },
+      "destinations": [
+        "runtime_budgets/Source-ingest market_data_store tree",
+        "jsonl:ingest_schedule.jsonl"
+      ],
+      "decision": "One TAIEX raw/normalized pair under the existing market tree. Track the mixed receipt checksum separately in the schedule journal. Receipt expiry does not purge run files."
+    },
+    {
+      "task": "TEMPLATE-SEARCH-RESTART-CONTINUITY-20261230",
+      "pr": 9554,
+      "merge": "255f923f857279dded1f0db22b3755f85dd3bfab",
+      "evidence_blob": "5186ff8dbb99d6ec49ef3591f90b88bcd1e64c3a",
+      "flags": {
+        "manifest_sync_required": true
+      },
+      "destinations": [
+        "runtime_budgets/research_demands.json (template search receipts)",
+        "runtime_budgets/research_runs.json"
+      ],
+      "decision": "Add logical IDs and restart checkpoints to existing demand and run budgets. Resume updates the run in place and readiness polls do not write."
+    },
+    {
+      "task": "TEMPLATE-SEARCH-RUN-BUDGET-20261224-DEV-2",
+      "pr": 9558,
+      "merge": "a6082024be519f8e1d0e86485c3c7783afd41fe6",
+      "evidence_blob": "e2852f06ffcc81eee64216fc4d58665ddb2facd4",
+      "flags": {
+        "manifest_sync_required": true
+      },
+      "destinations": [
+        "runtime_budgets/research_demands.json (template search receipts)",
+        "runtime_budgets/research_runs.json"
+      ],
+      "decision": "Same writers as #9554. Template ordering adds zero stored bytes or records. The local aligned rejection file was 22958 B."
+    }
+  ],
+  "inherited_observations": {
+    "basis": "Dispatch task brief, dated coordinator readbacks. Other sizes are source fixtures or projections unless explicitly marked as hosted. Counts bound only the named rows or fields. Retained bytes can fluctuate at constant count.",
+    "memory": "2026-12-29 09:37 UTC JSON backend reported. SQL is an alternative. Four-lesson samples are offline.",
+    "rollout": "#9384 2026-12-29 13:59:43 UTC one 283 B wait file on the development host.",
+    "research": "#9493 Dev 5084c458185f8ca0971694e73d4d7852a0b9be00 at 2026-12-30 15:26:29 UTC. File SHA256 e30d07ffd3e089378776f21549f0001dfe8c305019f6fdac4ff160de30a7e631. 7330519 to 8691806 B includes 27 new evaluations. Only 4 × 541 B attributed to the two fields by indent=2 subtraction. Closed rows retain final summaries.",
+    "gateway": "#9546 Dev 856db3f1577328cad339b3919bb77ec2720a777b with FE dae91b8f667030d9b85dec67a662222d4b3cfb16. 2026-12-30 17:02:39 to 19:07:38 UTC, seven keys before and after, 2154 to 2166 B. Final SHA256 0aff24bb1d13a011d5ce7535566b504e63bb6edd32eb5ba28bb00510965ce83c.",
+    "queue": "#9517 reports and read_only_hosted. Permanent index payload 145763932 B already exceeded 100000000 B before compaction. #9533 offline replay folded 187202 skips into 2997 blocks. 42737664 B including lookup and expiry index, about 2.03 MB/day if 8874/day at this mix before expiry. Existing prune result adds under 32 B per tick (46080 B/day budget under existing log retention). No post-change hosted rate inferred."
+  },
+  "validation": [
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit": 0,
+      "entries": 408,
+      "bounded": 52,
+      "unbounded": 22,
+      "unreviewed": 334,
+      "waivers": 4,
+      "failures": []
+    },
+    {
+      "command": "python3 -m unittest scripts.test_check_storage_manifest",
+      "exit": 0,
+      "passed": 11
+    },
+    {
+      "command": "python3 -m unittest scripts.test_measure_hosted_storage scripts.test_dev_storage_budget_workflow",
+      "exit": 0,
+      "passed": 75,
+      "scope": "Local fixtures include test_mount_alias_dedup_preserves_canonical_cap_and_history asserting exceeded_size at 101 MB and exceeded_growth at +59 MB/day."
+    },
+    {
+      "command": "git diff --check origin/dev",
+      "exit": 0
+    },
+    {
+      "comparison": "Compare manifest arrays by index and (kind, name or pattern, owner) against base. Every changed key appears exactly once among manifest destinations. Check file/contains references recursively for changed objects. Other fields outside the two arrays unchanged.",
+      "entries_updated": 14,
+      "runtime_budgets_updated": 7,
+      "runtime_budgets_appended": 7,
+      "new_runtime_writers": 0
+    }
+  ],
+  "residual_findings": [
+    "RC3 WP3.1 retains physical history work for private memory and lessons, optional OODA JSONL, consultation journals and workflow history, research tickets/notes, closed demands and protected active runs. Profile item counts do not bound optional payload bytes.",
+    "RC3 WP3.1 source_ingestion retains permanent queue identities, outstanding size and growth alarms and market run-file retention. The 17416364 B paper temp belongs to RC3-PAPER-PERF-17MB-TEMP-RECONCILE-20261230 (#9532), including its separate operator receipt and staging registration. No paper cleanup here.",
+    "#9453 TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2 remains open at 278f33f5ea63bd7ff354e9e315026195fc605d5c. Its source chain must reconcile final writer_runtime_budget for SSF partitions, dual files and tick logs after merge. Exclude candidate and superseded sample figures from this base."
+  ]
+}
