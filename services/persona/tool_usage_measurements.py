@@ -864,6 +864,30 @@ def _receipt_dedup_key(receipt: Mapping[str, Any]) -> str:
     ))
 
 
+def _is_simulated_evidence(evidence: Mapping[str, Any]) -> bool:
+    """Classify a receipt or replay as simulated, using the P03 consumer's definition."""
+    # Imported lazily: tool_experience imports this module.
+    from services.persona.tool_experience import _SIMULATION_PRODUCER_TOKENS, _is_simulated_receipt
+
+    verifier_tokens = re.split(r"[-_:/.\s]+", str(evidence.get("verifier") or "").strip().lower())
+    return _is_simulated_receipt(evidence) or any(t in _SIMULATION_PRODUCER_TOKENS for t in verifier_tokens)
+
+
+def _replay_identifies_receipt(replay: Mapping[str, Any], receipt: Mapping[str, Any]) -> bool:
+    """True when the replay names this receipt: tenant, persona, work, attempt and any source event."""
+    for replay_key, receipt_key in (
+        ("tenant_id", "tenant_id"),
+        ("persona_id", "persona_id"),
+        ("work_ref", "work_ref"),
+        ("original_attempt_id", "attempt_id"),
+    ):
+        value = str(replay.get(replay_key) or "")
+        if not value or value != str(receipt.get(receipt_key) or ""):
+            return False
+    source_event_id = str(replay.get("original_source_event_id") or "")
+    return not source_event_id or source_event_id == str(receipt.get("source_event_id") or "")
+
+
 def _default_measurement_state() -> dict[str, Any]:
     return {
         "schema_version": TOOL_MEASUREMENTS_SCHEMA_VERSION,
@@ -967,8 +991,10 @@ def _recompute_work_summary(
     linked_replays = [
         dict(rp)
         for rp in replays
-        if str(rp.get("work_ref") or "") == work_ref
-        or str(rp.get("original_attempt_id") or "") in distinct_attempts
+        if any(
+            _replay_identifies_receipt(rp, rec) and _is_simulated_evidence(rp) == _is_simulated_evidence(rec)
+            for rec in sorted_receipts
+        )
     ]
     repro_status = str((best_attempt.get("reproducibility") or {}).get("status") or "unavailable")
     latest_replay_ref: str | None = None
@@ -1451,6 +1477,10 @@ class PersistentToolMeasurementOwner:
             expected_persona_id=persona_id,
             now_fn=self._now_fn,
         )
+        # Normalization drops simulation markers, so classify the raw payload too.
+        replay_simulated = _is_simulated_evidence(replay_receipt) or _is_simulated_evidence(norm_replay)
+        # A retry must repeat every supplied field; server-stamped times are not compared.
+        unstable_keys = {"recorded_at"} | (set() if replay_receipt.get("replayed_at") else {"replayed_at"})
 
         for _attempt in range(self._max_cas_retries):
             persona = self._load_persona(persona_id, tenant_id)
@@ -1464,6 +1494,12 @@ class PersistentToolMeasurementOwner:
                 None,
             )
             if prior is not None:
+                if any(prior.get(k) != v for k, v in norm_replay.items() if k not in unstable_keys):
+                    raise ToolMeasurementError(
+                        "replay_receipt_conflict",
+                        409,
+                        f"replay_receipt_id={norm_replay['replay_receipt_id']!r} already recorded with different content",
+                    )
                 return {
                     "schema_version": REPLAY_RECEIPT_SCHEMA_VERSION,
                     "persona_id": persona_id,
@@ -1473,23 +1509,33 @@ class PersistentToolMeasurementOwner:
                     "work_summary": state["work_summaries"].get(norm_replay["work_ref"]),
                 }
 
-            # Ensure the original attempt exists for this persona+tenant.
-            matched_orig = next(
-                (r for r in state["receipts"] if str(r.get("attempt_id") or "") == norm_replay["original_attempt_id"]),
-                None,
-            )
-            if matched_orig is None:
+            # The replay must identify exactly one original receipt of the same provenance.
+            targets = [r for r in state["receipts"] if _replay_identifies_receipt(norm_replay, r)]
+            if not targets:
                 raise ToolMeasurementError(
                     "original_attempt_not_found",
                     404,
-                    f"original_attempt_id={norm_replay['original_attempt_id']!r} not found for persona {persona_id!r}",
+                    f"no receipt matches work_ref, original_attempt_id={norm_replay['original_attempt_id']!r} "
+                    f"and source event for persona {persona_id!r}",
+                )
+            if len(targets) > 1:
+                raise ToolMeasurementError(
+                    "original_attempt_ambiguous",
+                    409,
+                    "several receipts share this work_ref and attempt; original_source_event_id must select one",
+                )
+            if _is_simulated_evidence(targets[0]) != replay_simulated:
+                raise ToolMeasurementError(
+                    "replay_provenance_mismatch",
+                    409,
+                    "simulated and real evidence cannot verify each other",
                 )
 
             # Update the original receipt's reproducibility block in place (never adding a new attempt!).
             updated_receipts: list[dict[str, Any]] = []
             for rec in state["receipts"]:
                 r_copy = dict(rec)
-                if str(r_copy.get("attempt_id") or "") == norm_replay["original_attempt_id"]:
+                if rec is targets[0]:
                     repro = dict(r_copy.get("reproducibility") or {})
                     repro.update({
                         "status": norm_replay["status"],

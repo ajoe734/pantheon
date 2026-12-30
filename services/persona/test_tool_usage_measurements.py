@@ -1167,6 +1167,7 @@ def test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe(
         bt_broker_receipt = next(r for r in broker_receipts if r["effective_tool"] == PERSONA_RESEARCH_BACKTEST_TOOL)
         replay_receipt["original_attempt_id"] = bt_broker_receipt["attempt_id"]
         replay_receipt["work_ref"] = bt_broker_receipt["work_ref"]
+        replay_receipt["original_source_event_id"] = bt_broker_receipt["source_event_id"]
         st_rep, body_rep = _http_post(
             "/api/personas/persona-e2e/tool-measurements/replays",
             {"replay_receipt": replay_receipt},
@@ -1254,3 +1255,135 @@ def test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe(
         p_server.should_exit = True
         r_thread.join(timeout=5)
         p_thread.join(timeout=5)
+
+
+def _replay_body(replay_id: str, *, work_ref: str = "w1", event: str | None = "e1", **overrides: Any) -> dict[str, Any]:
+    body = {
+        "replay_receipt_id": replay_id,
+        "original_attempt_id": "attempt-shared",
+        "work_ref": work_ref,
+        "tenant_id": "tenant-alpha",
+        "persona_id": "persona-alpha",
+        "verifier": "verifier:independent-replay",
+        "status": "verified",
+        **overrides,
+    }
+    if event is not None:
+        body["original_source_event_id"] = event
+    return body
+
+
+def _attribution_owner(tmp_path: Path, receipts: list[dict[str, Any]]):
+    persona_owner, store_path = _make_persona_owner(tmp_path)
+    owner = PersistentToolMeasurementOwner(persona_owner)
+    owner.record_receipts(persona_id="persona-alpha", tenant_id="tenant-alpha", receipts=receipts, actor_id="test")
+
+    def record(body: dict[str, Any]) -> dict[str, Any]:
+        return owner.record_replay_receipt(
+            persona_id="persona-alpha", tenant_id="tenant-alpha", replay_receipt=body, actor_id="test"
+        )
+
+    def reload() -> dict[str, Any]:
+        fresh = PersistentToolMeasurementOwner(PersistentPersonaOwner.from_json_path(store_path))
+        return fresh.get_measurements(persona_id="persona-alpha", tenant_id="tenant-alpha")
+
+    return record, reload, store_path
+
+
+def _shared_attempt_receipts() -> list[dict[str, Any]]:
+    """Two works on one attempt id; w1 has two source events, one pending and one failed."""
+    return [
+        _make_receipt(source_event_id=event, attempt_id="attempt-shared", work_ref=work, outcome_category=outcome)
+        for event, work, outcome in (
+            ("e1", "w1", "success"),
+            ("e1-pending", "w1", "pending"),
+            ("e2", "w2", "timeout"),
+        )
+    ]
+
+
+def test_replay_verifies_only_the_named_receipt_across_reload(tmp_path):
+    record, reload, store_path = _attribution_owner(tmp_path, _shared_attempt_receipts())
+    before = reload()
+
+    body = _replay_body("rp-1")
+    assert record(body)["work_summary"]["reproducibility_status"] == "verified"
+
+    view = reload()
+    statuses = {r["source_event_id"]: r["reproducibility"]["status"] for r in view["receipts"]}
+    assert statuses == {"e1": "verified", "e1-pending": "pending", "e2": "pending"}
+    assert view["works"]["w1"]["replay_count"] == 1
+    assert view["works"]["w2"] == before["works"]["w2"]
+    assert view["aggregates"]["reproducibility_counts"]["verified"] == 1
+    assert view["aggregates"]["reproducibility_counts"]["pending"] == 1
+    for key in ("attempt_denominator", "owner_metered_cost_by_currency", "attempt_outcome_counts", "work_outcome_counts"):
+        assert view["aggregates"][key] == before["aggregates"][key]
+
+    # A second event within w1 is verified on its own; an omitted source is fine when unique.
+    record(_replay_body("rp-2", event="e1-pending", status="diverged"))
+    record(_replay_body("rp-3", work_ref="w2", event=None))
+    view = reload()
+    statuses = {r["source_event_id"]: r["reproducibility"]["status"] for r in view["receipts"]}
+    assert statuses == {"e1": "verified", "e1-pending": "diverged", "e2": "verified"}
+    assert (view["works"]["w1"]["replay_count"], view["works"]["w2"]["replay_count"]) == (2, 1)
+
+    # Exact retry: deduplicated, no write. Reusing the id for anything else is a conflict.
+    stored = store_path.read_bytes()
+    retry = record(body)
+    assert retry["deduplicated"] is True
+    assert retry["work_summary"] == view["works"]["w1"]
+    for changed in (
+        _replay_body("rp-1", work_ref="w2", event="e2"),
+        _replay_body("rp-1", event="e1-pending"),
+        _replay_body("rp-1", event=None),
+        _replay_body("rp-1", status="diverged"),
+        _replay_body("rp-1", replayed_at="2026-01-01T00:00:00Z"),
+    ):
+        with pytest.raises(ToolMeasurementError) as exc:
+            record(changed)
+        assert (exc.value.status_code, exc.value.reason) == (409, "replay_receipt_conflict")
+    assert store_path.read_bytes() == stored
+
+
+@pytest.mark.parametrize(
+    "overrides, reason",
+    [
+        ({"work_ref": "w-unrelated"}, "original_attempt_not_found"),
+        ({"original_source_event_id": "e2"}, "original_attempt_not_found"),
+        ({"original_source_event_id": "e-missing"}, "original_attempt_not_found"),
+        ({"original_attempt_id": "attempt-other"}, "original_attempt_not_found"),
+        ({"original_source_event_id": None}, "original_attempt_ambiguous"),
+        ({"verifier": "sim-harness"}, "replay_provenance_mismatch"),
+        ({"is_simulation": True}, "replay_provenance_mismatch"),
+        ({"source_kind": "mock"}, "replay_provenance_mismatch"),
+        ({"original_source_event_id": "e-sim", "work_ref": "w3"}, "replay_provenance_mismatch"),
+        ({"tenant_id": "tenant-other"}, "tenant_mismatch"),
+        ({"persona_id": "persona-other"}, "persona_mismatch"),
+    ],
+)
+def test_replay_rejection_writes_nothing(tmp_path, overrides, reason):
+    simulated = _make_receipt(
+        source_event_id="e-sim", attempt_id="attempt-shared", work_ref="w3", producer="sim-harness"
+    )
+    record, reload, store_path = _attribution_owner(tmp_path, [*_shared_attempt_receipts(), simulated])
+    stored = store_path.read_bytes()
+
+    with pytest.raises(ToolMeasurementError) as exc:
+        record({**_replay_body("rp-rejected"), **overrides})
+
+    assert exc.value.reason == reason
+    assert store_path.read_bytes() == stored
+    assert reload()["replay_receipts"] == []
+
+
+def test_simulated_replay_still_attaches_to_its_simulated_receipt(tmp_path):
+    simulated = _make_receipt(
+        source_event_id="e-sim", attempt_id="attempt-shared", work_ref="w3", producer="sim-harness"
+    )
+    record, reload, _ = _attribution_owner(tmp_path, [*_shared_attempt_receipts(), simulated])
+
+    record(_replay_body("rp-sim", work_ref="w3", event="e-sim", verifier="sim-harness", status="diverged"))
+
+    view = reload()
+    assert view["works"]["w3"]["reproducibility_status"] == "diverged"
+    assert {view["works"][w]["replay_count"] for w in ("w1", "w2")} == {0}
