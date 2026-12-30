@@ -16,10 +16,10 @@
   ],
   "validation": {
     "focused": "pytest -q -p no:cacheprovider .orchestrator/rewrite/test_worker_workspace.py .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_supervisor.py::{LostLeaseWorkspaceRecoveryTests,LostLeaseWorktreeRecoveryEligibilityTests,CrossRepositoryWorkerWorkspaceTests}: 193 passed, 181 subtests passed, exit 0 (index lock and lost-lease recovery regressions included)",
-    "supervisor": ".orchestrator/test_supervisor.py: 517 passed, 1 failed (known_failure), exit 1",
+    "supervisor": ".orchestrator/test_supervisor.py: 518 passed, 0 failed, two batches (289 + 229), exit 0 (round 15)",
     "shared_quota": "31 passed (first round, not rerun)",
     "dev_plan": "765 passed, 38 skipped (first round, not rerun)",
-    "known_failure": "RealProcessReviewHandoffRecoveryFlowTests::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart also fails on an untouched origin/dev copy inside this worker sandbox (OSError: read-only file system writing fake_worker_evidence.json). Same-head CI is the authority.",
+    "known_failure": "None open. The earlier failure of the real queue consumer test is resolved in review_round_15.",
     "diff_budget": "see handoff; computed on the final head"
   },
   "manifest_sync_required": true,
@@ -260,6 +260,18 @@
       "cause": "The leased checkout is its own git init, not a worktree of the delivery repository; the branch now refuses it.",
       "verified": "In a disposable clone with the patch below the queue event starts and the successor launches. The assertions after that were not verified here: this worker sandbox keeps the fake worker from writing its evidence file.",
       "patch": "diff --git a/.orchestrator/test_supervisor.py b/.orchestrator/test_supervisor.py\nindex 74fa0fde51..a00f89a84d 100644\n--- a/.orchestrator/test_supervisor.py\n+++ b/.orchestrator/test_supervisor.py\n@@ -20595,7 +20595,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):\n             task_state_dir.mkdir(parents=True)\n             task_state_event_log = task_state_dir / \"task-state-events.jsonl\"\n \n-            for d in (central, cmd_root, worktree):\n+            for d in (central, cmd_root):\n                 d.mkdir(parents=True, exist_ok=True)\n                 subprocess.run([\"git\", \"init\", \"-q\", \"-b\", \"dev\"], cwd=d, check=True)\n                 subprocess.run([\"git\", \"config\", \"user.name\", \"Tooling Admin\"], cwd=d, check=True)\n@@ -20607,6 +20607,12 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):\n                 subprocess.run([\"git\", \"commit\", \"-q\", \"-m\", \"init\"], cwd=d, check=True)\n                 subprocess.run([\"git\", \"update-ref\", \"refs/remotes/origin/dev\", \"HEAD\"], cwd=d, check=True)\n \n+            # The leased checkout must be registered to the delivery repository.\n+            subprocess.run(\n+                [\"git\", \"worktree\", \"add\", \"-q\", \"-b\", \"task/TASK-QUEUE-001\", str(worktree)],\n+                cwd=central, check=True,\n+            )\n+\n             cmd_sha = subprocess.check_output([\"git\", \"rev-parse\", \"HEAD\"], cwd=cmd_root, text=True).strip()\n \n             reopen_message = \"Independent Codex2 review REJECTS: missing negative validation\"\n@@ -20696,9 +20702,6 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):\n             fake_worker.write_text(fake_worker_source)\n             fake_worker.chmod(0o755)\n \n-            subprocess.run([\"git\", \"branch\", \"task/TASK-QUEUE-001\"], cwd=worktree, check=True)\n-            subprocess.run([\"git\", \"checkout\", \"task/TASK-QUEUE-001\"], cwd=worktree, check=True)\n-\n             initial_task = {\n                 \"id\": \"TASK-QUEUE-001\",\n                 \"title\": \"Test Queue Receipt Task\",\n"
+    }
+  },
+  "review_round_15": {
+    "base_head": "2734594ec62e",
+    "fixes": [
+      "Applied review_round_14.fixture_regression_needs_artifact.patch under the Human/Ops artifact amendment: the fixture now creates the leased checkout as a linked worktree of the test central repository. Assertions, isolation, lease requirements and product code are unchanged."
+    ],
+    "validation": {
+      "previously_failing_test": "1 passed, exit 0",
+      "workspace_group": "test_worker_workspace, test_host_storage, test_worker_recovery and the three supervisor workspace classes: 249 passed, 426 subtests passed, exit 0",
+      "supervisor": "518 passed (289 passed, 112 subtests; 229 passed, 106 subtests), exit 0",
+      "environment": "TMPDIR was a mktemp -d directory under /var/tmp. With the dispatched TMPDIR under /tmp/pantheon-worker-temp the successor sandbox mounts that root read-only (worker_runner.bind_worker_sandbox), so the fake worker cannot write its evidence file and the single test fails with EROFS. Same-head CI remains required."
     }
   }
 }

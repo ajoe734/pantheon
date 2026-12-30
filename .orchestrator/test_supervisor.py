@@ -20595,7 +20595,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
             task_state_dir.mkdir(parents=True)
             task_state_event_log = task_state_dir / "task-state-events.jsonl"
 
-            for d in (central, cmd_root, worktree):
+            for d in (central, cmd_root):
                 d.mkdir(parents=True, exist_ok=True)
                 subprocess.run(["git", "init", "-q", "-b", "dev"], cwd=d, check=True)
                 subprocess.run(["git", "config", "user.name", "Tooling Admin"], cwd=d, check=True)
@@ -20606,6 +20606,12 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
                 subprocess.run(["git", "add", "."], cwd=d, check=True)
                 subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=d, check=True)
                 subprocess.run(["git", "update-ref", "refs/remotes/origin/dev", "HEAD"], cwd=d, check=True)
+
+            # The leased checkout must be registered to the delivery repository.
+            subprocess.run(
+                ["git", "worktree", "add", "-q", "-b", "task/TASK-QUEUE-001", str(worktree)],
+                cwd=central, check=True,
+            )
 
             cmd_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=cmd_root, text=True).strip()
 
@@ -20695,9 +20701,6 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
             )
             fake_worker.write_text(fake_worker_source)
             fake_worker.chmod(0o755)
-
-            subprocess.run(["git", "branch", "task/TASK-QUEUE-001"], cwd=worktree, check=True)
-            subprocess.run(["git", "checkout", "task/TASK-QUEUE-001"], cwd=worktree, check=True)
 
             initial_task = {
                 "id": "TASK-QUEUE-001",
