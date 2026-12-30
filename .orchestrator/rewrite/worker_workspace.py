@@ -371,10 +371,44 @@ def validate_worker_workspace_binding(
         )
 
 
+def _extract_layer_task_ids(*layers: Any) -> tuple[set[str], bool]:
+    """All task/workspace task ids across layers, and whether any is malformed."""
+    ids: set[str] = set()
+    malformed = False
+
+    def record_id(value: Any) -> None:
+        nonlocal malformed
+        if value is None or value == "":
+            return
+        if not isinstance(value, str) or not value.strip() or value.strip() != value:
+            malformed = True
+            return
+        ids.add(value)
+
+    for layer in layers:
+        if layer is None:
+            continue
+        if not isinstance(layer, Mapping):
+            malformed = True
+            continue
+        record_id(layer.get("task_id"))
+        record_id(layer.get("workspace_task_id"))
+        embedded = layer.get("task")
+        if embedded is not None:
+            if not isinstance(embedded, Mapping):
+                malformed = True
+            else:
+                record_id(embedded.get("id"))
+    return ids, malformed
+
+
 def worker_workspace_task_id(request: DeliveryRequest) -> str | None:
-    metadata_task_id = str(request.metadata.get("workspace_task_id") or "").strip()
-    task_id = metadata_task_id or str(request.task_id or "").strip()
-    return task_id or None
+    if not isinstance(request.metadata, Mapping):
+        return None
+    ids, malformed = _extract_layer_task_ids({"task_id": request.task_id}, request.metadata)
+    if malformed or len(ids) != 1:
+        return None
+    return next(iter(ids))
 
 
 def _git_worktree_records(repo_root: Path) -> list[dict[str, str]]:
@@ -1101,9 +1135,18 @@ def _review_index_authority(
         or (prior_agent != supervisor.canonical_agent_name(config, task["owner"]) and not reviewer_retry)
     ):
         raise RuntimeError("index_lock_lease_mismatch")
-    if any(
-        key != task_id and other.get("path") and _paths_overlap(worktree, Path(other["path"]))
-        for key, other in leases.items()
+    if (
+        _lease_is_occupied(lease)
+        or any(
+            key != task_id and isinstance(other, Mapping) and (
+                task_id in _named_task_ids(other)
+                or (
+                    isinstance(other.get("path"), str) and other["path"]
+                    and _paths_overlap(worktree, Path(other["path"]))
+                )
+            )
+            for key, other in leases.items()
+        )
     ):
         raise RuntimeError("index_lock_conflicting_lease")
 
@@ -1123,11 +1166,24 @@ def _review_index_authority(
     if (
         active(lease) or active(event)
         or any(_paths_overlap(worktree, path) for path in active_worker_workspace_roots(config, state))
-        or any(active(worker) for worker in state["workers"].values()
-               if worker.get("task_id") == task_id or worker.get("workspace_path") == str(worktree))
-        or any(active(record) for key, record in events.items() if key != queue_event_id
-               and (key == lease["last_queue_event_id"]
-                    or (record.get("intent") or {}).get("task_id") == task_id))
+        or any(
+            active(worker) for worker in state["workers"].values()
+            if isinstance(worker, Mapping) and (
+                task_id in _named_task_ids(*_record_layers(worker))
+                or any(
+                    isinstance(layer.get("workspace_path"), str) and layer["workspace_path"]
+                    and _paths_overlap(worktree, Path(layer["workspace_path"]))
+                    for layer in _record_layers(worker)
+                )
+            )
+        )
+        or any(
+            active(record) for key, record in events.items()
+            if key != queue_event_id and isinstance(record, Mapping) and (
+                key == lease["last_queue_event_id"]
+                or task_id in _delivery_task_ids(record)
+            )
+        )
     ):
         raise RuntimeError("index_lock_active_lease")
     return json.dumps([digest, lease, task_generation(task), task["reviewer"], queue_event_id], sort_keys=True)
@@ -1679,6 +1735,54 @@ def _status_root(config: dict[str, Any]) -> str:
     return str(config_path(config, "status_file").parents[0].resolve())
 
 
+def _lease_is_occupied(lease: Mapping[str, Any]) -> bool:
+    """True if a lease record claims to be active, unreleased, running, or unexpired."""
+    if bool(lease.get("active")):
+        return True
+    if lease.get("released", True) is not True:
+        return True
+    if lease.get("status", "released") != "released":
+        return True
+    if pid_is_alive(lease.get("pid")):
+        return True
+    expiry = lease.get("lease_expires_at")
+    if expiry not in (None, ""):
+        parsed = _parse_iso_utc(expiry) if isinstance(expiry, str) else None
+        if parsed is None or parsed.tzinfo is None or parsed >= datetime.now(timezone.utc):
+            return True
+    return False
+
+
+def _conflicting_lease_refusal(
+    state: Mapping[str, Any], *, task_id: str, worktree_path: Path | None = None,
+) -> str | None:
+    """Check own lease occupancy and foreign leases bound to this task or path."""
+    leases = (state.get("worker_worktrees") or {}).get("leases")
+    if leases is None:
+        return None
+    if not isinstance(leases, Mapping):
+        return "lease"
+    for key, other in leases.items():
+        if key == task_id:
+            if other is not None and not isinstance(other, Mapping):
+                return "lease"
+            if isinstance(other, Mapping) and _lease_is_occupied(other):
+                return "active_lease"
+            continue
+        if not isinstance(other, Mapping):
+            continue
+        if task_id in _named_task_ids(other):
+            return "conflicting_lease"
+        other_path = other.get("path")
+        if (
+            worktree_path is not None
+            and isinstance(other_path, str) and other_path
+            and _paths_overlap(worktree_path, Path(other_path))
+        ):
+            return "conflicting_lease"
+    return None
+
+
 def _owner_lease_refusal(
     config: dict[str, Any],
     state: Mapping[str, Any],
@@ -1691,6 +1795,7 @@ def _owner_lease_refusal(
     source_root: Path,
     base_ref: str,
     required: bool = True,
+    max_generation: int | None = None,
 ) -> str | None:
     """Return why the runtime lease does not attribute this checkout to actor.
 
@@ -1698,14 +1803,12 @@ def _owner_lease_refusal(
     does say must still agree.
     """
     supervisor = _supervisor_module()
+    if refusal := _conflicting_lease_refusal(
+        state, task_id=task_id, worktree_path=worktree_path,
+    ):
+        return refusal
     leases = (state.get("worker_worktrees") or {}).get("leases") or {}
     lease = leases.get(task_id)
-    if any(
-        key != task_id and isinstance(other, Mapping) and other.get("path")
-        and _paths_overlap(worktree_path, Path(str(other["path"])))
-        for key, other in leases.items()
-    ):
-        return "conflicting_lease"
     if not isinstance(lease, Mapping):
         return "lease" if required or lease is not None else None
     if not isinstance(lease.get("wip_resume") or {}, Mapping):
@@ -1732,6 +1835,20 @@ def _owner_lease_refusal(
         lambda value: supervisor.canonical_agent_name(config, value) == actor,
     ):
         return "lease.last_target_agent"
+    if lease.get("owner") not in (None, ""):
+        raw_owner = lease.get("owner")
+        if not isinstance(raw_owner, str) or supervisor.canonical_agent_name(config, raw_owner) != actor:
+            return "lease.owner"
+    if lease.get("task_generation") not in (None, ""):
+        raw_gen = lease.get("task_generation")
+        if type(raw_gen) is int:
+            gen_value = raw_gen
+        elif isinstance(raw_gen, str) and raw_gen.isdecimal():
+            gen_value = int(raw_gen)
+        else:
+            return "lease.task_generation"
+        if gen_value <= 0 or (max_generation is not None and gen_value > max_generation):
+            return "lease.task_generation"
     return None
 
 
@@ -1769,8 +1886,15 @@ def _delivery_intent(record: Any) -> Mapping[str, Any] | None:
     intent = record.get("intent") if isinstance(record, Mapping) else None
     if not isinstance(intent, Mapping):
         return None
-    texts = [record.get("status")]
-    texts += [intent.get(key) for key in ("task_id", "reason", "target_agent")]
+    texts = [
+        record.get("status"),
+        record.get("task_id"),
+        record.get("workspace_task_id"),
+    ]
+    texts += [
+        intent.get(key)
+        for key in ("task_id", "workspace_task_id", "reason", "target_agent")
+    ]
     if any(value is not None and not isinstance(value, str) for value in texts):
         return None
     return intent
@@ -1780,16 +1904,31 @@ def _layer(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
+def _record_layers(record: Any) -> tuple[Mapping[str, Any], ...]:
+    """Outer record, intent, request_snapshot and each layer's metadata."""
+    outer = _layer(record)
+    intent = _layer(outer.get("intent"))
+    snapshot = _layer(outer.get("request_snapshot"))
+    return (
+        outer,
+        _layer(outer.get("metadata")),
+        intent,
+        _layer(intent.get("metadata")),
+        snapshot,
+        _layer(snapshot.get("metadata")),
+    )
+
+
 def _named_task_ids(*layers: Mapping[str, Any]) -> set[str]:
     names = [layer.get("task_id") for layer in layers]
+    names += [layer.get("workspace_task_id") for layer in layers]
     names += [_layer(layer.get("task")).get("id") for layer in layers]
     return {name for name in names if isinstance(name, str) and name}
 
 
 def _delivery_task_ids(record: Any) -> set[str]:
     """Every task a queue record names, however malformed the rest of it is."""
-    intent = _layer(_layer(record).get("intent"))
-    return _named_task_ids(intent, _layer(intent.get("metadata")))
+    return _named_task_ids(*_record_layers(record))
 
 
 def _run_names(record: Mapping[str, Any], *keys: str) -> set[str] | None:
@@ -1901,7 +2040,14 @@ def _prior_run_state(
         if len(named) > 1:
             return "queue.run_conflict", False
     run = next(iter(named), "")
-    proven = bool(run) and _run_exit_proven(config, state, event_id, intent, run, lease)
+    expected_tid = str(lease.get("task_id") or intent.get("task_id") or "")
+    if _delivery_contradicts(
+        config, lease, event_id, intent, {}, record=record, expected_task_id=expected_tid,
+    ):
+        return "writer_identity_conflict", False
+    proven = bool(run) and _run_exit_proven(
+        config, state, event_id, intent, run, lease, record=record,
+    )
     if run and run in (state.get("workers") or {}) and not proven:
         return "writer_identity_conflict", False
     released = bool(
@@ -1917,13 +2063,6 @@ def _mappings(*values: Any) -> list[Mapping[str, Any]] | None:
     return [value or {} for value in values]
 
 
-def _worker_layers(worker: Any) -> tuple[Mapping[str, Any], ...]:
-    """The worker, its metadata, its request snapshot and that one's metadata."""
-    worker = _layer(worker)
-    snapshot = _layer(worker.get("request_snapshot"))
-    return worker, _layer(worker.get("metadata")), snapshot, _layer(snapshot.get("metadata"))
-
-
 def _activity_touching(
     state: Mapping[str, Any], task_id: str, worktree_path: Path,
 ) -> tuple[dict[str, Any], list[Mapping[str, Any]]]:
@@ -1935,18 +2074,16 @@ def _activity_touching(
     events = (state.get("queue") or {}).get("events") or {}
     workers = state.get("workers") or {}
 
-    def touches(*records: Any) -> bool:
-        layers = [layer for record in records for layer in _worker_layers(record)]
+    def touches(record: Any) -> bool:
+        layers = _record_layers(record)
         return task_id in _named_task_ids(*layers) or any(
-            _paths_overlap(worktree_path, Path(str(layer["workspace_path"])))
-            for layer in layers if layer.get("workspace_path")
+            isinstance(layer.get("workspace_path"), str) and layer["workspace_path"]
+            and _paths_overlap(worktree_path, Path(layer["workspace_path"]))
+            for layer in layers
         )
 
     direct = {run for run, worker in workers.items() if touches(worker)}
-    keys = {
-        key for key, record in events.items()
-        if touches(record, _layer(record).get("intent"))
-    }
+    keys = {key for key, record in events.items() if touches(record)}
     keys |= {str(_layer(workers[run]).get("queue_event_id") or "") for run in direct}
     found = {key: record for key, record in events.items() if key in keys}
     runs = direct.union(*(
@@ -1962,31 +2099,40 @@ def _activity_touching(
 def _delivery_contradicts(
     config: dict[str, Any], lease: Mapping[str, Any], event_id: str,
     intent: Mapping[str, Any], worker: Mapping[str, Any],
-    *, owner: str = "", max_generation: int | None = None,
+    *, record: Mapping[str, Any] | None = None, owner: str = "",
+    max_generation: int | None = None, expected_task_id: str = "",
 ) -> bool:
     """True if any provided identity of a delivery disagrees or is malformed.
 
     A field a record does not carry proves nothing either way. An earlier
     generation is history; only one newer than ``max_generation`` is refused.
     """
-    outer = _mappings(intent, worker)
+    outer = _mappings(intent, worker, record)
     if outer is None:
         return True
-    intent, worker = outer
+    intent, worker, record = outer
     inner = _mappings(
+        record.get("metadata"), record.get("request_snapshot"),
         intent.get("metadata"), worker.get("metadata"), worker.get("request_snapshot"),
     )
     if inner is None:
         return True
-    metadata, worker_metadata, snapshot = inner
-    nested = _mappings(snapshot.get("metadata"))
+    record_metadata, record_snapshot, metadata, worker_metadata, snapshot = inner
+    nested = _mappings(record_snapshot.get("metadata"), snapshot.get("metadata"))
     if nested is None:
         return True
-    snapshot_metadata = nested[0]
-    layers = (intent, metadata, worker, worker_metadata, snapshot, snapshot_metadata)
+    record_snapshot_metadata, snapshot_metadata = nested
+    layers = (
+        record, record_metadata, record_snapshot, record_snapshot_metadata,
+        intent, metadata, worker, worker_metadata, snapshot, snapshot_metadata,
+    )
+    expected_tid = expected_task_id or str(intent.get("task_id") or "")
+    ids, malformed = _extract_layer_task_ids(*layers)
+    if malformed or (expected_tid and (ids - {expected_tid})) or (not expected_tid and len(ids) > 1):
+        return True
     tasks = _mappings(*(layer.get("task") for layer in layers))
     if tasks is None or any(
-        str(task.get("id") or intent.get("task_id")) != str(intent.get("task_id"))
+        expected_tid and str(task.get("id") or expected_tid) != expected_tid
         for task in tasks
     ):
         return True
@@ -2016,38 +2162,60 @@ def _delivery_contradicts(
     # agent_id names a dispatch slot unless no logical identity was recorded.
     if not any(
         layer.get("logical_agent_id")
-        for layer in (worker, worker_metadata, snapshot_metadata)
+        for layer in (worker, worker_metadata, snapshot_metadata, record_metadata, record_snapshot_metadata)
     ):
         agents.append(worker.get("agent_id"))
-    named = {canonical(config, str(agent)) for agent in agents if agent}
+    if any(agent not in (None, "") and not isinstance(agent, str) for agent in agents):
+        return True
+    named = {canonical(config, agent) for agent in agents if agent}
     if len(named | ({owner} if owner else set())) > 1:
         return True
     expected = {
         "event_id": event_id, "queue_event_id": event_id,
-        "task_id": intent.get("task_id"), "task_generation": intent.get("task_generation"),
+        "task_id": expected_tid, "workspace_task_id": expected_tid,
+        "task_generation": intent.get("task_generation"),
         "workspace_mode": "isolated_worktree",
         "workspace_path": lease.get("path"), "workspace_branch": lease.get("branch"),
         "workspace_repository_id": lease.get("repository_id"),
         "workspace_source_root": lease.get("source_root"),
         "workspace_base_ref": lease.get("base_ref"), "status_root": _status_root(config),
     }
-    return any(
-        source.get(field) not in (None, "") and value not in (None, "")
-        and str(source[field]) != str(value)
-        for source in layers
-        for field, value in expected.items()
-    )
+    path_fields = {"workspace_path", "workspace_source_root", "status_root"}
+    for source in layers:
+        for field, value in expected.items():
+            actual = source.get(field)
+            if actual in (None, "") or value in (None, ""):
+                continue
+            if field in path_fields:
+                if not isinstance(actual, str) or not isinstance(value, str):
+                    return True
+                try:
+                    if Path(actual).resolve() != Path(value).resolve():
+                        return True
+                except (OSError, TypeError):
+                    return True
+            elif field == "task_generation":
+                if isinstance(actual, bool) or not str(actual).isdecimal() or str(actual) != str(value):
+                    return True
+            elif not isinstance(actual, str) or actual != str(value):
+                return True
+    return False
 
 
 def _run_exit_proven(
     config: dict[str, Any], state: Mapping[str, Any], event_id: str,
     intent: Mapping[str, Any], run: str, lease: Mapping[str, Any],
+    *, record: Mapping[str, Any] | None = None,
 ) -> bool:
     """True if run's own record matches this delivery and shows it exited."""
     worker = (state.get("workers") or {}).get(run)
     if not isinstance(worker, Mapping):
         return False
-    if _delivery_contradicts(config, lease, event_id, intent, worker):
+    expected_tid = str(lease.get("task_id") or intent.get("task_id") or "")
+    if _delivery_contradicts(
+        config, lease, event_id, intent, worker,
+        record=record, expected_task_id=expected_tid,
+    ):
         return False
     canonical = _supervisor_module().canonical_agent_name
     agent = str(worker.get("logical_agent_id") or worker.get("agent_id") or "")
@@ -2105,7 +2273,7 @@ def _resume_conflict_refusal(
     refusal = _owner_lease_refusal(
         config, state, task_id=task_id, actor=actor, repository_id=repository_id,
         branch=branch, worktree_path=worktree_path, source_root=source_root,
-        base_ref=base_ref, required=False,
+        base_ref=base_ref, required=False, max_generation=generation,
     )
     if refusal:
         return refusal
@@ -2151,7 +2319,8 @@ def _resume_conflict_refusal(
         or intent.get("task_generation") != generation
         or _delivery_contradicts(
             config, lease, str(queue_event_id or ""), intent, delivery,
-            owner=actor, max_generation=generation,
+            record=events.get(queue_event_id) if isinstance(events, Mapping) else None,
+            owner=actor, max_generation=generation, expected_task_id=task_id,
         )
     ):
         return "delivery.identity"
@@ -2174,7 +2343,8 @@ def _resume_conflict_refusal(
     ]
     if any(
         _delivery_contradicts(
-            config, lease, leased_id, intent, worker, owner=actor, max_generation=generation,
+            config, lease, leased_id, intent, worker,
+            record=record, owner=actor, max_generation=generation, expected_task_id=task_id,
         )
         for worker in leased or [{}]
     ):
@@ -2261,13 +2431,10 @@ def _checkout_writer_refusal(
     config: dict[str, Any], state: Mapping[str, Any], *, task_id: str, worktree_path: Path,
 ) -> str | None:
     """Why a writer may still hold this task or path, however clean the tree is."""
-    leases = (state.get("worker_worktrees") or {}).get("leases") or {}
-    if any(
-        key != task_id and isinstance(other, Mapping) and other.get("path")
-        and _paths_overlap(worktree_path, Path(str(other["path"])))
-        for key, other in leases.items()
+    if refusal := _conflicting_lease_refusal(
+        state, task_id=task_id, worktree_path=worktree_path,
     ):
-        return "conflicting_lease"
+        return refusal
     events, workers = _activity_touching(state, task_id, worktree_path)
     if any(
         pid_is_alive(worker.get("pid"))
@@ -2288,29 +2455,55 @@ def _checkout_writer_refusal(
     return None
 
 
+def _branch_version(name: str, canonical_branch: str) -> int | None:
+    if not task_branch_matches(name, canonical_branch):
+        return None
+    # The unnumbered branch is version 1.
+    return int(name[len(canonical_branch) + 2:] or 1)
+
+
+def _branch_continues_lease(
+    candidate_path: Path,
+    recorded_branch: str,
+    task_branch: str,
+    *,
+    require_ahead: bool,
+    required_commits: tuple[str, ...] = (),
+) -> bool:
+    """True if candidate_path stays on or legitimately continues recorded_branch."""
+    current = _index_git(candidate_path, "branch", "--show-current").strip()
+    older = _branch_version(recorded_branch, task_branch)
+    newer = _branch_version(current, task_branch)
+    if older is None or newer is None:
+        return False
+    if current != recorded_branch:
+        if newer <= older:
+            return False
+        ref = f"refs/heads/{recorded_branch}"
+        if not _git_ref_exists(candidate_path, ref):
+            return False
+        ahead, behind = (
+            _index_git(candidate_path, "rev-list", "--count", span).strip()
+            for span in (f"{ref}..HEAD", f"HEAD..{ref}")
+        )
+        if behind != "0" or (require_ahead and ahead == "0"):
+            return False
+    for commit in required_commits:
+        if (
+            commit
+            and _index_git(candidate_path, "rev-list", "--count", f"HEAD..{commit}").strip() != "0"
+        ):
+            return False
+    return True
+
+
 def _lease_branch_still_holds(leased: Path, recorded: str, branch: str) -> bool:
     """True if the checkout is on its recorded branch, or continued it on -vN.
 
     A branch the lease does not name yet counts only when it has a higher number
     and carries commits on top of the recorded one. Renaming proves nothing.
     """
-    current = _index_git(leased, "branch", "--show-current").strip()
-    if not (task_branch_matches(recorded, branch) and task_branch_matches(current, branch)):
-        return False
-    if current == recorded:
-        return True
-    # The unnumbered branch is version 1.
-    older, newer = (int(name[len(branch) + 2:] or 1) for name in (recorded, current))
-    if newer <= older:
-        return False
-    ref = f"refs/heads/{recorded}"
-    if not _git_ref_exists(leased, ref):
-        return False
-    ahead, behind = (
-        _index_git(leased, "rev-list", "--count", span).strip()
-        for span in (f"{ref}..HEAD", f"HEAD..{ref}")
-    )
-    return ahead != "0" and behind == "0"
+    return _branch_continues_lease(leased, recorded, branch, require_ahead=True)
 
 
 def _original_checkout_refusal(
@@ -2323,6 +2516,10 @@ def _original_checkout_refusal(
     A lease whose checkout is used again is judged with that checkout. Before
     it is replaced or rebuilt, its evidence must be complete and consistent.
     """
+    if owner_dispatch and (refusal := _conflicting_lease_refusal(
+        state, task_id=task_id, worktree_path=requested,
+    )):
+        return refusal
     leases = (state.get("worker_worktrees") or {}).get("leases") or {}
     lease = leases.get(task_id)
     if lease is None:
@@ -2340,9 +2537,13 @@ def _original_checkout_refusal(
     leased = recorded.resolve()
     if leased in {source_root.resolve(), Path(_status_root(config))}:
         return "lease.shared_root"
+    if owner_dispatch and (refusal := _conflicting_lease_refusal(
+        state, task_id=task_id, worktree_path=leased,
+    )):
+        return refusal
     present = _present_lease_path(lease, repository_id) is not None
+    recorded_branch = str(lease.get("branch") or "")
     if present and requested in (None, leased):
-        recorded_branch = str(lease.get("branch") or "")
         if recorded_branch and not _lease_branch_still_holds(leased, recorded_branch, branch):
             return "lease.branch"
         return None
@@ -2350,13 +2551,32 @@ def _original_checkout_refusal(
         config, state, task_id=task_id, worktree_path=leased,
     )):
         return refusal
-    leased_branch = str(lease.get("branch") or branch)
+    leased_branch = recorded_branch or branch
     if not task_branch_matches(leased_branch, branch):
         return "lease.branch"
     if present:
         validate_worker_workspace_binding(source_root, leased, expected_branch=leased_branch)
+        if recorded_branch and not _lease_branch_still_holds(leased, recorded_branch, branch):
+            return "lease.branch"
         _check_visible_index(leased)
         _check_quiet_checkout(leased)
+        if requested is not None and requested != leased:
+            leased_current = _index_git(leased, "branch", "--show-current").strip()
+            leased_head = _index_git(leased, "rev-parse", "--verify", "HEAD^{commit}").strip()
+            if not _branch_continues_lease(
+                requested, leased_current, branch,
+                require_ahead=False, required_commits=(leased_head,),
+            ):
+                return "lease.branch"
+            if (
+                recorded_branch
+                and recorded_branch != leased_current
+                and not _branch_continues_lease(
+                    requested, recorded_branch, branch,
+                    require_ahead=False, required_commits=(leased_head,),
+                )
+            ):
+                return "lease.branch"
         return None
     # Gone is different from moved: Git still knows where a moved checkout is.
     registrations = _task_registrations(source_root, branch, (leased,))
@@ -2379,6 +2599,12 @@ def _original_checkout_refusal(
             if name == head or task_branch_matches(name, branch):
                 return "leased_checkout_unverifiable"
     _scan_process_users((str(leased),), prefix="leased_checkout")
+    if (
+        requested is not None
+        and recorded_branch
+        and not _branch_continues_lease(requested, recorded_branch, branch, require_ahead=False)
+    ):
+        return "lease.branch"
     return None
 
 
@@ -3222,6 +3448,44 @@ def prepare_worker_workspace(
             },
         )
         return False, message
+    events = (state.get("queue") or {}).get("events") or {}
+    if queue_event_id and isinstance(events, Mapping) and queue_event_id in events:
+        active_event = events[queue_event_id]
+        if (
+            not isinstance(active_event, Mapping)
+            or any(
+                active_event.get(field) is not None and not isinstance(active_event.get(field), Mapping)
+                for field in ("intent", "metadata", "request_snapshot")
+            )
+        ):
+            event_ids, event_malformed = set(), True
+        else:
+            nested_malformed = any(
+                isinstance(active_event.get(sub), Mapping)
+                and active_event[sub].get("metadata") is not None
+                and not isinstance(active_event[sub].get("metadata"), Mapping)
+                for sub in ("intent", "request_snapshot")
+            )
+            event_ids, event_malformed = _extract_layer_task_ids(*_record_layers(active_event))
+            event_malformed = event_malformed or nested_malformed
+        if event_malformed or (event_ids and event_ids != {workspace_task_id}):
+            message = (
+                f"Cannot dispatch {workspace_task_id}: queue event {queue_event_id} "
+                "has contradicting or malformed task/workspace identity."
+            )
+            write_activity_log(
+                config,
+                {
+                    "type": "dispatch_blocked_worktree_lease",
+                    "task_id": request.task_id,
+                    "workspace_task_id": workspace_task_id,
+                    "target_agent": target_agent,
+                    "queue_event_id": queue_event_id,
+                    "message": message,
+                    "refresh_status": "workspace_task_id_mismatch",
+                },
+            )
+            return False, message
     try:
         repository_id = worker_request_repository_id(config, request)
     except RuntimeError as exc:
@@ -3850,16 +4114,17 @@ def active_worker_workspace_roots(config: dict[str, Any], state: dict[str, Any])
     for worker in state.get("workers", {}).values():
         if not isinstance(worker, dict):
             continue
-        workspace_path = worker.get("workspace_path")
-        if not workspace_path:
-            continue
         status = str(worker.get("status") or "")
         if status not in active_statuses and not pid_is_alive(worker.get("pid")):
             continue
-        try:
-            roots.add(Path(str(workspace_path)).expanduser().resolve())
-        except OSError:
-            continue
+        for layer in _record_layers(worker):
+            workspace_path = layer.get("workspace_path")
+            if not isinstance(workspace_path, str) or not workspace_path:
+                continue
+            try:
+                roots.add(Path(workspace_path).expanduser().resolve())
+            except OSError:
+                continue
     return roots
 
 

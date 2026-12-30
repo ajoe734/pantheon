@@ -3761,6 +3761,268 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         self.assertEqual(self._full_snapshot(), before)
         self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
 
+    def test_request_workspace_task_id_contradiction_with_held_writer(self) -> None:
+        import copy
+
+        def new_event(state):
+            events = state["queue"]["events"]
+            return events[next(key for key in events if key != "evt-0")]
+
+        def held_contradiction(mutate):
+            def corrupt(state):
+                self._hold_wip_writer()
+                mutate(new_event(state))
+            return corrupt
+
+        seen_leases = {}
+
+        def capture(corrupt):
+            def wrapped(state):
+                corrupt(state)
+                seen_leases["before"] = copy.deepcopy(state["worker_worktrees"]["leases"])
+            return wrapped
+
+        cases = (
+            ("intent metadata workspace_task_id",
+             lambda ev: ev["intent"]["metadata"].update(workspace_task_id="OTHER")),
+            ("intent workspace_task_id",
+             lambda ev: ev["intent"].update(workspace_task_id="OTHER")),
+            ("record task_id",
+             lambda ev: ev.update(task_id="OTHER")),
+            ("record workspace_task_id",
+             lambda ev: ev.update(workspace_task_id="OTHER")),
+        )
+        for requeue in (False, True):
+            for name, mutate in cases:
+                with self.subTest(name, requeue=requeue):
+                    launches, before, state = self._planned_exit_resume(
+                        capture(held_contradiction(mutate)), requeue=requeue,
+                    )
+                    self.assertEqual(launches, [])
+                    self.assertEqual(state["worker_worktrees"]["leases"], seen_leases["before"])
+                    self.assertNotIn("OTHER", state["worker_worktrees"]["leases"])
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertFalse((self.root / "worktrees").exists())
+                    self.assertEqual(list(self.root.rglob("manifest.json")), [])
+                    self.assertEqual(
+                        list(self.root.rglob(".orchestrator/worker-runtime/task-context/*")), [],
+                    )
+
+    def test_cross_layer_identity_and_lease_occupancy_refuse(self) -> None:
+        import copy
+
+        seen_leases = {}
+
+        def capture(corrupt=None):
+            def wrapped(state):
+                if corrupt:
+                    corrupt(state)
+                seen_leases["before"] = copy.deepcopy(state["worker_worktrees"]["leases"])
+            return wrapped
+
+        def live_worker(**fields):
+            def corrupt(state):
+                state["workers"]["run-9"] = {
+                    "run_id": "run-9", "task_id": "OTHER", "status": "running",
+                    "pid": os.getpid(), **fields,
+                }
+            return corrupt
+
+        def started_event(intent, **outer):
+            def corrupt(state):
+                state["queue"]["events"]["evt-9"] = {
+                    "status": "started", "run_id": "run-9", "lease_owner": "run-9",
+                    "intent": intent, **outer,
+                }
+            return corrupt
+
+        def prior_event(**fields):
+            return lambda state: state["queue"]["events"]["evt-0"].update(fields)
+
+        def prior_event_no_worker(**fields):
+            def corrupt(state):
+                state["queue"]["events"]["evt-0"].update(
+                    status="completed",
+                    lease_acquired_at="2026-12-28T00:00:00Z",
+                    lease_released_at="2026-12-29T00:00:00Z",
+                    **fields,
+                )
+                state["workers"].pop("run-0", None)
+            return corrupt
+
+        def prior_intent_meta(**fields):
+            return lambda state: state["queue"]["events"]["evt-0"]["intent"].setdefault(
+                "metadata", {},
+            ).update(fields)
+
+        def prior_worker(**fields):
+            return lambda state: state["workers"].update({"run-0": self._worker(**fields)})
+
+        def own_lease(**fields):
+            return lambda state: state["worker_worktrees"]["leases"][self.task_id].update(fields)
+
+        def foreign_lease(**fields):
+            def corrupt(state):
+                state["worker_worktrees"]["leases"]["OTHER"] = {
+                    "task_id": "OTHER",
+                    "workspace_task_id": self.task_id,
+                    "path": "/nonexistent/different-path",
+                    **fields,
+                }
+            return corrupt
+
+        refusal_cases = (
+            ("worker workspace_task_id", live_worker(workspace_task_id=self.task_id)),
+            ("worker metadata workspace_task_id",
+             live_worker(metadata={"workspace_task_id": self.task_id})),
+            ("worker snapshot workspace_task_id",
+             live_worker(request_snapshot={"workspace_task_id": self.task_id})),
+            ("worker snapshot metadata workspace_task_id",
+             live_worker(request_snapshot={"metadata": {"workspace_task_id": self.task_id}})),
+            ("event intent workspace_task_id",
+             started_event({"task_id": "OTHER", "workspace_task_id": self.task_id})),
+            ("event intent metadata workspace_task_id",
+             started_event({"task_id": "OTHER", "metadata": {"workspace_task_id": self.task_id}})),
+            ("event outer workspace_task_id",
+             started_event({"task_id": "OTHER"}, workspace_task_id=self.task_id)),
+            ("prior evt outer task_id", prior_event(task_id="OTHER")),
+            ("prior evt outer workspace_task_id", prior_event(workspace_task_id="OTHER")),
+            ("prior evt released outer task_id", prior_event_no_worker(task_id="OTHER")),
+            ("prior evt released outer workspace_task_id",
+             prior_event_no_worker(workspace_task_id="OTHER")),
+            ("prior evt intent metadata workspace_task_id",
+             prior_intent_meta(workspace_task_id="OTHER")),
+            ("prior worker workspace_task_id", prior_worker(workspace_task_id="OTHER")),
+            ("prior worker metadata workspace_task_id",
+             prior_worker(metadata={"workspace_task_id": "OTHER"})),
+            ("prior worker snapshot workspace_task_id",
+             prior_worker(request_snapshot={"workspace_task_id": "OTHER"})),
+            ("own lease active", own_lease(active=True)),
+            ("own lease released false", own_lease(released=False)),
+            ("own lease status running", own_lease(status="running")),
+            ("foreign active lease by workspace_task_id", foreign_lease(active=True)),
+            ("foreign lease by workspace_task_id", foreign_lease()),
+        )
+        for requeue in (False, True):
+            with self.subTest("legitimate control", requeue=requeue):
+                launches, before, _ = self._planned_exit_resume(requeue=requeue)
+                self.assertEqual(launches, [1])
+                self.assertEqual(self._full_snapshot(), before)
+                self.assertTrue((self.worktree / "docs" / "evidence" / "new.json").exists())
+                self.assertEqual(
+                    (self.worktree / "scoped_service.py").read_text(encoding="utf-8"),
+                    "unstaged\n",
+                )
+            for name, corrupt in refusal_cases:
+                with self.subTest(name, requeue=requeue):
+                    launches, before, state = self._planned_exit_resume(
+                        capture(corrupt), requeue=requeue,
+                    )
+                    self.assertEqual(launches, [])
+                    self.assertEqual(state["worker_worktrees"]["leases"], seen_leases["before"])
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertEqual(list(self.root.rglob("manifest.json")), [])
+                    self.assertEqual(
+                        list(self.root.rglob(".orchestrator/worker-runtime/task-context/*")), [],
+                    )
+
+    def test_different_path_lease_requires_version_and_commit_inheritance(self) -> None:
+        import copy
+
+        def tree_snapshot(path: Path) -> dict:
+            return {
+                "head": self._git(path, "rev-parse", "HEAD"),
+                "branch": self._git(path, "branch", "--show-current"),
+                "status": self._git(path, "status", "--porcelain", "--untracked-files=all"),
+                "index": self._git(path, "ls-files", "--stage"),
+                "staged": self._git(path, "diff", "--cached", "--binary"),
+                "unstaged": self._git(path, "diff", "--binary"),
+                "files": {
+                    str(item.relative_to(path)): item.read_bytes()
+                    for item in sorted(path.rglob("*"))
+                    if item.name != ".git"
+                    and ".git" not in item.relative_to(path).parts
+                    and item.is_file()
+                },
+            }
+
+        def setup(mode: str):
+            holder: dict = {}
+
+            def corrupt(state):
+                # Commit current WIP on -v2 and sync the lease to -v2.
+                old_branch = self.source_branch
+                v2_branch = f"{old_branch}-v2"
+                self._git(self.worktree, "switch", "-qc", v2_branch)
+                self._git(self.worktree, "add", "-A")
+                self._git(self.worktree, "commit", "-qm", "v2 committed wip")
+                state["worker_worktrees"]["leases"][self.task_id]["branch"] = v2_branch
+                other = self.root / "worktrees" / "candidate"
+                other.parent.mkdir(parents=True, exist_ok=True)
+                if mode == "behind_old":
+                    self._git(self.repo, "worktree", "add", "-q", str(other), old_branch)
+                elif mode == "diverged_old":
+                    self._git(self.repo, "worktree", "add", "-q", str(other), old_branch)
+                    (other / "scoped_service.py").write_text("diverged old\n", encoding="utf-8")
+                    self._git(other, "commit", "-qam", "diverged old")
+                elif mode == "diverged_v3":
+                    self._git(
+                        self.repo, "worktree", "add", "-q", "-b", f"{old_branch}-v3",
+                        str(other), old_branch,
+                    )
+                    (other / "scoped_service.py").write_text("diverged v3\n", encoding="utf-8")
+                    self._git(other, "commit", "-qam", "diverged v3")
+                elif mode == "v3_at_v2":
+                    self._git(
+                        self.repo, "worktree", "add", "-q", "-b", f"{old_branch}-v3",
+                        str(other), v2_branch,
+                    )
+                elif mode == "v3_ahead_of_v2":
+                    self._git(
+                        self.repo, "worktree", "add", "-q", "-b", f"{old_branch}-v3",
+                        str(other), v2_branch,
+                    )
+                    (other / "scoped_service.py").write_text("v3 forward\n", encoding="utf-8")
+                    self._git(other, "commit", "-qam", "v3 forward")
+                else:
+                    raise AssertionError(mode)
+                for key, record in state["queue"]["events"].items():
+                    if key != "evt-0":
+                        record["intent"]["metadata"]["workspace_path"] = str(other)
+                holder["other"] = other
+                holder["original_before"] = tree_snapshot(self.worktree)
+                holder["other_before"] = tree_snapshot(other)
+                holder["leases_before"] = copy.deepcopy(state["worker_worktrees"]["leases"])
+
+            return corrupt, holder
+
+        cases = (
+            ("behind_old", []),
+            ("diverged_old", []),
+            ("diverged_v3", []),
+            ("v3_at_v2", [1]),
+            ("v3_ahead_of_v2", [1]),
+        )
+        for requeue in (False, True):
+            for mode, expected in cases:
+                with self.subTest(mode, requeue=requeue):
+                    corrupt, holder = setup(mode)
+                    launches, _, state = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, expected)
+                    if not expected:
+                        self.assertEqual(state["worker_worktrees"]["leases"], holder["leases_before"])
+                        self.assertEqual(tree_snapshot(self.worktree), holder["original_before"])
+                        self.assertEqual(tree_snapshot(holder["other"]), holder["other_before"])
+                        self.assertEqual(
+                            list(self.root.rglob(".orchestrator/worker-runtime/task-context/*")),
+                            [],
+                        )
+                    else:
+                        lease = state["worker_worktrees"]["leases"][self.task_id]
+                        self.assertEqual(lease["branch"], f"{self.source_branch}-v3")
+                        self.assertEqual(Path(lease["path"]).resolve(), holder["other"].resolve())
+                        self.assertEqual(tree_snapshot(self.worktree), holder["original_before"])
+
     # -- real planner -> reservation -> process_queue reopen regression ------
 
     def _real_flow_fixture(self, *, owner="Claude2", reviewer="Codex"):
