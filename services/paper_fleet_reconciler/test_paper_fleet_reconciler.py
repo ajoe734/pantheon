@@ -11496,14 +11496,21 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
             st3_raw = json.dumps(st3, sort_keys=True, allow_nan=False).encode("utf-8")
             real_finalize = pfr._finalize_receipt_conditional
 
-            def _mutate_before_pre_replace(rp, upd, sig, sha, *, pre_replace_check=None):
+            def _mutate_before_pre_replace(rp, upd, sig, sha, *, pre_replace_check=None, archive_lock_held=False):
                 def _wrapped_check():
                     swap = target_b.parent / f".swap.{target_b.name}"
                     swap.write_bytes(st3_raw)
                     os.replace(swap, target_b)
                     return pre_replace_check() if pre_replace_check is not None else (True, None, None)
 
-                return real_finalize(rp, upd, sig, sha, pre_replace_check=_wrapped_check)
+                return real_finalize(
+                    rp,
+                    upd,
+                    sig,
+                    sha,
+                    pre_replace_check=_wrapped_check,
+                    archive_lock_held=archive_lock_held,
+                )
 
             with patch.object(pfr, "_finalize_receipt_conditional", side_effect=_mutate_before_pre_replace):
                 res_drift = pfr.apply_paper_outbox_temp_reconciliation(
@@ -11907,7 +11914,7 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
             self.assertEqual(json.loads(rp_fresh.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
 
             # 4. Concurrent blocking receipt dropped into archive_dir during protection_state_provider
-            #    is caught by _snapshot_archive_dir_fast before os.replace and before os.unlink.
+            #    is caught by _stat_archive_dir_bounded before os.replace and before os.unlink.
             target_a.write_bytes(orig_target_a)
             temp_a.write_bytes(orig_temp_a)
             os.utime(temp_a, ns=(old_ns, old_ns))
@@ -12065,6 +12072,294 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
             )
             self.assertEqual(res_a["status"], "reconciled")
             self.assertFalse(temp_a.exists())
+
+    def test_pr9532_r18_direct_service_archive_lock_final_recheck_aliases_and_unhashable_enums(self) -> None:
+        from copy import deepcopy
+        from unittest.mock import patch
+        import paper_fleet_reconciler as pfr
+        from services.foundation.reliable_delivery import atomic_write_guard
+
+        self.assertFalse(hasattr(pfr, "_snapshot_archive_dir_fast"))
+        now_ns = 1_800_000_000 * 10**9
+        old_ns = now_ns - 6_523_020 * 10**9
+
+        def _make_pair(root: Path, bid: str) -> tuple[Path, Path, bytes, bytes]:
+            target = root / f"{pfr._binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp = root / f"{target.name}.11223344.tmp"
+            ev1 = self._make_event_record(note=f"{bid}-1")
+            st1 = self._seed_outbox(target, [ev1])
+            ev2 = self._make_event_record(note=f"{bid}-2", prior=st1["pending"][0])
+            self._seed_outbox(temp, [ev1, ev2])
+            os.utime(temp, ns=(old_ns, old_ns))
+            return (temp, target, target.read_bytes(), temp.read_bytes())
+
+        def _swap_bytes(dst: Path, data: bytes, *, mtime_ns: Optional[int] = None) -> None:
+            swp = dst.parent / f".swap-{uuid.uuid4().hex}"
+            swp.write_bytes(data)
+            if mtime_ns is not None:
+                os.utime(swp, ns=(mtime_ns, mtime_ns))
+            os.replace(swp, dst)
+
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as arch_d:
+            root = Path(state_d)
+            archive = Path(arch_d)
+            bid_a = "retired-r18-svc-a"
+            bid_b = "retired-r18-svc-b"
+            retired_desired = {
+                "bindings": [],
+                "excluded": [
+                    _make_binding(bid_a, status="retired"),
+                    _make_binding(bid_b, status="retired"),
+                ],
+            }
+            fleet_empty = {"workers": []}
+
+            # 1. Post-_stat_archive_dir_bounded swaps of target, staging, temp, receipt, lock (initial & retry).
+            for phase in ("fresh_replace", "fresh_unlink", "resume_unlink"):
+                for target_obj, expected_code in (
+                    (("target", "stat_changed_before_replace"), ("staging", "staging_changed_before_replace"), ("temp", "stat_changed_before_replace"), ("receipt", "receipt_path_conflict"), ("lock", "target_lock_changed"))
+                    if phase == "fresh_replace"
+                    else (("temp", "temp_changed_before_unlink"), ("target", "target_changed_before_unlink"), ("receipt", "receipt_changed_before_unlink"), ("lock", "target_lock_changed"))
+                ):
+                    for use_retry in (False, True):
+                        sub_s = root / f"{phase}_{target_obj}_{'retry' if use_retry else 'init'}"
+                        sub_s.mkdir(parents=True, exist_ok=True)
+                        sub_a = archive / f"{phase}_{target_obj}_{'retry' if use_retry else 'init'}"
+                        sub_a.mkdir(parents=True, exist_ok=True)
+                        temp_a, target_a, orig_target_a, orig_temp_a = _make_pair(sub_s, bid_a)
+                        lock_file = target_a.with_name(f".{target_a.name}.lock")
+                        lock_file.write_text("", encoding="utf-8")
+                        rp = sub_a / "manual.json"
+                        if phase == "resume_unlink":
+                            with patch.object(pfr.os, "unlink", side_effect=OSError("interrupt")):
+                                res_i = pfr.apply_paper_outbox_temp_reconciliation(
+                                    temp_a,
+                                    target_a,
+                                    receipt_path=rp,
+                                    operator_authorization="op-auth",
+                                    now_ns=now_ns,
+                                    desired_state=retired_desired,
+                                    fleet_state=fleet_empty,
+                                )
+                            self.assertEqual(res_i["status"], "blocked")
+                        (sub_a / "z.json").write_text("{}", encoding="utf-8")
+                        real_stat_arch = pfr._stat_archive_dir_bounded
+                        real_refresh = pfr._refresh_binding_protection
+                        st = {"dropped": False, "stat_hits": 0, "swapped": False}
+
+                        def _in_gate(
+                            _phase: str = phase,
+                            _s: Path = sub_s,
+                            _t: Path = target_a,
+                            _r: Path = rp,
+                        ) -> bool:
+                            if _phase == "fresh_replace":
+                                return (not _r.exists()) and any(
+                                    p.name.startswith(f".{_t.name}.") and p.name.endswith(".tmp")
+                                    for p in _s.iterdir()
+                                )
+                            return _r.exists()
+
+                        def _wrap_refresh(
+                            tgt_name: str,
+                            provider: Any,
+                            _st: Dict[str, Any] = st,
+                            _sa: Path = sub_a,
+                            _ur: bool = use_retry,
+                            _ig: Any = _in_gate,
+                            _rr: Any = real_refresh,
+                        ) -> Any:
+                            res = _rr(tgt_name, provider)
+                            if _ur and not _st["dropped"] and _ig():
+                                _st["dropped"] = True
+                                (_sa / "benign.json").write_text("{}", encoding="utf-8")
+                            return res
+
+                        def _wrap_stat(
+                            arch: Path,
+                            *args: Any,
+                            _st: Dict[str, Any] = st,
+                            _ur: bool = use_retry,
+                            _obj: str = target_obj,
+                            _s: Path = sub_s,
+                            _t: Path = target_a,
+                            _tmp: Path = temp_a,
+                            _r: Path = rp,
+                            _lk: Path = lock_file,
+                            _ot: bytes = orig_target_a,
+                            _otmp: bytes = orig_temp_a,
+                            _ig: Any = _in_gate,
+                            _rs: Any = real_stat_arch,
+                            **kwargs: Any,
+                        ) -> tuple[Any, ...]:
+                            res = _rs(arch, *args, **kwargs)
+                            if _ig() and (not _ur or _st["dropped"]):
+                                _st["stat_hits"] += 1
+                                if _st["stat_hits"] == 2 and not _st["swapped"]:
+                                    _st["swapped"] = True
+                                    if _obj == "target":
+                                        _swap_bytes(_t, _ot)
+                                    elif _obj == "temp":
+                                        _swap_bytes(_tmp, _otmp, mtime_ns=old_ns)
+                                    elif _obj == "staging":
+                                        stg = next(
+                                            p
+                                            for p in _s.iterdir()
+                                            if p.name.startswith(f".{_t.name}.") and p.name.endswith(".tmp")
+                                        )
+                                        _swap_bytes(stg, stg.read_bytes())
+                                    elif _obj == "receipt":
+                                        if _r.exists():
+                                            _swap_bytes(_r, _r.read_bytes())
+                                        else:
+                                            _r.write_text("{}", encoding="utf-8")
+                                    elif _obj == "lock":
+                                        _swap_bytes(_lk, b"")
+                            return res
+
+                        with (
+                            patch.object(pfr, "_refresh_binding_protection", side_effect=_wrap_refresh),
+                            patch.object(pfr, "_stat_archive_dir_bounded", side_effect=_wrap_stat),
+                        ):
+                            res = pfr.apply_paper_outbox_temp_reconciliation(
+                                temp_a,
+                                target_a,
+                                receipt_path=rp,
+                                operator_authorization="op-auth",
+                                now_ns=now_ns,
+                                desired_state=retired_desired,
+                                fleet_state=fleet_empty,
+                                protection_state_provider=lambda: {
+                                    "desired_state": retired_desired,
+                                    "fleet_state": fleet_empty,
+                                },
+                            )
+                        label = f"{phase}:{target_obj}:retry={use_retry}"
+                        self.assertTrue(st["swapped"], label)
+                        self.assertEqual(res["status"], "blocked", label)
+                        self.assertIn(expected_code, res["blocking_reasons"], label)
+                        self.assertTrue(temp_a.exists(), label)
+
+            # 2. _archive_dir_guard contention fails closed on fresh apply, resume apply, and missing-temp finalize.
+            sub_lk_s = root / "arch_lock_s"
+            sub_lk_s.mkdir(parents=True, exist_ok=True)
+            sub_lk_a = archive / "arch_lock_a"
+            sub_lk_a.mkdir(parents=True, exist_ok=True)
+            temp_l, target_l, orig_target_l, orig_temp_l = _make_pair(sub_lk_s, bid_a)
+            rp_l = sub_lk_a / "manual.json"
+            with atomic_write_guard(rp_l, blocking=True) as held:
+                self.assertTrue(held)
+                res_lk_fresh = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_l,
+                    target_l,
+                    receipt_path=rp_l,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=retired_desired,
+                    fleet_state=fleet_empty,
+                )
+            self.assertEqual(res_lk_fresh["status"], "blocked")
+            self.assertIn("archive_lock_contended", res_lk_fresh["blocking_reasons"])
+            self.assertEqual(target_l.read_bytes(), orig_target_l)
+            self.assertEqual(temp_l.read_bytes(), orig_temp_l)
+
+            with patch.object(pfr.os, "unlink", side_effect=OSError("interrupt")):
+                res_int_l = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_l,
+                    target_l,
+                    receipt_path=rp_l,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=retired_desired,
+                    fleet_state=fleet_empty,
+                )
+            self.assertEqual(res_int_l["status"], "blocked")
+            with atomic_write_guard(rp_l, blocking=True) as held:
+                self.assertTrue(held)
+                res_lk_res = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_l,
+                    target_l,
+                    receipt_path=rp_l,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=retired_desired,
+                    fleet_state=fleet_empty,
+                )
+            self.assertEqual(res_lk_res["status"], "blocked")
+            self.assertIn("archive_lock_contended", res_lk_res["blocking_reasons"])
+            self.assertTrue(temp_l.exists())
+
+            temp_l.unlink()
+            with atomic_write_guard(rp_l, blocking=True) as held:
+                self.assertTrue(held)
+                res_lk_miss = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_l,
+                    target_l,
+                    receipt_path=rp_l,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=retired_desired,
+                    fleet_state=fleet_empty,
+                )
+            self.assertEqual(res_lk_miss["status"], "blocked")
+            self.assertIn("archive_lock_contended", res_lk_miss["blocking_reasons"])
+            self.assertEqual(json.loads(rp_l.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+            # 3. _validate_reconciliation_receipt rejects alias contradictions and unhashable enum values.
+            base_rec = json.loads(rp_l.read_text(encoding="utf-8"))
+            ok_base, err_base = pfr._validate_reconciliation_receipt(
+                base_rec,
+                temp_path=temp_l,
+                target_path=target_l,
+                allowed_unlink_statuses={"pending_unlink"},
+            )
+            self.assertTrue(ok_base, err_base)
+
+            agreeing = deepcopy(base_rec)
+            agreed_sf = pfr._binding_state_filename(bid_a)
+            agreeing["binding_protection"]["runtime_binding_id"] = bid_a
+            agreeing["binding_protection"]["metadata"] = {
+                "binding_id": bid_a,
+                "runtime_binding_id": bid_a,
+                "state_filename": agreed_sf,
+            }
+            agreeing["binding_id"] = bid_a
+            agreeing["runtime_binding_id"] = bid_a
+            agreeing["state_filename"] = agreed_sf
+            ok_agree, err_agree = pfr._validate_reconciliation_receipt(
+                agreeing,
+                temp_path=temp_l,
+                target_path=target_l,
+                allowed_unlink_statuses={"pending_unlink"},
+            )
+            self.assertTrue(ok_agree, err_agree)
+
+            sf_b = pfr._binding_state_filename(bid_b)
+            for label, mut in (
+                ("bp_rbid", lambda d: d["binding_protection"].__setitem__("runtime_binding_id", bid_b)),
+                ("bp_sf_non_str", lambda d: d["binding_protection"].__setitem__("state_filename", [agreed_sf])),
+                ("top_bid", lambda d: d.__setitem__("binding_id", bid_b)),
+                ("top_rbid", lambda d: d.__setitem__("runtime_binding_id", bid_b)),
+                ("top_sf", lambda d: d.__setitem__("state_filename", sf_b)),
+                ("meta_bid", lambda d: d["binding_protection"].setdefault("metadata", {}).__setitem__("binding_id", bid_b)),
+                ("meta_rbid", lambda d: d["binding_protection"].setdefault("metadata", {}).__setitem__("runtime_binding_id", bid_b)),
+                ("meta_sf", lambda d: d["binding_protection"].setdefault("metadata", {}).__setitem__("state_filename", sf_b)),
+                ("action_list", lambda d: d.__setitem__("action", [])),
+                ("action_dict", lambda d: d.__setitem__("action", {})),
+                ("unlink_list", lambda d: d.__setitem__("unlink_status", [])),
+                ("unlink_dict", lambda d: d.__setitem__("unlink_status", {})),
+                ("bp_status_list", lambda d: d["binding_protection"].__setitem__("status", [])),
+                ("bp_status_dict", lambda d: d["binding_protection"].__setitem__("status", {})),
+            ):
+                bad = deepcopy(base_rec)
+                mut(bad)
+                ok_bad, _ = pfr._validate_reconciliation_receipt(
+                    bad,
+                    temp_path=temp_l,
+                    target_path=target_l,
+                    allowed_unlink_statuses={"pending_unlink"},
+                )
+                self.assertFalse(ok_bad, label)
 
 
 if __name__ == "__main__":

@@ -804,6 +804,7 @@ def _discover_outbox_temp_candidates(state_root: Path) -> List[tuple[Path, Path]
 
 _SAME_TARGET_DEFER_REASONS = frozenset(
     {
+        "archive_lock_contended",
         "receipt_finalize_failed",
         "receipt_write_failed",
         "receipt_path_conflict",

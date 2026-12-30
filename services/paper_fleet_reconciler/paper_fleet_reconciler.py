@@ -5445,7 +5445,7 @@ def _verify_applied_event_result(
                     None,
                 )
         return ("not_found", "", None)
-    if status not in _POSITIVE_APPLIED_PROOF_STATUSES:
+    if not isinstance(status, str) or status not in _POSITIVE_APPLIED_PROOF_STATUSES:
         reason = str(result.get("reason") or result.get("error") or "telemetry_verification_error")
         return ("error", reason, None)
     if "error" in result or "not_found" in result:
@@ -6568,12 +6568,88 @@ def _check_pre_unlink_fast_identities(
     return (True, None, None)
 
 
-def _snapshot_archive_dir_fast(archive_dir: Path) -> tuple[Any, ...]:
-    """Capture pure metadata snapshot of ``archive_dir`` without reading any file."""
+@contextlib.contextmanager
+def _archive_dir_guard(
+    archive_dir: Path,
+    *,
+    blocking: bool = False,
+) -> Any:
+    """Acquire an advisory flock on ``archive_dir`` without creating it.
+
+    Yields ``(ok, state, info)`` where ``state`` is one of:
+    - ``"absent"``: ``archive_dir`` does not exist (``ok=True``, ``info=None``).
+    - ``"locked"``: ``archive_dir`` is locked (``ok=True``, ``info=(fd, (st_dev, st_ino))``).
+    - ``"contended"``: lock held by another caller (``ok=False``, ``info=message``).
+    - ``"invalid"``: cannot stat/open/verify ``archive_dir`` (``ok=False``, ``info=message``).
+    """
+    try:
+        os.lstat(archive_dir)
+    except FileNotFoundError:
+        yield (True, "absent", None)
+        return
+    except OSError as exc:
+        yield (False, "invalid", f"cannot stat archive directory {archive_dir}: {exc}")
+        return
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    locked = False
+    try:
+        try:
+            fd = os.open(archive_dir, open_flags)
+        except FileNotFoundError:
+            yield (True, "absent", None)
+            return
+        except OSError as exc:
+            yield (False, "invalid", f"cannot open archive directory {archive_dir}: {exc}")
+            return
+        mode = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, mode)
+            locked = True
+        except OSError as exc:
+            if isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                yield (False, "contended", "archive directory lock is currently held")
+                return
+            yield (False, "invalid", f"cannot lock archive directory {archive_dir}: {exc}")
+            return
+        try:
+            finfo = os.fstat(fd)
+            cur_stat = os.stat(archive_dir)
+        except OSError as exc:
+            yield (False, "invalid", f"cannot verify archive directory identity {archive_dir}: {exc}")
+            return
+        if not stat.S_ISDIR(finfo.st_mode) or (cur_stat.st_dev, cur_stat.st_ino) != (
+            finfo.st_dev,
+            finfo.st_ino,
+        ):
+            yield (False, "invalid", "archive directory identity changed while acquiring lock")
+            return
+        yield (True, "locked", (fd, (finfo.st_dev, finfo.st_ino)))
+    finally:
+        if fd >= 0:
+            if locked:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _stat_archive_dir_bounded(
+    archive_dir: Path,
+    *,
+    expected_dir_dev_ino: Optional[tuple[int, int]] = None,
+) -> tuple[Any, ...]:
+    """Capture O(1) directory metadata for ``archive_dir`` (no scandir or reads)."""
     try:
         dir_lstat = os.lstat(archive_dir)
     except FileNotFoundError:
-        return ("absent", None, ())
+        if expected_dir_dev_ino is not None:
+            return ("error", object())
+        return ("absent",)
     except OSError:
         return ("error", object())
     if stat.S_ISLNK(dir_lstat.st_mode):
@@ -6585,22 +6661,15 @@ def _snapshot_archive_dir_fast(archive_dir: Path) -> tuple[Any, ...]:
         dir_stat = dir_lstat
     if not stat.S_ISDIR(dir_stat.st_mode):
         return ("error", object())
-    entries_sig: List[tuple[str, tuple[int, int, int, int, int, int]]] = []
-    try:
-        with os.scandir(archive_dir) as it:
-            for entry in it:
-                if not _is_accepted_receipt_filename(entry.name):
-                    continue
-                st = entry.stat(follow_symlinks=False)
-                entries_sig.append((entry.name, PaperFleetReconciler._stat_identity_sig(st)))
-    except OSError:
+    if (
+        expected_dir_dev_ino is not None
+        and (dir_stat.st_dev, dir_stat.st_ino) != expected_dir_dev_ino
+    ):
         return ("error", object())
-    entries_sig.sort(key=lambda item: item[0])
     return (
         "dir",
         PaperFleetReconciler._stat_identity_sig(dir_lstat),
         PaperFleetReconciler._stat_identity_sig(dir_stat),
-        tuple(entries_sig),
     )
 
 
@@ -6769,73 +6838,82 @@ def _publish_receipt_no_clobber(
     )
     staging_fd = -1
     owned_inode: Optional[tuple[int, int]] = None
-    try:
-        staging_fd = os.open(staging_path, staging_flags, 0o600)
-        st = os.fstat(staging_fd)
-        owned_inode = (st.st_dev, st.st_ino)
-        _write_all_bytes(staging_fd, data)
-        os.fsync(staging_fd)
-        post_fsync_st = os.fstat(staging_fd)
-        if (
-            not stat.S_ISREG(post_fsync_st.st_mode)
-            or (post_fsync_st.st_dev, post_fsync_st.st_ino) != owned_inode
-            or post_fsync_st.st_size != len(data)
-        ):
+    with atomic_write_guard(receipt_path, blocking=False) as acquired:
+        if not acquired:
             return (
                 False,
-                "receipt_write_failed",
-                "owned receipt staging file failed post-fsync identity/size check",
-                None,
-                None,
-            )
-        expected_staging_sig = PaperFleetReconciler._stat_identity_sig(post_fsync_st)
-        os.close(staging_fd)
-        staging_fd = -1
-        verified_staging = _inspect_receipt(staging_path)
-        if (
-            verified_staging["status"] != "ok"
-            or verified_staging["sha256"] != expected_sha
-            or verified_staging["stat_sig"] != expected_staging_sig
-            or owned_inode is None
-            or (verified_staging["stat_sig"][0], verified_staging["stat_sig"][1]) != owned_inode
-        ):
-            return (
-                False,
-                "receipt_write_failed",
-                "owned receipt staging file failed pre-publish content/sha256 verification",
-                None,
-                None,
-            )
-        if PaperFleetReconciler._lstat_file_state(staging_path) != ("regular", expected_staging_sig):
-            return (
-                False,
-                "receipt_write_failed",
-                "owned receipt staging file identity changed before publish",
+                "archive_lock_contended",
+                "unable to acquire archive directory guard before receipt publish",
                 None,
                 None,
             )
         try:
-            os.link(staging_path, receipt_path)
-        except FileExistsError:
-            return (
-                False,
-                "receipt_path_conflict",
-                f"receipt already exists at {receipt_path}",
-                None,
-                None,
-            )
-    except OSError as exc:
-        return (False, "receipt_write_failed", f"receipt publish failed: {exc}", None, None)
-    finally:
-        if staging_fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(staging_fd)
-        _unlink_owned_staging_file(staging_path, owned_inode)
+            staging_fd = os.open(staging_path, staging_flags, 0o600)
+            st = os.fstat(staging_fd)
+            owned_inode = (st.st_dev, st.st_ino)
+            _write_all_bytes(staging_fd, data)
+            os.fsync(staging_fd)
+            post_fsync_st = os.fstat(staging_fd)
+            if (
+                not stat.S_ISREG(post_fsync_st.st_mode)
+                or (post_fsync_st.st_dev, post_fsync_st.st_ino) != owned_inode
+                or post_fsync_st.st_size != len(data)
+            ):
+                return (
+                    False,
+                    "receipt_write_failed",
+                    "owned receipt staging file failed post-fsync identity/size check",
+                    None,
+                    None,
+                )
+            expected_staging_sig = PaperFleetReconciler._stat_identity_sig(post_fsync_st)
+            os.close(staging_fd)
+            staging_fd = -1
+            verified_staging = _inspect_receipt(staging_path)
+            if (
+                verified_staging["status"] != "ok"
+                or verified_staging["sha256"] != expected_sha
+                or verified_staging["stat_sig"] != expected_staging_sig
+                or owned_inode is None
+                or (verified_staging["stat_sig"][0], verified_staging["stat_sig"][1]) != owned_inode
+            ):
+                return (
+                    False,
+                    "receipt_write_failed",
+                    "owned receipt staging file failed pre-publish content/sha256 verification",
+                    None,
+                    None,
+                )
+            if PaperFleetReconciler._lstat_file_state(staging_path) != ("regular", expected_staging_sig):
+                return (
+                    False,
+                    "receipt_write_failed",
+                    "owned receipt staging file identity changed before publish",
+                    None,
+                    None,
+                )
+            try:
+                os.link(staging_path, receipt_path)
+            except FileExistsError:
+                return (
+                    False,
+                    "receipt_path_conflict",
+                    f"receipt already exists at {receipt_path}",
+                    None,
+                    None,
+                )
+        except OSError as exc:
+            return (False, "receipt_write_failed", f"receipt publish failed: {exc}", None, None)
+        finally:
+            if staging_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(staging_fd)
+            _unlink_owned_staging_file(staging_path, owned_inode)
 
-    try:
-        _fsync_dir(receipt_path.parent)
-    except OSError as exc:
-        return (False, "receipt_write_failed", f"receipt directory fsync failed: {exc}", None, None)
+        try:
+            _fsync_dir(receipt_path.parent)
+        except OSError as exc:
+            return (False, "receipt_write_failed", f"receipt directory fsync failed: {exc}", None, None)
 
     inspected = _inspect_receipt(receipt_path)
     if (
@@ -6862,6 +6940,7 @@ def _finalize_receipt_conditional(
     expected_pending_sha256: str,
     *,
     pre_replace_check: Optional[Callable[[], tuple[bool, Optional[str], Optional[str]]]] = None,
+    archive_lock_held: bool = False,
 ) -> tuple[bool, Optional[str], Optional[str]]:
     serialized = json.dumps(updated_receipt, indent=2, sort_keys=True, allow_nan=False) + "\n"
     data = serialized.encode("utf-8")
@@ -6871,7 +6950,12 @@ def _finalize_receipt_conditional(
     except OSError as exc:
         return (False, "receipt_finalize_failed", f"receipt directory create failed: {exc}")
 
-    with atomic_write_guard(receipt_path, blocking=True) as acquired:
+    guard_ctx = (
+        contextlib.nullcontext(True)
+        if archive_lock_held
+        else atomic_write_guard(receipt_path, blocking=True)
+    )
+    with guard_ctx as acquired:
         if not acquired:
             return (False, "receipt_finalize_failed", "unable to acquire receipt directory guard")
         ok_rec, rec_err = _verify_pending_receipt_before_unlink(
@@ -7054,7 +7138,7 @@ def _validate_reconciliation_receipt(
     if not isinstance(reconciled_at, str) or not reconciled_at.strip():
         return (False, "receipt missing valid reconciled_at")
     action = receipt.get("action")
-    if action not in _VALID_RECONCILIATION_ACTIONS:
+    if not isinstance(action, str) or action not in _VALID_RECONCILIATION_ACTIONS:
         return (False, f"receipt has invalid action: {action!r}")
     age_seconds = receipt.get("age_seconds")
     if (
@@ -7065,7 +7149,7 @@ def _validate_reconciliation_receipt(
     ):
         return (False, f"receipt has invalid age_seconds: {age_seconds!r}")
     unlink_status = receipt.get("unlink_status")
-    if unlink_status not in allowed_unlink_statuses:
+    if not isinstance(unlink_status, str) or unlink_status not in allowed_unlink_statuses:
         return (False, f"receipt unlink_status {unlink_status!r} not allowed")
     if unlink_status == "unlinked":
         unlinked_at = receipt.get("unlinked_at")
@@ -7083,15 +7167,71 @@ def _validate_reconciliation_receipt(
         return (False, "receipt missing valid binding_protection object")
     if bp.get("eligible") is not True:
         return (False, "receipt binding_protection.eligible must be true")
-    if bp.get("status") not in _VALID_VERIFIED_PROTECTION_STATUSES:
-        return (False, f"receipt binding_protection.status invalid: {bp.get('status')!r}")
+    bp_status = bp.get("status")
+    if not isinstance(bp_status, str) or bp_status not in _VALID_VERIFIED_PROTECTION_STATUSES:
+        return (False, f"receipt binding_protection.status invalid: {bp_status!r}")
     bp_bid = bp.get("binding_id")
     if not isinstance(bp_bid, str) or not bp_bid.strip() or bp_bid != bp_bid.strip():
         return (False, "receipt binding_protection missing valid binding_id")
     if _binding_state_filename(bp_bid) != expected_state_filename:
         return (False, "receipt binding_protection.binding_id does not match target filename")
-    if "state_filename" in bp and bp["state_filename"] != expected_state_filename:
+    if "state_filename" in bp and (
+        not isinstance(bp["state_filename"], str) or bp["state_filename"] != expected_state_filename
+    ):
         return (False, "receipt binding_protection.state_filename does not match target filename")
+    if "runtime_binding_id" in bp:
+        bp_rbid = bp["runtime_binding_id"]
+        if (
+            not isinstance(bp_rbid, str)
+            or not bp_rbid.strip()
+            or bp_rbid != bp_rbid.strip()
+            or bp_rbid != bp_bid
+        ):
+            return (
+                False,
+                "receipt binding_protection.runtime_binding_id does not match binding_id",
+            )
+    for top_bid_key in ("binding_id", "runtime_binding_id"):
+        if top_bid_key in receipt:
+            top_bid = receipt[top_bid_key]
+            if (
+                not isinstance(top_bid, str)
+                or not top_bid.strip()
+                or top_bid != top_bid.strip()
+                or top_bid != bp_bid
+            ):
+                return (
+                    False,
+                    f"receipt {top_bid_key} does not match binding_protection.binding_id",
+                )
+    if "state_filename" in receipt and (
+        not isinstance(receipt["state_filename"], str)
+        or receipt["state_filename"] != expected_state_filename
+    ):
+        return (False, "receipt state_filename does not match target filename")
+    if isinstance(bp.get("metadata"), Mapping):
+        bp_meta = bp["metadata"]
+        for meta_bid_key in ("binding_id", "runtime_binding_id"):
+            if meta_bid_key in bp_meta:
+                meta_bid = bp_meta[meta_bid_key]
+                if (
+                    not isinstance(meta_bid, str)
+                    or not meta_bid.strip()
+                    or meta_bid != meta_bid.strip()
+                    or meta_bid != bp_bid
+                ):
+                    return (
+                        False,
+                        f"receipt binding_protection.metadata.{meta_bid_key} does not match binding_id",
+                    )
+        if "state_filename" in bp_meta and (
+            not isinstance(bp_meta["state_filename"], str)
+            or bp_meta["state_filename"] != expected_state_filename
+        ):
+            return (
+                False,
+                "receipt binding_protection.metadata.state_filename does not match target filename",
+            )
     rec_scope_err = _validate_paper_scope_fields(receipt, label="receipt")
     if rec_scope_err is not None:
         return (False, rec_scope_err)
@@ -7376,47 +7516,42 @@ def _collect_plausible_affected_keys(
         if target_cls == "in_root" and target_canon is not None:
             plausible_targets.add(target_canon)
 
-    bp = payload.get("binding_protection")
-    if isinstance(bp, Mapping):
+    def _add_binding_alias_targets(container: Mapping[str, Any]) -> None:
         for bid_key in ("binding_id", "runtime_binding_id"):
-            bp_bid = bp.get(bid_key)
+            alias_bid = container.get(bid_key)
             if (
-                isinstance(bp_bid, str)
-                and bp_bid.strip()
-                and bp_bid == bp_bid.strip()
-                and "\x00" not in bp_bid
+                isinstance(alias_bid, str)
+                and alias_bid.strip()
+                and alias_bid == alias_bid.strip()
+                and "\x00" not in alias_bid
             ):
                 plausible_targets.add(
-                    resolved_state_root / f"{_binding_state_filename(bp_bid)}.lifecycle-outbox.json"
+                    resolved_state_root / f"{_binding_state_filename(alias_bid)}.lifecycle-outbox.json"
                 )
-        bp_sf = bp.get("state_filename")
+        alias_sf = container.get("state_filename")
         if (
-            isinstance(bp_sf, str)
-            and bp_sf.strip()
-            and bp_sf == bp_sf.strip()
-            and "\x00" not in bp_sf
-            and bp_sf not in (".", "..")
-            and os.sep not in bp_sf
-            and not (os.altsep and os.altsep in bp_sf)
+            isinstance(alias_sf, str)
+            and alias_sf.strip()
+            and alias_sf == alias_sf.strip()
+            and "\x00" not in alias_sf
+            and alias_sf not in (".", "..")
+            and os.sep not in alias_sf
+            and not (os.altsep and os.altsep in alias_sf)
         ):
             sf_name = (
-                bp_sf
-                if bp_sf.endswith(".lifecycle-outbox.json")
-                else f"{bp_sf}.lifecycle-outbox.json"
+                alias_sf
+                if alias_sf.endswith(".lifecycle-outbox.json")
+                else f"{alias_sf}.lifecycle-outbox.json"
             )
             plausible_targets.add(resolved_state_root / sf_name)
 
-    for top_bid_key in ("binding_id", "runtime_binding_id"):
-        top_bid = payload.get(top_bid_key)
-        if (
-            isinstance(top_bid, str)
-            and top_bid.strip()
-            and top_bid == top_bid.strip()
-            and "\x00" not in top_bid
-        ):
-            plausible_targets.add(
-                resolved_state_root / f"{_binding_state_filename(top_bid)}.lifecycle-outbox.json"
-            )
+    bp = payload.get("binding_protection")
+    if isinstance(bp, Mapping):
+        _add_binding_alias_targets(bp)
+        if isinstance(bp.get("metadata"), Mapping):
+            _add_binding_alias_targets(bp["metadata"])
+
+    _add_binding_alias_targets(payload)
 
     if entry_name.endswith(".receipt.json"):
         stem = entry_name[: -len(".receipt.json")]
@@ -8092,6 +8227,7 @@ def apply_paper_outbox_temp_reconciliation(
         fast_after_protection_code: str,
         fast_after_protection_msg: str,
         extra_blocked: Optional[Dict[str, Any]] = None,
+        archive_dir_dev_ino: Optional[tuple[int, int]] = None,
     ) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
         extra = dict(extra_blocked) if extra_blocked else {}
         fresh_prot_out: Optional[Dict[str, Any]] = None
@@ -8166,18 +8302,46 @@ def apply_paper_outbox_temp_reconciliation(
                     )
             return (local_prot, None)
 
-        snap_before = _snapshot_archive_dir_fast(receipt_path.parent)
+        snap_before = _stat_archive_dir_bounded(
+            receipt_path.parent,
+            expected_dir_dev_ino=archive_dir_dev_ino,
+        )
+        if snap_before[0] == "error":
+            return (
+                None,
+                _blocked(
+                    "receipt_dir_invalid",
+                    "archive directory is invalid or changed before final verification",
+                    **extra,
+                ),
+            )
         local_prot, err_res = _run_once()
         if err_res is not None:
             return (None, err_res)
         fresh_prot_out = local_prot
-        snap_after = _snapshot_archive_dir_fast(receipt_path.parent)
+        snap_after = _stat_archive_dir_bounded(
+            receipt_path.parent,
+            expected_dir_dev_ino=archive_dir_dev_ino,
+        )
         if snap_after != snap_before:
+            if archive_dir_dev_ino is None and snap_after[0] == "dir":
+                _ok_arch, arch_code, arch_err = _check_archive_under_lock()
+                return (
+                    None,
+                    _blocked(
+                        arch_code or "unresolved_pending_receipt",
+                        arch_err or "archive directory appeared concurrently during final verification",
+                        **extra,
+                    ),
+                )
             local_prot, err_res = _run_once()
             if err_res is not None:
                 return (None, err_res)
             fresh_prot_out = local_prot
-            snap_final = _snapshot_archive_dir_fast(receipt_path.parent)
+            snap_final = _stat_archive_dir_bounded(
+                receipt_path.parent,
+                expected_dir_dev_ino=archive_dir_dev_ino,
+            )
             if snap_final != snap_after:
                 return (
                     None,
@@ -8187,6 +8351,16 @@ def apply_paper_outbox_temp_reconciliation(
                         **extra,
                     ),
                 )
+        ok_fast_final, fast_final_code, fast_final_err = fast_check()
+        if not ok_fast_final:
+            return (
+                None,
+                _blocked(
+                    fast_final_code or fast_after_protection_code,
+                    fast_final_err or fast_after_protection_msg,
+                    **extra,
+                ),
+            )
         return (fresh_prot_out, None)
 
     if not isinstance(operator_authorization, str) or not operator_authorization.strip():
@@ -8387,53 +8561,102 @@ def apply_paper_outbox_temp_reconciliation(
                                 rec_fin_err or "pending receipt changed before finalize",
                                 receipt_path=str(receipt_path),
                             )
-                        ok_arch, arch_code, arch_err = _check_archive_under_lock()
-                        if not ok_arch:
-                            return _blocked(
-                                arch_code or "unresolved_pending_receipt",
-                                arch_err or "archive contains blocking receipt",
-                                receipt_path=str(receipt_path),
-                                unlink_status="pending_unlink",
+                        with _archive_dir_guard(receipt_path.parent, blocking=False) as (
+                            ag_ok,
+                            ag_state,
+                            ag_info,
+                        ):
+                            if not ag_ok or ag_state != "locked" or ag_info is None:
+                                reason = (
+                                    "archive_lock_contended"
+                                    if ag_state == "contended"
+                                    else "receipt_dir_invalid"
+                                )
+                                return _blocked(
+                                    reason,
+                                    str(ag_info)
+                                    if not ag_ok and ag_info is not None
+                                    else "archive directory unavailable before finalizing missing-temp receipt",
+                                    receipt_path=str(receipt_path),
+                                    unlink_status="pending_unlink",
+                                )
+                            expected_arch_dev_ino = ag_info[1]
+
+                            def _recheck_missing_temp_finalize_identities_with_arch() -> tuple[
+                                bool, Optional[str], Optional[str]
+                            ]:
+                                ok_id, id_code, id_err = _recheck_missing_temp_finalize_identities()
+                                if not ok_id:
+                                    return (False, id_code, id_err)
+                                try:
+                                    arch_st = os.stat(receipt_path.parent)
+                                except OSError as exc:
+                                    return (
+                                        False,
+                                        "receipt_dir_invalid",
+                                        f"cannot stat archive directory before finalize: {exc}",
+                                    )
+                                if (
+                                    not stat.S_ISDIR(arch_st.st_mode)
+                                    or (arch_st.st_dev, arch_st.st_ino) != expected_arch_dev_ino
+                                ):
+                                    return (
+                                        False,
+                                        "receipt_dir_invalid",
+                                        "archive directory identity changed before finalize",
+                                    )
+                                return (True, None, None)
+
+                            ok_arch, arch_code, arch_err = _check_archive_under_lock()
+                            if not ok_arch:
+                                return _blocked(
+                                    arch_code or "unresolved_pending_receipt",
+                                    arch_err or "archive contains blocking receipt",
+                                    receipt_path=str(receipt_path),
+                                    unlink_status="pending_unlink",
+                                )
+                            ok_fast_fin, fast_fin_code, fast_fin_err = (
+                                _recheck_missing_temp_finalize_identities_with_arch()
                             )
-                        ok_fast_fin, fast_fin_code, fast_fin_err = _recheck_missing_temp_finalize_identities()
-                        if not ok_fast_fin:
-                            reason = (
-                                "receipt_path_conflict"
-                                if fast_fin_code == "receipt_changed_before_finalize"
-                                else (fast_fin_code or "idempotent_target_mismatch")
+                            if not ok_fast_fin:
+                                reason = (
+                                    "receipt_path_conflict"
+                                    if fast_fin_code == "receipt_changed_before_finalize"
+                                    else (fast_fin_code or "idempotent_target_mismatch")
+                                )
+                                extra_fin = (
+                                    {}
+                                    if fast_fin_code == "receipt_changed_before_finalize"
+                                    else {"unlink_status": "pending_unlink"}
+                                )
+                                return _blocked(
+                                    reason,
+                                    fast_fin_err or "state changed during missing-temp archive verification",
+                                    receipt_path=str(receipt_path),
+                                    **extra_fin,
+                                )
+                            updated = deepcopy(existing_receipt)
+                            updated["unlink_status"] = "unlinked"
+                            updated["unlinked_at"] = _iso_now()
+                            ok_upd, upd_err = _validate_reconciliation_receipt(
+                                updated,
+                                temp_path=temp_path,
+                                target_path=target_path,
+                                allowed_unlink_statuses={"unlinked"},
                             )
-                            extra_fin = (
-                                {}
-                                if fast_fin_code == "receipt_changed_before_finalize"
-                                else {"unlink_status": "pending_unlink"}
+                            if not ok_upd:
+                                return _blocked(
+                                    "receipt_path_conflict",
+                                    f"updated receipt failed audit validation before finalize: {upd_err}",
+                                )
+                            ok_w, w_code, w_err = _finalize_receipt_conditional(
+                                receipt_path,
+                                updated,
+                                existing_receipt_sig,
+                                existing_receipt_sha256,
+                                pre_replace_check=_recheck_missing_temp_finalize_identities_with_arch,
+                                archive_lock_held=True,
                             )
-                            return _blocked(
-                                reason,
-                                fast_fin_err or "state changed during missing-temp archive verification",
-                                receipt_path=str(receipt_path),
-                                **extra_fin,
-                            )
-                        updated = deepcopy(existing_receipt)
-                        updated["unlink_status"] = "unlinked"
-                        updated["unlinked_at"] = _iso_now()
-                        ok_upd, upd_err = _validate_reconciliation_receipt(
-                            updated,
-                            temp_path=temp_path,
-                            target_path=target_path,
-                            allowed_unlink_statuses={"unlinked"},
-                        )
-                        if not ok_upd:
-                            return _blocked(
-                                "receipt_path_conflict",
-                                f"updated receipt failed audit validation before finalize: {upd_err}",
-                            )
-                        ok_w, w_code, w_err = _finalize_receipt_conditional(
-                            receipt_path,
-                            updated,
-                            existing_receipt_sig,
-                            existing_receipt_sha256,
-                            pre_replace_check=_recheck_missing_temp_finalize_identities,
-                        )
                         if not ok_w:
                             if w_code == "receipt_changed_before_finalize":
                                 return _blocked(
@@ -8642,14 +8865,33 @@ def apply_paper_outbox_temp_reconciliation(
                         rec0_err or "existing pending_unlink receipt changed before resume unlink",
                         receipt_path=str(receipt_path),
                     )
-                ok_arch, arch_code, arch_err = _check_archive_under_lock()
-                if not ok_arch:
-                    return _blocked(
-                        arch_code or "unresolved_pending_receipt",
-                        arch_err or "archive contains blocking receipt",
-                        receipt_path=str(receipt_path),
-                        unlink_status="pending_unlink",
-                    )
+                with _archive_dir_guard(receipt_path.parent, blocking=False) as (
+                    ag_ok,
+                    ag_state,
+                    ag_info,
+                ):
+                    if not ag_ok or ag_state != "locked" or ag_info is None:
+                        reason = (
+                            "archive_lock_contended"
+                            if ag_state == "contended"
+                            else "receipt_dir_invalid"
+                        )
+                        return _blocked(
+                            reason,
+                            str(ag_info)
+                            if not ag_ok and ag_info is not None
+                            else "archive directory unavailable during resume archive verification",
+                            receipt_path=str(receipt_path),
+                            unlink_status="pending_unlink",
+                        )
+                    ok_arch, arch_code, arch_err = _check_archive_under_lock()
+                    if not ok_arch:
+                        return _blocked(
+                            arch_code or "unresolved_pending_receipt",
+                            arch_err or "archive contains blocking receipt",
+                            receipt_path=str(receipt_path),
+                            unlink_status="pending_unlink",
+                        )
                 ok_fast_arch, fast_arch_code, fast_arch_err = _check_pre_unlink_fast_identities(
                     temp_path=temp_path,
                     target_path=target_path,
@@ -8728,36 +8970,56 @@ def apply_paper_outbox_temp_reconciliation(
                         receipt_path=str(receipt_path),
                         unlink_status="pending_unlink",
                     )
-                gate_prot, gate_err = _verify_archive_then_protection_gate(
-                    fast_check=lambda: _check_pre_unlink_fast_identities(
-                        temp_path=temp_path,
-                        target_path=target_path,
-                        receipt_path=receipt_path,
-                        expected_temp_sig=pre_temp_sig,
-                        expected_target_sig=pre_target_sig,
-                        expected_receipt_sig=existing_receipt_sig,
-                        held_locks=held_locks,
-                    ),
-                    expected_binding_id=rec_binding_id,
-                    bound_tenant_id=resume_bound_tenant,
-                    initial_protection_tenant_id=resume_initial_prot_tenant,
-                    protection_fail_msg="binding protection check failed before resume unlink",
-                    drift_fail_msg="binding identity changed during pre-unlink resume protection refresh",
-                    fast_after_archive_code="target_changed_before_unlink",
-                    fast_after_archive_msg="state changed during pre-unlink resume archive verification",
-                    fast_after_protection_code="target_changed_before_unlink",
-                    fast_after_protection_msg="state changed during pre-unlink resume protection refresh",
-                    extra_blocked={
-                        "receipt_path": str(receipt_path),
-                        "unlink_status": "pending_unlink",
-                    },
-                )
-                if gate_err is not None:
-                    return gate_err
-                if gate_prot is not None:
-                    refreshed_resume_protection = gate_prot
-                os.unlink(temp_path)
-                _fsync_dir(target_path.parent)
+                with _archive_dir_guard(receipt_path.parent, blocking=False) as (
+                    ag_ok,
+                    ag_state,
+                    ag_info,
+                ):
+                    if not ag_ok or ag_state != "locked" or ag_info is None:
+                        reason = (
+                            "archive_lock_contended"
+                            if ag_state == "contended"
+                            else "receipt_dir_invalid"
+                        )
+                        return _blocked(
+                            reason,
+                            str(ag_info)
+                            if not ag_ok and ag_info is not None
+                            else "archive directory unavailable before resume unlink",
+                            receipt_path=str(receipt_path),
+                            unlink_status="pending_unlink",
+                        )
+                    gate_prot, gate_err = _verify_archive_then_protection_gate(
+                        fast_check=lambda: _check_pre_unlink_fast_identities(
+                            temp_path=temp_path,
+                            target_path=target_path,
+                            receipt_path=receipt_path,
+                            expected_temp_sig=pre_temp_sig,
+                            expected_target_sig=pre_target_sig,
+                            expected_receipt_sig=existing_receipt_sig,
+                            held_locks=held_locks,
+                        ),
+                        expected_binding_id=rec_binding_id,
+                        bound_tenant_id=resume_bound_tenant,
+                        initial_protection_tenant_id=resume_initial_prot_tenant,
+                        protection_fail_msg="binding protection check failed before resume unlink",
+                        drift_fail_msg="binding identity changed during pre-unlink resume protection refresh",
+                        fast_after_archive_code="target_changed_before_unlink",
+                        fast_after_archive_msg="state changed during pre-unlink resume archive verification",
+                        fast_after_protection_code="target_changed_before_unlink",
+                        fast_after_protection_msg="state changed during pre-unlink resume protection refresh",
+                        extra_blocked={
+                            "receipt_path": str(receipt_path),
+                            "unlink_status": "pending_unlink",
+                        },
+                        archive_dir_dev_ino=ag_info[1],
+                    )
+                    if gate_err is not None:
+                        return gate_err
+                    if gate_prot is not None:
+                        refreshed_resume_protection = gate_prot
+                    os.unlink(temp_path)
+                    _fsync_dir(target_path.parent)
             except OSError as exc:
                 return _blocked("unlink_failed", str(exc))
             finally:
@@ -8909,30 +9171,41 @@ def apply_paper_outbox_temp_reconciliation(
                     "receipt_path_conflict",
                     f"receipt already exists at {receipt_path}",
                 )
-            gate_prot, gate_err = _verify_archive_then_protection_gate(
-                fast_check=lambda: _check_pre_replace_fast_identities(
-                    temp_path=temp_path,
-                    target_path=target_path,
-                    receipt_path=receipt_path,
-                    expected_temp_sig=pre_temp_sig,
-                    expected_target_sig=pre_target_sig,
-                    held_locks=held_locks,
-                    stat_changed_code="stat_changed_before_apply",
-                ),
-                expected_binding_id=expected_binding_id,
-                bound_tenant_id=bound_tenant_id,
-                initial_protection_tenant_id=initial_protection_tenant_id,
-                protection_fail_msg="binding protection check failed under guard",
-                drift_fail_msg="binding identity changed during under-guard protection refresh",
-                fast_after_archive_code="stat_changed_before_apply",
-                fast_after_archive_msg="state changed during under-guard archive verification",
-                fast_after_protection_code="stat_changed_before_apply",
-                fast_after_protection_msg="temp, target, or lock changed during protection refresh",
-            )
-            if gate_err is not None:
-                return gate_err
-            if gate_prot is not None:
-                plan["binding_protection"] = gate_prot
+            with _archive_dir_guard(receipt_path.parent, blocking=False) as (
+                ag_ok,
+                ag_state,
+                ag_info,
+            ):
+                if not ag_ok:
+                    return _blocked(
+                        "archive_lock_contended" if ag_state == "contended" else "receipt_dir_invalid",
+                        str(ag_info) if ag_info is not None else "archive directory unavailable",
+                    )
+                gate_prot, gate_err = _verify_archive_then_protection_gate(
+                    fast_check=lambda: _check_pre_replace_fast_identities(
+                        temp_path=temp_path,
+                        target_path=target_path,
+                        receipt_path=receipt_path,
+                        expected_temp_sig=pre_temp_sig,
+                        expected_target_sig=pre_target_sig,
+                        held_locks=held_locks,
+                        stat_changed_code="stat_changed_before_apply",
+                    ),
+                    expected_binding_id=expected_binding_id,
+                    bound_tenant_id=bound_tenant_id,
+                    initial_protection_tenant_id=initial_protection_tenant_id,
+                    protection_fail_msg="binding protection check failed under guard",
+                    drift_fail_msg="binding identity changed during under-guard protection refresh",
+                    fast_after_archive_code="stat_changed_before_apply",
+                    fast_after_archive_msg="state changed during under-guard archive verification",
+                    fast_after_protection_code="stat_changed_before_apply",
+                    fast_after_protection_msg="temp, target, or lock changed during protection refresh",
+                    archive_dir_dev_ino=ag_info[1] if ag_state == "locked" and ag_info is not None else None,
+                )
+                if gate_err is not None:
+                    return gate_err
+                if gate_prot is not None:
+                    plan["binding_protection"] = gate_prot
 
             candidate_receipt = _build_pending_receipt()
             ok_cand, cand_err = _validate_reconciliation_receipt(
@@ -9014,35 +9287,50 @@ def apply_paper_outbox_temp_reconciliation(
                             fast_rep0_code or "stat_changed_before_replace",
                             fast_rep0_err or "state changed during staging I/O before replace",
                         )
-                    gate_prot, gate_err = _verify_archive_then_protection_gate(
-                        fast_check=lambda: _check_pre_replace_fast_identities(
-                            temp_path=temp_path,
-                            target_path=target_path,
-                            receipt_path=receipt_path,
-                            expected_temp_sig=pre_temp_sig,
-                            expected_target_sig=pre_target_sig,
-                            held_locks=held_locks,
-                            staging_path=staging_path,
-                            expected_staging_sig=expected_staging_sig,
-                            stat_changed_code="stat_changed_before_replace",
-                        ),
-                        expected_binding_id=expected_binding_id,
-                        bound_tenant_id=bound_tenant_id,
-                        initial_protection_tenant_id=initial_protection_tenant_id,
-                        protection_fail_msg="binding protection check failed before replace",
-                        drift_fail_msg="binding identity changed during pre-replace protection refresh",
-                        fast_after_archive_code="stat_changed_before_replace",
-                        fast_after_archive_msg="state changed during pre-replace archive verification",
-                        fast_after_protection_code="stat_changed_before_replace",
-                        fast_after_protection_msg="state changed during pre-replace protection refresh",
-                    )
-                    if gate_err is not None:
-                        return gate_err
-                    if gate_prot is not None:
-                        plan["binding_protection"] = gate_prot
-                    os.replace(staging_path, target_path)
-                    staging_replaced = True
-                    _fsync_dir(target_path.parent)
+                    with _archive_dir_guard(receipt_path.parent, blocking=False) as (
+                        ag_ok,
+                        ag_state,
+                        ag_info,
+                    ):
+                        if not ag_ok:
+                            return _blocked(
+                                "archive_lock_contended"
+                                if ag_state == "contended"
+                                else "receipt_dir_invalid",
+                                str(ag_info) if ag_info is not None else "archive directory unavailable",
+                            )
+                        gate_prot, gate_err = _verify_archive_then_protection_gate(
+                            fast_check=lambda: _check_pre_replace_fast_identities(
+                                temp_path=temp_path,
+                                target_path=target_path,
+                                receipt_path=receipt_path,
+                                expected_temp_sig=pre_temp_sig,
+                                expected_target_sig=pre_target_sig,
+                                held_locks=held_locks,
+                                staging_path=staging_path,
+                                expected_staging_sig=expected_staging_sig,
+                                stat_changed_code="stat_changed_before_replace",
+                            ),
+                            expected_binding_id=expected_binding_id,
+                            bound_tenant_id=bound_tenant_id,
+                            initial_protection_tenant_id=initial_protection_tenant_id,
+                            protection_fail_msg="binding protection check failed before replace",
+                            drift_fail_msg="binding identity changed during pre-replace protection refresh",
+                            fast_after_archive_code="stat_changed_before_replace",
+                            fast_after_archive_msg="state changed during pre-replace archive verification",
+                            fast_after_protection_code="stat_changed_before_replace",
+                            fast_after_protection_msg="state changed during pre-replace protection refresh",
+                            archive_dir_dev_ino=ag_info[1]
+                            if ag_state == "locked" and ag_info is not None
+                            else None,
+                        )
+                        if gate_err is not None:
+                            return gate_err
+                        if gate_prot is not None:
+                            plan["binding_protection"] = gate_prot
+                        os.replace(staging_path, target_path)
+                        staging_replaced = True
+                        _fsync_dir(target_path.parent)
                 except OSError as exc:
                     return _blocked("target_merge_write_failed", str(exc))
                 finally:
@@ -9110,45 +9398,65 @@ def apply_paper_outbox_temp_reconciliation(
                     unlink_status="pending_unlink",
                 )
 
-            gate_prot, gate_err = _verify_archive_then_protection_gate(
-                fast_check=lambda: _check_pre_unlink_fast_identities(
-                    temp_path=temp_path,
-                    target_path=target_path,
-                    receipt_path=receipt_path,
-                    expected_temp_sig=pre_temp_sig,
-                    expected_target_sig=expected_target_sig,
-                    expected_receipt_sig=pending_receipt_sig,
-                    held_locks=held_locks,
-                ),
-                expected_binding_id=expected_binding_id,
-                bound_tenant_id=bound_tenant_id,
-                initial_protection_tenant_id=initial_protection_tenant_id,
-                protection_fail_msg="binding protection check failed before unlink",
-                drift_fail_msg="binding identity changed during pre-unlink protection refresh",
-                fast_after_archive_code="target_changed_before_unlink",
-                fast_after_archive_msg="state changed during pre-unlink archive verification",
-                fast_after_protection_code="target_changed_before_unlink",
-                fast_after_protection_msg="state changed during pre-unlink protection refresh",
-                extra_blocked={
-                    "receipt_path": str(receipt_path),
-                    "unlink_status": "pending_unlink",
-                },
-            )
-            if gate_err is not None:
-                return gate_err
-            if gate_prot is not None:
-                refreshed_pre_unlink_protection = gate_prot
-
-            try:
-                os.unlink(temp_path)
-                _fsync_dir(target_path.parent)
-            except OSError as exc:
-                return _blocked(
-                    "unlink_failed",
-                    f"unlink failed after receipt write: {exc}",
-                    receipt_path=str(receipt_path),
-                    unlink_status="pending_unlink",
+            with _archive_dir_guard(receipt_path.parent, blocking=False) as (
+                ag_ok,
+                ag_state,
+                ag_info,
+            ):
+                if not ag_ok or ag_state != "locked" or ag_info is None:
+                    reason = (
+                        "archive_lock_contended"
+                        if ag_state == "contended"
+                        else "receipt_dir_invalid"
+                    )
+                    return _blocked(
+                        reason,
+                        str(ag_info)
+                        if not ag_ok and ag_info is not None
+                        else "archive directory unavailable before unlink",
+                        receipt_path=str(receipt_path),
+                        unlink_status="pending_unlink",
+                    )
+                gate_prot, gate_err = _verify_archive_then_protection_gate(
+                    fast_check=lambda: _check_pre_unlink_fast_identities(
+                        temp_path=temp_path,
+                        target_path=target_path,
+                        receipt_path=receipt_path,
+                        expected_temp_sig=pre_temp_sig,
+                        expected_target_sig=expected_target_sig,
+                        expected_receipt_sig=pending_receipt_sig,
+                        held_locks=held_locks,
+                    ),
+                    expected_binding_id=expected_binding_id,
+                    bound_tenant_id=bound_tenant_id,
+                    initial_protection_tenant_id=initial_protection_tenant_id,
+                    protection_fail_msg="binding protection check failed before unlink",
+                    drift_fail_msg="binding identity changed during pre-unlink protection refresh",
+                    fast_after_archive_code="target_changed_before_unlink",
+                    fast_after_archive_msg="state changed during pre-unlink archive verification",
+                    fast_after_protection_code="target_changed_before_unlink",
+                    fast_after_protection_msg="state changed during pre-unlink protection refresh",
+                    extra_blocked={
+                        "receipt_path": str(receipt_path),
+                        "unlink_status": "pending_unlink",
+                    },
+                    archive_dir_dev_ino=ag_info[1],
                 )
+                if gate_err is not None:
+                    return gate_err
+                if gate_prot is not None:
+                    refreshed_pre_unlink_protection = gate_prot
+
+                try:
+                    os.unlink(temp_path)
+                    _fsync_dir(target_path.parent)
+                except OSError as exc:
+                    return _blocked(
+                        "unlink_failed",
+                        f"unlink failed after receipt write: {exc}",
+                        receipt_path=str(receipt_path),
+                        unlink_status="pending_unlink",
+                    )
         finally:
             _release_target_locks(held_locks)
 
