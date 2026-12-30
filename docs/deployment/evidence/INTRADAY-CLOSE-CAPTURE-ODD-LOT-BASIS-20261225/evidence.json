@@ -282,7 +282,11 @@
    "intraday_and_hosted": "pytest in bounded batches over services/source_ingestion/tests/test_intraday_*.py, deploy/collector/tests/test_intraday_volume_components*.py, acceptance/test_intraday_hosted.py and test_intraday_hosted_market_identity.py: 434 + 406 + 249 + 129 + 150 + 1440 = 2808 passed, 6 skipped",
    "native_records": "pytest -n 8 acceptance/test_intraday_hosted_native_records.py: 102 passed",
    "not_counted": "batches that hit the 590 s timeout (exit 124) were split and rerun; pytest-xdist was installed into the run's temporary directory for the last batches",
-   "hosted": "not run"
+   "hosted": "not run",
+   "after_merge_of_dev_be18614f91": {
+    "volume_retention_basis_components": "497 passed",
+    "test_retention": "35 passed, 1 skipped, 1 failed under host load average above 20: test_unreadable_gate_blocks_both_compose_retention_paths (upstream file, not changed here); it then passed alone twice on this tree and once on a clean origin/dev copy; cause not established"
+   }
   }
  }
 }
