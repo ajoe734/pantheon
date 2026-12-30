@@ -14,12 +14,17 @@
       "rejects without writing: 404 original_attempt_not_found, 409 original_attempt_ambiguous, 409 replay_provenance_mismatch (simulated and real)",
       "an exact retry is deduplicated; a reused replay_receipt_id with different supplied content is 409 replay_receipt_conflict",
       "work summaries link a replay only to a work holding a matching receipt of the same provenance",
-      "simulation classification reuses tool_experience._is_simulated_receipt and its producer tokens, matching the P03 consumer"
+      "simulation classification reuses tool_experience._is_simulated_receipt and its producer tokens, matching the P03 consumer",
+      "review round 2: is_simulation is persisted on receipts and replays when normalization would otherwise turn simulated evidence into real; already-classified records and their digests are unchanged",
+      "review round 2: replay id reuse compares the simulation class in both directions",
+      "review round 2: an omitted original_source_event_id resolves only to a unique current match; the resolved id is stored with original_source_event_id_omitted=true, and a retry must repeat the omission",
+      "review round 2: work summaries require an exact source event; the loose source-less match is removed"
     ],
     "services/persona/test_tool_usage_measurements.py": [
       "added: same attempt across works and across two events in one work, reload readback, unchanged attempts and cost, exact retry, id reuse, rejection with byte-identical store",
       "three-producer E2E now retargets original_source_event_id to the Broker receipt along with work_ref and attempt",
-      "added: consolidate_tool_measurements_for_experience counts a pending-receipt replay for its own work only; conflicting work_ref or attempt confers none"
+      "added: consolidate_tool_measurements_for_experience counts a pending-receipt replay for its own work only; conflicting work_ref or attempt confers none",
+      "review round 2: 13 cases for simulation class across reload, id reuse in both directions, omitted source with a later e2 and with 200-cap eviction of e1 (receipts, tool filter, work and experience), and a stored source-less replay"
     ],
     "services/persona/test_tool_lifecycle_governance.py": [
       "writes that relied on the old matching now assert rejection and no write, then seed the historical contaminated record explicitly with _inject_legacy_replay",
@@ -29,14 +34,24 @@
   },
   "verification": [
     {
-      "command": "PYTHONHASHSEED=17 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -W ignore services/persona/test_tool_usage_measurements.py services/persona/test_tool_lifecycle_governance.py",
+      "command": "reproduction of the three review findings with _attribution_owner on the tree after merging origin/dev, before the fix",
       "exit_code": 0,
-      "summary": "65 passed in 221.40s (final tree, after merging origin/dev 772958aba0)"
+      "summary": "both flags accepted as real (verified=1); is_simulation, simulated and source_kind=mock retries deduplicated; other-tool filter showed verified, replay_count=1"
     },
     {
-      "command": "PYTHONHASHSEED=17 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -W ignore services/persona/test_tool_experience.py services/persona/test_tool_capability_requests.py services/persona/test_tool_profile_revisions.py",
+      "command": "PYTHONHASHSEED=17 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -W ignore services/persona/test_tool_usage_measurements.py services/persona/test_tool_lifecycle_governance.py",
       "exit_code": 0,
-      "summary": "74 passed in 228.82s (before the merge and the consolidation tests; these suites' sources are unchanged since)"
+      "summary": "78 passed in 374.26s (original 65 plus 13 new)"
+    },
+    {
+      "command": "same flags: services/persona/test_tool_experience.py services/persona/test_tool_capability_requests.py services/persona/test_tool_profile_revisions.py",
+      "exit_code": 0,
+      "summary": "74 passed in 138.78s"
+    },
+    {
+      "command": "same flags: services/persona/test_persona_cycle_controller.py",
+      "exit_code": 0,
+      "summary": "255 passed in 291.08s"
     },
     {
       "command": "pytest -k experience_consolidation with origin/dev tool_usage_measurements.py in a scratch copy",
@@ -46,9 +61,12 @@
   ],
   "residual_findings": [
     "Historical records are not migrated. Receipts already backfilled by the old writer keep that reproducibility block, and a work summary can still show it when such a receipt decides the work. The P03 consumer defences remain the protection for this data.",
-    "A historical replay without original_source_event_id that matches several receipts of one work and attempt is still counted in that work's summary.",
+    "Historical receipts and replays whose simulation flags were dropped at write time cannot be told apart from real ones. Re-sending such a record with its flags now returns 409.",
+    "A stored replay without original_source_event_id no longer counts in any work summary, including a historical diverged one; only the historical receipt backfill above remains.",
+    "An original receipt with source_kind=mock is still refused with 403 unverified_receipt_provenance and no write.",
     "research verify_formal_experiment_replay emits the Research Authority source_event_id, attempt and work_ref, which differ from the Broker receipt identity. No production caller posts it to the Persona replay route; a future caller must send the Broker receipt identity or the write is rejected.",
     "Replay id reuse is detected only while the earlier replay is within the 100-record cap."
   ],
-  "not_performed": "No hosted access, SSH, deployment, historical data change, approval change or lifecycle implementation change."
+  "not_performed": "No hosted access, SSH, deployment, historical data change, approval change or lifecycle implementation change.",
+  "previous_candidate_ci": "76782cfc63 on PR #9537: Commit trailers, PR fast checks, Publish canonical review status and Runtime mirror guard passed. The only failure was Pantheon canonical review gate, which reported the Codex2 reopen of that head."
 }
