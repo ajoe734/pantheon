@@ -2,9 +2,9 @@
   "task_id": "PERSONA-TOOL-R1-STORAGE-MANIFEST-SYNC-20261227",
   "owner": "Codex",
   "reviewer": "Antigravity",
-  "base": "fd09155061c82d46252c7cd31e431548944aa2e3",
+  "base": "8e3ffaf118e3d5c7ef52d481d9c8292a532ca37f",
   "manifest": "docs/operations/storage-manifest.json",
-  "manifest_blob": "562ab557de4c7a59e7611e1c22381d5bdfec8927",
+  "manifest_blob": "06ff37af7f1a08683b9dce493543d45d133bb746",
   "manifest_sync_required": false,
   "scope": "Storage registration only. No runtime, service, configuration, quota, schedule, retention, hosted read or hosted mutation in this task.",
   "serialization": "SOURCE-RETENTION-ENABLE-ENFORCE-20261226 archived done, #9522 03c80b6fd911439e9c5fcb19dc90139884af1054. #9533 is also on this base. Preserve unrelated owner fields and all existing keys.",
@@ -330,7 +330,7 @@
     "rollout": "#9384 2026-12-29 13:59:43 UTC one 283 B wait file on the development host.",
     "research": "#9493 Dev 5084c458185f8ca0971694e73d4d7852a0b9be00 at 2026-12-30 15:26:29 UTC. File SHA256 e30d07ffd3e089378776f21549f0001dfe8c305019f6fdac4ff160de30a7e631. 7330519 to 8691806 B includes 27 new evaluations. Only 4 × 541 B attributed to the two fields by indent=2 subtraction. Closed rows retain final summaries.",
     "gateway": "#9546 Dev 856db3f1577328cad339b3919bb77ec2720a777b with FE dae91b8f667030d9b85dec67a662222d4b3cfb16. 2026-12-30 17:02:39 to 19:07:38 UTC, seven keys before and after, 2154 to 2166 B. Final SHA256 0aff24bb1d13a011d5ce7535566b504e63bb6edd32eb5ba28bb00510965ce83c.",
-    "queue": "#9517 reports and read_only_hosted. Permanent index payload 145763932 B already exceeded 100000000 B before compaction. #9533 offline replay folded 187202 skips into 2997 blocks. 42737664 B including lookup and expiry index, about 2.03 MB/day if 8874/day at this mix before expiry. Existing prune result adds under 32 B per tick (46080 B/day budget under existing log retention). No post-change hosted rate inferred."
+    "queue": "#9517 reports and read_only_hosted. Permanent index payload 145763932 B already exceeded 100000000 B before compaction. #9533 offline replay folded 187202 skips into 2997 blocks. 42737664 B including lookup and expiry index, about 2.03 MB/day if 8874/day at this mix before expiry. Existing prune result adds under 32 B per tick (46080 B/day budget under existing log retention). Later Dev Storage Budget 52843898248 recorded 121241600 B (problem-register.md, 21:39 UTC), still above the size alert. No sustained post-change rate inferred."
   },
   "validation": [
     {
@@ -352,7 +352,13 @@
       "command": "python3 -m unittest scripts.test_measure_hosted_storage scripts.test_dev_storage_budget_workflow",
       "exit": 0,
       "passed": 75,
-      "scope": "Local fixtures include test_mount_alias_dedup_preserves_canonical_cap_and_history asserting exceeded_size at 101 MB and exceeded_growth at +59 MB/day."
+      "scope": "Full suite before the final measured.size and source annotation. Local fixtures include test_mount_alias_dedup_preserves_canonical_cap_and_history asserting exceeded_size at 101 MB and exceeded_growth at +59 MB/day."
+    },
+    {
+      "command": "python3 -m unittest scripts.test_measure_hosted_storage.MountCoverageAndDeduplication.test_mount_alias_dedup_preserves_canonical_cap_and_history scripts.test_measure_hosted_storage.StorageAttribution.test_attribution_never_suppresses_red_or_implies_zero_on_failure",
+      "exit": 0,
+      "passed": 2,
+      "scope": "Repeated with the final queue measurement annotation."
     },
     {
       "command": "git diff --check origin/dev",
@@ -368,7 +374,7 @@
   ],
   "residual_findings": [
     "RC3 WP3.1 retains physical history work for private memory and lessons, optional OODA JSONL, consultation journals and workflow history, research tickets/notes, closed demands and protected active runs. Profile item counts do not bound optional payload bytes.",
-    "RC3 WP3.1 source_ingestion retains permanent queue identities, outstanding size and growth alarms and market run-file retention. The 17416364 B paper temp belongs to RC3-PAPER-PERF-17MB-TEMP-RECONCILE-20261230 (#9532), including its separate operator receipt and staging registration. No paper cleanup here.",
+    "RC3 WP3.1 source_ingestion retains permanent queue identities, outstanding size and growth alarms and market run-file retention. The 17416364 B paper temp belongs to RC3-PAPER-PERF-17MB-TEMP-RECONCILE-20261230 (#9532), including its separate operator receipt and staging registration. Hosted reconciliation belongs to RC3-PAPER-PERF-17MB-HOSTED-RECONCILE-20261230. No paper cleanup here.",
     "#9453 TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2 remains open at 278f33f5ea63bd7ff354e9e315026195fc605d5c. Its source chain must reconcile final writer_runtime_budget for SSF partitions, dual files and tick logs after merge. Exclude candidate and superseded sample figures from this base."
   ]
 }
