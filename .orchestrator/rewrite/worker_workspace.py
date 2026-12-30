@@ -21,6 +21,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import json
+import copy
 import hashlib
 import os
 import re
@@ -1960,6 +1961,9 @@ def _lease_is_occupied(lease: Mapping[str, Any]) -> bool:
     """True if any layer of a lease claims to be active, unreleased, running, or unexpired."""
     if _record_has_live_pid(lease):
         return True
+    runs = _run_names(lease, "run_id", "lease_owner", "active_run_id")
+    if runs is None or len(runs) > 1:
+        return True
     now = datetime.now(timezone.utc)
     for layer in _record_layers(lease):
         if bool(layer.get("active")):
@@ -2502,7 +2506,9 @@ def _verify_prior_event_for_resume(
         return "queue.intent"
     if _record_has_live_pid(prior_rec):
         return "writer_live_pid"
-    named = _run_names(prior_rec, "lease_owner", "run_id") or set()
+    named = _run_names(prior_rec, "lease_owner", "run_id", "active_run_id")
+    if named is None:
+        return "queue.run_identity"
     linked_workers = [
         worker for run, worker in (state.get("workers") or {}).items()
         if isinstance(worker, Mapping)
@@ -2912,7 +2918,10 @@ def _delivery_contradicts(
     # A review delivery targets the reviewer; every other one targets the owner.
     if not owner and intent.get("reason") != REASON_REVIEW_READY:
         owner = canonical(config, str(intent.get("target_agent") or ""))
-    owners = {canonical(config, str(task["owner"])) for task in tasks if task.get("owner")}
+    claimed = [task.get("owner") for task in tasks] + [layer.get("owner") for layer in layers]
+    if any(value not in (None, "") and not isinstance(value, str) for value in claimed):
+        return True
+    owners = {canonical(config, value) for value in claimed if value}
     if len(owners | ({owner} if owner else set())) > 1:
         return True
     generations = {
@@ -2989,17 +2998,46 @@ def _run_exit_proven(
     canonical = _supervisor_module().canonical_agent_name
     agent = str(worker.get("logical_agent_id") or worker.get("agent_id") or "")
     return bool(
-        worker.get("run_id") == run
+        _worker_shows_exit(config, worker, run)
         and worker.get("queue_event_id") == event_id
         and worker.get("task_id") == intent.get("task_id")
         and agent
         and canonical(config, agent) == canonical(config, str(intent.get("target_agent") or ""))
-        and (_run_names(worker, "run_id", "lease_owner", "active_run_id") or set()) <= {run}
+        and (record is None or not _delivery_has_active_or_unreleased_layer(record))
+        and not _record_has_live_pid(record)
+    )
+
+
+def _identity_contradicts(config: dict[str, Any], record: Any, actor: str = "") -> bool:
+    """True if a record names unreadable or two runs, or an owner other than actor.
+
+    Without ``actor`` the owners named by its layers only have to agree.
+    """
+    runs = _run_names(record, "run_id", "lease_owner", "active_run_id")
+    if runs is None or len(runs) > 1:
+        return True
+    canonical = _supervisor_module().canonical_agent_name
+    owners = {actor} if actor else set()
+    for layer in _record_layers(record):
+        for owner in (layer.get("owner"), _layer(layer.get("task")).get("owner")):
+            if owner in (None, ""):
+                continue
+            if not isinstance(owner, str):
+                return True
+            owners.add(canonical(config, owner))
+    return len(owners) > 1
+
+
+def _worker_shows_exit(config: dict[str, Any], worker: Any, run: str) -> bool:
+    """True if worker is run's own consistent record and shows that it exited."""
+    return bool(
+        isinstance(worker, Mapping)
+        and worker.get("run_id") == run
+        and not _identity_contradicts(config, worker)
+        and _run_names(worker, "run_id", "lease_owner", "active_run_id") == {run}
         and str(worker.get("status") or "") in _EXITED_WORKER_STATUSES
         and not _worker_has_active_layer(worker, _EXITED_WORKER_STATUSES)
-        and (record is None or not _delivery_has_active_or_unreleased_layer(record))
         and not _record_has_live_pid(worker)
-        and not _record_has_live_pid(record)
     )
 
 
@@ -3047,11 +3085,11 @@ def _unreleased_delivery(
             # without one, only the holder's own exit record will do.
             worker = (state.get("workers") or {}).get(holder)
             if worker is not None:
-                if _worker_has_active_layer(worker, _EXITED_WORKER_STATUSES):
+                if not _worker_shows_exit(config, worker, holder):
                     return True
                 continue
             if any(
-                holder in (_run_names(other, "lease_owner", "run_id") or set())
+                _run_names(other, "run_id", "lease_owner", "active_run_id") == {holder}
                 for key, other in touching.items() if key != event_id
             ):
                 continue
@@ -3149,6 +3187,8 @@ def _resume_conflict_refusal(
             return "queue.unidentified"
         if intent is None:
             return "queue.malformed"
+        if key in touching and _identity_contradicts(config, record, actor):
+            return "writer_identity_conflict"
         if (
             status not in _AT_REST_DELIVERY_STATUSES
             or _record_has_live_pid(record)
@@ -3160,6 +3200,8 @@ def _resume_conflict_refusal(
         for worker in workers
     ):
         return "active_worker"
+    if any(_identity_contradicts(config, worker, actor) for worker in workers):
+        return "writer_identity_conflict"
     if _unreleased_delivery(config, state, task_id, worktree_path):
         return "queue.unreleased_lease"
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id) or {}
@@ -3189,7 +3231,9 @@ def _resume_conflict_refusal(
         target and _supervisor_module().canonical_agent_name(config, target) != actor
     ):
         return "writer_identity_conflict"
-    named = _run_names(record, "lease_owner", "run_id", "active_run_id") or set()
+    named = _run_names(record, "lease_owner", "run_id", "active_run_id")
+    if named is None:
+        return "queue.run_identity"
     leased = [
         worker for run, worker in (state.get("workers") or {}).items()
         if isinstance(worker, Mapping)
@@ -3313,6 +3357,29 @@ def _check_quiet_checkout(worktree_path: Path) -> None:
         raise RuntimeError("live_process")
 
 
+def _path_stamp(path: Path) -> tuple[Any, ...]:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return (str(path),)
+    return (
+        str(path), info.st_dev, info.st_ino, info.st_mode, info.st_size,
+        info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+def _tree_stamp(root: Path) -> tuple[Any, ...]:
+    """Identity of an archive and everything in it; links are never followed."""
+    def fail(error: OSError) -> None:
+        raise error
+
+    paths = [root]
+    if os.path.lexists(root):
+        for top, dirs, files in os.walk(root, onerror=fail):
+            paths.extend(Path(top) / name for name in (*dirs, *files))
+    return tuple(_path_stamp(path) for path in sorted(paths))
+
+
 def _checkout_stamp(worktree_path: Path) -> tuple[Any, ...]:
     """Identity of HEAD, the index and every dirty path, without reading content.
 
@@ -3327,35 +3394,35 @@ def _checkout_stamp(worktree_path: Path) -> tuple[Any, ...]:
     for path in list(paths):
         if path.is_dir() and not path.is_symlink():
             paths.extend(sorted(path.rglob("*")))
-    seen: list[tuple[Any, ...]] = []
-    for path in paths:
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            seen.append((str(path),))
-            continue
-        seen.append((
-            str(path), info.st_dev, info.st_ino, info.st_mode, info.st_size,
-            info.st_mtime_ns, info.st_ctime_ns,
-        ))
     return (
         _index_git(worktree_path, "rev-parse", "--symbolic-full-name", "HEAD"),
         _index_git(worktree_path, "rev-parse", "HEAD"),
         _index_git(worktree_path, "ls-files", "-v", "--stage", "-z"),
-        tuple(seen),
+        tuple(_path_stamp(path) for path in paths),
     )
 
 
-def _stable_read(worktree_path: Path, read: Callable[[], Any]) -> Any:
+def _seal(worktree_path: Path, archive_dir: Path | None = None) -> tuple[Any, ...]:
+    """What a verification covered: the checkout and, if given, its archive."""
+    return (
+        _checkout_stamp(worktree_path),
+        _tree_stamp(archive_dir) if archive_dir is not None else (),
+    )
+
+
+def _stable_read(
+    worktree_path: Path, read: Callable[[], Any], *, archive_dir: Path | None = None,
+) -> Any:
     """Return read() only if the checkout stayed quiet and unchanged throughout.
 
     A per-file read cannot see a change to a file it has already passed, so
     writers, git state and every identity are checked again after the last one.
+    ``archive_dir`` must stay unchanged over the same span.
     """
-    before = _checkout_stamp(worktree_path)
+    before = _seal(worktree_path, archive_dir)
     result = read()
     _check_quiet_checkout(worktree_path)
-    if _checkout_stamp(worktree_path) != before:
+    if _seal(worktree_path, archive_dir) != before:
         raise RuntimeError("checkout_changed_during_verification")
     return result
 
@@ -3754,6 +3821,19 @@ def _owner_archive_matches(
     config: dict[str, Any], archive_dir: Path, worktree_path: Path,
 ) -> bool:
     """True only if the archive is intact and equals the current WIP."""
+    try:
+        before = _tree_stamp(archive_dir)
+        return (
+            _compare_owner_archive(config, archive_dir, worktree_path)
+            and _tree_stamp(archive_dir) == before
+        )
+    except OSError:
+        return False
+
+
+def _compare_owner_archive(
+    config: dict[str, Any], archive_dir: Path, worktree_path: Path,
+) -> bool:
     try:
         root = _worktree_archive_root(config).resolve()
         if (
@@ -4295,6 +4375,9 @@ def _quarantine_recovery_worktree(
             return False, "recovery_branch_changed_after_archive", binding
         if not publish_archive(binding):
             return False, "recovery_archive_publication_failed", binding
+        # Everything compared from here on must still be as it was when the
+        # comparison ends, not just as each file was when it was read.
+        sealed = _seal(worktree_path, archive_dir)
         published_manifest = json.loads((archive_dir / "manifest.json").read_text(encoding="utf-8"))
         if published_manifest != manifest or _verify_archive_payloads(archive_dir, manifest)[0]:
             return False, "recovery_archive_changed_after_publication", binding
@@ -4333,12 +4416,29 @@ def _quarantine_recovery_worktree(
 
         # This restores only tracked/indexed source. Unlike removing a whole
         # worktree, it leaves ignored local files and all commits untouched.
+        # Only paths that the comparison above covered are restored.
+        tracked = sorted({
+            name
+            for scope in ((), ("--cached",))
+            for name in _index_git(
+                worktree_path, "diff", *scope, "--name-only", "--no-renames",
+                "--ignore-submodules=none", "-z",
+            ).split("\0")[:-1]
+        })
         try:
             _check_checkout_clean_state(worktree_path, include_leases=True)
         except (OSError, RuntimeError):
             return False, "recovery_checkout_in_use", binding
-        if same_snapshot and (current_diff.stdout or current_staged.stdout):
-            restored = git("restore", f"--source={source_head}", "--staged", "--worktree", "--", ".")
+        if _seal(worktree_path, archive_dir) != sealed:
+            return False, "recovery_changed_during_verification", binding
+        if same_snapshot and tracked:
+            restored = subprocess.run(
+                ["git", "-C", str(worktree_path), "--literal-pathspecs", "restore",
+                 f"--source={source_head}", "--staged", "--worktree",
+                 "--pathspec-from-file=-", "--pathspec-file-nul"],
+                input="\0".join(tracked).encode("utf-8", "surrogateescape"),
+                capture_output=True, check=False,
+            )
             if restored.returncode:
                 return False, "recovery_wip_restore_failed", binding
         for rel_path in remaining_untracked:
@@ -4347,7 +4447,11 @@ def _quarantine_recovery_worktree(
             if (hashlib.sha256(payload).hexdigest() != checksums[rel_path]
                     or stat.S_IMODE(source_stat.st_mode) != file_modes[rel_path]):
                 return False, "recovery_untracked_changed_after_archive", binding
-            source.unlink()  # Exact file already durably archived and published.
+            # The archive must still hold this file when the source goes.
+            if (_verify_archive_payloads(archive_dir, manifest)[0]
+                    or _tree_stamp(archive_dir) != sealed[1]):
+                return False, "recovery_archive_changed_after_publication", binding
+            source.unlink()
         final_status = git("status", "--porcelain", "--untracked-files=all")
         final_head = git("rev-parse", "HEAD")
         if (final_status.returncode or final_head.returncode
@@ -5145,17 +5249,18 @@ def prepare_worker_workspace(
     if wip_verify is not None and wip_expected is not None:
         preserved = request.metadata.get("owner_wip_preserved")
         intact = unchanged = False
+        archived = Path(preserved["archive"]) if preserved else None
         writer_refusal = _checkout_writer_refusal(
             config, state, task_id=workspace_task_id, worktree_path=worktree_path,
         )
         try:
-            intact = not preserved or _owner_archive_matches(
-                config, Path(preserved["archive"]), worktree_path
-            )
+            sealed = _tree_stamp(archived) if archived else ()
+            intact = not archived or _owner_archive_matches(config, archived, worktree_path)
             validate_worker_workspace_binding(repo_root, worktree_path, expected_branch=branch)
             # Last: branch, processes, git state and WIP must still hold now,
             # including anything that changed while the archive was compared.
             unchanged = wip_verify() == wip_expected
+            intact = intact and (not archived or _tree_stamp(archived) == sealed)
         except (OSError, RuntimeError, ValueError):
             pass
         if writer_refusal or not (intact and unchanged):
@@ -5756,7 +5861,7 @@ def _disposal_archive_matches(
     try:
         return _stable_read(worktree_path, lambda: _compare_disposal_archive(
             archive_dir, worktree_path, max_file_bytes=max_file_bytes,
-        ))
+        ), archive_dir=archive_dir)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         return False
 
@@ -5987,6 +6092,21 @@ def _cleanup_worktree_protection(
             if any(target is None or target == wt_path or not _checkout_gone(target) for _, target, _ in registrations):
                 return "skipped", "vanished_registration_pending"
     return None
+
+
+def _cleanup_binding(
+    repository_root: Path, worktree_path: Path,
+) -> tuple[Mapping[str, str] | None, str, str]:
+    """Registration, branch and HEAD of a checkout as Git reports them now."""
+    record = next((
+        item for item in _git_worktree_records(repository_root)
+        if item.get("worktree") and Path(item["worktree"]).resolve() == worktree_path
+    ), None)
+    return (
+        record,
+        _index_git(worktree_path, "rev-parse", "--symbolic-full-name", "HEAD"),
+        _index_git(worktree_path, "rev-parse", "HEAD"),
+    )
 
 
 def _cleanup_registered_worker_worktrees(
@@ -6234,6 +6354,12 @@ def _cleanup_registered_worker_worktrees(
         if summary["removed"] >= max_removals and wt_path.exists():
             break
         summary["checked"] += 1
+        # What is removed must still be bound as it was when judged removable.
+        leased = copy.deepcopy(leases.get(workspace_id)) if workspace_id is not None else None
+        try:
+            bound = _cleanup_binding(repository_root, wt_path) if wt_path.exists() else None
+        except (OSError, RuntimeError):
+            bound = None
         protection = _cleanup_worktree_protection(
             config,
             state,
@@ -6374,6 +6500,12 @@ def _cleanup_registered_worker_worktrees(
             summary["failed"] += 1
             summary["details"].append({"path": str(wt_path), "error": str(exc)})
             continue
+        try:
+            sealed = _seal(wt_path, archive_dir)
+        except (OSError, RuntimeError) as exc:
+            summary["failed"] += 1
+            summary["details"].append({"path": str(wt_path), "error": str(exc)})
+            continue
         if force_remove:
             if archive_dir is None or not _disposal_archive_matches(
                 archive_dir, wt_path, max_file_bytes=int(settings["archive_max_file_bytes"]),
@@ -6396,6 +6528,22 @@ def _cleanup_registered_worker_worktrees(
                 summary["details"].append({"path": str(wt_path), "error": str(exc)})
                 continue
 
+        # Last: nothing verified or attributed above may have changed since.
+        try:
+            unchanged = (
+                bound is not None
+                and _cleanup_binding(repository_root, wt_path) == bound
+                and (workspace_id is None or leases.get(workspace_id) == leased)
+                and _seal(wt_path, archive_dir) == sealed
+            )
+        except (OSError, RuntimeError):
+            unchanged = False
+        if not unchanged:
+            summary["failed"] += 1
+            summary["details"].append(
+                {"path": str(wt_path), "error": "worktree_changed_before_remove"}
+            )
+            continue
         remove_proc = _remove_worker_worktree(
             repository_root, wt_path, force=force_remove
         )
@@ -7784,13 +7932,73 @@ def prune_orphan_worktrees(
     )
 
 
+def _currentbase_lease_refusal(
+    lease: Any, *, repo_root: Path, worktree_path: Path, task_id: str, owner: str,
+    task_generation: int, repository_id: str, branches: set[str],
+) -> str | None:
+    """Why this lease does not attribute the checkout to this idle recovery.
+
+    Every layer's explicit owner, task, repository, branch and path must agree.
+    """
+    if lease is None or not isinstance(lease, Mapping):
+        return "lease_required"
+    layers = _checked_record_layers(lease)
+    if layers is None:
+        return "lease_mismatch"
+    ids, malformed = _extract_layer_task_ids(*layers)
+    if malformed or lease.get("task_id") != task_id or ids != {task_id}:
+        return "lease_mismatch"
+    if not (lease.get("owner") or lease.get("agent")):
+        return "lease_mismatch"
+    generation = lease.get("task_generation")
+    if generation is None or str(generation) != str(task_generation):
+        return "lease_mismatch"
+    for layer in layers:
+        embedded = _layer(layer.get("task"))
+        for value, expected in (
+            (layer.get("owner"), {owner}), (layer.get("agent"), {owner}),
+            (layer.get("last_target_agent"), {owner}), (layer.get("target_agent"), {owner}),
+            (layer.get("logical_agent_id"), {owner}), (embedded.get("owner"), {owner}),
+            (layer.get("repository_id"), {repository_id}),
+            (layer.get("workspace_repository_id"), {repository_id}),
+            (layer.get("branch"), branches), (layer.get("workspace_branch"), branches),
+        ):
+            if value not in (None, "") and (not isinstance(value, str) or value not in expected):
+                return "lease_mismatch"
+        for value in (layer.get("task_generation"), embedded.get("generation")):
+            if value not in (None, "") and str(value) != str(task_generation):
+                return "lease_mismatch"
+        for value, expected_path in (
+            (layer.get("path"), worktree_path), (layer.get("workspace_path"), worktree_path),
+            (layer.get("source_root"), repo_root), (layer.get("workspace_source_root"), repo_root),
+        ):
+            if value in (None, ""):
+                continue
+            if not isinstance(value, str) or Path(value).resolve() != Path(expected_path).resolve():
+                return "lease_mismatch"
+    if _lease_is_occupied(lease):
+        return "lease_occupied"
+    return None
+
+
 def recover_currentbase_worktree(
     repo_root: Path, worktree_path: Path, *, task_id: str, base_sha: str, declared_paths: list[str], source_branch: str, target_branch: str | None = None, owner: str, task_generation: int, lease: Mapping[str, Any] | None = None, repository_id: str = "pantheon", publish_provenance: Callable[[dict[str, Any]], bool] | None = None, existing_provenance: Mapping[str, Any] | None = None) -> tuple[bool, str, dict[str, Any] | None]:
     if not task_id or not owner or task_generation <= 0: return False, "invalid_task_metadata", None
     if not declared_paths or Path(worktree_path).resolve() == Path(repo_root).resolve() or source_branch in ("dev", "master"): return False, ("empty_declared_scope" if not declared_paths else "physical_shared_root_cannot_recover"), None
-    if not isinstance(lease, Mapping) or lease.get("task_id") != task_id or (lease.get("owner") != owner and lease.get("agent") != owner) or str(lease.get("repository_id") or "pantheon") != repository_id or lease.get("task_generation") is None or int(lease.get("task_generation")) != task_generation: return False, ("lease_required" if not isinstance(lease, Mapping) else "lease_mismatch"), None
+    task_branch = f"task/{task_id}"
+
+    def lease_refusal(*branches: str) -> str | None:
+        return _currentbase_lease_refusal(
+            lease, repo_root=repo_root, worktree_path=worktree_path, task_id=task_id,
+            owner=owner, task_generation=task_generation, repository_id=repository_id,
+            branches=set(branches),
+        )
+
+    # A retry may find the lease already moved to the recovered branch.
+    if refusal := lease_refusal(source_branch, target_branch or f"{source_branch}-v2"): return False, refusal, None
     res_base, _ = _git_resolve_commit(repo_root, base_sha); source_head, _ = _git_resolve_commit(repo_root, source_branch if source_branch.startswith("refs/") else f"refs/heads/{source_branch}")
     if not res_base or not source_head: return False, "base_or_source_unresolved", None
+    if not task_branch_matches(source_branch, task_branch): return False, "source_branch_mismatch", None
     auth_base = next((c for ref in ("refs/remotes/origin/dev", "refs/heads/dev") if (c := _git_resolve_commit(repo_root, ref)[0])), None)
     if not auth_base or res_base != auth_base or (lease.get("base_ref") and (len(str(lease["base_ref"])) in (40, 64) or next((c for ref in (f"refs/remotes/{lease['base_ref']}" if not str(lease['base_ref']).startswith("refs/") else str(lease['base_ref']), f"refs/heads/{lease['base_ref']}" if not str(lease['base_ref']).startswith("refs/") else str(lease['base_ref'])) if (c := _git_resolve_commit(repo_root, ref)[0])), None) != auth_base)): return False, "stale_base", None
     if not task_branch_matches(target_branch := (target_branch or f"{source_branch}-v2"), source_branch): return False, "invalid_target_branch", None
@@ -7820,6 +8028,7 @@ def recover_currentbase_worktree(
         return True, "already_recovered", prov
     if curr != source_branch: return False, "source_branch_mismatch", None
     if not callable(publish_provenance): return False, "publication_callback_required", None
+    if refusal := lease_refusal(source_branch): return False, refusal, None
 
     def check_quiet_visible_clean() -> str | None:
         status_proc = subprocess.run(
@@ -7844,7 +8053,10 @@ def recover_currentbase_worktree(
         if diff_p.stdout and subprocess.run(["git", "-C", str(repo_root), "apply", "--check", "--cached", "-"], env=env, input=diff_p.stdout, capture_output=True).returncode != 0: return False, "patch_conflict", None
     if not publish_provenance(prov): return False, "provenance_publication_failed", None
     if next((c for ref in ("refs/remotes/origin/dev", "refs/heads/dev") if (c := _git_resolve_commit(repo_root, ref)[0])), None) != res_base: return False, "stale_base", None
-    if (not isinstance(lease, Mapping) or lease.get("task_id") != task_id or (lease.get("owner") != owner and lease.get("agent") != owner) or str(lease.get("repository_id") or "pantheon") != repository_id or lease.get("task_generation") is None or int(lease.get("task_generation")) != task_generation) or (_git_resolve_commit(repo_root, source_branch if source_branch.startswith("refs/") else f"refs/heads/{source_branch}")[0] != source_head or subprocess.run(["git", "-C", str(worktree_path), "rev-parse", "--verify", "HEAD^{commit}"], capture_output=True, text=True).stdout.strip() != source_head) or (subprocess.run(["git", "-C", str(worktree_path), "symbolic-ref", "--quiet", "--short", "HEAD"], capture_output=True, text=True).stdout.strip() != source_branch) or _git_ref_exists(repo_root, f"refs/heads/{target_branch}"): return False, ("lease_mismatch" if (not isinstance(lease, Mapping) or lease.get("task_id") != task_id or (lease.get("owner") != owner and lease.get("agent") != owner) or str(lease.get("repository_id") or "pantheon") != repository_id or lease.get("task_generation") is None or int(lease.get("task_generation")) != task_generation) else ("source_branch_mismatch" if subprocess.run(["git", "-C", str(worktree_path), "symbolic-ref", "--quiet", "--short", "HEAD"], capture_output=True, text=True).stdout.strip() != source_branch else ("target_branch_already_exists" if _git_ref_exists(repo_root, f"refs/heads/{target_branch}") else "stale_source"))), None
+    if refusal := lease_refusal(source_branch): return False, refusal, None
+    if subprocess.run(["git", "-C", str(worktree_path), "symbolic-ref", "--quiet", "--short", "HEAD"], capture_output=True, text=True).stdout.strip() != source_branch: return False, "source_branch_mismatch", None
+    if _git_ref_exists(repo_root, f"refs/heads/{target_branch}"): return False, "target_branch_already_exists", None
+    if (_git_resolve_commit(repo_root, source_branch if source_branch.startswith("refs/") else f"refs/heads/{source_branch}")[0] != source_head or subprocess.run(["git", "-C", str(worktree_path), "rev-parse", "--verify", "HEAD^{commit}"], capture_output=True, text=True).stdout.strip() != source_head): return False, "stale_source", None
     if post_err := check_quiet_visible_clean():
         return False, post_err, None
     if subprocess.run(["git", "-C", str(repo_root), "update-ref", b_ref, source_head, ""], capture_output=True).returncode != 0: return False, "source_backup_failed", None

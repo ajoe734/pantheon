@@ -182,6 +182,50 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
                 self.assertFalse(ok, status)
                 self.assertEqual(self._snapshot(), before)
 
+    def test_change_during_per_file_comparison_keeps_every_copy(self) -> None:
+        def rewrite_read_file(_archive):
+            (self.worktree / "source.txt").write_text("newest\n")
+
+        def restage(_archive):
+            (self.worktree / "source.txt").write_text("newest staged\n")
+            self._git(self.worktree, "add", "source.txt")
+
+        def edit_clean_file(_archive):
+            (self.worktree / ".gitignore").write_text("*.cache\n*.log\n")
+
+        def drop_archived_file(archive):
+            (archive / "files" / "draft notes.txt").unlink()
+
+        for name, action in (
+            ("rewrite read file", rewrite_read_file), ("restage", restage),
+            ("edit clean file", edit_clean_file), ("drop archived file", drop_archived_file),
+        ):
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                self._dirty_worktree()
+                published: list[Path] = []
+                after: list = []
+                real = worker_workspace.read_regular_file_snapshot
+
+                def publish(binding):
+                    published.append(Path(binding["archive_path"]))
+                    return True
+
+                def read(path, *, source, action=action):
+                    result = real(path, source=source)
+                    if (published and not after and source == "recovery WIP"
+                            and path == self.worktree / "staged new.txt"):
+                        action(published[0])
+                        after.append(self._snapshot())
+                    return result
+
+                with mock.patch.object(worker_workspace, "read_regular_file_snapshot", read):
+                    ok, status, _ = self._quarantine(publish)
+                self.assertTrue(after)
+                self.assertFalse(ok, status)
+                self.assertEqual(self._snapshot(), after[0])
+
     def _quarantine(
         self, publish_archive, *, max_file_bytes: int = 1024 * 1024, existing_archive=None
     ):
@@ -3501,6 +3545,27 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                     ["unstaged\n"],
                 )
 
+    def test_archive_damaged_after_it_was_verified_is_not_leased(self) -> None:
+        real_verify = worker_workspace._verify_archive_payloads
+
+        def drop_on(call):
+            calls: list[int] = []
+
+            def verify(archive_dir, manifest):
+                result = real_verify(archive_dir, manifest)
+                calls.append(1)
+                if len(calls) == call:
+                    (archive_dir / "diff-staged.patch").unlink()
+                return result
+
+            return mock.patch.object(worker_workspace, "_verify_archive_payloads", verify)
+
+        for call in (1, 2):
+            with self.subTest(call=call), drop_on(call):
+                launches, before, _ = self._planned_exit_resume()
+                self.assertEqual(launches, [])
+                self.assertEqual(self._full_snapshot(), before)
+
     def test_prior_delivery_owner_and_generation_must_agree(self) -> None:
         def embed(**fields):
             return {"task": {"id": self.task_id, **fields}}
@@ -6360,6 +6425,58 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 )
                 self.assertFalse(worker_workspace.cleanup_inactive_worker_worktrees(config, state))
 
+    def test_unreadable_or_foreign_identity_never_redispatches(self) -> None:
+        def wake(**worker):
+            def corrupt(state):
+                events = state["queue"]["events"]
+                events["evt-dupe"] = {
+                    "status": "completed", "skip_reason": "task_already_active",
+                    "active_run_id": "run-2", "processed_at": "2026-12-29T00:00:00Z",
+                    "intent": dict(events["evt-0"]["intent"]),
+                }
+                state["workers"]["run-2"] = self._worker(
+                    **{"run": "run-2", "event": "evt-2", "status": "completed", **worker},
+                )
+            return corrupt
+
+        def retried(**fields):
+            def corrupt(state):
+                state["queue"]["events"]["evt-0"].update(status="queued", lease_released_at=None)
+                state["workers"]["run-0"] = self._worker(status="retry_queued", pid=None, **fields)
+            return corrupt
+
+        def lease(state):
+            state["worker_worktrees"]["leases"][self.task_id].update(
+                active_run_id="run-a", lease_owner="run-b",
+                lease_released_at="2026-12-29T00:00:00Z",
+            )
+
+        def event_owner(state):
+            state["queue"]["events"]["evt-0"]["intent"]["owner"] = "Codex"
+
+        def worker_owner(state):
+            state["workers"]["run-0"] = self._worker(owner="Codex")
+
+        for name, corrupt, expected in (
+            ("duplicate holder", wake(), [1]),
+            ("holder record names another run", wake(run="run-3", event="evt-3"), []),
+            ("holder record of another owner", wake(owner="Codex"), []),
+            ("unreadable run name", retried(request_snapshot={"metadata": {"run_id": 123}}), []),
+            ("lease names two runs", lease, []),
+            ("delivery names another owner", event_owner, []),
+            ("worker names another owner", worker_owner, []),
+        ):
+            with self.subTest(name):
+                after: list = []
+
+                def apply(state, corrupt=corrupt):
+                    corrupt(state)
+                    after.append(self._full_snapshot())
+
+                launches, _, _ = self._planned_exit_resume(apply)
+                self.assertEqual(launches, expected)
+                self.assertEqual(self._full_snapshot(), after[0])
+
     def test_done_cleanup_keeps_tree_on_late_change_wrong_branch_or_lost_link(self) -> None:
         import test_supervisor as ts_mod
 
@@ -6400,7 +6517,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 def archive(*args, **kwargs):
                     result = real_archive(*args, **kwargs)
                     if after_archive:
-                        after_archive(result)
+                        after_archive(args[0])
                     return result
 
                 with mock.patch.object(worker_workspace, "_bounded_file_digest", digest), \
@@ -6427,6 +6544,50 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         run("other branch", mutate=lambda f, s, w: f._git(w, "switch", "-qc", "task/OTHER"))
         run("lease names another branch", mutate=lambda f, s, w: next(
             iter(s["worker_worktrees"]["leases"].values())).update(branch="task/OTHER"))
+
+        git = self._git
+        run("switched after archive",
+            after_archive=lambda a: git(a, "switch", "-qc", "task/OTHER"))
+        run("detached after archive",
+            after_archive=lambda a: git(a, "switch", "-q", "--detach"))
+
+        for name, force in (("forced", True), ("clean", False)):
+            with self.subTest("late branch switch", tree=name), \
+                    tempfile.TemporaryDirectory(prefix="cleanup-r22-") as d:
+                fix, state, workspace = done_fixture(Path(d))
+                if not force:
+                    (workspace / "a.txt").unlink()
+                    (workspace / "b.txt").unlink()
+                real_check = worker_workspace._check_checkout_clean_state
+                checks: list[int] = []
+
+                def check(path, check_workspace=workspace, **kwargs):
+                    real_check(path, **kwargs)
+                    checks.append(1)
+                    if len(checks) == 2:
+                        fix._git(check_workspace, "switch", "-qc", "task/OTHER")
+
+                with mock.patch.object(worker_workspace, "_check_checkout_clean_state", check):
+                    worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                self.assertEqual(state["worker_worktree_cleanup"]["last_run"]["removed"], 0)
+                self.assertTrue(workspace.exists())
+
+        with self.subTest("staged patch lost after verification"), \
+                tempfile.TemporaryDirectory(prefix="cleanup-r22-") as d:
+            fix, state, workspace = done_fixture(Path(d))
+            fix._git(workspace, "add", "a.txt")
+            (workspace / "a.txt").write_text("unstaged\n")
+            real_verify = worker_workspace._verify_archive_payloads
+
+            def verify(archive_dir, manifest):
+                result = real_verify(archive_dir, manifest)
+                (archive_dir / "diff-staged.patch").unlink(missing_ok=True)
+                return result
+
+            with mock.patch.object(worker_workspace, "_verify_archive_payloads", verify):
+                worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+            self.assertEqual(state["worker_worktree_cleanup"]["last_run"]["removed"], 0)
+            self.assertEqual(fix._git(workspace, "show", ":a.txt"), "a")
 
         def with_link(fix, state, workspace):
             os.symlink("a.txt", workspace / "link")
@@ -6481,6 +6642,48 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             self.assertFalse(recover(prov)[0])
         (self.worktree / "outside.txt").write_text("late\n")
         self.assertFalse(recover(prov)[0])
+
+    def test_currentbase_lease_must_bind_this_idle_checkout(self) -> None:
+        def recover(lease, existing=None, **overrides):
+            return worker_workspace.recover_currentbase_worktree(
+                self.repo, self.worktree, **{
+                    "task_id": self.task_id, "base_sha": self.current_dev_sha,
+                    "declared_paths": self.declared_paths, "source_branch": self.source_branch,
+                    "owner": self.owner, "task_generation": self.task_generation,
+                    "lease": lease, "publish_provenance": self.publish_provenance,
+                    "existing_provenance": existing, **overrides,
+                },
+            )
+
+        bad = {
+            "branch": {"branch": "task/OTHER"},
+            "path": {"path": str(self.root / "elsewhere")},
+            "owner conflicts": {"owner": "Codex", "agent": self.owner},
+            "active": {"active": True, "lease_owner": "run-9"},
+            "nested owner": {"metadata": {"owner": "Codex"}},
+        }
+        for name, fields in bad.items():
+            with self.subTest("initial", case=name):
+                self.assertFalse(recover({**self.lease, **fields})[0])
+        with self.subTest("changed during publication"):
+            lease = dict(self.lease)
+            ok, status, _ = recover(
+                lease, publish_provenance=lambda _p: lease.update(branch="task/OTHER") or True,
+            )
+            self.assertFalse(ok, status)
+        with self.subTest("another task's branch"):
+            self._git(self.worktree, "switch", "-qc", "task/OTHER")
+            self.assertFalse(recover(self.lease, source_branch="task/OTHER")[0])
+            self._git(self.worktree, "switch", "-q", self.source_branch)
+        self.assertFalse(self._git(self.repo, "for-each-ref", "refs/heads/*-v2"))
+
+        good = {**self.lease, "branch": self.source_branch, "path": str(self.worktree)}
+        ok, status, prov = recover(good)
+        self.assertTrue(ok, status)
+        self.assertEqual(recover(good, prov)[:2], (True, "already_recovered"))
+        for name, fields in bad.items():
+            with self.subTest("retry", case=name):
+                self.assertFalse(recover({**good, **fields}, prov)[0])
 
     def test_recover_currentbase_refuses_open_writer_git_op_hidden_edit_and_callback_dirt(self) -> None:
         target = self.worktree / "scoped_service.py"
