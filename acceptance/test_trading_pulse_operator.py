@@ -3432,3 +3432,54 @@ def test_formal_witness_rejects_contradicting_fallback_trade_counts(shape, count
     report = probe.check(after_close_fetcher(world), "tenant-dev")
     assert not report["passed"], report
     assert {"pnl_group_value_mismatch", "pnl_group_scope_mismatch"} & set(report["failed"]), report
+
+
+# (collected_at, last_event_at, ledger_cash_as_of, members) around Qinghe's book at 23:36:30Z.
+_CASH_REPORT_TIMES = [
+    (29, 30, 30, 2), (29, 30, 31, 2), (31, 30, 30, 3), (30, 29, 31, 2), (None, 29, 30, 2),
+    (30, 30, 30, 3), (30, 31, 29, 3), (31, 29, 30, 3), (30, None, 29, 3), (None, 30, 30, 3),
+]
+
+
+def time_qinghe_report(raws, collected, last_event, cash):
+    raw = raws[_PAUSED_ROOT_ROWS[1][2]]
+    raw["ledger_book"]["event_time"] = "2026-12-07T23:36:30Z"
+    for key, second in (("collected_at", collected), ("last_event_at", last_event), ("ledger_cash_as_of", cash)):
+        if second is None:
+            raw.pop(key, None)
+        else:
+            raw[key] = f"2026-12-07T23:36:{second}Z"
+
+
+@pytest.mark.parametrize("scalar", [False, True])
+@pytest.mark.parametrize("collected,last_event,cash,members", _CASH_REPORT_TIMES)
+def test_formal_witness_bounds_cash_time_by_the_report_carrying_it(collected, last_event, cash, members, scalar):
+    people, bindings, raws = paused_three_row_world()
+    if scalar:
+        publish_qinghe_scalar(raws)
+    time_qinghe_report(raws, collected, last_event, cash)
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == members
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    subtotal_codes = [code for code in report["failed"] if "pnl_group_" in code]
+    assert not subtotal_codes, report
+    # Without a summary scalar, a refused book's row amount stays unproven and visible.
+    assert report["passed"] is (members == 3 or scalar), report
+    if not report["passed"]:
+        assert "metric_mismatch:pnl" in report["failed"], report
+
+
+@pytest.mark.parametrize("projection", ["pulse_row", "telemetry_row", "inline"])
+def test_formal_witness_checks_every_served_last_fill_time(projection):
+    world = _build_bff_pulse_world(*paused_three_row_world())
+    entry = world["pulse"]["rankings" if projection == "inline" else "runtime_rows"][1]
+    fill = copy.deepcopy(world["raw"][_PAUSED_ROOT_ROWS[1][2]]["last_fill"])
+    target = entry
+    if projection == "telemetry_row":
+        target = entry["telemetry_summary"] = {**entry["telemetry_summary"]}
+    target["last_fill"] = fill
+    assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+    target["last_fill"] = {**fill, "at": "2026-12-08T00:00:00Z"}
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"] and "row_last_fill_mismatch" in report["failed"], report

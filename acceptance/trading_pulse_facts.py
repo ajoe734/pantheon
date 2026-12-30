@@ -610,11 +610,6 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     booked_at = _time(book.get("event_time"))
     if booked_at is None:
         return None
-    if raw.get("ledger_cash_as_of") is not None:
-        # When this cash was first seen: legitimately earlier than the book, never later.
-        cash_seen_at = _time(raw["ledger_cash_as_of"])
-        if cash_seen_at is None or cash_seen_at > booked_at:
-            return None
     collected = _time(raw.get("collected_at"))
     last_event = _time(raw.get("last_event_at"))
     if raw.get("collected_at") is not None and collected is None:
@@ -628,6 +623,14 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
         return None
     if booked_at > source_bound:
         return None
+    if raw.get("ledger_cash_as_of") is not None:
+        # When this cash was first seen: never later than the book, nor than the
+        # report carrying it (collected_at, else last_event_at), as the product reads.
+        cash_seen_at = _time(raw["ledger_cash_as_of"])
+        reported_at = collected if collected is not None else last_event
+        if (cash_seen_at is None or cash_seen_at > booked_at
+                or (reported_at is not None and cash_seen_at > reported_at)):
+            return None
     filled_at = None
     if raw.get("last_fill") is not None:
         if not isinstance(raw["last_fill"], dict):

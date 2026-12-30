@@ -216,6 +216,11 @@ def served_claim_failures(entry, raw, tenant, key, binding):
             and str(entry.get("status") or "").strip().lower() != str(binding.get("status") or "").strip().lower()):
         failures.append("row_status_mismatch")
 
+    # Readers may take the whole fill instead of ctx.last_fill_at, so its time is a claim too.
+    if any(record.get("last_fill") is not None and last_fill_at(record) != last_fill_at(raw)
+           for record in (entry, telemetry)):
+        failures.append("row_last_fill_mismatch")
+
     def differs(record, field, expected):
         return field in record and (isinstance(record[field], bool) or not same(record[field], expected))
 
