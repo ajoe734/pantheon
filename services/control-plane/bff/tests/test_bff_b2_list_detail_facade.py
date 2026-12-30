@@ -738,6 +738,10 @@ def _persona_jwt(monkeypatch, *, tenant: str = "tenant-alpha", role: str = "oper
 
 @pytest.fixture(autouse=True)
 def _local_persona_owners(monkeypatch):
+    _clear_owner_urls(monkeypatch)
+
+
+def _clear_owner_urls(monkeypatch: pytest.MonkeyPatch) -> None:
     # The detail projections must see only owners configured by this test.
     for owner in ("CAPITAL", "CONSULTATION", "MEMORY", "PERSONA", "RESEARCH", "REGISTRY"):
         for suffix in ("API_URL", "SERVICE_URL"):
@@ -2091,8 +2095,13 @@ def _expected_detail_from_directory(legacy_dto: dict[str, Any]) -> dict[str, Any
 
 
 def test_persona_detail_field_for_field_identity_and_cpu_reduction(monkeypatch: pytest.MonkeyPatch) -> None:
-    """AC3 & AC4: Detail responses stay field-for-field identical and CPU time drops by >= 50%."""
+    """Check DTO parity and work counts. Run this file directly for the CPU budgets."""
+    _compare_detail_paths(monkeypatch)
+
+
+def _compare_detail_paths(monkeypatch: pytest.MonkeyPatch) -> dict[str, tuple[float, float]]:
     import time
+    from unittest.mock import patch
     from services.control_plane.bff.command_queue import CommandStore
     from services.control_plane.bff.core.owner_reads import request_read_scope
     from services.control_plane.bff.ports import create_persona_registry_write_owner
@@ -2246,8 +2255,35 @@ def test_persona_detail_field_for_field_identity_and_cpu_reduction(monkeypatch: 
             bounded_mgmt_call()
             dt_bounded_mgmt = time.process_time() - t0
 
-            assert dt_bounded_bff <= dt_legacy_bff * 0.5, (dt_legacy_bff, dt_bounded_bff)
-            assert dt_bounded_mgmt <= dt_legacy_mgmt * 0.5, (dt_legacy_mgmt, dt_bounded_mgmt)
+            # Keep spy overhead out of the CPU samples. Exercise each spy on the
+            # legacy path first so a disconnected spy cannot make a bound pass.
+            with patch.object(
+                persona_service, "_persona_record_for_provisioning",
+                wraps=persona_service._persona_record_for_provisioning,
+            ) as project:
+                legacy_bff_call()
+                assert project.call_count == len(fx["raws"]) == 160
+                project.reset_mock()
+                bounded_bff_call()
+                project.assert_called_once()
+                assert project.call_args.args[0].persona_id == "persona-0"
+
+            with (
+                patch.object(service, "get_deployment_plan", wraps=service.get_deployment_plan) as plan,
+                patch.object(service, "get_approval_decision", wraps=service.get_approval_decision) as approval,
+            ):
+                legacy_mgmt_call()
+                assert plan.call_count == approval.call_count == 2
+                plan.reset_mock()
+                approval.reset_mock()
+                bounded_mgmt_call()
+                plan.assert_not_called()
+                approval.assert_not_called()
+
+            return {
+                "detail": (dt_legacy_bff, dt_bounded_bff),
+                "management": (dt_legacy_mgmt, dt_bounded_mgmt),
+            }
         finally:
             persona_service._current_persona_service.reset(token)
 
@@ -3038,7 +3074,11 @@ def test_persona_detail_registry_count_failures_preserve_exact_status_and_error(
 def test_persona_detail_hosted_registry_url_cpu_drops_by_at_least_70_percent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AC4: BFF CPU for one GET /bff/personas/{id} with PANTHEON_REGISTRY_API_URL set drops by >= 70% on the same machine."""
+    """Check HTTP parity and bytes read. Run this file directly for the 70% CPU budget."""
+    _compare_registry_paths(monkeypatch)
+
+
+def _compare_registry_paths(monkeypatch: pytest.MonkeyPatch) -> tuple[float, float]:
     import time
     import services.control_plane.bff.command_adapters.base as adapter_base
     from services.control_plane.bff.command_queue import CommandStore
@@ -3049,14 +3089,15 @@ def test_persona_detail_hosted_registry_url_cpu_drops_by_at_least_70_percent(
     fx = _build_hosted_registry_strategy_fixture()
     entries_json = json.dumps(fx["registry_entries"])
     counts_json = json.dumps(fx["binding_counts"])
+    response_sizes: list[int] = []
     monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "true")
     monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "permissive")
     monkeypatch.setenv("PANTHEON_REGISTRY_API_URL", "http://registry.hosted.internal")
 
     def registry_http(url: str, **_kw: Any) -> Any:
-        if url.endswith("view=persona_binding_counts"):
-            return json.loads(counts_json)
-        return json.loads(entries_json)
+        payload = counts_json if url.endswith("view=persona_binding_counts") else entries_json
+        response_sizes.append(len(payload))  # json.dumps produces ASCII here.
+        return json.loads(payload)
 
     monkeypatch.setattr(adapter_base, "http_request_json", registry_http)
 
@@ -3117,10 +3158,13 @@ def test_persona_detail_hosted_registry_url_cpu_drops_by_at_least_70_percent(
             assert r_warm.status_code == 200
 
             # Measure AFTER (bounded persona_binding_counts read on hosted registry URL path)
+            response_sizes.clear()
             t0_after = time.process_time()
             r_after = client.get("/bff/personas/persona-0", headers=OPERATOR_HEADERS)
             cpu_after = time.process_time() - t0_after
             assert r_after.status_code == 200
+            assert response_sizes == [len(counts_json)]
+            bounded_bytes = response_sizes.pop()
 
             # Measure BEFORE (legacy full strategy spec read on hosted registry URL path)
             orig_fn = persona_service._routed_strategies_for_persona
@@ -3138,10 +3182,29 @@ def test_persona_detail_hosted_registry_url_cpu_drops_by_at_least_70_percent(
                 monkeypatch.setattr(detail_routes, "_routed_strategies_for_persona", orig_fn)
 
             assert json.dumps(r_after.json(), sort_keys=True) == json.dumps(r_before.json(), sort_keys=True)
-            assert cpu_after <= cpu_before * 0.30, (cpu_before, cpu_after)
+            assert response_sizes == [len(entries_json)]
+            assert bounded_bytes <= response_sizes[0] * 0.30
+            return cpu_before, cpu_after
     finally:
         owner_reads.authorization.reset(tok_auth)
         owner_reads.selected_tenant.reset(tok_tenant)
 
 
+if __name__ == "__main__":
+    # Opt-in same-machine benchmark. Required CI checks deterministic work
+    # counts only (docs/operations/test-wall-clock-baseline/README.md).
+    with pytest.MonkeyPatch.context() as patches:
+        _clear_owner_urls(patches)
+        samples = _compare_detail_paths(patches)
+    with pytest.MonkeyPatch.context() as patches:
+        _clear_owner_urls(patches)
+        samples["registry"] = _compare_registry_paths(patches)
 
+    failures = []
+    for name, max_ratio in (("detail", 0.50), ("management", 0.50), ("registry", 0.30)):
+        before, after = samples[name]
+        print(f"{name} CPU seconds: legacy={before:.9f} bounded={after:.9f} max_ratio={max_ratio}")
+        if before <= 0 or after > before * max_ratio:
+            failures.append(name)
+    if failures:
+        raise SystemExit(f"CPU reduction below target: {', '.join(failures)}")
