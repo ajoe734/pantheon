@@ -1615,7 +1615,18 @@ def _has_pre_upgrade_state(current: Mapping[str, Any], pool_str: str) -> bool:
         for r in raw_rows
     ):
         return True
-    return False
+    return _is_named_only_older_summary(current)
+
+
+def _is_named_only_older_summary(current: Mapping[str, Any]) -> bool:
+    """A summary only an older writer folded, or was found so, that already names source events.
+
+    This writer marks every paper event it folds (``HEARTBEAT_SEEN_KEY``) and saves the older names
+    once, so a summary it started itself carries neither sign.
+    """
+    if NAMED_EVENTS_KEY in current:
+        return True
+    return HEARTBEAT_SEEN_KEY not in current and bool(_summary_named_events(current))
 
 
 _LEGACY_POLICY_CLAIM = "legacy_policy"  # ladder-evidence key: the older writer's last POLICY_KEY
@@ -1956,17 +1967,77 @@ def _binding_end_unread(bounds: Optional[Sequence[Any]], found: Iterable[tuple[A
     return any(end is not None and _parse(end) not in read for end in bounds[1:3])
 
 
+def _left_trace_missing(
+    stored: Mapping[str, Any], named: Sequence[Sequence[Any]], ev: Mapping[str, Any],
+) -> Optional[bool]:
+    """Whether reading ``ev`` would have left something ``stored`` does not hold, by the older writer's rules.
+
+    ``True``: a receipt, observation or metric it would have kept is absent, so it was never read.
+    ``False``: the file keeps a lifecycle receipt list that can have dropped it, or its observations
+    have aged out of the series. ``None``: reading it can have left no sign either way.
+    """
+    from services.telemetry import runtime_summary  # it imports this module
+
+    meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
+    metrics = ev.get("metrics") if isinstance(ev.get("metrics"), Mapping) else {}
+    created, kind = ev.get("created_at"), ev.get("event_type")
+    boundary = runtime_summary._strict_rfc3339(created)[1]
+    aged_or_dropped = None
+    if _lifecycle_trace_id(ev):
+        # Every one is listed until newer ones push it off the end of the bounded list.
+        listed = {entry[0] for entry in named if entry[4:5] == ["recent_lifecycle"]}
+        if len(listed) < runtime_summary._DEFAULT_RECENT_LIFECYCLE_EVENT_LIMIT:
+            return True
+        aged_or_dropped = False
+    if kind == runtime_summary.PERSONA_INSTRUMENT_COUNTERFACTUAL_EVENT_TYPE:
+        key = tuple(str(meta.get(k) or "").strip() for k in ("decision_id", "instrument_id"))
+        rows = stored.get("instrument_counterfactuals") or ()
+        kept = {(str(r.get("decision_id")), str(r.get("instrument_id"))) for r in rows if isinstance(r, Mapping)}
+        if all(key) and key not in kept and len(rows) < runtime_summary._MAX_INSTRUMENT_COUNTERFACTUAL_ROWS:
+            return True
+    echo = meta.get("derived_from_threshold_evaluation") is True
+    # A metric is kept until one at least as late replaces it.
+    for metric, carriers in _NAMED_METRICS.items():
+        if echo or not any(key in metrics for key in carriers):
+            continue
+        own = ev.get(f"{metric}_as_of")
+        seen_at = _parse(own.strip() if isinstance(own, str) else None) or _parse(created)
+        held = [at for entry in named if entry[4:5] == [metric] and (at := _parse(entry[1]))]
+        if seen_at is not None and not any(at >= seen_at for at in held):
+            return True
+    series = [("quarter", runtime_summary._quarter_observation(dict(ev), str(created), boundary))]
+    if not echo:
+        series += [("order", row) for row in runtime_summary._order_execution_observations(dict(ev))]
+    newest = [at for entry in named if entry[4:5] in (["quarter"], ["order"]) and (at := _parse(entry[1]))]
+    for source, row in series:
+        if row is None:
+            continue
+        probe = {"paper_account_lineage_binding_ids": stored.get("paper_account_lineage_binding_ids"),
+                 "quarter_equity_observations": [{**row, "binding_id": _event_binding_id(ev, meta)}]}
+        runtime_summary._bound_account_series(probe, event_at=max(newest, default=None))
+        if not probe["quarter_equity_observations"]:
+            aged_or_dropped = False
+            continue
+        # A quarter row is kept once however many reads state it; an order row is kept per event.
+        if source != "quarter" or not any(
+                entry[4:5] == ["quarter"] and _parse(entry[1]) == _parse(row.get("as_of"))
+                and entry[5] == _row_facts(row) for entry in named):
+            return True
+    return aged_or_dropped
+
+
 def _older_writer_readable(
-    found: Mapping[Any, tuple[Any, ...]], named: Sequence[Sequence[Any]], bounds: Sequence[Any], arrival_id: Any,
+    stored: Mapping[str, Any], found: Mapping[Any, tuple[Any, ...]], named: Sequence[Sequence[Any]],
+    bounds: Sequence[Any], arrival_id: Any,
 ) -> list[tuple[Any, ...]]:
     """The events of ``found`` the older writer can have read of the ``bounds`` binding, from what it kept.
 
     Those it named it did. Another one counts only if reading it could have left the file as it is:
-    a heartbeat or a lifecycle identity needs the file to keep one of that binding, and a valuation
-    would still be in its quarter series. A heartbeat, or a kind that leaves nothing, must also have
-    been ingested by the last arrival: nothing else shows it was read. A database can ingest state
-    snapshots in another order than they were delivered in, so a later one counts too, except that
-    at the first instant it has to state a limit, or it could start the ladder later.
+    nothing it would have kept may be missing, and a heartbeat needs the file to keep one of that
+    binding. Unless a bounded list or series can have dropped it, it must also have been ingested by
+    the last arrival: nothing else shows it was read. A database can ingest state snapshots in another
+    order than they were delivered in, so a later one counts too, except that at the first instant it
+    has to state a limit, or it could start the ladder later.
     ``found`` is ``(time, kind, binding, event, ingest position)``. Without a recorded arrival, or a
     position for it, there is no order to hold anything to; an arrival not found proves none.
     """
@@ -1976,22 +2047,17 @@ def _older_writer_readable(
     ids = {entry[0] for entry in named}
     own = [entry for entry in named if entry[3] in (bounds[0], None, "")]
     beat_kept = any(entry[2] == "heartbeat" or entry[4:5] == ["switch_heartbeat"] for entry in own)
-    lifecycle_kept = any(entry[4:5] in (["lifecycle"], ["recent_lifecycle"]) for entry in own)
-    newest = max((at for entry in named if entry[4:5] == ["quarter"] and (at := _parse(entry[1]))), default=None)
     cut = last[4] if last is not None else None
     first = _parse(bounds[1])
 
     def can_have_read(seen: tuple[Any, ...]) -> bool:
         at, kind, _, ev, seq = seen
+        missing = _left_trace_missing(stored, named, ev)
+        if missing is not None:
+            return not missing
         in_order = isinstance(cut, int) and isinstance(seq, int) and seq <= cut
         if kind == "heartbeat":
             return beat_kept and in_order
-        if _lifecycle_trace_id(ev):
-            return lifecycle_kept
-        if kind == "pnl_snapshot":
-            # The series drops what is older than the previous quarter of its newest row.
-            seen_at = _parse(at)
-            return bool(newest and seen_at and (newest - seen_at).days > 92)
         if in_order or kind != "runtime_state_snapshot":
             return in_order
         facts = (ev.get("metadata") or {}).get("risk_policy_facts")
@@ -2049,7 +2115,7 @@ def _named_event_unproven(
     bounds = _older_binding_bounds(stored)
     older_names = len(stored.get(NAMED_EVENTS_KEY) or []) if noted else len(required)
     if bounds and _binding_end_unread(bounds, _older_writer_readable(
-            found, required[:older_names], bounds, _bounds_arrival_id(stored))):
+            stored, found, required[:older_names], bounds, _bounds_arrival_id(stored))):
         return True
     for index, (event_id, at, kind, binding, *source) in enumerate(required):
         if event_id not in found:
@@ -7721,6 +7787,8 @@ def apply_event(current: dict[str, Any], event: Mapping[str, Any], *, observatio
 def _apply_event(current, event, *, observation, metadata) -> None:
     if str(current.get("deployment_stage") or "").lower() != "paper":
         return
+    # Marked before anything asks whose summary this is; an older writer's already carries the mark.
+    current.setdefault(HEARTBEAT_SEEN_KEY, "")
     _drop_unbounded_account(current)
     pool_id = current.get("capital_pool_id")
     runtime_binding_id = _current_runtime_binding_id(current)
@@ -7741,6 +7809,13 @@ def _apply_event(current, event, *, observation, metadata) -> None:
         if _is_policy_key_pre_upgrade_unverified(current, pool_str):
             preserve_stored_policy_evidence(current, pool_id=pool_str)
             _quarantine_pre_upgrade_policy_key(current, pool_str, include_latest_event_at=False)
+        if not had_pool_evidence and NAMED_EVENTS_KEY in current:
+            # The older writer kept no ladder evidence for what it named: the history stays unproven.
+            p_str, ev_store, ev_entry, _ = _ladder_evidence_entry(current, pool_id)
+            if p_str is not None:
+                ev_entry["pre_upgrade_unverified"] = True
+                _save_ladder_evidence(current, ev_store, p_str, ev_entry)
+                had_pool_evidence = True
         raw_meta_policy = (metadata or {}).get("risk_policy_facts")
         if isinstance(raw_meta_policy, Mapping):
             _record_ladder_evidence(
@@ -7776,8 +7851,6 @@ def _apply_event(current, event, *, observation, metadata) -> None:
     if event_type == "heartbeat":
         current[HEARTBEAT_SEEN_KEY] = _bounded_ladder_text(
             str(event.get("event_id") or ""), _MAX_LADDER_BINDING_ID_BYTES) or ""
-    else:
-        current.setdefault(HEARTBEAT_SEEN_KEY, "")  # a summary this writer started
     if event_type in ("runtime_state_snapshot", "heartbeat"):
         raw_account = metadata.get("account_facts")
         if isinstance(raw_account, Mapping):

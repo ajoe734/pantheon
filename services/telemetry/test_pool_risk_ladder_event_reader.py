@@ -2979,3 +2979,150 @@ def test_r64_the_event_that_moves_the_binding_is_replayed_whatever_its_type(
             assert served["pool_drawdown_ladder_history"]["history_complete"] is True
             assert _risk(served) == _risk(fresh)
             _assert_probes(monkeypatch, served, fresh, history, passes=True)
+
+
+def _project(path, events):
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    for event in events:
+        store.project_event(copy.deepcopy(event))
+    served = store.get(events[-1]["runtime_id"], tenant_id="tenant-dev")
+    store.close()
+    return served
+
+
+@pytest.mark.parametrize("start", ["no_source", "retained", "listed"])
+@pytest.mark.parametrize("source", ["drawdown", "lifecycle_risk", "lifecycle_order", "counterfactual",
+                                    "counted_fill"])
+def test_r65_an_older_file_that_only_named_events_is_not_a_new_one(
+    postgres, tmp_path, monkeypatch, start, source,
+):
+    """The older writer stored no policy, row or second binding: only what it read ``early`` as."""
+    _, rest, early = _r57_case("drawdown") if source == "drawdown" else _r59_case(source)[:3]
+    rest = [e for e in rest if e["event_type"] not in ("risk_evaluation", "order_submitted")]
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, [early])
+    history = [early, *rest]
+    fresh = _fresh(tmp_path, history)
+    if start == "no_source":
+        _boot_without_inventory(path, [early])
+    else:
+        inventory = [early] if start == "listed" else None
+        _upgrade(path, [early], postgres([early]), inventory, _through([early]) if inventory else None)
+    served = _project(path, rest)
+    assert served["pool_drawdown_ladder_history"]["history_complete"] is (start == "listed")
+    _assert_probes(monkeypatch, served, fresh, history, passes=False)
+    database = postgres(history)
+    for _ in range(2):
+        served = _upgrade(path, history, database, history, _through(history))
+        assert served["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
+        assert _risk(served) == _risk(fresh)
+        _assert_probes(monkeypatch, served, fresh, history, passes=False)
+
+
+def test_r65_a_summary_this_writer_started_is_not_an_older_one(tmp_path):
+    _, rest, _ = _r57_case("drawdown")
+    path = tmp_path / "new.json"
+    for events in (rest[:1], rest[1:]):
+        served = _project(path, events)
+    assert served["pool_drawdown_ladder_history"] == _fresh(tmp_path, rest)["pool_drawdown_ladder_history"]
+    assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+    stored = path.read_text()
+    assert prs.NAMED_EVENTS_KEY not in stored
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+@pytest.mark.parametrize("shape, kind", [
+    ("first", "lifecycle"), ("latest", "lifecycle"), ("first", "order"), ("first", "fill"),
+    ("latest", "marks_unavailable"),
+])
+def test_r65_a_read_whose_trace_the_older_file_lacks_shows_no_end(
+    postgres, tmp_path, monkeypatch, shape, kind, start,
+):
+    """The older writer keeps a receipt, order row or quarter row of each such read."""
+    older, continued, early = _r63_case(shape, "read")
+
+    def event(name, event_type, hour, **extra):
+        out = dict(copy.deepcopy(early), event_id=name, event_type=event_type, metrics={}, metadata={},
+                   created_at=_r53_at(early, hour), **extra)
+        out.pop("pnl_as_of", None)
+        return out
+
+    extra = []
+    if kind == "lifecycle":
+        # The file names one lifecycle read; a second one it read would be listed with it.
+        hour = "05:00" if shape == "first" else "03:00"
+        extra = [event("named", "risk_evaluation", hour, trace_id="trace-named")]
+        older.insert(1, extra[0])
+        other = event("other", "risk_evaluation", "04:00", trace_id="trace-other")
+    elif kind in ("order", "fill"):
+        other = event("other", "order_submitted" if kind == "order" else "paper_fill_simulated", "04:00")
+    else:
+        other = event("other", "runtime_state_snapshot", "04:00")
+        other["metadata"] = {"performance_telemetry": {"status": "marks_unavailable"}}
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    if continued:
+        _project(path, continued)
+    history = [*older, *continued]
+    by_time = sorted(history, key=lambda e: e["created_at"])
+    fresh = _fresh(tmp_path, by_time)
+    unlisted = {e["event_id"] for e in extra}
+    arrived = [e for e in history if e is not early]
+    listed = [e for e in by_time if e is not early and e["event_id"] not in unlisted]
+    if start == "no_source":
+        _boot_without_inventory(path, listed)
+    if kind in ("order", "fill"):
+        database = postgres([arrived[0], other, *arrived[1:]])
+    else:
+        database = postgres([*arrived, other])
+    kept = sorted([other, *listed], key=lambda e: e["created_at"])
+    inventory = kept if kind == "marks_unavailable" else listed
+    for _ in range(2):
+        served = _upgrade(path, kept, database, inventory, _through(listed))
+        assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
+        _assert_probes(monkeypatch, served, fresh, by_time, passes=False)
+    database = postgres(history)
+    for _ in range(2):
+        served = _upgrade(path, by_time, database, [e for e in by_time if e["event_id"] not in unlisted],
+                          _through(by_time))
+        assert served["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert _risk(served) == _risk(fresh)
+
+
+@pytest.mark.parametrize("mode", ["idle", "valuation"])
+def test_r65_a_derived_echo_the_older_writer_read_still_shows_its_end(
+    postgres, tmp_path, monkeypatch, mode,
+):
+    """A derived valuation writes no quarter row or metric, and still sets the first instant."""
+    days = snap._trading_days_from(date(2026, 12, 8), 20)
+    rt = f"rt-r65-echo-{mode}"
+    echo = snap._r49_read("valuation", rt, days[0], "04")
+    echo["metadata"] = {"derived_from_threshold_evaluation": True}
+    history = [echo, *(snap._r49_read(mode, rt, d) for d in days)]
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, history)
+    fresh = _fresh(tmp_path, history)
+    database = postgres(history)
+    for _ in range(2):
+        served = _upgrade(path, history, database, history, _through(history))
+        assert served["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert _risk(served) == _risk(fresh)
+        _assert_probes(monkeypatch, served, fresh, history, passes=True)
+
+
+@pytest.mark.parametrize("snapshots, refused", [(4999, False), (5000, True)])
+def test_r65_both_cursors_share_one_event_budget(postgres, snapshots, refused):
+    """A named plain heartbeat the history leaves out still counts, once, against the 5000 events."""
+    base = dict(_history(0, True)[0], created_at="2026-12-08T06:00:00Z", metadata={})
+    events = [dict(base, event_id=f"read-{n}") for n in range(snapshots)]
+    beat = dict(base, event_id="beat", event_type="heartbeat", created_at="2026-12-08T02:00:00Z")
+    read = postgres([beat, *events]).pool_risk_ladder_events
+    result = read(**_scope(events), order_event_ids=["beat", "read-0"])
+    if refused:
+        assert result == {"complete": False, "reason": "ladder_row_limit"}
+    else:
+        assert result["complete"] is True
+        ids = {e["event_id"] for e in result["events"]} | {a["event_id"] for a in result["order_anchors"]}
+        assert len(ids) == 5000

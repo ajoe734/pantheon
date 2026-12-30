@@ -1337,6 +1337,7 @@ def build_postgres_event_reader(
         seen: dict[str, str] = {}
         total = None
         previous = None
+        unnamed = 0  # history ids the named cursor did not already return
         async with pool.acquire(timeout=5.0) as conn:
             async with conn.transaction(isolation="repeatable_read", readonly=True):
                 if order_event_ids:
@@ -1394,8 +1395,13 @@ def build_postgres_event_reader(
                             return {"complete": False, "reason": "ladder_row_limit"}
                         if row["total"] != total or row["ordinal"] != len(events) + 1:
                             return {"complete": False, "reason": "ladder_page_gap"}
-                        if not row.get("held") and row["payload"] is None:
-                            return {"complete": False, "reason": "ladder_byte_limit"}
+                        if not row.get("held"):
+                            unnamed += 1
+                            # One event budget for both cursors, each id counted once (#9448).
+                            if len(named_events) + unnamed > 5000:
+                                return {"complete": False, "reason": "ladder_row_limit"}
+                            if row["payload"] is None:
+                                return {"complete": False, "reason": "ladder_byte_limit"}
                         event = dict(named_events[row["event_id"]]) if row.get("held") else _json.loads(row["payload"])
                         eid = row["event_id"]
                         if not isinstance(eid, str) or not eid.strip() or eid in seen:
