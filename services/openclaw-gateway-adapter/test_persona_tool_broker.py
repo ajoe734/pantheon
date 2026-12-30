@@ -1577,6 +1577,105 @@ def test_p0b_two_tenant_sessions_correlate_tool_broker_and_owner_readback(tmp_pa
     ).status_code == 404
 
 
+@pytest.mark.parametrize("native", [False, True], ids=["v2", "v3"])
+def test_daily_snapshot_citation_from_visible_result_only(tmp_path, monkeypatch, native):
+    from services.persona import persona_cycle_controller as cc
+
+    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "true" if native else "false")
+    monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_PERSONA_IDS", f"{ALPHA},{BETA}")
+    client, _, _, seed, get, headers = _seed_persona_owner_app(tmp_path, monkeypatch)
+    profile = PERSONA_NATIVE_AGENT_TOOL_PROFILE if native else PERSONA_AGENT_TOOL_PROFILE
+    registry = Registry()
+    broker = PersonaToolBroker(
+        BrokerConfig(enabled=True, token=TOKEN, state_path=str(tmp_path / "broker.sqlite3")),
+        agent_lookup=registry, memory_get=Memory(), capability_get=get,
+        gateway_catalog_get=_ok_gateway_catalog([_runtime_tool_descriptor(t) for t in profile["allow"]]),
+    )
+    tool = "persona_capability_snapshot"
+    case = {"groups": {}}
+    for pid, tenant in ((ALPHA, "tenant-alpha"), (BETA, "tenant-beta")):
+        registry.agents[pid]["tools"] = copy.deepcopy(profile)
+        seed(snapshot_id=f"snap-{pid}", persona_id=pid, tenant_id=tenant, effective_tools=profile["allow"])
+
+    def turn(pid, tenant, mode):
+        session = f"{tenant}-{mode}"
+        run = broker.register_run(pid, "daily_cycle", session, tenant_id=tenant)
+        key = f"agent:{pid}:openai-user:{session}"
+        kwargs = dict(agent=pid, run_id=session, session_key=key)
+        if native:
+            auth = broker.handle(authorization=f"Bearer {TOKEN}", authorize_only=True, body={
+                "tool": "tool_call", "agent_id": pid, "run_id": session, "session_key": key,
+                "tool_call_id": "outer", "params": {"id": f"openclaw:pantheon-persona-tools:{tool}", "args": {}},
+            })
+            assert auth.status_code == 200 and auth.body["resolved_tool_target"] == tool
+            assert "result" not in auth.body
+            assert broker.run_record(run["run_ref"])["calls"][0]["canonical_ids"] == []
+
+        proposal = PROPOSAL
+        result = None
+        if mode != "no_read":
+            response = call(broker, tool, {}, **kwargs)
+            assert response.status_code == 200
+            result = response.body["result"]  # The plugin serializes only this object.
+            assert result["catalog_status"] in {"verified", "partial"} and result["owner_status"] == "ok"
+            if mode == "cite":
+                proposal = {"kind": "no_action", "reason": "Checked available tools and stayed solo.",
+                            "evidence_refs": [], "case_file_item_ids": [result["canonical_ref"]]}
+        assert call(broker, "persona_memory_recall", {"query": "daily"}, **kwargs).status_code == 200
+        assert call(broker, "persona_proposal_submit", proposal, **kwargs).status_code == 200
+
+        record = broker.run_record(run["run_ref"])
+        output, returned = cc.output_from_tool_record(record, pid, run["run_ref"])
+        cc.check_case_file_citations(output, case, returned)
+        use, sources = {}, {}
+        cc._record_tool_use(use, record, record["calls"], sources)
+        cc._record_tool_citations(use, output, sources)
+        assert use["cited_native_targets"] == ([tool] if native and mode == "cite" else [])
+        assert output.proposals[0].case_file_item_ids == proposal["case_file_item_ids"]
+        assert not use["child_spawn"]
+        if result:
+            owner = client.get(f"/api/capability-snapshots/{result['snapshot_id']}", headers=headers(tenant))
+            assert owner.status_code == 200 and owner.json()["persona_id"] == pid
+            assert owner.json()["snapshot_id"] == result["snapshot_id"] == run["snapshot_id"]
+            receipt = next(c for c in record["calls"] if c["tool"] == tool)
+            assert receipt["canonical_ids"] == [result["canonical_ref"]]
+            assert result["evidence_refs"] == owner.json()["source_refs"]
+        return result, output.proposals[0], returned
+
+    alpha, proposal, ids = turn(ALPHA, "tenant-alpha", "cite")
+    beta, _, _ = turn(BETA, "tenant-beta", "cite")
+    for bad in ("", alpha["snapshot_id"], *alpha["evidence_refs"], beta["canonical_ref"]):
+        with pytest.raises(cc.CaseFileCitationError):
+            cc.check_proposal_citations(proposal.model_copy(update={"case_file_item_ids": [bad]}), case, ids)
+    turn(ALPHA, "tenant-alpha", "unused")
+    _, _, other_run_ids = turn(ALPHA, "tenant-alpha", "no_read")
+    with pytest.raises(cc.CaseFileCitationError):
+        cc.check_proposal_citations(proposal, case, other_run_ids)
+
+
+def test_daily_snapshot_without_owner_confirmation_has_no_receipt(tmp_path):
+    owner = dict(persona_id=ALPHA, status="allowed", executable=True, run_purpose="daily_cycle",
+                 snapshot_binding="explicit_snapshot_id", snapshot_id="snap-bound",
+                 effective_tools=PERSONA_AGENT_TOOL_PROFILE["allow"],
+                 source_refs=["capability_snapshot:untrusted"], canonical_ref="capability_snapshot:untrusted")
+    broker = PersonaToolBroker(
+        BrokerConfig(enabled=True, token=TOKEN, state_path=str(tmp_path / "broker.sqlite3")),
+        agent_lookup=Registry(), memory_get=Memory(), capability_get=lambda *a, **kw: owner,
+        gateway_catalog_get=_ok_gateway_catalog(),
+    )
+    for i, change in enumerate(({"snapshot_id": None}, {"tenant_id": "tenant-beta"},
+                                {"run_purpose": "consultation"}, {"snapshot_binding": "latest_for_purpose"})):
+        session = f"unconfirmed-{i}"
+        run = broker.register_run(ALPHA, "daily_cycle", session, tenant_id="tenant-alpha", snapshot_id="snap-bound")
+        with pytest.MonkeyPatch.context() as patch:
+            for key, value in change.items():
+                patch.setitem(owner, key, value)
+            response = call(broker, "persona_capability_snapshot", {}, run_id=session,
+                            session_key=f"agent:{ALPHA}:openai-user:{session}")
+        assert response.status_code == 200 and "canonical_ref" not in response.body["result"]
+        assert broker.run_record(run["run_ref"])["calls"][0]["canonical_ids"] == []
+
+
 def test_p0b_historical_session_reads_original_snapshot_after_revision_switch(tmp_path, monkeypatch):
     _, _, cap_owner, upsert_snap, capability_get, _ = _seed_persona_owner_app(tmp_path, monkeypatch)
     upsert_snap(
@@ -1673,6 +1772,7 @@ def test_p0b_degraded_owner_gateway_revocation_and_pin_drift_fail_closed(tmp_pat
     gw_down = call(broker_gw_down, "persona_capability_snapshot", {}, agent=ALPHA, run_id="r-gw",
                    session_key="agent:persona-alpha:openai-user:s-gw-down")
     assert gw_down.status_code == 200
+    assert "canonical_ref" not in gw_down.body["result"]
     assert gw_down.body["result"]["effective"] == []
     assert gw_down.body["result"]["gateway_status"] == "unavailable"
     assert gw_down.body["result"]["unknown_or_degraded"]
@@ -1848,6 +1948,8 @@ def test_p0b_forged_identity_purpose_guard_legacy_profile_and_pagination_cursor(
     # Legacy run_record preserves original schema (no tenant_id/snapshot_id added when unset).
     legacy_record = broker.run_record(legacy_ref)
     assert "tenant_id" not in legacy_record and "snapshot_id" not in legacy_record
+    assert "canonical_ref" not in unbound_snap.body["result"]
+    assert broker.run_record(unbound_ref)["calls"][0]["canonical_ids"] == []
     assert broker.run_record(unbound_ref)["run_ref"] == unbound_ref
 
 
@@ -5510,6 +5612,9 @@ def test_p0b_chronological_current_authority_widening_narrowing_expiry_revocatio
     assert exp_owner["executable"] is False and exp_owner["effective_tools"] == []
     assert exp_owner["snapshot_id"] == "snap-chron-v1" and exp_owner["current_snapshot_id"] == "snap-chron-v4-expired"
     assert call(broker, "persona_memory_recall", {"query": "expired"}, agent=ALPHA, run_id="r-c1", session_key=sk1).status_code == 403
+    expired = call(broker, "persona_capability_snapshot", {}, agent=ALPHA, run_id="r-c1", session_key=sk1)
+    assert expired.status_code == 403 and expired.body["reason"] == "capability_expired"
+    assert "result" not in expired.body
     with pytest.raises(BrokerRefusal) as exp_reg:
         broker.register_run(ALPHA, "daily_cycle", "s-exp-reg", tenant_id="tenant-alpha", snapshot_id="snap-chron-v1")
     assert exp_reg.value.status_code == 403 and exp_reg.value.reason == "capability_expired"
