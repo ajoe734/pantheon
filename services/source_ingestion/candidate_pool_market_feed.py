@@ -27,6 +27,7 @@ import os
 import re
 import threading
 from datetime import date, datetime, timedelta, timezone
+from itertools import groupby
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -890,63 +891,114 @@ def _flow_partitions(paths: Sequence[Path], first_session: str, coverage: str) -
 _ROW_SYMBOL = re.compile(rb'"symbol(?:_canonical)?"\s*:\s*"?\s*([0-9A-Za-z]+)')
 
 
-def _iter_flow_rows(path: Path, codes: frozenset[bytes]) -> Iterable[dict[str, Any]]:
-    """Rows of ``path`` that may belong to ``codes`` (bare, upper case); other symbols are skipped before parsing.
+# A process-local index of the lines which contributed a value or revision. Normalized run files
+# have no content manifest. A cold read must examine all of them. The keyed digest covers only the
+# surviving rows, so it cannot certify either run-file coverage or the earliest publication time.
+_FlowSignature = tuple[tuple[Path, int, int, int, int, int], ...]
+_FlowLines = dict[Path, tuple[int, ...]]
+_FLOW_INDEX: dict[tuple[Any, ...], _FlowLines] = {}
 
-    A line is skipped only when it names symbols and none has a wanted code in any spelling (``2330``,
-    ``2330.TW``, ``2330.TWSE``). A line without a readable symbol or with escaped characters is parsed.
-    """
+
+def _flow_signature(paths: Sequence[Path]) -> _FlowSignature:
+    # The aggregate market signature misses same-sized replacements of an older file.
+    return tuple((p, s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                 for p in paths for s in (p.stat(),))
+
+
+def _iter_flow_rows(
+    path: Path, codes: frozenset[bytes], offsets: tuple[int, ...] | None = None,
+) -> Iterable[tuple[int, dict[str, Any]]]:
+    """Positions are in the uncompressed stream. Seek only forward, including in corrected gzip files."""
     with (gzip.open if path.suffix == ".gz" else open)(path, "rb") as handle:
-        for line in handle:
-            if b"\\u00" not in line:
-                named = _ROW_SYMBOL.findall(line)
-                if named and not any(code.upper() in codes for code in named):
-                    continue
-            if line.strip():
-                yield json.loads(line)
+        if offsets is not None:
+            for offset in offsets:
+                handle.seek(offset)
+                yield offset, json.loads(handle.readline())
+            return
+        position = 0
+        while block := handle.read(256 * 1024):
+            if not block.endswith(b"\n"):
+                block += handle.readline()
+            escaped = b"\\" in block
+            start = 0
+            while start < len(block):
+                end = block.find(b"\n", start)
+                if end == -1:
+                    end = len(block)
+                named = _ROW_SYMBOL.findall(block, start, end)
+                if (not named or not codes.isdisjoint(named)
+                        or (escaped and block.find(b"\\u00", start, end) >= 0)):
+                    line = block[start:end]
+                    if line.strip():
+                        yield position + start, json.loads(line)
+                start = end + 1
+            position += len(block)
 
 
-def _read_flow_series(
-    paths: Sequence[Path], fields: Sequence[tuple[str, str]], symbols: Sequence[str], sessions: Iterable[str],
-) -> dict[tuple[str, str], dict[str, list[dict[str, Any]]]]:
-    """``{(dataset, field): {symbol: rows}}`` of the symbols and sessions; rows by session, then by revision.
+_FlowField = tuple[str, str]
+_FlowKey = tuple[_FlowField, str, str]
+_FlowVersion = tuple[datetime, datetime, str, float, Path, int]
 
-    Several stored copies of one value (an old file beside one with a corrected available time) become one row
-    with the earliest available time. A changed value is a revision and stays, also when it changes back.
-    No value is visible before 20:00 Taipei of its trade date, when the exchange publishes the final report: the
-    official adapter stores 18:00 for a row whose source gave no time, which is not evidence of publication.
-    """
-    from .feature_catalogue import (
-        _COLLECTOR_FLOW_HOUR,
-        FeatureCatalogueError,
-        default_available_time,
-        observations_from_row,
-        parse_time,
-    )
 
-    wanted = frozenset(symbols)
-    codes = frozenset(symbol.partition(".")[0].encode() for symbol in symbols)
-    published = {day: parse_time(default_available_time(day, 0, hour=_COLLECTOR_FLOW_HOUR)) for day in sessions}
-    declared = frozenset(fields)
+def _flow_versions(
+    paths: Sequence[Path], fields: Sequence[_FlowField], wanted: frozenset[str], codes: frozenset[bytes],
+    published: Mapping[str, datetime], index: _FlowLines | None,
+) -> tuple[dict[_FlowKey, list[_FlowVersion]], bool]:
+    from . import feature_catalogue as catalogue
+
+    versions: dict[_FlowKey, list[_FlowVersion]] = {}
     datasets = sorted({dataset for dataset, _ in fields})
-    versions: dict[tuple[tuple[str, str], str, str], list[tuple[datetime, datetime, str, float]]] = {}
-    for path in sorted(paths):
-        for row in _iter_flow_rows(path, codes):
+    declared = frozenset(fields)
+    outside_window = False
+    projection = [(field, catalogue.get_dataset_spec(field[0]), catalogue.get_field(*field))
+                  for field in declared]
+    zero_lag = all(catalogue.lag_days_for(*field) == 0 for field in declared)
+    for path in paths:
+        if index is not None and path not in index:
+            continue
+        for offset, row in _iter_flow_rows(path, codes, index[path] if index is not None else None):
             meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
             nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
             ingest = meta.get("ingest_time") or meta.get("available_time")
+            # The collector stores the publication instant next to the normalized row.
+            # Project its zero-lag fields together; the catalogue otherwise parses and
+            # formats the same timestamp three times per symbol. Unusual rows (including
+            # official rows and rows carrying overrides) keep the full catalogue path.
+            if (zero_lag and datasets and nrow.get("dataset") == "tw_institutional_flow" and not nrow.get("date")
+                    and isinstance(nrow.get("trade_date"), str) and nrow["trade_date"] in published
+                    and not nrow.get("availability_lag_days")
+                    and not nrow.get("available_time") and not nrow.get("ingest_time")
+                    and ingest and catalogue.is_collector_flow_row(datasets[0], nrow)):
+                stored = _parse_stored_available_time(meta.get("available_time"))
+                if stored is not None:
+                    source = catalogue._collector_flow_row(nrow)
+                    symbol = _canonical(source.get("symbol_canonical") or source.get("symbol"))
+                    if symbol in wanted:
+                        day = source["date"]
+                        available = max(stored, published[day])
+                        for field, spec, entry in projection:
+                            if spec.venue and str(source.get("venue") or "").upper() != spec.venue.upper():
+                                continue
+                            value = catalogue._row_value(spec, entry, source)
+                            if value is not None:
+                                versions.setdefault((field, symbol, day), []).append(
+                                    (available, stored, str(ingest), value, path, offset))
+                    continue
             for dataset in datasets if nrow else ():
                 source = _with_stored_available_time(dataset, nrow, meta)
                 try:
-                    observations = observations_from_row(dataset, source, ingest_time=str(ingest) if ingest else None)
-                except FeatureCatalogueError:
+                    observations = catalogue.observations_from_row(dataset, source, ingest_time=str(ingest) if ingest else None)
+                except catalogue.FeatureCatalogueError:
                     continue
                 if not observations:
                     continue
                 day, symbol = observations[0]["event_time"], _canonical(observations[0]["entity"])
-                if symbol not in wanted or day not in published:
+                if symbol not in wanted:
                     continue
-                stored = parse_time(observations[0]["available_time"])
+                if day not in published:
+                    outside_window = True
+                    continue
+                stored = catalogue.parse_time(observations[0]["available_time"])
                 exact = _parse_stored_available_time(source.get("available_time"))
                 if exact is not None and exact > stored:
                     stored = exact  # the catalogue drops the fraction of a second of an official row
@@ -954,19 +1006,70 @@ def _read_flow_series(
                 for obs in observations:
                     if (dataset, obs["field"]) in declared:
                         versions.setdefault(((dataset, obs["field"]), symbol, day), []).append(
-                            (available, stored, obs["ingest_time"], obs["value"]))
-    out: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = {field: {} for field in fields}
-    texts: dict[datetime, str] = {}  # one string per instant: a day's rows share it
+                            (available, stored, obs["ingest_time"], obs["value"], path, offset))
+    return versions, outside_window
+
+
+def _flow_revisions(versions: dict[_FlowKey, list[_FlowVersion]]) -> Iterable[tuple[_FlowKey, _FlowVersion]]:
+    """Keep the first copy of each consecutive value, including changes back and stable ingest ties."""
     for key in sorted(versions):
-        field, symbol, day = key
-        rows = out[field].setdefault(symbol, [])
         previous = None
-        for available, _, _, value in sorted(versions.pop(key), key=lambda v: v[:3]):
-            if previous is not None and value == previous:
-                continue
-            previous = value
-            text = texts.setdefault(available, available.isoformat().replace("+00:00", "Z"))
-            rows.append({"event_time": day, "available_time": text, "value": value})
+        for version in sorted(versions.pop(key), key=lambda v: v[:3]):
+            if version[3] != previous:
+                previous = version[3]
+                yield key, version
+
+
+def _read_flow_series(
+    paths: Sequence[Path], fields: Sequence[_FlowField], symbols: Sequence[str], sessions: Iterable[str],
+) -> dict[_FlowField, dict[str, list[dict[str, Any]]]]:
+    """Read a day at a time. Only reuse offsets proven by a full scan of the very same sources."""
+    from .feature_catalogue import _COLLECTOR_FLOW_HOUR, default_available_time, parse_time
+
+    wanted = frozenset(symbols)
+    # Canonical codes are digits with at most one letter. Include both cases so the
+    # prefilter can compare the regex matches without allocating uppercase copies.
+    codes = frozenset(code for symbol in symbols for code in
+                      (symbol.partition(".")[0].encode(), symbol.partition(".")[0].lower().encode()))
+    published = {day: parse_time(default_available_time(day, 0, hour=_COLLECTOR_FLOW_HOUR)) for day in sessions}
+    ordered = sorted(paths)
+    out: dict[_FlowField, dict[str, list[dict[str, Any]]]] = {field: {} for field in fields}
+    texts: dict[datetime, str] = {}
+
+    def emit(versions: dict[_FlowKey, list[_FlowVersion]]) -> _FlowLines:
+        selected: dict[Path, set[int]] = {}
+        for (field, symbol, day), (available, _, _, value, path, offset) in _flow_revisions(versions):
+            selected.setdefault(path, set()).add(offset)
+            if available not in texts:
+                texts[available] = available.isoformat().replace("+00:00", "Z")
+            out[field].setdefault(symbol, []).append(
+                {"event_time": day, "available_time": texts[available], "value": value})
+        return {p: tuple(sorted(lines)) for p, lines in selected.items()}
+
+    request = (tuple(fields), tuple(symbols))
+    for directory, group in groupby(ordered, key=lambda path: path.parent):
+        runs = list(group)
+        day = directory.name.removeprefix("date=")
+        signature = _flow_signature(runs)
+        key = (request, signature)
+        with _CACHE_LOCK:
+            index = _FLOW_INDEX.get(key) if day in published else None
+        versions, outside_window = _flow_versions(runs, fields, wanted, codes, published, index)
+        if any(event != day for _, _, event in versions):
+            # A partition can be dated by availability. A revision from another directory
+            # could fall between two equal values. Restore the full, stable path order.
+            out = {field: {} for field in fields}
+            emit(_flow_versions(ordered, fields, wanted, codes, published, None)[0])
+            break
+        selected = emit(versions)
+        # Reuse across rolling windows only when every relevant observation belongs
+        # to this partition. Verify the source identities again after the scan.
+        if index is None and not outside_window and day in published and signature == _flow_signature(runs):
+            if len(runs) <= 128 and sum(map(len, selected.values())) <= MAX_FLOW_SYMBOLS * 3:
+                with _CACHE_LOCK:
+                    while len(_FLOW_INDEX) >= MAX_BARS_PER_SYMBOL:
+                        _FLOW_INDEX.pop(next(iter(_FLOW_INDEX)))
+                    _FLOW_INDEX[key] = selected
     return out
 
 
@@ -975,12 +1078,13 @@ def _flow_series(
     sessions: Sequence[str], coverage: str,
 ) -> dict[tuple[str, str], dict[str, list[dict[str, Any]]]]:
     """``_read_flow_series`` over the window, memoised within ``_FLOW_CACHE_MAX_VALUES`` stored values."""
-    key = (str(root), paths[0].parent.parent.as_posix(), fields, symbols, tuple(sessions), coverage, _signature(paths))
+    paths = _flow_partitions(paths, sessions[0], coverage)
+    key = (str(root), "tw_institutional_flow", fields, symbols, tuple(sessions), coverage, _flow_signature(paths))
     with _CACHE_LOCK:
         cached = _FLOW_CACHE.get(key)
     if cached is not None:
         return cached
-    series = _read_flow_series(_flow_partitions(paths, sessions[0], coverage), fields, symbols, sessions)
+    series = _read_flow_series(paths, fields, symbols, sessions)
 
     def size(entry: Mapping[Any, Mapping[str, Sequence[Any]]]) -> int:
         return sum(len(rows) for by_symbol in entry.values() for rows in by_symbol.values())
@@ -1014,7 +1118,9 @@ def _build_with_flows(
             raise CandidatePoolMarketNeedsData(dataset, str(exc)) from exc
     base = build_candidate_pool_market(
         root, [i for i in inputs if str(i["dataset"]) not in _FLOW_DATASETS], decision_day=decision_day)
-    paths = _partitions(root, declared[0][1])  # both datasets are views of one stored dataset
+    # Both catalogued views share these run files. Even a current keyed partition
+    # replaces revisions and has no binding to the complete set of normalized runs.
+    paths = _run_file_partitions(root, _storage_dataset(declared[0][1]))
     if not paths:
         raise CandidatePoolMarketNeedsData(
             declared[0][1], f"governed dataset {declared[0][1]} has no stored partitions")
