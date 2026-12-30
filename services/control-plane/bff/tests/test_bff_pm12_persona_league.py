@@ -3200,3 +3200,17 @@ def test_close_pause_ranking_exclusion_leaves_an_active_row_ranked():
     assert item["ranking_eligible"] and item["rank"] is not None
     leaders = next(b for b in _close_rankings(store)["items"] if b["block_id"] == "pnl-leaders")
     assert "rt-close-a" in [i["runtime_id"] for i in leaders["items"]]
+
+
+@pytest.mark.parametrize("reason, withheld", [
+    ("market_input_session_closed", False), ("market_input_non_official_lineage", True),
+])
+def test_close_pause_rank_is_withheld_for_data_pauses_only(reason, withheld, tmp_path, monkeypatch):
+    """The expected after-close pause keeps its rank; a pause on bad market data does not."""
+    store = _ClosePauseStore()
+    _close_projected_events(_HEARTBEATS[1], read=_close_listed(tmp_path, monkeypatch))(store)
+    _close_admission(reason_code=reason)(store)
+    _close_no_sessions(store)
+    item = _close_item(store, tmp_path)
+    assert (item["rank"] is None) is withheld
+    assert ("inactive_runtime" in item["exclusion_codes"]) is withheld

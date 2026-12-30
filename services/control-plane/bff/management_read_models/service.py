@@ -2481,6 +2481,12 @@ def _strategy_runtime_status(binding: Dict[str, Any]) -> Tuple[str, Optional[str
     return "unknown", f"binding_status_{status or 'missing'}"
 
 
+def _market_input_pause_withholds_rank(binding: Dict[str, Any]) -> bool:
+    """An unresumed market-input pause other than the expected after-close one."""
+    status, reason = _strategy_runtime_status(binding)
+    return status == "paused_market_input" and reason != "market_input_session_closed"
+
+
 def read_strategy_bindings(store: Any) -> Optional[List[Any]]:
     """The RuntimeBinding owner read; None when unavailable (never an empty success)."""
     if store is None or not hasattr(store, "list_runtime_bindings"):
@@ -3178,7 +3184,7 @@ def _trading_pulse_sort_operator_rows(rows: List[Dict[str, Any]]) -> List[Dict[s
 
 def _pulse_comparison_scope(item: Dict[str, Any], metric: str) -> Optional[Dict[str, Any]]:
     ctx = item.get("performance_context") or {}
-    # A live heartbeat does not lift a market-input pause the owner has not resumed.
+    # A live heartbeat does not lift a market-input data pause the owner has not resumed.
     if ctx.get("source_status") in {"stale", "unavailable"} or ctx.get("market_input_paused"):
         return None
     period = (ctx.get("metric_periods") or {}).get(metric) or {}
@@ -5309,7 +5315,7 @@ class ManagementService:
             _pulse_performance(row, raw, snap)
             ctx = row["performance_context"]
             pause_status, pause_reason = _strategy_runtime_status(binding)
-            if pause_status == "paused_market_input":
+            if _market_input_pause_withholds_rank(binding):
                 ctx["market_input_paused"] = True
             if _trading_pulse_stage(row) == "paper" and pause_reason == "market_input_stale" and ctx.get("market_input_paused"):
                 # A degraded summary (no heartbeat, or one reporting a fault) cannot

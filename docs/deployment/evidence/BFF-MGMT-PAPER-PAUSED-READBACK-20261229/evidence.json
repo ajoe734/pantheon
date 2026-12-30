@@ -380,5 +380,20 @@
       "trading pulse, session scope, snapshot freshness, ranking evidence composition, quarterly read latency, portfolio book contract, management cockpit, ledger performance, cross-page probe, telemetry ledger book, pulse operator acceptance": "640 passed, 4 subtests passed"
     },
     "hosted": "not checked"
+  },
+  "review_round_21": {
+    "reviewed_head": "a3e9c9c7dd81",
+    "findings": [
+      "CI run 52658458246 sweep shard 0: two tests in test_cockpit_trading_overview.py failed. Rounds 19 and 20 withheld rank from every unresumed market_input_* pause, including the after-close market_input_session_closed rows that dev ranks."
+    ],
+    "change": "Quarterly and Pulse ranking share one rule: an unresumed market-input pause withholds rank unless its reason is market_input_session_closed. market_input_stale and the data-failure codes are unchanged. The failing test file is unmodified.",
+    "observation": "No production writer of market_input_session_closed was found; it appears only in the cockpit test fixture. The exception keeps that existing dev contract.",
+    "controls": "Two cases over full projections with no monitoring session: session_closed keeps its rank, non_official_lineage is withheld.",
+    "tests_at_fix": {
+      "test_cockpit_trading_overview.py, test_bff_pm12_persona_league.py, test_bff_b3_trading_pulse.py": "413 passed",
+      "test_cockpit_tenant_read_model.py": "71 passed",
+      "other test files matching ranking, pulse, cockpit or pause terms (scripts/ only partly run)": "run per file; every failing BFF, service and e2e file was rerun on an export of origin/dev and showed no failure name absent there, except one test_cockpit_fanout_cpu.py case under parallel load, which passed twice alone"
+    },
+    "hosted": "not checked"
   }
 }

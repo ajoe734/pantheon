@@ -175,7 +175,7 @@ from services.control_plane.bff.management_read_models.service import (
     _management_first_non_empty,
     _shared_fleet_cycle_health,
     _snapshot_meta,
-    _strategy_runtime_status,
+    _market_input_pause_withholds_rank,
 )
 from services.control_plane.bff.management_read_models.trading_performance import (
     admit_trading_scope as _admit_trading_scope,
@@ -9638,7 +9638,7 @@ def _enrich_persona_item_with_bindings(
         "binding_resolution": binding_resolution,
         "runtime_resolution": runtime_resolution,
         "session_resolution": session_resolution,
-        "market_input_paused": _strategy_runtime_status(runtime or {})[0] == "paused_market_input",
+        "market_input_paused": _market_input_pause_withholds_rank(runtime or {}),
         "session_id": (
             runtime_session.get("session_id") or runtime_session.get("id")
             if runtime_session
