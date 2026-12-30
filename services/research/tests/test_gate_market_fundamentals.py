@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 import gzip
 import json
 from pathlib import Path
+import threading
 from typing import Any
 from unittest import mock
 
@@ -3546,6 +3547,9 @@ def test_mixed_resolver_and_factor_visible_versions(mixed_store, ds, field):
 
 @pytest.fixture
 def mixed_readiness(mixed_store, monkeypatch):
+    monkeypatch.setattr(rc, "MARKET_WORK_DONE", threading.Event())
+    for flag in ("CARD_MARKET_READ", "MARKET_READ_RETENTION_PENDING", "MARKET_READ_REFUSED"):
+        monkeypatch.setattr(rw, flag, threading.Event())
     root, dataset = mixed_store
     _write(root, INDEX, "2026-05-20", _index_row(20001))
     _write(root, VALUATION, "2026-05-20", _filing(VALUATION, pe_ratio=12),
@@ -3578,6 +3582,7 @@ def test_mixed_readiness_checks_each_first_read_under_lock(mixed_readiness, ds, 
     assert readiness(mixed, {}) is None
     assert readiness(mixed, {}) is None
     assert reads == [(ds, True, 2)]
+    assert not rw.MARKET_EVALUATION_LOCK.locked()
     with rw.MARKET_EVALUATION_LOCK:
         assert readiness(eps, {}) is None
         assert readiness(mixed, {}) is None
@@ -3607,6 +3612,39 @@ def test_mixed_readiness_defers_without_mutation_then_retries(mixed_readiness, d
     assert not rw.MARKET_EVALUATION_LOCK.locked()
     assert readiness(draft, {}) is None
     assert reads == [(ds, True, 2)]
+    config.dataset_resolver.assert_called_once()
+
+
+def test_mixed_readiness_rechecks_headroom_after_universe_load(mixed_readiness):
+    readiness, config, market, reads = mixed_readiness
+    draft = _draft_card_entry(INDEX, _mixed_artifact(INDEX, "close"))
+    high = (1022 * 1024**2, 1024 * 1024**2)
+    config.memory_probe.side_effect = [config.memory_probe.return_value, high, high]
+    with mock.patch.object(rw, "release_free_memory"):
+        assert readiness(draft, {}).startswith("market_evaluation_over_memory:")
+    assert not reads and not market.mixed_reads
+    assert not rw.MARKET_EVALUATION_LOCK.locked()
+    config.memory_probe.side_effect = None
+    assert readiness(draft, {}) is None
+    assert readiness(_draft_card_entry(VALUATION, _mixed_artifact(VALUATION, "pe_ratio")), {}) is None
+    assert reads == [(INDEX, True, 4), (VALUATION, True, 5)]
+    config.dataset_resolver.assert_called_once()
+
+
+def test_mixed_readiness_caches_source_error_and_releases_lock(mixed_readiness, mixed_store):
+    readiness, config, market, reads = mixed_readiness
+    root, _ = mixed_store
+    assert readiness(_draft_card_entry("eps", _statements_card_artifact("eps")), {}) is None
+    _write(root, INDEX, "2026-05-21").write_bytes(b"invalid gzip")
+    draft = _draft_card_entry(INDEX, _mixed_artifact(INDEX, "close"))
+    expected = f"needs_data:{INDEX}.close:coverage=0/2:uncovered=2317.TW,2330.TW"
+    assert readiness(draft, {}) == expected
+    assert not rw.MARKET_EVALUATION_LOCK.locked()
+    assert "BadGzipFile" in market.mixed_reads[INDEX]
+    with rw.MARKET_EVALUATION_LOCK:
+        assert readiness(draft, {}) == expected
+    assert reads == [(INDEX, True, 2)]
+    assert config.memory_probe.call_count == 2
     config.dataset_resolver.assert_called_once()
 
 
