@@ -4,8 +4,8 @@
   "reviewer": "Codex",
   "phase": "RC6 WP6.5",
   "recorded_at": "2026-12-30",
-  "base_commit": "1eb3693506c3c48041080ba8e3e372c8bb7cee54",
-  "code_commit": "dc75ab0308cf3da9639ec4fbc14e12e29bbe5cca",
+  "base_commit": "856db3f1577328cad339b3919bb77ec2720a777b",
+  "code_commit": "a1ec414a52de05de1a8703ddd4b7d06ba6ab2f3f",
   "delivery_state": "open_pr_pending_review",
   "hosted_receipt": {
     "root_run_id": "52685981233",
@@ -63,20 +63,21 @@
     "Review of 14a6a5677a: the paused-book proof requires every period time the summary states (pnl_at, pnl_period_start_at, pnl_period_end_at, a structured pnl_period, or a date/timestamp-valued pnl_period or pnl_period_label) to be the observation's, because the browser witness reads pnl_period and pnl_period_label first; text display labels stay. A proven stale paper book with a summary PnL now supplies only the missing pnl_period_start_at, pnl_at and pnl_definition from the same observation, keeping PnL (including zero), stale provenance and the raw digest. 34 of the new cases failed on the previous helper.",
     "Review of 070ac6d8e5: period labels naming a date or time must prove the book's start (naive or unparsed values do not); the probe rejects carried metric_periods.pnl or metric_units.pnl contradictions. 26 new cases failed before.",
     "Review of 658b02f9d6: the paused-book proof applies the product's summary join: environment must be paper when deployment_stage is absent, and collected_at (else last_event_at) must not predate activated_at (else created_at) nor be later than the evaluation clock. Five Qinghe-only mutations run on both witnesses with and without scalars (two members), with paper-environment and predecessor-valuation positives; 20 of the 26 new cases failed on the previous helper.",
-    "Review of 92e16914b6 (supersedes the max-of-source-times bound and the total_trades fallback above): the paused-book proof judges currency on the summary, metrics, account_facts, ledger_book, paper_account, book account_facts and samples; cash and initial_cash on every layer; ledger_cash and ledger_cash_fill_count only together; without ledger_fill_count both total_trades and metrics.total_trades must equal the book fill_count; a future source time raises no valuation bound (also in the non-stale recovery path). Qinghe-only mutations run on both witnesses with agreeing-claim positives; 57 of the new cases selected by name failed on the previous helper."
+    "Review of 92e16914b6 (supersedes the max-of-source-times bound and the total_trades fallback above): the paused-book proof judges currency on the summary, metrics, account_facts, ledger_book, paper_account, book account_facts and samples; cash and initial_cash on every layer; ledger_cash and ledger_cash_fill_count only together; without ledger_fill_count both total_trades and metrics.total_trades must equal the book fill_count; a future source time raises no valuation bound (also in the non-stale recovery path). Qinghe-only mutations run on both witnesses with agreeing-claim positives; 57 of the new cases selected by name failed on the previous helper.",
+    "Review of 63da6d7e02 (supersedes the carried-row-only context count check): the probe compares every supplied identity, stage, status, position_count, positions and trade-count claim of runtime_rows, inline pulse.rankings and ranking block items with the registry and telemetry reads; served_trade_count reads total_trades when ledger_fill_count is absent or null in both witnesses. The BFF test projection now uses _project_operator_runtime_state_row and seeds metrics from total_trades. On the previous implementation 39 of the 55 new cases failed."
   ],
   "changed_sha256": {
-    "acceptance/trading_pulse_facts.py": "7641668927975e27323a85113b4046a7446feb1d76c9ec157f0a8895ecb65096",
-    "acceptance/probes/trading-pulse-operator": "59666ab4e4ac04ed35c68e5e7e157ab438bff731075b9ac788575ed13f4c82cd",
-    "acceptance/test_trading_pulse_operator.py": "5d08fd69fa8a0c1d13d9a92c960f9e9e058848ce369f3e35db7228fc8bbc1588",
-    "scripts/run_dev_trading_pulse_readonly_qa.py": "f23967872af9952acf2d88cdcd5931259e6fa19e142c0d68fa186f6f566e60bf",
-    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "3b1bef07b18a167419f4a2fa47fca24556a56db160d27a8d810554c70f6b2859"
+    "acceptance/trading_pulse_facts.py": "cb85741aa0df6ee4a11cb4d0d7579178bfea3001272a5974d880985a1b7fd18d",
+    "acceptance/probes/trading-pulse-operator": "1f92401cabdf1e51e39133a61268ed29cf48999882a9fa60a772b907b307a7c3",
+    "acceptance/test_trading_pulse_operator.py": "5c5052cbafd162b34f579e402819ad3d1826ae53093bc98d19653152337d8de6",
+    "scripts/run_dev_trading_pulse_readonly_qa.py": "bde2e2018e53b4200e42f83841fb249036d5300bf75a4d2864768c4c383679e7",
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "db71af4ff664e83a0e57c52498d4cfe72c4902e11bac25c86aa2cf105a7eb9c4"
   },
   "validation": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
       "exit_code": 0,
-      "result": "1017 passed"
+      "result": "1072 passed"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k trading_pulse",
@@ -96,7 +97,7 @@
     {
       "command": ".venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev",
       "exit_code": 0,
-      "result": "production +1103/-126, test +2326/-3, docs/evidence +167 (before this evidence refresh)"
+      "result": "production +1150/-131, test +2418/-3, docs/evidence +174 (before this evidence refresh)"
     },
     {
       "command": "git diff --check origin/dev...HEAD",
