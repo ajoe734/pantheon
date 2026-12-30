@@ -1,7 +1,7 @@
 {
   "task_id": "BFF-MGMT-PAPER-PAUSED-READBACK-20261229",
   "owner": "Claude2",
-  "reviewer": "Codex",
+  "reviewer": "Codex2",
   "recorded_at": "2026-12-29",
   "regression": {
     "root": "52451323762",
@@ -366,6 +366,19 @@
       "The ownership filter covers quarterly ranking only; the rolling league surfaces still read an unowned summary's metrics, though a paused row is no longer ranked there.",
       "An active (not paused) row with a degraded heartbeat is still promoted by the quarterly ledger fallback, as on the base."
     ],
+    "hosted": "not checked"
+  },
+  "review_round_20": {
+    "findings": [
+      "Trading Pulse and its rankings ranked an unresumed market-input-paused row with a healthy heartbeat: previous-close quote, fill after the book, and verified flat book.",
+      "An unproven paused book with a healthy heartbeat still read valuation_status=current."
+    ],
+    "change": "The ranking scope shared by both Pulse surfaces refuses every unresumed market-input-paused row; sums, groups and as-of are unchanged. An unverified paused book's current valuation reads stale.",
+    "controls": "Three paused cases over full projections (previous-close through the production list read) and one active case that stays ranked. The three paused cases fail with the production file at the reviewed head.",
+    "tests_at_fix": {
+      "test_bff_pm12_persona_league.py": "296 passed",
+      "trading pulse, session scope, snapshot freshness, ranking evidence composition, quarterly read latency, portfolio book contract, management cockpit, ledger performance, cross-page probe, telemetry ledger book, pulse operator acceptance": "640 passed, 4 subtests passed"
+    },
     "hosted": "not checked"
   }
 }

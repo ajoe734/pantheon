@@ -3178,7 +3178,8 @@ def _trading_pulse_sort_operator_rows(rows: List[Dict[str, Any]]) -> List[Dict[s
 
 def _pulse_comparison_scope(item: Dict[str, Any], metric: str) -> Optional[Dict[str, Any]]:
     ctx = item.get("performance_context") or {}
-    if ctx.get("source_status") in {"stale", "unavailable"}:
+    # A live heartbeat does not lift a market-input pause the owner has not resumed.
+    if ctx.get("source_status") in {"stale", "unavailable"} or ctx.get("market_input_paused"):
         return None
     period = (ctx.get("metric_periods") or {}).get(metric) or {}
     scope = {"stage": item.get("deployment_stage"), "period": period,
@@ -5306,9 +5307,11 @@ class ManagementService:
                        strategy_name=strategy.get("name") or strategy.get("title"),
                        underlying_symbol=binding.get("underlying_symbol") or strategy.get("underlying_symbol") or (person.get("metadata") or {}).get("underlying_symbol") or symbol or (last_fill if isinstance(last_fill := (raw or {}).get("last_fill"), dict) else {}).get("symbol"))
             _pulse_performance(row, raw, snap)
-            if (_trading_pulse_stage(row) == "paper"
-                    and _strategy_runtime_status(binding) == ("paused_market_input", "market_input_stale")):
-                ctx = row["performance_context"]
+            ctx = row["performance_context"]
+            pause_status, pause_reason = _strategy_runtime_status(binding)
+            if pause_status == "paused_market_input":
+                ctx["market_input_paused"] = True
+            if _trading_pulse_stage(row) == "paper" and pause_reason == "market_input_stale" and ctx.get("market_input_paused"):
                 # A degraded summary (no heartbeat, or one reporting a fault) cannot
                 # vouch for a current book.
                 if raw and (raw.get("health_summary") or {}).get("telemetry") == "degraded":
@@ -5318,6 +5321,9 @@ class ManagementService:
                 # No usable summary (missing, other tenant or binding) is unproven too.
                 if not raw or not _pulse_paused_book_is_proven(binding, raw, row):
                     ctx["metric_reasons"]["pnl_comparison"] = "ledger_book_unverified"
+                    # A fresh heartbeat does not make an unproven valuation current.
+                    if ctx["valuation_status"] == "current":
+                        ctx["valuation_status"] = "stale"
                 elif (ctx.get("source_status") == "stale" and raw.get("position_count") == 0
                         # pending_pause has not stopped the worker: its book can still move.
                         and str(binding.get("status") or "").strip().lower() == "paused"):

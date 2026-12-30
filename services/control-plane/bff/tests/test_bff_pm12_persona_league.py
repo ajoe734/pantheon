@@ -3155,3 +3155,48 @@ def test_close_pause_healthy_unowned_summary_supplies_nothing(session, disown, t
     item = _close_item(store, tmp_path)
     assert item["pnl"] is None and item["return_on_capital"] is None and item["evidence_refs"] == []
     assert item["eligible"] is False and item["rank"] is None
+
+
+def _close_rankings(store):
+    from services.control_plane.bff.core.owner_reads import selected_tenant
+    from services.control_plane.bff.management_read_models.service import ManagementService
+
+    token = selected_tenant.set("pantheon-dev")
+    try:
+        return ManagementService(read_store=store).get_trading_pulse_rankings(snapshot_at=_CLOSE_SNAP)["data"]
+    finally:
+        selected_tenant.reset(token)
+
+
+@pytest.mark.parametrize("case, valuation", [
+    ("previous_close_quote", "stale"), ("fill_after_book", "stale"), ("verified_flat", "current"),
+])
+def test_close_pause_fresh_heartbeat_row_is_never_ranked(case, valuation, tmp_path, monkeypatch):
+    store = _ClosePauseStore()
+    apply = {
+        "previous_close_quote": lambda: _close_projected_events(
+            _HEARTBEATS[1], positions=("2330",), closed=False, read=_close_listed(tmp_path, monkeypatch)),
+        "fill_after_book": lambda: _close_projected("2026-12-29T05:29:50Z"),
+        "verified_flat": _close_projected,
+    }[case]()
+    apply(store)
+    pulse = _close_pulse(store)
+    row = next(r for r in pulse["runtime_rows"] if r["persona_id"] == "close-a")
+    assert row["performance_context"]["source_status"] == "available"
+    assert row["performance_context"]["valuation_status"] == valuation
+    item = next(r for r in pulse["rankings"] if r["persona_id"] == "close-a")
+    assert (item["rank"], item["ranking_eligible"]) == (None, False)
+    rankings = _close_rankings(store)
+    assert not [i for block in rankings["items"] for i in block["items"]]
+    assert rankings["summary"]["top_runtime_id"] is None
+
+
+def test_close_pause_ranking_exclusion_leaves_an_active_row_ranked():
+    store = _ClosePauseStore()
+    _close_projected()(store)
+    _close_activate(store)
+    pulse = _close_pulse(store)
+    item = next(r for r in pulse["rankings"] if r["persona_id"] == "close-a")
+    assert item["ranking_eligible"] and item["rank"] is not None
+    leaders = next(b for b in _close_rankings(store)["items"] if b["block_id"] == "pnl-leaders")
+    assert "rt-close-a" in [i["runtime_id"] for i in leaders["items"]]
