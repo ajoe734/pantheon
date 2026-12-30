@@ -154,7 +154,7 @@
     "lookup_allocated_bytes": 2256896,
     "expiry_index_allocated_bytes": 12288,
     "market_codec_bytes": 46832800,
-    "result": "Passed twice including a full rerun of the final source with SQLite 4096-byte pages. All 200,527 identities, statuses and snapshots accounted for. No protected tuple changes. 4,337,920 bytes of headroom. One final VACUUM and checkpoint after bounded prune calls. This measures packed size, not transient migration peaks.",
+    "result": "Reproduced with 4096-byte pages and 382 bounded passes, one final VACUUM and checkpoint. All 200527 identities, statuses and snapshots accounted for. No protected tuple changes. The packed file had 4337920 B of headroom. Transient migration peaks are excluded.",
     "additional_verification": "The final reader independently regenerated all 200,527 fixture records, verified full ids, digests, statuses, snapshots, seeds, folded receipt keys, directory membership and 199,936 terminal counts on the packed file. Reopen, sampled replay and one controller maintenance pass left 95,662,080 B, WAL 0 and no pending maintenance. The exact codec measurement uses the 83-byte JSON envelope, correcting a two-byte per-record overestimate in the initial diagnostic.",
     "development_runs": "An earlier implementation with no recent backfill or irrelevant-skip packing, a second directory index and a different fixture (longer keys and 980 unique bytes without shared feed fields) missed the cap at 131,354,624 B. It is not a controlled before/after comparison. The final fixture models the reported codec ratio. Hosted aggregate evidence does not establish cross-record entropy.",
     "ci_default": {
@@ -196,7 +196,8 @@
         }
       ]
     },
-    "lookup_rows": 187202
+    "lookup_rows": 187202,
+    "directory_readback": "A separate read-only SQLite check decoded zlib and JSON and recomputed each signed slot from the first four SHA-256 bytes. All 187202 mappings matched, all 22558 retained folded receipts matched status, event, digest and seed, and trigger totals matched 190961 skipped and 8975 done. The smaller fixture held 600 blocks, 37440 mappings, 4512 retained folded receipts and 19222528 B."
   },
   "residual_findings": [
     {
@@ -214,25 +215,29 @@
   ],
   "verification": [
     {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py services/source_ingestion/tests/test_distillation_controller.py -k 'two_process or skip_block'",
-      "passed": 9
+      "command": "python3 scripts/check_storage_manifest.py",
+      "result": "408 entries, 4 existing waivers, 0 failures. Compared with origin/dev, only two exact table entries added. Validated the R1 proposal with validate_entry and checked both alert constants against BUDGETS."
     },
     {
-      "command": "python -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py services/source_ingestion/tests/test_distillation_controller.py -k 'not two_process and not skip_block and not hosted_identity_floor'",
-      "result": "101 passed, 10 deselected, 2 warnings in 230.34s (0:03:50)"
+      "command": "python3 -m unittest scripts.test_check_storage_manifest",
+      "passed": 11
+    },
+    {
+      "command": "python3 -m unittest scripts.test_measure_hosted_storage scripts.test_dev_storage_budget_workflow",
+      "passed": 75
+    },
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_distillation_queue_lifetime.py services/source_ingestion/tests/test_distillation_controller.py",
+      "result": "111 passed, 2 warnings in 495.45s"
     },
     {
       "command": "python -m pytest -q services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/tests/test_discovery_summary.py",
-      "result": "169 passed, 3 warnings in 193.49s (0:03:13)"
-    },
-    {
-      "command": "python -m pytest -qs services/source_ingestion/tests/test_distillation_queue_lifetime.py::test_hosted_identity_floor_and_retained_snapshots",
-      "result": "1 passed in 57.99s"
+      "result": "169 passed, 3 warnings in 197.22s"
     },
     {
       "command": "PANTHEON_RUN_COMPACTION_BENCHMARK=1 python -m pytest -qs services/source_ingestion/tests/test_distillation_queue_lifetime.py::test_hosted_identity_floor_and_retained_snapshots",
-      "result": "1 passed in 322.04s (0:05:22)"
+      "result": "1 passed in 354.33s with all slot and block pairs verified"
     }
   ],
-  "verification_notes": "Earlier 120 s and combined 1000 s batches timed out and are excluded. Final runs split by suite and scope. GitHub checks and independent approval belong to the PR."
+  "verification_notes": "Offline worker distribution under TMPDIR with a fresh --basetemp per pytest batch. The system interpreter lacked httpx for one storage attribution test, so the entire 75-test batch ran again with the provisioned interpreter. Warnings concern deprecated test client and JSON schema APIs. Earlier timed-out batches excluded. The full replay repeats one of the 280 service tests at the larger scale. PR checks and independent approval are separate."
 }
