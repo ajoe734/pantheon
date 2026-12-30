@@ -424,32 +424,86 @@ def _existing_worktree_for_branch(repo_root: Path, branch: str, *, exclude_root:
     return None
 
 
-def _prune_missing_worktree_registrations(
-    repo_root: Path, worktree_path: Path, branch: str
-) -> bool:
-    """Run ``git worktree prune`` when this task's registration lost its directory.
-
-    Only Git's own ``prunable`` marker (gitdir points to a non-existent
-    location) triggers the prune, and only when it concerns this task's path or
-    branch. Branch refs and commits are untouched; only stale admin entries go.
-    """
-    target = worktree_path.resolve()
-    for record in _git_worktree_records(repo_root):
-        if "prunable" not in record or not record.get("worktree"):
-            continue
-        if (
-            Path(record["worktree"]).resolve() == target
-            or _worktree_record_branch(record) == branch
-        ):
-            proc = subprocess.run(
-                ["git", "worktree", "prune"],
-                cwd=repo_root,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            return proc.returncode == 0
+def _checkout_gone(path: Path) -> bool:
+    """True if nothing is left at path. An unreadable directory is not gone."""
+    if not os.path.lexists(path):
+        return True
+    with suppress(OSError):
+        return path.is_dir() and not path.is_symlink() and not any(path.iterdir())
     return False
+
+
+def _task_registrations(
+    repo_root: Path, branch: str, paths: tuple[Path, ...]
+) -> list[tuple[Path, Path | None]]:
+    """(private gitdir, checkout) of every registration that may be this task's.
+
+    A registration matches by recorded path, by task branch, or by the name Git
+    gave its private gitdir, which survives both ``worktree move`` and detach.
+    The checkout is None when Git no longer records where it was.
+    """
+    common = Path(_index_git(repo_root, "rev-parse", "--git-common-dir").strip())
+    admins = (repo_root / common).resolve() / "worktrees"
+    targets = {path.resolve() for path in paths}
+    # Git swaps characters a ref cannot hold for "-" in the gitdir name.
+    names = "|".join(
+        re.escape(re.sub(r"[\x00-\x20\x7f~^:?*\[\\]", "-", path.name)) for path in targets
+    )
+    found: list[tuple[Path, Path | None]] = []
+    for admin in sorted(admins.iterdir()) if admins.is_dir() else []:
+        target = None
+        with suppress(FileNotFoundError):
+            link = (admin / "gitdir").read_text(encoding="utf-8").strip()
+            target = (admin / link).resolve().parent if link else None
+        head = ""
+        with suppress(FileNotFoundError):
+            head = (admin / "HEAD").read_text(encoding="utf-8").strip()
+        if (
+            target in targets
+            or task_branch_matches(head.removeprefix("ref: refs/heads/"), branch)
+            or re.fullmatch(rf"(?:{names})[0-9]*", admin.name)
+        ):
+            found.append((admin, target))
+    return found
+
+
+def _check_orphaned_gitdir(repo_root: Path, admin: Path) -> None:
+    """Raise unless removing the gitdir of a vanished checkout loses nothing."""
+    if os.path.lexists(admin / "locked"):
+        raise RuntimeError("orphaned_gitdir_locked")
+    _check_index_operation(admin)
+    if os.path.lexists(admin / "index.lock"):
+        raise RuntimeError("orphaned_gitdir_index_lock")
+    _scan_process_users((str(admin),), prefix="orphaned_gitdir")
+    _lease_every_file(admin, prefix="orphaned_gitdir")
+    # Modes, stages and flags must equal HEAD: anything else exists only here.
+    tree = _index_git(repo_root, f"--git-dir={admin}", "ls-tree", "-rz", "--full-tree", "HEAD")
+    expected = []
+    for entry in tree.split("\0")[:-1]:
+        fields, path = entry.split("\t", 1)
+        mode, _, oid = fields.split()
+        expected.append(f"H {mode} {oid} 0\t{path}\0")
+    if _index_git(
+        repo_root, f"--git-dir={admin}", "ls-files", "-v", "--stage", "-z"
+    ) != "".join(expected):
+        raise RuntimeError("orphaned_gitdir_staged_changes")
+
+
+def _drop_missing_worktree_registrations(
+    repo_root: Path, branch: str, paths: tuple[Path, ...]
+) -> None:
+    """Remove this task's registrations whose checkout vanished, one by one.
+
+    Never a repository-wide prune: other vanished checkouts may hold the only
+    copy of staged work. Branch refs and commits are untouched.
+    """
+    for admin, target in _task_registrations(repo_root, branch, paths):
+        if target is None or not _checkout_gone(target):
+            continue
+        _check_orphaned_gitdir(repo_root, admin)
+        if os.path.lexists(target):
+            target.rmdir()
+        _index_git(repo_root, "worktree", "remove", str(target))
 
 
 def _branch_checked_out_in_root(repo_root: Path, branch: str) -> bool:
@@ -850,6 +904,7 @@ def _scan_process_users(
     """
 
     def refers(value: str) -> bool:
+        value = value.removesuffix(" (deleted)")
         return any(value == root or value.startswith(root + "/") for root in roots)
 
     proc = Path("/proc")
@@ -920,6 +975,27 @@ def _take_write_lease(path: Path, guards: ExitStack, *, prefix: str) -> int:
     except OSError as exc:
         raise RuntimeError(f"{prefix}_process_view_unknown: {exc}") from exc
     return fd
+
+
+def _lease_every_file(top: Path, *, prefix: str) -> None:
+    """Raise if any process has a file under top open in a conflicting way.
+
+    Paths alone miss hard links from outside and shared mappings whose
+    descriptor is closed; a lease is per inode and sees both.
+    """
+    def unlisted(error: OSError) -> None:
+        raise error
+
+    for directory, _, names in os.walk(top, onerror=unlisted):
+        for name in names:
+            path = Path(directory, name)
+            info = path.lstat()
+            # Another user's read-only file cannot be leased or written.
+            if stat.S_ISREG(info.st_mode) and (
+                info.st_uid == os.geteuid() or os.access(path, os.W_OK)
+            ):
+                with ExitStack() as guards:
+                    _take_write_lease(path, guards, prefix=prefix)
 
 
 def _check_index_users(worktree: Path, index: Path, guards: ExitStack) -> list[int]:
@@ -1408,9 +1484,8 @@ def _task_artifact_covers(artifacts: list[str], path: str) -> bool:
             artifact = artifact[2:]
         if not artifact or artifact.startswith("/") or ".." in artifact.split("/"):
             return False
-        if candidate == artifact or (
-            artifact.endswith("/") and candidate.startswith(artifact)
-        ):
+        # A declared directory covers what is under it, as worker_commit does.
+        if candidate == artifact or candidate.startswith(artifact.rstrip("/") + "/"):
             return True
     return False
 
@@ -1966,8 +2041,6 @@ def _unreleased_delivery(
     lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id)
     lease = lease if isinstance(lease, Mapping) else {}
     for event_id, record in _activity_touching(state, task_id, worktree_path)[0].items():
-        if not _delivery_task_ids(record):
-            continue
         named = _run_names(record, "lease_owner", "run_id")
         if named is None:
             return True
@@ -2089,24 +2162,10 @@ def _worktree_has_live_process(worktree_path: Path) -> bool:
         gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()).resolve()
         _scan_process_users((str(root), str(gitdir)), prefix="checkout")
 
-        def unlisted(error: OSError) -> None:
-            raise error
-
-        # Paths alone miss hard links from outside and shared mappings whose
-        # descriptor is closed; a lease is per inode and sees both. Walk the
-        # disk, not git's listing: ignored files and nested repositories can
-        # be held open for writing too.
+        # Walk the disk, not git's listing: ignored files and nested
+        # repositories can be held open for writing too.
         for top in (root, gitdir):
-            for directory, _, names in os.walk(top, onerror=unlisted):
-                for name in names:
-                    path = Path(directory, name)
-                    info = path.lstat()
-                    # Another user's read-only file cannot be leased or written.
-                    if stat.S_ISREG(info.st_mode) and (
-                        info.st_uid == os.geteuid() or os.access(path, os.W_OK)
-                    ):
-                        with ExitStack() as guards:
-                            _take_write_lease(path, guards, prefix="checkout")
+            _lease_every_file(top, prefix="checkout")
         return False
     except (OSError, RuntimeError):
         return True
@@ -2197,6 +2256,27 @@ def _checkout_writer_refusal(
     return None
 
 
+def _lease_branch_still_holds(leased: Path, recorded: str, branch: str) -> bool:
+    """True if the checkout is on its recorded branch, or continued it on -vN.
+
+    A numbered branch the lease does not name yet counts only when it carries
+    commits on top of the recorded one. Renaming the checkout proves nothing.
+    """
+    current = _index_git(leased, "branch", "--show-current").strip()
+    if not (task_branch_matches(recorded, branch) and task_branch_matches(current, branch)):
+        return False
+    if current == recorded:
+        return True
+    ref = f"refs/heads/{recorded}"
+    if not _git_ref_exists(leased, ref):
+        return False
+    ahead, behind = (
+        _index_git(leased, "rev-list", "--count", span).strip()
+        for span in (f"{ref}..HEAD", f"HEAD..{ref}")
+    )
+    return ahead != "0" and behind == "0"
+
+
 def _original_checkout_refusal(
     config: dict[str, Any], state: Mapping[str, Any], *, task_id: str,
     repository_id: str, source_root: Path, branch: str, requested: Path | None,
@@ -2226,6 +2306,9 @@ def _original_checkout_refusal(
         return "lease.shared_root"
     present = _present_lease_path(lease, repository_id) is not None
     if present and requested in (None, leased):
+        recorded_branch = str(lease.get("branch") or "")
+        if recorded_branch and not _lease_branch_still_holds(leased, recorded_branch, branch):
+            return "lease.branch"
         return None
     if owner_dispatch and (refusal := _checkout_writer_refusal(
         config, state, task_id=task_id, worktree_path=leased,
@@ -2240,14 +2323,14 @@ def _original_checkout_refusal(
         _check_quiet_checkout(leased)
         return None
     # Gone is different from moved: Git still knows where a moved checkout is.
-    for record in _git_worktree_records(source_root):
-        path = record.get("worktree")
-        if (
-            path and "prunable" not in record
-            and Path(path).resolve() not in {leased, source_root.resolve()}
-            and _worktree_record_branch(record) in {branch, leased_branch}
-        ):
-            return "leased_checkout_moved"
+    for admin, target in _task_registrations(source_root, branch, (leased,)):
+        if target is None:
+            return "leased_checkout_unverifiable"
+        if not _checkout_gone(target):
+            if target != leased:
+                return "leased_checkout_moved"
+        else:
+            _check_orphaned_gitdir(source_root, admin)
     _scan_process_users((str(leased),), prefix="leased_checkout")
     return None
 
@@ -3022,13 +3105,8 @@ def _present_lease_path(lease: Any, repository_id: str) -> Path | None:
     if str(lease.get("repository_id") or repository_id) != repository_id:
         return None
     path = Path(str(lease["path"])).expanduser()
-    if not os.path.lexists(path):
-        return None
     # An unreadable directory stays leased, so that verification refuses it.
-    with suppress(OSError):
-        if path.is_dir() and not path.is_symlink() and not any(path.iterdir()):
-            return None
-    return path
+    return None if _checkout_gone(path) else path
 
 
 def _verify_leased_checkout(
@@ -3260,10 +3338,20 @@ def prepare_worker_workspace(
             )
 
     # A registration whose directory vanished (for example /tmp cleared by a
-    # host reboot) is not a reusable workspace. Let Git drop such records so
-    # the task branch, which Git keeps, is checked out again at the canonical
-    # path instead of being "reused" from a missing directory.
-    _prune_missing_worktree_registrations(repo_root, worktree_path, branch)
+    # host reboot) is not a reusable workspace. Drop it so the task branch,
+    # which Git keeps, is checked out again, unless its private index or a
+    # process there still holds something.
+    recorded_path = str(_layer(leases.get(workspace_task_id)).get("path") or "")
+    try:
+        _drop_missing_worktree_registrations(
+            repo_root, worker_task_branch(config, workspace_task_id),
+            (worktree_path, *([Path(recorded_path)] if recorded_path else [])),
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        return refuse(
+            "leased_workspace_rejected",
+            f"Cannot replace vanished workspace of {workspace_task_id}: {exc}",
+        )
 
     # Prefer the registered task workspace: a worker may have continued its
     # published changes on -vN while the original branch still exists elsewhere.
