@@ -2994,3 +2994,112 @@ def test_close_pause_flat_book_needs_a_valuation_without_quotes(events, alive_at
     _close_projected_events(alive_at, *events)(store)
     assert store.summaries["rt-close-a"]["position_count"] == 0
     _close_assert_only_flat_books_summed(store)
+
+
+def _close_no_sessions(store):
+    store.list_authoritative_paper_runtime_monitoring_sessions = lambda: []
+    store.list_paper_runtime_monitoring_sessions = lambda: []
+
+
+def _close_item(store, tmp_path):
+    items = _close_ranking(store, tmp_path, _CLOSE_VIEWER)["items"]
+    return next(i for i in items if i["persona_id"] == "close-a")
+
+
+def _close_degraded_connectivity(monkeypatch, apply, store):
+    """The same projection whose closing heartbeat reports a worker error."""
+    from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+
+    project = RuntimeSummaryProjectionStore.project_event
+
+    def degraded(self, event, *args, **kwargs):
+        if event.get("event_id") == "alive":
+            event = {**event, "metadata": {"runtime_heartbeat": {"connectivity_status": "degraded"}}}
+        return project(self, event, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RuntimeSummaryProjectionStore, "project_event", degraded)
+        apply(store)
+    served = store.summaries["rt-close-a"]
+    assert served["last_heartbeat_at"] and "staleness" not in served
+    assert (served["state"], served["health_summary"]["telemetry"]) == ("degraded", "degraded")
+
+
+@pytest.mark.parametrize("positions", [(), ("2330",)], ids=["flat", "open"])
+def test_close_pause_running_row_without_a_session_keeps_its_rank(positions, tmp_path, monkeypatch):
+    """A running binding with no monitoring session ranks from its paper ledger, heartbeat or not."""
+    store = _ClosePauseStore()
+    _close_without_heartbeat(monkeypatch, _close_projected_events(
+        _HEARTBEATS[1], positions=positions, closed=bool(positions),
+        read=_close_listed(tmp_path, monkeypatch)), store)
+    _close_activate(store)
+    _close_no_sessions(store)
+    item = _close_item(store, tmp_path)
+    assert item["session_resolution"] == "missing" and item["rank"] is not None
+    assert "degraded_telemetry" not in item["exclusion_codes"]
+
+
+@pytest.mark.parametrize("positions", [(), ("2330",)], ids=["flat", "open"])
+def test_close_pause_paused_row_without_a_session_is_not_ranked(positions, tmp_path, monkeypatch):
+    store = _ClosePauseStore()
+    _close_without_heartbeat(monkeypatch, _close_projected_events(
+        _HEARTBEATS[1], positions=positions, closed=bool(positions),
+        read=_close_listed(tmp_path, monkeypatch)), store)
+    _close_no_sessions(store)
+    item = _close_item(store, tmp_path)
+    assert item["session_resolution"] == "missing" and item["rank"] is None
+    assert "degraded_telemetry" in item["exclusion_codes"]
+
+
+@pytest.mark.parametrize("positions", [(), ("2330",)], ids=["flat", "open"])
+def test_close_pause_degraded_heartbeat_is_never_current(positions, tmp_path, monkeypatch):
+    store = _ClosePauseStore()
+    _close_degraded_connectivity(monkeypatch, _close_projected_events(
+        _HEARTBEATS[1], positions=positions, closed=bool(positions),
+        read=_close_listed(tmp_path, monkeypatch)), store)
+    pulse = _close_pulse(store)
+    ctx = next(r for r in pulse["runtime_rows"] if r["persona_id"] == "close-a")["performance_context"]
+    assert (ctx["source_status"], ctx["valuation_status"]) == ("stale", "stale")
+    group, = pulse["summary"]["pnl_groups"]
+    assert group["source_status"] == "stale"
+    assert group["covered_runtime_count"] == (2 if positions else 3)
+    assert group["value"] == pytest.approx(1316.522438 if positions else sum(_CLOSE_PNL.values()))
+    assert pulse["summary"]["total_pnl"] == (None if positions else pytest.approx(sum(_CLOSE_PNL.values())))
+
+    item = _close_item(store, tmp_path)
+    assert item["rank"] is None and item["telemetry_resolution"] == "degraded"
+    assert {"ended_session", "degraded_telemetry"} <= set(item["exclusion_codes"])
+    ref, = item["evidence_refs"]
+    assert ref["ref_id"] == "telemetry-summary:rt-close-a" and ref["resolution"] == "degraded"
+    for key in ("binding_id", "runtime_binding_id"):
+        store.summaries["rt-close-a"].pop(key, None)
+    item = _close_item(store, tmp_path)
+    assert "degraded_telemetry" in item["exclusion_codes"]
+    assert not [r for r in item["evidence_refs"] if r["source_type"] == "telemetry_summary"]
+
+
+def _close_other_tenant(summary):
+    summary["tenant_id"] = "other"
+
+
+def _close_other_binding(summary):
+    """The whole summary, observations included, consistently belongs elsewhere."""
+    moved = json.loads(json.dumps(summary).replace("rb-close-a", "rb-elsewhere"))
+    summary.clear()
+    summary.update(moved)
+
+
+@pytest.mark.parametrize("disown", [_close_other_tenant, _close_other_binding], ids=["tenant", "binding"])
+@pytest.mark.parametrize("degrade", [_close_without_heartbeat, _close_degraded_connectivity],
+                         ids=["no_heartbeat", "degraded_heartbeat"])
+def test_close_pause_viewer_ranking_adopts_nothing_from_an_unowned_summary(
+        degrade, disown, tmp_path, monkeypatch):
+    store = _ClosePauseStore()
+    degrade(monkeypatch, _close_projected_events(
+        _HEARTBEATS[1], read=_close_listed(tmp_path, monkeypatch)), store)
+    owned = _close_item(store, tmp_path)
+    assert owned["pnl"] is not None and owned["evidence_refs"]
+    disown(store.summaries["rt-close-a"])
+    item = _close_item(store, tmp_path)
+    assert item["pnl"] is None and item["return_on_capital"] is None and item["evidence_refs"] == []
+    assert item["rank"] is None and "ended_session" in item["exclusion_codes"]

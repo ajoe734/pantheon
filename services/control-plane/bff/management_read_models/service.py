@@ -5309,9 +5309,9 @@ class ManagementService:
             if (_trading_pulse_stage(row) == "paper"
                     and _strategy_runtime_status(binding) == ("paused_market_input", "market_input_stale")):
                 ctx = row["performance_context"]
-                # A degraded summary with no heartbeat cannot vouch for a current book.
-                if (raw and not raw.get("last_heartbeat_at")
-                        and (raw.get("health_summary") or {}).get("telemetry") == "degraded"):
+                # A degraded summary (no heartbeat, or one reporting a fault) cannot
+                # vouch for a current book.
+                if raw and (raw.get("health_summary") or {}).get("telemetry") == "degraded":
                     ctx["source_status"] = "stale"
                     if ctx["valuation_status"] == "current":
                         ctx["valuation_status"] = "stale"

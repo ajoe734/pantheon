@@ -322,5 +322,30 @@
       "quarterly read latency, portfolio book contract, cross-page probe, ledger book, management cockpit, pnl_today, account lineage, trading performance ledger, pulse session scope and snapshot freshness": "410 passed, 4 subtests passed"
     },
     "hosted": "not checked"
+  },
+  "review_round_18": {
+    "reviewed_head": "5e7ee52d8002f2bff02c9be7e93cfe72def34a2a",
+    "findings": [
+      "An active binding with no monitoring session and no heartbeat gained degraded_telemetry and lost the rank the base gives it from its paper ledger.",
+      "A paused row whose fresh heartbeat reported degraded connectivity stayed available/current in the Pulse and was promoted to fresh by the quarterly ledger fallback.",
+      "A paused row with an unverified heartbeat and a summary of another tenant or binding still showed pnl and valuation refs in the quarterly ranking."
+    ],
+    "change": "Degraded telemetry without an expired-heartbeat block counts only for a row that is not running (running: active session, or none joined to a binding market input has not paused). The Pulse marks any degraded paused summary stale. For a non-running quarterly row, a summary that is unverified and not owned by the row supplies no metric, ledger value or ref; the row stays degraded_telemetry.",
+    "controls": "Production list read, Pulse and quarterly route as viewer, flat and open. Before the production change 6 of the 10 cases then added failed; the paused no-session and degraded-heartbeat ownership cases already passed and remain as guards.",
+    "tests_at_fix": {
+      "merged_dev": "unchanged; origin/dev had no new commit",
+      "test_bff_pm12_persona_league.py": "277 run; its final run was with the trading pulse and composition files below",
+      "persona league, trading pulse, ranking evidence composition (run from services/control-plane/bff)": "384 passed, 2 failed on cwd-relative paths; the composition file passed when rerun from the repo root",
+      "quarterly read latency, portfolio book contract": "124 passed",
+      "ranking evidence composition, management cockpit, cross-page probe, ledger book": "164 passed, 4 subtests passed",
+      "other pm12, ranking, league, promotion, lineage and pulse files in one batch": "352 passed, 17 failed, 5 skipped",
+      "the 15 eligibility-fixture and session-scope failures": "both files pass alone (17 passed); they fail only in the combined batch",
+      "the 2 test_bff_promotion_review_governance.py failures": "also fail on an export of the reviewed head"
+    },
+    "residual_for_coordinator": [
+      "Base behaviour, unchanged: a running row whose heartbeat reports degraded connectivity is still promoted to fresh by the quarterly ledger fallback.",
+      "Unchanged by this round: the new ownership filter does not cover healthy-heartbeat summaries or the rolling league surfaces."
+    ],
+    "hosted": "not checked"
   }
 }

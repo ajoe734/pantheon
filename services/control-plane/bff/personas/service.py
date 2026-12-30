@@ -175,6 +175,7 @@ from services.control_plane.bff.management_read_models.service import (
     _management_first_non_empty,
     _shared_fleet_cycle_health,
     _snapshot_meta,
+    _strategy_runtime_status,
 )
 from services.control_plane.bff.management_read_models.trading_performance import (
     admit_trading_scope as _admit_trading_scope,
@@ -9637,6 +9638,7 @@ def _enrich_persona_item_with_bindings(
         "binding_resolution": binding_resolution,
         "runtime_resolution": runtime_resolution,
         "session_resolution": session_resolution,
+        "market_input_paused": _strategy_runtime_status(runtime or {})[0] == "paused_market_input",
         "session_id": (
             runtime_session.get("session_id") or runtime_session.get("id")
             if runtime_session
@@ -10715,17 +10717,12 @@ def _pm12_exclusion_telemetry_refs(
         if not isinstance(record, dict) or str(record.get("runtime_id") or "") != runtime_id:
             continue
         resolution = _pm12_telemetry_record_resolution(record, runtime_id)
-        if resolution == "fresh" and _pm12_owner_heartbeat_unproven(
-                record, str(row.get("session_resolution") or "missing")):
+        if resolution == "fresh" and _pm12_owner_heartbeat_unproven(record, row):
             resolution = "degraded"
-        record_binding = str(record.get("runtime_binding_id") or record.get("binding_id") or "")
         observed_at = _pm12_telemetry_record_timestamp(record)
         if (resolution not in {"stale", "degraded"}
                 or observed_at is None or observed_at > now or observed_at >= end
-                or record.get("tenant_id") != tenant
-                or str(record.get("binding_id") or record_binding) != record_binding
-                or (record_binding != binding_id
-                    and not {binding_id, record_binding} <= _pm12_record_lineage_binding_ids(record))):
+                or not _pm12_summary_owned_by_row(record, row)):
             continue
         refs.append({
             "ref_id": f"telemetry-summary:{runtime_id}",
@@ -10737,20 +10734,40 @@ def _pm12_exclusion_telemetry_refs(
     return refs
 
 
-def _pm12_owner_heartbeat_unproven(record: Any, session_resolution: str) -> bool:
+def _pm12_summary_owned_by_row(record: Dict[str, Any], row: Dict[str, Any]) -> bool:
+    """The summary names the caller's tenant and the row's binding, or a lineage holding both."""
+    tenant = selected_tenant.get()
+    binding_id = str(row.get("runtime_binding_id") or "")
+    record_binding = str(record.get("runtime_binding_id") or record.get("binding_id") or "")
+    return bool(
+        tenant and binding_id and record.get("tenant_id") == tenant
+        and str(record.get("binding_id") or record_binding) == record_binding
+        and (record_binding == binding_id
+             or {binding_id, record_binding} <= _pm12_record_lineage_binding_ids(record))
+    )
+
+
+def _pm12_row_is_running(row: Dict[str, Any]) -> bool:
+    """An active session, or none joined to a binding that market input has not paused."""
+    session_resolution = str(row.get("session_resolution") or "missing")
+    return session_resolution == "active" or (
+        session_resolution == "missing" and not row.get("market_input_paused"))
+
+
+def _pm12_owner_heartbeat_unproven(record: Any, row: Dict[str, Any]) -> bool:
     """Telemetry's own verdict that a summary's heartbeat cannot vouch for it.
 
     The staleness block is attached only to an expired heartbeat, with the age
-    cut to whole seconds (90.5s reads as 90). A degraded summary that never had
-    a heartbeat counts only for a session that is not active, which is already
-    excluded, so no active row loses eligibility by it.
+    cut to whole seconds (90.5s reads as 90). Degraded telemetry without that
+    block (no heartbeat ever, or one reporting a fault) counts only for a row
+    that is not running, so no running row loses eligibility by it.
     """
     if not isinstance(record, dict):
         return False
     stale = record.get("staleness")
     if isinstance(stale, dict) and stale.get("last_known_at") and stale.get("threshold_seconds") is not None:
         return True
-    return (session_resolution != "active" and not record.get("last_heartbeat_at")
+    return (not _pm12_row_is_running(row)
             and (record.get("health_summary") or {}).get("telemetry") == "degraded")
 
 
@@ -10763,6 +10780,19 @@ def _pm12_persona_league_ranking_item(
     quarter_window: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     local_cache = telemetry_cache if telemetry_cache is not None else {}
+    disowned: Dict[str, None] = {}
+    if quarter_window is not None and not _pm12_row_is_running(row):
+        # Fills the cache, then hides from this row only what it does not own.
+        # The row stays excluded as degraded.
+        owned_ids = _pm12_persona_runtime_ids(row, telemetry_cache=local_cache)
+        _pm12_persona_telemetry_records(row, runtime_ids=owned_ids, telemetry_cache=local_cache)
+        disowned = {
+            r: None for r in owned_ids
+            if _pm12_owner_heartbeat_unproven(local_cache.get(r), row)
+            and not _pm12_summary_owned_by_row(local_cache[r], row)
+        }
+        if disowned:
+            local_cache = {**local_cache, **disowned}
     metrics = (
         dict(metrics)
         if isinstance(metrics, dict)
@@ -10795,7 +10825,7 @@ def _pm12_persona_league_ranking_item(
             ledger_binding, ledger_perf, runtime_ids, local_cache, snap_ref, row,
         )
     session_resolution = str(row.get("session_resolution") or "missing")
-    if any(_pm12_owner_heartbeat_unproven(local_cache.get(r), session_resolution) for r in runtime_ids):
+    if disowned or any(_pm12_owner_heartbeat_unproven(local_cache.get(r), row) for r in runtime_ids):
         ledger_perf = {**ledger_perf, "valuation_status": "stale"}
         if metrics.get("telemetry_resolution") in (None, "fresh", "missing"):
             metrics["telemetry_resolution"] = "degraded"
