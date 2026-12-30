@@ -13,6 +13,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import socket
 import sys
 import threading
 import time
@@ -3835,7 +3836,7 @@ _retrain_active_runs: set = set()
 _retrain_active_lock = threading.Lock()
 
 
-def _trigger_retrain_execution(run_id: str, params: dict) -> None:
+def _trigger_retrain_execution(run_id: str, params: dict, startup: bool = False) -> None:
     with _retrain_active_lock:
         if run_id in _retrain_active_runs:
             return  # this process already executes the run; never start a second executor for it
@@ -3852,7 +3853,7 @@ def _trigger_retrain_execution(run_id: str, params: dict) -> None:
             if regime_run:
                 _execute_regime_fit(run_id, params)
             elif template_run:
-                _execute_template_search(run_id, params)
+                _execute_template_search(run_id, params, startup=startup)
             elif _evolution_action(params) == "retrain":
                 _execute_retrain(run_id, params)
             else:
@@ -4150,7 +4151,7 @@ def _run_template_search_body(request: dict, *, service_statm_path: Path | None)
                                   registrar=registrar, service_statm_path=service_statm_path)
     as_of_token = _ACTIVE_TEMPLATE_SEARCH_AS_OF.set(run_as_of)
     try:
-        search.run(demand)
+        search.run(demand, checkpoint=request.get("checkpoint"))
     finally:
         _ACTIVE_TEMPLATE_SEARCH_AS_OF.reset(as_of_token)
 
@@ -4167,8 +4168,9 @@ def _run_search_record(record: dict, receipts: Mapping[str, Any]) -> dict:
     return {**record, "attempts": own, "demand_receipt_count": len(receipts)}
 
 
-def _template_search_result(request: dict) -> dict:
-    failure = _launch_template_search(request)
+def _template_search_result(request: dict, failure=None) -> dict:
+    if not failure:
+        failure = _launch_template_search(request)
     demand = _search_demand(request)
     result = ((demand or {}).get("discovery") or {}).get("template_search") or {}
     # A resumed run can have the same run_id and created_at as an earlier
@@ -4186,39 +4188,175 @@ def _template_search_result(request: dict) -> dict:
         "run_at": utc_now(), "search_id": request["search_id"],
         "attempts": {}, "templates_attempted": 0, "paper_only": True,
     }
-    record["reason"] = "template_search_unavailable:" + failure
+    if not current and request.get("checkpoint"):
+        record.update(request["checkpoint"])
+    record["reason"] = (failure if failure == "run_time_budget_exhausted"
+                        else "template_search_unavailable:" + failure)
     if demand and demand["status"] == "open":
         # The demand owner merges any receipts committed before the child died.
         research_demand_store.record_template_search(request["tenant_id"], request["demand_id"], record)
     return _run_search_record(record, receipts)
 
 
-def _execute_template_search(run_id: str, params: Dict[str, Any]) -> None:
+def _template_checkpoint(run, demand):
+    """Use service-owned execution time. Queue time and retry requested_at are not budget clocks."""
+    from services.research.template_demand_search import day_receipts, search_checkpoint
+
+    now = research_demand_store._now().astimezone(timezone.utc)
+    parent = store.get_run(run["parent_run_id"]) if run.get("parent_run_id") else None
+    if run.get("parent_run_id") and (
+        not parent or not _is_template_search_run(parent) or parent.get("task_id") != run.get("task_id")
+        or parent.get("tenant_id") != demand["tenant_id"] or parent.get("parameters") != run["parameters"]
+    ):
+        raise _RetrainFailure("template_search", "retry_parent_scope_mismatch")
+    previous = (demand.get("discovery") or {}).get("template_search") or {}
+    logical = (parent or run).get("root_run_id") or (parent or run)["run_id"]
+    start = _parse_run_as_of(run.get("template_search_started_at"))
+    if not start and parent:
+        prior = _parse_run_as_of(parent.get("template_search_started_at"))
+        if prior and prior.date() == now.date():
+            start = prior
+    prior_at = _parse_run_as_of(previous.get("run_at"))
+    carried = ()
+    # A pre-upgrade running job can cross midnight without a run-side anchor.
+    # A newly created retry on the next day has its own as-of and budget.
+    if (not start and not parent and run["status"] == "running" and prior_at
+            and prior_at >= _template_search_as_of(run) and not previous.get("reason")
+            and previous.get("logical_run_id") in (None, logical)):
+        start = prior_at
+    upper_bound = run.get("template_search_start_upper_bound") is True or bool(
+        parent and start and parent.get("template_search_start_upper_bound"))
+    if prior_at and prior_at.date() == (start or now).date():
+        if previous.get("logical_run_id") == logical:
+            start = min(start or prior_at, prior_at)
+            upper_bound = upper_bound or previous.get("start_upper_bound") is True
+        elif (not previous.get("logical_run_id") and (parent or run["status"] == "running")
+              and (not previous.get("reason") or previous["reason"].startswith("template_search_unavailable:"))
+              and prior_at >= _template_search_as_of(parent or run)):
+            # Pre-upgrade failures could overwrite run_at and clear run_attempt_ids.
+            # A gate timestamp is only an upper bound on the lost original start.
+            daily = day_receipts(demand, prior_at.date().isoformat())
+            queued = _template_search_as_of(parent or run)
+            carried = []
+            start = min(start or prior_at, prior_at)
+            original_ids = set(previous.get("run_attempt_ids") or ())
+            for aid, receipt in daily.items():
+                if "logical_run_id" in receipt or (original_ids and aid not in original_ids):
+                    continue
+                stamp = _parse_run_as_of((receipt.get("gate") or {}).get("timestamp"))
+                if stamp and stamp < queued:
+                    continue
+                carried.append(aid)
+                if stamp and stamp < start:
+                    start = stamp
+                    upper_bound = True
+    checkpoint = search_checkpoint(demand, logical, (start or now).isoformat(), carried=carried)
+    if upper_bound:
+        checkpoint["start_upper_bound"] = True
+    return checkpoint
+
+
+def _persona_startup_readiness(run_id, started_at):
+    """Only startup recovery polls Persona readiness. No credentials, mandate or write retries here."""
+    from services.research.template_demand_search import RUN_TIME_BUDGET_SECONDS
+
+    start = datetime.fromisoformat(started_at)
+    url = os.getenv("PERSONA_API_URL", "http://persona:8002").rstrip("/") + "/readyz"
+    deadline = time.monotonic() + 50
+    failure = "persona_startup:not_ready"
+    for attempt in range(13):
+        run = store.get_run(run_id) or {}
+        if run.get("status") != "running" or run.get("cancellation_fence"):
+            return "cancelled"
+        now = research_demand_store._now().astimezone(timezone.utc)
+        remaining = RUN_TIME_BUDGET_SECONDS - (now - start).total_seconds()
+        if remaining <= 0 or start.date() != now.date():
+            return failure + ":run_time_budget_exhausted" if attempt else "run_time_budget_exhausted"
+        window = min(remaining, deadline - time.monotonic())
+        if window <= 0:
+            break
+        try:
+            with urllib.request.urlopen(url, timeout=min(2, window)) as response:
+                if json.loads(response.read(65536)).get("ready") is True:
+                    return None
+                return "persona_startup:not_ready"
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            failure = f"persona_startup:HTTP_{exc.code}"
+            if exc.code not in _RETRAIN_TRANSIENT_HTTP_STATUSES:
+                return failure
+        except (OSError, ValueError, AttributeError, http.client.IncompleteRead) as exc:
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            failure = f"persona_startup:{type(cause).__name__}:{getattr(cause, 'errno', None)}"
+            if not (isinstance(cause, (TimeoutError, ConnectionError))
+                    or isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN):
+                return failure
+        if attempt < 12:
+            remaining = RUN_TIME_BUDGET_SECONDS - (research_demand_store._now() - start).total_seconds()
+            time.sleep(max(0, min(4, remaining, deadline - time.monotonic())))
+    return failure
+
+
+def _execute_template_search(run_id: str, params: Dict[str, Any], *, startup=False) -> None:
     # Serialize before creating an interpreter. The file lock is acquired
     # only by TemplateDemandSearch.run in the child.
     with _template_search_slot:
-        _execute_template_search_in_slot(run_id, params)
+        _execute_template_search_in_slot(run_id, params, startup=startup)
 
 
-def _execute_template_search_in_slot(run_id: str, params: Dict[str, Any]) -> None:
+def _execute_template_search_in_slot(run_id: str, params: Dict[str, Any], *, startup=False) -> None:
     demand = _search_demand(params)
     with _plan_progress_lock:
         run = get_run(run_id)
-        if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
+        if run.get("status") not in ("queued", "running") or run.get("cancellation_fence"):
             return
         if not demand:
             raise _RetrainFailure("template_search", "research_demand_missing")
+        if run.get("tenant_id", demand["tenant_id"]) != demand["tenant_id"] or run.get("parameters") != params:
+            raise _RetrainFailure("template_search", "research_demand_scope_mismatch")
         if _parse_run_as_of(run.get("created_at")) is None:
             run["created_at"] = utc_now()
         run_as_of = _template_search_as_of(run)
-        run.update(status="running", updated_at=utc_now())
+        checkpoint = _template_checkpoint(run, demand)
+        previous = (demand.get("discovery") or {}).get("template_search") or {}
+        # Child finished, but the parent may have died before recording the terminal transition.
+        committed = (previous.get("search_id") and previous["search_id"] == run.get("template_search_id")
+                     and previous.get("logical_run_id") == checkpoint["logical_run_id"] and previous.get("reason"))
+        if not committed:
+            run["template_search_id"] = uuid.uuid4().hex
+        if checkpoint.get("start_upper_bound"):
+            run["template_search_start_upper_bound"] = True
+        run.update(status="running", updated_at=utc_now(), template_search_started_at=checkpoint["run_at"])
         saved = store.put_run(run)
         if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
             return
-    result = _template_search_result({
-        "run_id": run_id, "search_id": uuid.uuid4().hex, "as_of": run_as_of.isoformat(),
-        "tenant_id": demand["tenant_id"], "persona_id": demand["persona_id"], "demand_id": demand["demand_id"],
-    })
+    if committed:
+        result = _run_search_record(previous, previous.get("attempts") or {})
+    else:
+        failure = None
+        if checkpoint.get("start_upper_bound"):
+            from services.research.template_demand_search import RUN_TIME_BUDGET_SECONDS
+
+            # Never spend the interval between a lost start and the first gate.
+            elapsed = research_demand_store._now() - datetime.fromisoformat(checkpoint["run_at"])
+            failure = ("run_time_budget_exhausted" if elapsed.total_seconds() >= RUN_TIME_BUDGET_SECONDS
+                       else "original_start_unknown")
+        elif startup and demand["status"] == "open":
+            failure = _persona_startup_readiness(run_id, checkpoint["run_at"])
+            active = store.get_run(run_id) or {}
+            if failure == "cancelled" or active.get("cancellation_fence") or active.get("status") != "running":
+                return
+            demand = _search_demand(params)
+        if not demand:
+            raise _RetrainFailure("template_search", "research_demand_missing")
+        if demand["status"] != "open":
+            result = {"reason": "demand_closed"}
+        else:
+            result = _template_search_result({
+                "run_id": run_id, "search_id": run["template_search_id"], "as_of": run_as_of.isoformat(),
+                "checkpoint": checkpoint,
+                "tenant_id": demand["tenant_id"], "persona_id": demand["persona_id"], "demand_id": demand["demand_id"],
+            }, failure)
     with _plan_progress_lock:
         run = get_run(run_id)
         if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
@@ -4603,7 +4741,10 @@ def resume_retrain_runs() -> None:
             continue
         if record.get("outcome") == "operator_decision_required" and status == "queued" and not _deferred_retry_due(record):
             continue  # a deferred run waits for its cadence; the dispatch worker re-submits it when due
-        _trigger_retrain_execution(str(record["run_id"]), params)
+        if _is_template_search_run(record):
+            _trigger_retrain_execution(str(record["run_id"]), params, True)
+        else:
+            _trigger_retrain_execution(str(record["run_id"]), params)
 
 
 @app.on_event("startup")
