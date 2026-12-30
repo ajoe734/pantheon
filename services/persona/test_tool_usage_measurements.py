@@ -1524,6 +1524,38 @@ def test_omitted_source_is_bound_to_the_receipt_it_resolved_to(tmp_path, evict):
     assert (experience["verified"], experience["pending"]) == (0, 1)
 
 
+@pytest.mark.parametrize("source", ["e1", None])
+def test_retained_replay_is_not_inherited_by_a_different_receipt(tmp_path, source):
+    record, reload, store_path = _attribution_owner(tmp_path, [_actual_receipt()])
+    replay = _replay_body("rp", event=source)
+    record(replay)
+    different = _actual_receipt(
+        producer="other-owner",
+        effective_tool="other_tool",
+        outcome_category="pending",
+        reproducibility={"input_digest": "sha256:other-input", "result_digest": "sha256:other-result"},
+    )
+
+    _assert_conflict(store_path, lambda: _ingest(store_path, [different]), "receipt_conflict")
+    for start in range(0, 200, 50):
+        _ingest(store_path, [
+            _actual_receipt(source_event_id=f"x{i}", attempt_id=f"x{i}", work_ref="w2")
+            for i in range(start, start + 50)
+        ])
+    assert "e1" not in {r["source_event_id"] for r in reload()["receipts"]}
+    # A batch carrying the conflict writes none of its other receipts either.
+    fresh = _actual_receipt(source_event_id="e-new", attempt_id="e-new", work_ref="w3")
+    _assert_conflict(store_path, lambda: _ingest(store_path, [fresh, different]), "receipt_conflict")
+    assert record(replay)["deduplicated"] is True
+
+    assert _ingest(store_path, [_actual_receipt()])["added"] == 1
+    view = reload()
+    assert view["works"]["w1"]["reproducibility_status"] == "verified"
+    assert view["works"]["w1"]["replay_count"] == 1
+    assert view["works"]["w1"]["attempt_count"] == 1
+    _assert_conflict(store_path, lambda: _ingest(store_path, [different]), "receipt_conflict")
+
+
 def test_stored_replay_without_a_source_confers_nothing(tmp_path):
     """Records written before source binding are not migrated and cannot be attributed."""
     _, reload, _ = _attribution_owner(tmp_path, [_actual_receipt()])

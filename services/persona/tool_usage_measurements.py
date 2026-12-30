@@ -1492,6 +1492,17 @@ class PersistentToolMeasurementOwner:
                         409,
                         f"source_event_id={ev_id!r} already recorded with different attempt or producer identity",
                     )
+                # A retained replay outlives an evicted receipt: only that exact content may take it back.
+                if any(
+                    rp.get("original_receipt_digest") not in (None, norm["receipt_digest"])
+                    and _replay_identifies_receipt(rp, norm)
+                    for rp in state["replay_receipts"]
+                ):
+                    raise ToolMeasurementError(
+                        "receipt_conflict",
+                        409,
+                        f"source_event_id={ev_id!r} differs from the receipt a retained replay verified",
+                    )
                 existing_receipts.append(norm)
                 existing_by_key[key] = norm
                 existing_by_event[ev_id] = norm
@@ -1649,6 +1660,7 @@ class PersistentToolMeasurementOwner:
 
             # Bind the replay to its resolved receipt so later or surviving events cannot inherit it.
             stored_replay = dict(norm_replay)
+            stored_replay["original_receipt_digest"] = targets[0].get("receipt_digest")
             if not supplied_source:
                 stored_replay["original_source_event_id"] = targets[0]["source_event_id"]
                 stored_replay["original_source_event_id_omitted"] = True

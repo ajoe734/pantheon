@@ -26,7 +26,8 @@
       "review round 5: a work summary links only replays of the same simulation class as the receipt that decides the work; the other class cannot set its status, replay_count or replay ref",
       "review round 5: replay verifier, status, replayed_at, digests, replay_receipt_ref, source_kind, simulation flags, tolerance and artifact_refs, and receipt simulation flags, source_kind and cost source, are 422 when wrong-typed, over length or carrying control characters; identity fields now also refuse tab and line breaks and trim ASCII spaces only; a blank replay_receipt_ref is rejected",
       "review round 5: a historical replay backfill is also recognised by original_attempt_id when its stored replay_receipt_ref is empty; read-only, no migration",
-      "review round 6: identity and class-marker values with leading or trailing non-ASCII whitespace (including whitespace-only) are 422 without a write; work_ref readback trims ASCII spaces only, matching the writer; a blank replayed_at is 422, absent or null still means server-stamped"
+      "review round 6: identity and class-marker values with leading or trailing non-ASCII whitespace (including whitespace-only) are 422 without a write; work_ref readback trims ASCII spaces only, matching the writer; a blank replayed_at is 422, absent or null still means server-stamped",
+      "review round 7: a new replay stores original_receipt_digest; while that replay is retained, a new receipt with the same identity but different content is 409 receipt_conflict and the whole batch writes nothing; the exact original receipt is still accepted"
     ],
     "services/persona/test_tool_usage_measurements.py": [
       "added: same attempt across works and across two events in one work, reload readback, unchanged attempts and cost, exact retry, id reuse, rejection with byte-identical store",
@@ -36,7 +37,8 @@
       "review round 3: 4 historical-summary cases (later other-work event, e1 eviction; explicit and omitted source) and 9 identity rejection cases with byte-identical store",
       "review round 4: 15 cases for identity aliasing at the limits, attempt-wide historical backfill (both receipt orders, same work, sim-harness, verified and diverged; reload, tool filter, dedup, experience, unchanged store) and verdicts that survive without a retained replay",
       "review round 5: cases for mixed real and simulated replay in both orders, wrong-typed, control-character and over-length values with a byte-identical store, exact retry at the limits, and empty-ref historical backfill",
-      "review round 6: U+3000 and U+00A0 receipt and replay identity rejection with byte-identical store and no cross-work readback; blank, omitted and explicit replayed_at retries across time"
+      "review round 6: U+3000 and U+00A0 receipt and replay identity rejection with byte-identical store and no cross-work readback; blank, omitted and explicit replayed_at retries across time",
+      "review round 7: explicit and omitted source, conflicting receipt before and after 200-cap eviction, mixed batch writes nothing, replay retry deduplicated, exact original re-ingest and reload"
     ],
     "services/persona/test_tool_lifecycle_governance.py": [
       "writes that relied on the old matching now assert rejection and no write, then seed the historical contaminated record explicitly with _inject_legacy_replay",
@@ -104,6 +106,16 @@
       "command": "round 6: PYTHONHASHSEED=17 pytest of test_tool_usage_measurements.py, test_tool_lifecycle_governance.py, test_tool_experience.py + test_tool_capability_requests.py + test_tool_profile_revisions.py, and test_persona_cycle_controller.py, in separate batches",
       "exit_code": 0,
       "summary": "100 passed, 42 passed, 74 passed, 255 passed; an earlier combined run hit the 600s limit during the cycle controller and is not counted"
+    },
+    {
+      "command": "new round 7 test against the source of 1f605bae64 in a scratch copy",
+      "exit_code": 1,
+      "summary": "2 failed, 100 deselected"
+    },
+    {
+      "command": "round 7: PYTHONHASHSEED=17 pytest of test_tool_usage_measurements.py, test_tool_lifecycle_governance.py, test_tool_experience.py + test_tool_capability_requests.py + test_tool_profile_revisions.py, and test_persona_cycle_controller.py, in separate batches",
+      "exit_code": 0,
+      "summary": "102 passed, 42 passed, 74 passed, 255 passed"
     }
   ],
   "residual_findings": [
@@ -116,7 +128,8 @@
     "Receipts whose longer identity was truncated by the earlier ingestion code are indistinguishable from the prefix. Re-sending the full value is now 422.",
     "A correct old-writer backfill whose replay has left the 100-record cap cannot be told from a misattributed one, so it shows pending or unavailable. The verdict it overwrote cannot be restored.",
     "A work holding both real and simulated receipts is still decided by outcome, then time, as before (P03 round18 relies on this), and its attempts and cost still include both. When the simulated receipt decides, real replays do not appear in that unfiltered Persona work summary; the replay and receipt are retained, and consumers that drop simulated receipts first still count them.",
-    "A retry of a replay stored before this change with a value that was coerced or truncated is now 422 instead of deduplicated. Receipt content fields that are not identity or class markers (for example effective_tool) are still normalized and truncated."
+    "A retry of a replay stored before this change with a value that was coerced or truncated is now 422 instead of deduplicated. Receipt content fields that are not identity or class markers (for example effective_tool) are still normalized and truncated.",
+    "Replays stored before original_receipt_digest existed carry no binding: after their receipt is evicted, a different receipt with the same identity is still accepted. The binding also ends when the replay leaves the 100-record cap. The field adds one digest to each retained replay, within the same caps."
   ],
   "not_performed": "No hosted access, SSH, deployment, historical data change, approval change or lifecycle implementation change.",
   "previous_candidate_ci": "76782cfc63 on PR #9537: Commit trailers, PR fast checks, Publish canonical review status and Runtime mirror guard passed. The only failure was Pantheon canonical review gate, which reported the Codex2 reopen of that head."
