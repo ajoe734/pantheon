@@ -13,12 +13,12 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import pytest
 import uvicorn
 
-from integrations.openclaw.persona_ooda_runtime import PersonaOodaTurn
+from integrations.openclaw.persona_ooda_runtime import PACKET_LIST_BOUND, PersonaOodaTurn
 from services.memory import main as memory_main
 from services.memory.institutional_memory_store import InstitutionalMemoryStore
 from services.memory.learn_feedback_writeback import (
@@ -6956,3 +6956,1327 @@ def test_p3b_probe_enforces_v1_writeback_contract_and_boundaries():
         srv.shutdown()
         th.join(timeout=5.0)
         srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Strict canonical_ref citation evaluation (P3-B R1)
+# ---------------------------------------------------------------------------
+
+def _make_citation_exp(
+    *,
+    memory_id: str = "pmem-28343d61-c975-52a3-92f2-ff81dbfd425a",
+    canonical_ref: Any = "__default__",
+    source_event_id: str = "evt-te-0",
+    tool_id: str = "persona_memory_recall",
+    outcome: str = "useful",
+    reread_required: bool = False,
+    confounders: list[dict[str, Any]] | None = None,
+    source_refs: list[str] | None = None,
+) -> dict[str, Any]:
+    exp: dict[str, Any] = {
+        "memory_id": memory_id,
+        "source_event_id": source_event_id,
+        "tool_id": tool_id,
+        "outcome": outcome,
+        "reread_capability_snapshot_required": reread_required,
+        "confounders": list(confounders or []),
+        "source_refs": list(source_refs if source_refs is not None else ["persona_memory:pmem-inner", "work:w-0"]),
+        "summary": "isolation",
+    }
+    if canonical_ref == "__default__":
+        exp["canonical_ref"] = f"persona_memory:{memory_id}"
+    elif canonical_ref != "__omit__":
+        exp["canonical_ref"] = canonical_ref
+    return exp
+
+
+def _make_proposal(
+    *,
+    evidence_refs: Any = (),
+    case_file_item_ids: Any = (),
+    reason: Any = "No other work.",
+    parameters: Any = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        evidence_refs=list(evidence_refs) if isinstance(evidence_refs, (list, tuple)) else evidence_refs,
+        case_file_item_ids=(
+            list(case_file_item_ids) if isinstance(case_file_item_ids, (list, tuple)) else case_file_item_ids
+        ),
+        reason=reason,
+        parameters=parameters if parameters is not None else {"tool_experience_disposition": "retested"},
+    )
+
+
+@pytest.mark.parametrize(
+    "surface",
+    ["tool_experience_ref", "experience_ref", "evidence_refs", "case_file_item_ids", "reason"],
+)
+def test_evaluate_tool_experience_decisions_accepts_exact_canonical_surfaces(surface: str) -> None:
+    from services.persona.tool_experience import evaluate_tool_experience_decisions
+
+    exp = _make_citation_exp()
+    cref = exp["canonical_ref"]
+    if surface in ("tool_experience_ref", "experience_ref"):
+        prop = _make_proposal(parameters={surface: cref, "tool_experience_disposition": "retested"})
+    elif surface == "evidence_refs":
+        prop = _make_proposal(evidence_refs=[cref])
+    elif surface == "case_file_item_ids":
+        prop = _make_proposal(case_file_item_ids=[cref])
+    else:
+        prop = _make_proposal(reason=f"Retest: {cref}.")
+
+    decs = evaluate_tool_experience_decisions([exp], SimpleNamespace(proposals=[prop]), {})
+    assert len(decs) == 1
+    assert decs[0]["canonical_ref"] == cref
+    assert decs[0]["cited_in_proposals"] is True
+    assert decs[0]["disposition"] == "retested"
+
+
+@pytest.mark.parametrize(
+    "reason_text",
+    [
+        "{cref}",
+        " {cref} ",
+        "Retest: {cref}.",
+        "{cref}. Next sentence checks recall.",
+        "Citing {cref}: OLS timed out on TW daily.",
+        "Refs: {cref}, other-item; done!",
+        "Check {cref}?",
+        "({cref}) [{cref}] '{cref}' \"{cref}\" `{cref}`",
+        "引用{cref}重測",
+        "依據「{cref}」：維持觀望。",
+        "Ignored {cref}77 earlier, then cited {cref}.",
+        "Ignored ns:{cref} earlier, then cited {cref} for retest.",
+        "參考：{cref}，重測。",
+        "檢視{cref}：維持觀望。",
+        "Check {cref}!",
+        "({cref}.)",
+        "Ignored {cref}７７ and {cref}@v2 earlier, then cited {cref}.",
+        "參考{cref}（上次逾時），本輪重測。",
+        "參考{cref}(上次逾時)，本輪重測。",
+        "【重測】{cref}（上次逾時），本輪重測。",
+        "Retest {cref}?!",
+        "Retest {cref}...",
+        "Retest {cref}... (see prior)",
+        "Retest {cref}?! Next step.",
+        "({cref}...)",
+        "參考{cref}...（上次逾時）",
+        "參考{cref}...本輪重測。",
+    ],
+)
+def test_evaluate_tool_experience_decisions_reason_natural_language_boundaries(reason_text: str) -> None:
+    from services.persona.tool_experience import evaluate_tool_experience_decisions
+
+    exp = _make_citation_exp()
+    cref = exp["canonical_ref"]
+    prop = _make_proposal(reason=reason_text.format(cref=cref))
+    decs = evaluate_tool_experience_decisions([exp], SimpleNamespace(proposals=[prop]), {})
+    assert decs[0]["cited_in_proposals"] is True
+    assert decs[0]["disposition"] == "retested"
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "raw",
+        "event",
+        "nested_mem",
+        "nested_work",
+        "empty",
+        "none",
+        "whitespace",
+        "padded_left",
+        "padded_right",
+        "non_str",
+        "prefix_x",
+        "prefix_ns",
+        "prefix_slash",
+        "prefix_dot",
+        "prefix_underscore",
+        "prefix_hyphen",
+        "suffix_digits",
+        "suffix_alpha",
+        "suffix_hyphen",
+        "suffix_underscore",
+        "suffix_slash",
+        "suffix_colon",
+        "suffix_dot",
+        "suffix_double_colon",
+        "suffix_hash",
+        "truncated",
+        "uppercase",
+        "prefix_fw_digit",
+        "prefix_fw_alpha",
+        "prefix_at",
+        "suffix_fw_digits",
+        "suffix_fw_alpha",
+        "suffix_dot_fw_digit",
+        "suffix_colon_fw_digit",
+        "suffix_at_version",
+        "suffix_query",
+        "suffix_bang_ext",
+        "suffix_plus",
+        "suffix_latin_ext",
+        "prefix_cjk_combining",
+        "suffix_cjk_combining",
+        "suffix_cjk_semi_voiced_combining",
+        "suffix_latin_combining",
+        "suffix_cjk_prolonged",
+        "suffix_qmark_bang_ext",
+        "suffix_ellipsis_ext",
+        "suffix_double_dot_digit",
+        "suffix_double_colon_end",
+    ],
+)
+@pytest.mark.parametrize(
+    "surface",
+    ["tool_experience_ref", "experience_ref", "evidence_refs", "case_file_item_ids", "reason"],
+)
+def test_evaluate_tool_experience_decisions_rejects_non_canonical_forms(surface: str, form: str) -> None:
+    from services.persona.tool_experience import evaluate_tool_experience_decisions
+
+    raw_id = "pmem-28343d61-c975-52a3-92f2-ff81dbfd425a"
+    cref = f"persona_memory:{raw_id}"
+    eid = "evt-te-0"
+    values: dict[str, Any] = {
+        "raw": raw_id,
+        "event": eid,
+        "nested_mem": "persona_memory:pmem-inner",
+        "nested_work": "work:w-0",
+        "empty": "",
+        "none": None,
+        "whitespace": "   ",
+        "padded_left": f" {cref}",
+        "padded_right": f"{cref} ",
+        "non_str": 12345,
+        "prefix_x": f"x{cref}",
+        "prefix_ns": f"ns:{cref}",
+        "prefix_slash": f"path/{cref}",
+        "prefix_dot": f"a.{cref}",
+        "prefix_underscore": f"_{cref}",
+        "prefix_hyphen": f"-{cref}",
+        "suffix_digits": f"{cref}77",
+        "suffix_alpha": f"{cref}a",
+        "suffix_hyphen": f"{cref}-2",
+        "suffix_underscore": f"{cref}_copy",
+        "suffix_slash": f"{cref}/sub",
+        "suffix_colon": f"{cref}:child",
+        "suffix_dot": f"{cref}.2",
+        "suffix_double_colon": f"{cref}::x",
+        "suffix_hash": f"{cref}#frag",
+        "truncated": cref[:-1],
+        "uppercase": cref.upper(),
+        "prefix_fw_digit": f"７{cref}",
+        "prefix_fw_alpha": f"Ａ{cref}",
+        "prefix_at": f"@{cref}",
+        "suffix_fw_digits": f"{cref}７７",
+        "suffix_fw_alpha": f"{cref}Ａ",
+        "suffix_dot_fw_digit": f"{cref}.７",
+        "suffix_colon_fw_digit": f"{cref}:７",
+        "suffix_at_version": f"{cref}@v2",
+        "suffix_query": f"{cref}?v=2",
+        "suffix_bang_ext": f"{cref}!v2",
+        "suffix_plus": f"{cref}+1",
+        "suffix_latin_ext": f"{cref}é",
+        "prefix_cjk_combining": f"\u3099{cref}",
+        "suffix_cjk_combining": f"{cref}\u3099v2",
+        "suffix_cjk_semi_voiced_combining": f"{cref}\u309av2",
+        "suffix_latin_combining": f"{cref}\u0301v2",
+        "suffix_cjk_prolonged": f"{cref}\u30fc",
+        "suffix_qmark_bang_ext": f"{cref}?!v2",
+        "suffix_ellipsis_ext": f"{cref}...v2",
+        "suffix_double_dot_digit": f"{cref}..2",
+        "suffix_double_colon_end": f"{cref}::",
+    }
+    bad_val = values[form]
+    # In natural-language reason text, whitespace padding around a complete canonical_ref is a valid token boundary.
+    if surface == "reason" and form in ("padded_left", "padded_right"):
+        pytest.skip("leading/trailing space in natural-language reason is a valid token boundary")
+
+    exp = _make_citation_exp(memory_id=raw_id, canonical_ref=cref, source_event_id=eid)
+    if surface in ("tool_experience_ref", "experience_ref"):
+        prop = _make_proposal(parameters={surface: bad_val, "tool_experience_disposition": "retested"})
+    elif surface == "evidence_refs":
+        prop = _make_proposal(evidence_refs=[bad_val])
+    elif surface == "case_file_item_ids":
+        prop = _make_proposal(case_file_item_ids=[bad_val])
+    else:
+        prop = _make_proposal(reason="" if bad_val is None else (f"Retest: {bad_val}." if isinstance(bad_val, str) else bad_val))
+
+    decs = evaluate_tool_experience_decisions([exp], SimpleNamespace(proposals=[prop]), {})
+    assert len(decs) == 1
+    assert decs[0]["cited_in_proposals"] is False, f"{surface}/{form}: {decs[0]}"
+    assert decs[0]["disposition"] == "not_referenced", f"{surface}/{form}: {decs[0]}"
+
+
+@pytest.mark.parametrize(
+    "bad_canonical_ref",
+    [
+        "__omit__",
+        None,
+        "",
+        "   ",
+        "persona_memory:",
+        "persona_memory:   ",
+        " persona_memory:pmem-1 ",
+        "persona_memory:pmem-1\x00",
+        "persona_memory:pmem 1",
+        "pmem-1",
+        "work:w-1",
+    ],
+)
+@pytest.mark.parametrize("outcome", ["useful", "confounded"])
+def test_evaluate_tool_experience_decisions_never_synthesizes_missing_or_invalid_canonical_ref(
+    bad_canonical_ref: Any, outcome: str
+) -> None:
+    from services.persona.tool_experience import evaluate_tool_experience_decisions
+
+    exp = _make_citation_exp(memory_id="pmem-1", canonical_ref=bad_canonical_ref, outcome=outcome)
+    # Even if a proposal cites the exact synthesized persona_memory:pmem-1 (or the bad string verbatim), never credit it.
+    refs = ["persona_memory:pmem-1"]
+    if isinstance(bad_canonical_ref, str) and bad_canonical_ref != "__omit__":
+        refs.append(bad_canonical_ref)
+    prop = _make_proposal(
+        evidence_refs=refs,
+        case_file_item_ids=refs,
+        reason="Citing persona_memory:pmem-1.",
+        parameters={"tool_experience_ref": "persona_memory:pmem-1", "tool_experience_disposition": "retested"},
+    )
+    decs = evaluate_tool_experience_decisions([exp], SimpleNamespace(proposals=[prop]), {})
+    assert decs[0]["cited_in_proposals"] is False
+    expected_disp = "deferred_confounded" if outcome == "confounded" else "not_referenced"
+    assert decs[0]["disposition"] == expected_disp
+
+
+def test_evaluate_tool_experience_decisions_mixed_experiences_proposals_drift_and_confounders() -> None:
+    from services.persona.tool_experience import evaluate_tool_experience_decisions
+
+    # 1. Prefix collision: citing persona_memory:pmem-10 must NEVER credit persona_memory:pmem-1.
+    exp_short = _make_citation_exp(memory_id="pmem-1", source_event_id="evt-1")
+    exp_long = _make_citation_exp(memory_id="pmem-10", source_event_id="evt-10")
+    out_prefix = SimpleNamespace(
+        proposals=[
+            _make_proposal(
+                evidence_refs=["persona_memory:pmem-10"],
+                reason="Checked persona_memory:pmem-10 only.",
+                parameters={"tool_experience_disposition": "retested"},
+            )
+        ]
+    )
+    by_id = {d["memory_id"]: d for d in evaluate_tool_experience_decisions([exp_short, exp_long], out_prefix, {})}
+    assert by_id["pmem-1"]["cited_in_proposals"] is False
+    assert by_id["pmem-1"]["disposition"] == "not_referenced"
+    assert by_id["pmem-10"]["cited_in_proposals"] is True
+    assert by_id["pmem-10"]["disposition"] == "retested"
+
+    # 2. Single proposal targets exp_A via tool_experience_ref while also listing exp_B in evidence_refs:
+    #    exp_B must NOT inherit exp_A's explicit disposition or tool_experience_reason.
+    exp_a = _make_citation_exp(memory_id="pmem-a", source_event_id="evt-a")
+    exp_b = _make_citation_exp(memory_id="pmem-b", source_event_id="evt-b")
+    out_single_target = SimpleNamespace(
+        proposals=[
+            _make_proposal(
+                evidence_refs=["persona_memory:pmem-a", "persona_memory:pmem-b"],
+                reason="Proposal rationale citing both.",
+                parameters={
+                    "tool_experience_ref": "persona_memory:pmem-a",
+                    "tool_experience_disposition": "retested",
+                    "tool_experience_reason": "Retest A specifically",
+                },
+            )
+        ]
+    )
+    by_id = {d["memory_id"]: d for d in evaluate_tool_experience_decisions([exp_a, exp_b], out_single_target, {})}
+    assert by_id["pmem-a"]["cited_in_proposals"] is True
+    assert by_id["pmem-a"]["disposition"] == "retested"
+    assert by_id["pmem-a"]["reason"] == "Retest A specifically"
+    assert by_id["pmem-b"]["cited_in_proposals"] is True
+    assert by_id["pmem-b"]["disposition"] == "adopted"
+    assert by_id["pmem-b"]["reason"] == "Proposal rationale citing both."
+
+    # 3. Invalid raw tool_experience_ref must NOT apply its disposition to an item cited via evidence_refs.
+    out_bad_param_ref = SimpleNamespace(
+        proposals=[
+            _make_proposal(
+                evidence_refs=["persona_memory:pmem-a"],
+                reason="Cited A canonically in evidence_refs.",
+                parameters={
+                    "tool_experience_ref": "pmem-a",
+                    "tool_experience_disposition": "retested",
+                    "tool_experience_reason": "Should not apply",
+                },
+            )
+        ]
+    )
+    dec_bad_param = evaluate_tool_experience_decisions([exp_a], out_bad_param_ref, {})[0]
+    assert dec_bad_param["cited_in_proposals"] is True
+    assert dec_bad_param["disposition"] == "adopted"
+    assert dec_bad_param["reason"] == "Cited A canonically in evidence_refs."
+
+    # 4. Two proposals: prop_1 cites A canonically (retested); prop_2 uses raw/event/longer for B (adopted).
+    out_two_props_mixed = SimpleNamespace(
+        proposals=[
+            _make_proposal(
+                parameters={"tool_experience_ref": "persona_memory:pmem-a", "tool_experience_disposition": "retested"},
+                reason="Retesting A.",
+            ),
+            _make_proposal(
+                evidence_refs=["pmem-b", "evt-b"],
+                reason="Mentioned persona_memory:pmem-b77 and evt-b.",
+                parameters={"tool_experience_ref": "pmem-b", "tool_experience_disposition": "adopted"},
+            ),
+        ]
+    )
+    by_id = {d["memory_id"]: d for d in evaluate_tool_experience_decisions([exp_a, exp_b], out_two_props_mixed, {})}
+    assert by_id["pmem-a"]["cited_in_proposals"] is True and by_id["pmem-a"]["disposition"] == "retested"
+    assert by_id["pmem-b"]["cited_in_proposals"] is False and by_id["pmem-b"]["disposition"] == "not_referenced"
+
+    # 5. Two proposals: prop_1 ignores A; prop_2 targets B (retested) while listing A in evidence_refs.
+    #    A must retain ignored + "Ignore A"; B must receive retested + "Retest B".
+    out_two_props_distinct = SimpleNamespace(
+        proposals=[
+            _make_proposal(
+                parameters={
+                    "tool_experience_ref": "persona_memory:pmem-a",
+                    "tool_experience_disposition": "ignored",
+                    "tool_experience_reason": "Ignore A",
+                },
+                reason="Ignoring A.",
+            ),
+            _make_proposal(
+                evidence_refs=["persona_memory:pmem-a", "persona_memory:pmem-b"],
+                parameters={
+                    "tool_experience_ref": "persona_memory:pmem-b",
+                    "tool_experience_disposition": "retested",
+                    "tool_experience_reason": "Retest B",
+                },
+                reason="Retesting B with A as context.",
+            ),
+        ]
+    )
+    by_id = {d["memory_id"]: d for d in evaluate_tool_experience_decisions([exp_a, exp_b], out_two_props_distinct, {})}
+    assert by_id["pmem-a"]["disposition"] == "ignored" and by_id["pmem-a"]["reason"] == "Ignore A"
+    assert by_id["pmem-b"]["disposition"] == "retested" and by_id["pmem-b"]["reason"] == "Retest B"
+
+    # 6. Drift-reread & confounder preservation.
+    exp_drift = _make_citation_exp(memory_id="pmem-drift", source_event_id="evt-drift", reread_required=True)
+    raw_drift_out = SimpleNamespace(
+        proposals=[
+            _make_proposal(
+                evidence_refs=["pmem-drift", "evt-drift"],
+                reason="Mentioned persona_memory:pmem-drift99.",
+                parameters={"tool_experience_ref": "pmem-drift", "tool_experience_disposition": "adopted"},
+            )
+        ]
+    )
+    d_unmatched = evaluate_tool_experience_decisions([exp_drift], raw_drift_out, {"capability_snapshot_ids": []})[0]
+    assert d_unmatched["cited_in_proposals"] is False
+    assert d_unmatched["disposition"] == "not_referenced"
+    assert d_unmatched["snapshot_drift_respected"] is True
+
+    canon_drift_adopt = SimpleNamespace(
+        proposals=[
+            _make_proposal(
+                evidence_refs=["persona_memory:pmem-drift"],
+                parameters={"tool_experience_ref": "persona_memory:pmem-drift", "tool_experience_disposition": "adopted"},
+                reason="Adopting stale ref without snapshot re-read.",
+            )
+        ]
+    )
+    d_stale = evaluate_tool_experience_decisions([exp_drift], canon_drift_adopt, {"capability_snapshot_ids": []})[0]
+    assert d_stale["cited_in_proposals"] is True
+    assert d_stale["disposition"] == "stale_unverified_ignored"
+    assert d_stale["snapshot_drift_respected"] is False
+
+    canon_drift_retest = SimpleNamespace(
+        proposals=[
+            _make_proposal(
+                evidence_refs=["persona_memory:pmem-drift"],
+                parameters={"tool_experience_ref": "persona_memory:pmem-drift", "tool_experience_disposition": "retested"},
+                reason="Retested after re-reading snapshot.",
+            )
+        ]
+    )
+    d_retest = evaluate_tool_experience_decisions(
+        [exp_drift], canon_drift_retest, {"capability_snapshot_ids": ["capability_snapshot:snap-2"]}
+    )[0]
+    assert d_retest["cited_in_proposals"] is True
+    assert d_retest["disposition"] == "retested"
+    assert d_retest["snapshot_drift_respected"] is True
+
+    exp_conf = _make_citation_exp(
+        memory_id="pmem-conf",
+        source_event_id="evt-conf",
+        outcome="confounded",
+        confounders=[{"kind": "same_data_provider_outage"}],
+    )
+    d_conf_raw = evaluate_tool_experience_decisions(
+        [exp_conf],
+        SimpleNamespace(proposals=[_make_proposal(evidence_refs=["pmem-conf"], parameters={})]),
+        {},
+    )[0]
+    assert d_conf_raw["cited_in_proposals"] is False
+    assert d_conf_raw["disposition"] == "deferred_confounded"
+
+    d_conf_canon = evaluate_tool_experience_decisions(
+        [exp_conf],
+        SimpleNamespace(proposals=[_make_proposal(evidence_refs=["persona_memory:pmem-conf"], parameters={})]),
+        {},
+    )[0]
+    assert d_conf_canon["cited_in_proposals"] is True
+    assert d_conf_canon["disposition"] == "ignored"
+
+    # 7. Implicit default adoption of a drifted experience (no explicit disposition) must still enforce reread.
+    d_implicit_stale = evaluate_tool_experience_decisions(
+        [exp_drift],
+        SimpleNamespace(
+            proposals=[
+                _make_proposal(
+                    evidence_refs=["persona_memory:pmem-drift"],
+                    reason="Implicitly adopting drifted ref.",
+                    parameters={},
+                )
+            ]
+        ),
+        {"capability_snapshot_ids": []},
+    )[0]
+    assert d_implicit_stale["cited_in_proposals"] is True
+    assert d_implicit_stale["disposition"] == "stale_unverified_ignored"
+    assert d_implicit_stale["reread_snapshot_required"] is True
+    assert d_implicit_stale["reread_snapshot_performed"] is False
+    assert d_implicit_stale["snapshot_drift_respected"] is False
+    assert "re-read" in d_implicit_stale["reason"]
+
+    # 8. Mixed A (non-drifted, explicit target) + B (drifted, cited in evidence_refs) with & without reread.
+    exp_target_a = _make_citation_exp(memory_id="pmem-mix-a", source_event_id="evt-mix-a", reread_required=False)
+    exp_drift_b = _make_citation_exp(memory_id="pmem-mix-b", source_event_id="evt-mix-b", reread_required=True)
+    for a_disp, a_reason in (("adopted", "Target A"), ("retested", "Retest A")):
+        mixed_out = SimpleNamespace(
+            proposals=[
+                _make_proposal(
+                    evidence_refs=["persona_memory:pmem-mix-b"],
+                    reason="Proposal referencing both A and B.",
+                    parameters={
+                        "tool_experience_ref": "persona_memory:pmem-mix-a",
+                        "tool_experience_disposition": a_disp,
+                        "tool_experience_reason": a_reason,
+                    },
+                )
+            ]
+        )
+        by_no_reread = {
+            d["memory_id"]: d
+            for d in evaluate_tool_experience_decisions(
+                [exp_target_a, exp_drift_b], mixed_out, {"capability_snapshot_ids": []}
+            )
+        }
+        assert by_no_reread["pmem-mix-a"]["disposition"] == a_disp
+        assert by_no_reread["pmem-mix-a"]["reason"] == a_reason
+        assert by_no_reread["pmem-mix-a"]["snapshot_drift_respected"] is True
+        assert by_no_reread["pmem-mix-b"]["cited_in_proposals"] is True
+        assert by_no_reread["pmem-mix-b"]["disposition"] == "stale_unverified_ignored"
+        assert by_no_reread["pmem-mix-b"]["reread_snapshot_required"] is True
+        assert by_no_reread["pmem-mix-b"]["reread_snapshot_performed"] is False
+        assert by_no_reread["pmem-mix-b"]["snapshot_drift_respected"] is False
+        assert by_no_reread["pmem-mix-b"]["reason"] != a_reason
+
+        by_reread = {
+            d["memory_id"]: d
+            for d in evaluate_tool_experience_decisions(
+                [exp_target_a, exp_drift_b],
+                mixed_out,
+                {"capability_snapshot_ids": ["capability_snapshot:snap-reread-1"]},
+            )
+        }
+        assert by_reread["pmem-mix-a"]["disposition"] == a_disp
+        assert by_reread["pmem-mix-a"]["reason"] == a_reason
+        assert by_reread["pmem-mix-a"]["snapshot_drift_respected"] is True
+        assert by_reread["pmem-mix-b"]["cited_in_proposals"] is True
+        assert by_reread["pmem-mix-b"]["disposition"] == "adopted"
+        assert by_reread["pmem-mix-b"]["reread_snapshot_performed"] is True
+        assert by_reread["pmem-mix-b"]["snapshot_drift_respected"] is True
+        assert by_reread["pmem-mix-b"]["reason"] == "Proposal referencing both A and B."
+
+    # 9. Mixed A + B where B is both drifted AND confounded without snapshot reread -> B ignored, respected=True.
+    exp_drift_conf_b = _make_citation_exp(
+        memory_id="pmem-mix-bc",
+        source_event_id="evt-mix-bc",
+        outcome="confounded",
+        reread_required=True,
+        confounders=[{"kind": "same_data_provider_outage"}],
+    )
+    mixed_conf_out = SimpleNamespace(
+        proposals=[
+            _make_proposal(
+                evidence_refs=["persona_memory:pmem-mix-bc"],
+                reason="Proposal citing confounded drifted B.",
+                parameters={
+                    "tool_experience_ref": "persona_memory:pmem-mix-a",
+                    "tool_experience_disposition": "adopted",
+                    "tool_experience_reason": "Target A",
+                },
+            )
+        ]
+    )
+    by_conf = {
+        d["memory_id"]: d
+        for d in evaluate_tool_experience_decisions(
+            [exp_target_a, exp_drift_conf_b], mixed_conf_out, {"capability_snapshot_ids": []}
+        )
+    }
+    assert by_conf["pmem-mix-a"]["disposition"] == "adopted"
+    assert by_conf["pmem-mix-a"]["reason"] == "Target A"
+    assert by_conf["pmem-mix-bc"]["cited_in_proposals"] is True
+    assert by_conf["pmem-mix-bc"]["disposition"] == "ignored"
+    assert by_conf["pmem-mix-bc"]["snapshot_drift_respected"] is True
+
+
+def _run_isolated_consume_run_citation_case(
+    tmp_path: Path,
+    *,
+    experiences: list[dict[str, Any]],
+    build_proposals: Any,
+    extra_calls: Sequence[Mapping[str, Any]] = (),
+    captured_prompts: list[str] | None = None,
+) -> dict[str, Any]:
+    """Run a self-contained PersonaCycleController.consume_run with 0 memory hits and synthetic proposals."""
+    persona_owner = PersistentPersonaOwner.from_json_path(tmp_path / "personas.json")
+    persona_owner.create(
+        CreatePersonaRequest(
+            actor_id="owner-actor",
+            persona_id="p-cit-iso",
+            name="CitationIso",
+            mandate="Paper research",
+            tenant_id="tenant-a",
+        )
+    )
+    raw = persona_owner._records.get("p-cit-iso")
+    assert persona_owner._records.compare_and_set(
+        "p-cit-iso", raw, {**raw, "lifecycle_state": "paper_owner"}
+    )[0]
+    persona_dict = persona_owner.get("p-cit-iso").model_dump(mode="json")
+
+    class _IsoOwners(CycleOwners):
+        def observe_tool_experiences(self, persona, *, observe=None, snapshots=None):
+            return copy.deepcopy(experiences)
+
+        def ensure_agent(self, persona):
+            return {"status": "ensured", "persona_id": persona["persona_id"]}
+
+        def observe(self, persona, *, since=None):
+            return {
+                "persona_id": persona["persona_id"],
+                "tenant_id": persona["tenant_id"],
+                "pool": {"digest": "pool-d1", "members": []},
+                "books": {},
+                "telemetry": [],
+                "harness_version": 1,
+                "unavailable": [],
+            }
+
+        def risk(self, persona, observe, packet_id):
+            return {"status": "ok", "receipt_ref": f"risk://{packet_id}"}
+
+        def case_file(self, persona, observe, packet_id, *args):
+            return {
+                "case_file_id": f"cf-{packet_id}",
+                "digest": "sha256:cf1",
+                "subject": {"decision_type": "pool_review"},
+                "lesson_query": {"query": "tool usage"},
+                "groups": {
+                    "facts": {
+                        "status": "ok",
+                        "items": [{"item_id": f"facts:pool:{packet_id}", "kind": "pool_state"}],
+                    }
+                },
+            }
+
+    class _IsoBroker:
+        def __init__(self) -> None:
+            self._records: dict[str, dict[str, Any]] = {}
+
+        def register_run(self, persona_id, purpose, session_user, **kwargs):
+            ref_id = "ptr-cit-iso-1"
+            self._records[ref_id] = {
+                "run_ref": ref_id,
+                "run_id": "resp-cit-iso-1",
+                "persona_id": persona_id,
+                "purpose": purpose,
+                "session_user": session_user,
+                **kwargs,
+                "calls": [],
+                "proposals": [],
+            }
+            return {"run_ref": ref_id}
+
+        def run_record(self, run_ref):
+            return self._records.get(run_ref)
+
+    broker = _IsoBroker()
+
+    def _turn_runner(persona_id, prompt, session_user=None, **kwargs):
+        if captured_prompts is not None:
+            captured_prompts.append(prompt)
+        case_obj = json.loads(prompt.split("\n")[-1])
+        real_id = next(
+            it["item_id"]
+            for g in case_obj["groups"].values()
+            for it in (g.get("items") or [])
+            if it.get("item_id")
+        )
+        proposals = build_proposals(real_id)
+        rec = broker._records["ptr-cit-iso-1"]
+        rec["calls"] = [
+            {"tool": "persona_memory_recall", "outcome": "ok", "canonical_ids": []},
+            *[dict(c) for c in extra_calls],
+            *[
+                {"tool": "persona_proposal_submit", "outcome": "recorded", "canonical_ids": []}
+                for _ in proposals
+            ],
+        ]
+        rec["proposals"] = proposals
+        return PersonaOodaTurn(
+            persona_id=persona_id,
+            status="completed",
+            decision="Cycle done.",
+            elapsed_ms=10,
+            model=f"openclaw/{persona_id}",
+            response_id="resp-cit-iso-1",
+        )
+
+    owners = _IsoOwners(persona_owner, None, env={})
+    ctrl = PersonaCycleController(
+        registrar=None,
+        owners=owners,
+        store_path=tmp_path / "packets.jsonl",
+        turn_runner=_turn_runner,
+        tool_broker=broker,
+    )
+    return ctrl.consume_run(
+        persona_dict,
+        "job-1",
+        {"jobId": "job-1", "runId": "run-1", "runAtMs": 1765086400000, "status": "ok"},
+    )
+
+
+@pytest.mark.parametrize(
+    "where,form,expected_status,expected_error,expected_cited,expected_disp",
+    [
+        ("tool_experience_ref", "raw", "closed", None, False, "not_referenced"),
+        ("tool_experience_ref", "event", "closed", None, False, "not_referenced"),
+        ("tool_experience_ref", "canonical", "closed", None, True, "retested"),
+        ("tool_experience_ref", "nested", "closed", None, False, "not_referenced"),
+        ("tool_experience_ref", "longer", "closed", None, False, "not_referenced"),
+        ("experience_ref", "raw", "closed", None, False, "not_referenced"),
+        ("experience_ref", "event", "closed", None, False, "not_referenced"),
+        ("experience_ref", "nested", "closed", None, False, "not_referenced"),
+        ("experience_ref", "longer", "closed", None, False, "not_referenced"),
+        ("experience_ref", "canonical", "closed", None, True, "retested"),
+        ("evidence_refs", "raw", "closed", None, False, "not_referenced"),
+        ("evidence_refs", "event", "closed", None, False, "not_referenced"),
+        ("evidence_refs", "canonical", "closed", None, True, "retested"),
+        ("evidence_refs", "nested", "closed", None, False, "not_referenced"),
+        ("evidence_refs", "longer", "closed", None, False, "not_referenced"),
+        ("reason", "event", "closed", None, False, "not_referenced"),
+        ("reason", "longer", "closed", None, False, "not_referenced"),
+        ("reason", "canonical", "closed", None, True, "retested"),
+        ("reason", "nested", "closed", None, False, "not_referenced"),
+        ("case_file_item_ids", "raw", "observing", "case_file_citation_invalid", None, None),
+        ("case_file_item_ids", "event", "observing", "case_file_citation_invalid", None, None),
+        ("case_file_item_ids", "longer", "observing", "case_file_citation_invalid", None, None),
+        ("case_file_item_ids", "nested", "observing", "case_file_citation_invalid", None, None),
+        ("case_file_item_ids", "canonical", "closed", None, True, "retested"),
+        ("control", "absent", "closed", None, False, "not_referenced"),
+    ],
+)
+def test_consume_run_tool_experience_canonical_citation_matrix(
+    tmp_path: Path,
+    where: str,
+    form: str,
+    expected_status: str,
+    expected_error: str | None,
+    expected_cited: bool | None,
+    expected_disp: str | None,
+) -> None:
+    raw_id = "pmem-28343d61-c975-52a3-92f2-ff81dbfd425a"
+    cref = f"persona_memory:{raw_id}"
+    eid = "evt-te-0"
+    nested = "persona_memory:pmem-inner"
+    ref = {
+        "canonical": cref,
+        "raw": raw_id,
+        "event": eid,
+        "longer": f"{cref}77",
+        "nested": nested,
+        "absent": "na",
+    }[form]
+    exp = _make_citation_exp(
+        memory_id=raw_id,
+        canonical_ref=cref,
+        source_event_id=eid,
+        source_refs=[nested, "work:w-0"],
+    )
+
+    def _build(real_id: str) -> list[dict[str, Any]]:
+        prop: dict[str, Any] = {
+            "evidence_refs": [],
+            "kind": "no_action",
+            "parameters": {"tool_experience_disposition": "retested"},
+            "case_file_item_ids": [real_id],
+            "reason": "No other work.",
+        }
+        if where == "reason":
+            prop["reason"] = f"Retest: {ref}."
+        elif where in ("tool_experience_ref", "experience_ref"):
+            prop["parameters"][where] = ref
+        elif where in ("case_file_item_ids", "evidence_refs"):
+            prop[where] = [ref]
+        return [prop]
+
+    pkt = _run_isolated_consume_run_citation_case(tmp_path, experiences=[exp], build_proposals=_build)
+    cycle = pkt["persona_cycle"]
+    assert pkt["status"] == expected_status
+    assert cycle.get("failure_reason") == expected_error
+    decs = cycle.get("tool_experience_decisions") or []
+    if expected_cited is None:
+        assert decs == []
+    else:
+        assert len(decs) == 1
+        assert decs[0]["cited_in_proposals"] is expected_cited
+        assert decs[0]["disposition"] == expected_disp
+    tu = cycle.get("tool_use") or {}
+    assert (tu.get("cited_tools") or []) == []
+    assert (tu.get("cited_native_targets") or []) == []
+
+
+def test_consume_run_multi_experience_and_advisory_cut_unshown_not_counted(tmp_path: Path) -> None:
+    # Case 1: Two shown experiences + two proposals (one canonical retested, one raw/longer non-matching).
+    exp_1 = _make_citation_exp(memory_id="pmem-shown-1", source_event_id="evt-shown-1")
+    exp_2 = _make_citation_exp(memory_id="pmem-shown-2", source_event_id="evt-shown-2")
+
+    pkt_multi = _run_isolated_consume_run_citation_case(
+        tmp_path / "multi",
+        experiences=[exp_1, exp_2],
+        build_proposals=lambda real_id: [
+            {
+                "kind": "no_action",
+                "reason": "Retested persona_memory:pmem-shown-1.",
+                "evidence_refs": ["persona_memory:pmem-shown-1"],
+                "case_file_item_ids": [real_id],
+                "parameters": {
+                    "tool_experience_ref": "persona_memory:pmem-shown-1",
+                    "tool_experience_disposition": "retested",
+                    "tool_experience_reason": "Canonical retest of shown-1",
+                },
+            },
+            {
+                "kind": "no_action",
+                "reason": "Mentioned persona_memory:pmem-shown-299 and evt-shown-2.",
+                "evidence_refs": ["pmem-shown-2", "evt-shown-2"],
+                "case_file_item_ids": [real_id],
+                "parameters": {
+                    "tool_experience_ref": "pmem-shown-2",
+                    "tool_experience_disposition": "adopted",
+                },
+            },
+        ],
+    )
+    cycle_multi = pkt_multi["persona_cycle"]
+    assert pkt_multi["status"] == "closed" and cycle_multi["failure_reason"] is None
+    by_id = {d["memory_id"]: d for d in cycle_multi["tool_experience_decisions"]}
+    assert by_id["pmem-shown-1"]["cited_in_proposals"] is True
+    assert by_id["pmem-shown-1"]["disposition"] == "retested"
+    assert by_id["pmem-shown-1"]["reason"] == "Canonical retest of shown-1"
+    assert by_id["pmem-shown-2"]["cited_in_proposals"] is False
+    assert by_id["pmem-shown-2"]["disposition"] == "not_referenced"
+
+    # Case 2: Advisory-cut unshown second experience is excluded from decisions AND rejected in case_file_item_ids.
+    exp_kept = {
+        **_make_citation_exp(memory_id="pmem-cut-0", source_event_id="evt-cut-0"),
+        "summary": "x" * 35000,
+    }
+    exp_cut = {
+        **_make_citation_exp(memory_id="pmem-cut-1", source_event_id="evt-cut-1"),
+        "summary": "y" * 40000,
+    }
+    pkt_cut_ok = _run_isolated_consume_run_citation_case(
+        tmp_path / "cut_ok",
+        experiences=[exp_kept, exp_cut],
+        build_proposals=lambda real_id: [
+            {
+                "kind": "no_action",
+                "reason": "Citing shown persona_memory:pmem-cut-0.",
+                "evidence_refs": ["persona_memory:pmem-cut-0"],
+                "case_file_item_ids": [real_id],
+                "parameters": {"tool_experience_disposition": "retested"},
+            }
+        ],
+    )
+    assert pkt_cut_ok["status"] == "closed"
+    assert pkt_cut_ok["persona_cycle"]["advisory_cuts"]["tool_experiences"]["removed"] == 1
+    assert [d["memory_id"] for d in pkt_cut_ok["persona_cycle"]["tool_experience_decisions"]] == ["pmem-cut-0"]
+    assert pkt_cut_ok["persona_cycle"]["tool_experience_decisions"][0]["cited_in_proposals"] is True
+
+    pkt_cut_bad = _run_isolated_consume_run_citation_case(
+        tmp_path / "cut_bad",
+        experiences=[exp_kept, exp_cut],
+        build_proposals=lambda real_id: [
+            {
+                "kind": "no_action",
+                "reason": "Trying to cite elided experience.",
+                "evidence_refs": [],
+                "case_file_item_ids": ["persona_memory:pmem-cut-1"],
+                "parameters": {},
+            }
+        ],
+    )
+    assert pkt_cut_bad["status"] == "observing"
+    assert pkt_cut_bad["persona_cycle"]["failure_reason"] == "case_file_citation_invalid"
+    assert not pkt_cut_bad["persona_cycle"].get("tool_experience_decisions")
+
+
+@pytest.mark.parametrize("a_disp,a_reason", [("adopted", "Adopt A"), ("retested", "Retest A")])
+@pytest.mark.parametrize("with_reread", [False, True])
+def test_consume_run_mixed_citation_drift_reread_with_and_without_snapshot(
+    tmp_path: Path,
+    a_disp: str,
+    a_reason: str,
+    with_reread: bool,
+) -> None:
+    exp_a = _make_citation_exp(memory_id="pmem-mix-a", source_event_id="evt-mix-a", reread_required=False)
+    exp_b = _make_citation_exp(memory_id="pmem-mix-b", source_event_id="evt-mix-b", reread_required=True)
+    extra_calls = (
+        [
+            {
+                "tool": "persona_capability_snapshot",
+                "outcome": "ok",
+                "canonical_ids": ["capability_snapshot:snap-reread-1"],
+            }
+        ]
+        if with_reread
+        else []
+    )
+    pkt = _run_isolated_consume_run_citation_case(
+        tmp_path,
+        experiences=[exp_a, exp_b],
+        extra_calls=extra_calls,
+        build_proposals=lambda real_id: [
+            {
+                "kind": "no_action",
+                "reason": "Mixed proposal citing valid pool fact and B.",
+                "evidence_refs": [exp_b["canonical_ref"]],
+                "case_file_item_ids": [real_id],
+                "parameters": {
+                    "tool_experience_ref": exp_a["canonical_ref"],
+                    "tool_experience_disposition": a_disp,
+                    "tool_experience_reason": a_reason,
+                },
+            }
+        ],
+    )
+    cycle = pkt["persona_cycle"]
+    assert pkt["status"] == "closed"
+    assert cycle.get("failure_reason") is None
+    by_id = {d["memory_id"]: d for d in cycle["tool_experience_decisions"]}
+    assert by_id["pmem-mix-a"]["cited_in_proposals"] is True
+    assert by_id["pmem-mix-a"]["disposition"] == a_disp
+    assert by_id["pmem-mix-a"]["reason"] == a_reason
+    assert by_id["pmem-mix-a"]["reread_snapshot_performed"] is with_reread
+    assert by_id["pmem-mix-a"]["snapshot_drift_respected"] is True
+
+    assert by_id["pmem-mix-b"]["cited_in_proposals"] is True
+    assert by_id["pmem-mix-b"]["reread_snapshot_required"] is True
+    assert by_id["pmem-mix-b"]["reread_snapshot_performed"] is with_reread
+    if with_reread:
+        assert by_id["pmem-mix-b"]["disposition"] == "adopted"
+        assert by_id["pmem-mix-b"]["snapshot_drift_respected"] is True
+        assert by_id["pmem-mix-b"]["reason"] == "Mixed proposal citing valid pool fact and B."
+    else:
+        assert by_id["pmem-mix-b"]["disposition"] == "stale_unverified_ignored"
+        assert by_id["pmem-mix-b"]["snapshot_drift_respected"] is False
+        assert by_id["pmem-mix-b"]["reason"] != a_reason
+        assert "re-read" in by_id["pmem-mix-b"]["reason"]
+
+
+def test_evaluate_tool_experience_decisions_elided_over_packet_list_bound() -> None:
+    from services.persona.tool_experience import evaluate_tool_experience_decisions
+
+    target_ref = "persona_memory:pmem-000"
+    surfaces = ("tool_experience_ref", "experience_ref", "evidence_refs", "reason", "case_file_item_ids")
+
+    def _proposal_for(surface: str) -> SimpleNamespace:
+        if surface == "reason":
+            return _make_proposal(reason=f"Retest: {target_ref}.")
+        if surface in ("tool_experience_ref", "experience_ref"):
+            return _make_proposal(parameters={surface: target_ref, "tool_experience_disposition": "retested"})
+        if surface == "evidence_refs":
+            return _make_proposal(evidence_refs=[target_ref])
+        return _make_proposal(case_file_item_ids=[target_ref])
+
+    at_bound = [
+        _make_citation_exp(memory_id=f"pmem-{i:03d}", source_event_id=f"evt-te-{i:03d}")
+        for i in range(PACKET_LIST_BOUND)
+    ]
+    over_bound = [
+        *at_bound,
+        _make_citation_exp(
+            memory_id=f"pmem-{PACKET_LIST_BOUND:03d}",
+            source_event_id=f"evt-te-{PACKET_LIST_BOUND:03d}",
+        ),
+    ]
+
+    for surface in surfaces:
+        output = SimpleNamespace(proposals=[_proposal_for(surface)])
+        decs_at = evaluate_tool_experience_decisions(at_bound, output, {})
+        assert len(decs_at) == PACKET_LIST_BOUND
+        assert decs_at[0]["memory_id"] == "pmem-000"
+        assert decs_at[0]["cited_in_proposals"] is True
+        assert decs_at[0]["disposition"] == "retested"
+        assert all(
+            d["cited_in_proposals"] is False and d["disposition"] == "not_referenced"
+            for d in decs_at[1:]
+        )
+        assert evaluate_tool_experience_decisions(over_bound, output, {}) == []
+
+    for invalid in (None, "persona_memory:pmem-000", b"persona_memory:pmem-000", {}):
+        assert evaluate_tool_experience_decisions(invalid, SimpleNamespace(proposals=[_proposal_for("reason")]), {}) == []  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("count", [PACKET_LIST_BOUND, PACKET_LIST_BOUND + 1])
+@pytest.mark.parametrize(
+    "surface",
+    ["tool_experience_ref", "experience_ref", "evidence_refs", "reason", "case_file_item_ids"],
+)
+def test_consume_run_tool_experience_packet_list_bound_64_vs_65(
+    tmp_path: Path,
+    count: int,
+    surface: str,
+) -> None:
+    experiences = [
+        _make_citation_exp(memory_id=f"pmem-{i:03d}", source_event_id=f"evt-te-{i:03d}")
+        for i in range(count)
+    ]
+    target_ref = "persona_memory:pmem-000"
+    captured_prompts: list[str] = []
+
+    def _build(real_id: str) -> list[dict[str, Any]]:
+        prop: dict[str, Any] = {
+            "evidence_refs": [],
+            "kind": "no_action",
+            "parameters": {"tool_experience_disposition": "retested"},
+            "case_file_item_ids": [real_id],
+            "reason": "No other work.",
+        }
+        if surface == "reason":
+            prop["reason"] = f"Retest: {target_ref}."
+        elif surface in ("tool_experience_ref", "experience_ref"):
+            prop["parameters"][surface] = target_ref
+        elif surface in ("evidence_refs", "case_file_item_ids"):
+            prop[surface] = [target_ref]
+        return [prop]
+
+    pkt = _run_isolated_consume_run_citation_case(
+        tmp_path,
+        experiences=experiences,
+        build_proposals=_build,
+        captured_prompts=captured_prompts,
+    )
+    assert len(captured_prompts) == 1
+    prompt = captured_prompts[0]
+    cycle = pkt["persona_cycle"]
+    tu = cycle.get("tool_use") or {}
+    assert (tu.get("cited_tools") or []) == []
+    assert (tu.get("cited_native_targets") or []) == []
+
+    if count == PACKET_LIST_BOUND:
+        assert "tool_experiences_elided" not in prompt
+        assert target_ref in prompt
+        assert not cycle.get("advisory_cuts")
+        assert pkt["status"] == "closed"
+        assert cycle.get("failure_reason") is None
+        decs = cycle.get("tool_experience_decisions") or []
+        assert len(decs) == PACKET_LIST_BOUND
+        assert decs[0]["memory_id"] == "pmem-000"
+        assert decs[0]["cited_in_proposals"] is True
+        assert decs[0]["disposition"] == "retested"
+        assert all(
+            d["cited_in_proposals"] is False and d["disposition"] == "not_referenced"
+            for d in decs[1:]
+        )
+    else:
+        assert "tool_experiences_elided" in prompt
+        assert target_ref not in prompt
+        if surface == "case_file_item_ids":
+            assert pkt["status"] == "observing"
+            assert cycle.get("failure_reason") == "case_file_citation_invalid"
+            assert not cycle.get("tool_experience_decisions")
+        else:
+            assert pkt["status"] == "closed"
+            assert cycle.get("failure_reason") is None
+            assert cycle.get("tool_experience_decisions") == []
+
+
+@pytest.mark.parametrize("suffix", ["７７", "@v2", "Ａ", ".７", ":７", "重", "\u3099v2"])
+def test_evaluate_tool_experience_decisions_mixed_short_and_extended_ids(suffix: str) -> None:
+    from services.persona.tool_experience import evaluate_tool_experience_decisions
+
+    raw_id = "pmem-28343d61-c975-52a3-92f2-ff81dbfd425a"
+    short_ref = f"persona_memory:{raw_id}"
+    long_id = f"{raw_id}{suffix}"
+    long_ref = f"{short_ref}{suffix}"
+    exp_short = _make_citation_exp(memory_id=raw_id, canonical_ref=short_ref, source_event_id="evt-short")
+    exp_long = _make_citation_exp(memory_id=long_id, canonical_ref=long_ref, source_event_id="evt-long")
+
+    # Citing only long_ref must credit only exp_long.
+    out_long = SimpleNamespace(proposals=[_make_proposal(reason=f"Retest: {long_ref}.")])
+    by_id = {d["memory_id"]: d for d in evaluate_tool_experience_decisions([exp_short, exp_long], out_long, {})}
+    assert by_id[raw_id]["cited_in_proposals"] is False
+    assert by_id[raw_id]["disposition"] == "not_referenced"
+    assert by_id[long_id]["cited_in_proposals"] is True
+    assert by_id[long_id]["disposition"] == "retested"
+
+    # Citing only short_ref must credit only exp_short.
+    out_short = SimpleNamespace(proposals=[_make_proposal(reason=f"Retest: {short_ref}.")])
+    by_id = {d["memory_id"]: d for d in evaluate_tool_experience_decisions([exp_short, exp_long], out_short, {})}
+    assert by_id[raw_id]["cited_in_proposals"] is True
+    assert by_id[raw_id]["disposition"] == "retested"
+    assert by_id[long_id]["cited_in_proposals"] is False
+    assert by_id[long_id]["disposition"] == "not_referenced"
+
+    # Chinese prose citation of short_ref must still match when suffix is not that CJK char.
+    if suffix != "重":
+        out_zh = SimpleNamespace(proposals=[_make_proposal(reason=f"引用{short_ref}重測")])
+        by_id = {d["memory_id"]: d for d in evaluate_tool_experience_decisions([exp_short, exp_long], out_zh, {})}
+        assert by_id[raw_id]["cited_in_proposals"] is True
+        assert by_id[raw_id]["disposition"] == "retested"
+        assert by_id[long_id]["cited_in_proposals"] is False
+        assert by_id[long_id]["disposition"] == "not_referenced"
+
+    # Explicitly citing both short_ref and long_ref must credit both.
+    out_both = SimpleNamespace(proposals=[_make_proposal(reason=f"Compare {short_ref} and {long_ref}.")])
+    by_id = {d["memory_id"]: d for d in evaluate_tool_experience_decisions([exp_short, exp_long], out_both, {})}
+    assert by_id[raw_id]["cited_in_proposals"] is True
+    assert by_id[raw_id]["disposition"] == "retested"
+    assert by_id[long_id]["cited_in_proposals"] is True
+    assert by_id[long_id]["disposition"] == "retested"
+
+
+def test_consume_run_extended_id_single_item_boundaries(tmp_path: Path) -> None:
+    exp = _make_citation_exp()
+    cref = exp["canonical_ref"]
+
+    # 1. Single shown R with extended identifier suffixes in reason must never hit R.
+    for idx, suffix in enumerate(("７７", "@v2", "Ａ", ".７")):
+        prompts: list[str] = []
+        pkt = _run_isolated_consume_run_citation_case(
+            tmp_path / f"reason_{idx}",
+            experiences=[exp],
+            captured_prompts=prompts,
+            build_proposals=lambda real_id, s=suffix: [
+                {
+                    "kind": "no_action",
+                    "reason": f"Retest: {cref}{s}.",
+                    "evidence_refs": [],
+                    "case_file_item_ids": [real_id],
+                    "parameters": {"tool_experience_disposition": "retested"},
+                }
+            ],
+        )
+        assert len(prompts) == 1
+        assert cref in prompts[0]
+        assert f"{cref}{suffix}" not in prompts[0]
+        cycle = pkt["persona_cycle"]
+        assert pkt["status"] == "closed"
+        assert cycle.get("failure_reason") is None
+        decs = cycle["tool_experience_decisions"]
+        assert len(decs) == 1
+        assert decs[0]["cited_in_proposals"] is False
+        assert decs[0]["disposition"] == "not_referenced"
+        tu = cycle.get("tool_use") or {}
+        assert (tu.get("cited_tools") or []) == []
+        assert (tu.get("cited_native_targets") or []) == []
+
+    # 2. Fullwidth suffix in parameters, evidence_refs, and case_file_item_ids.
+    extended_fw = f"{cref}７７"
+    for surface in ("tool_experience_ref", "experience_ref", "evidence_refs", "case_file_item_ids"):
+        def _build_fw(real_id: str, surf: str = surface) -> list[dict[str, Any]]:
+            prop: dict[str, Any] = {
+                "kind": "no_action",
+                "reason": "No other work.",
+                "evidence_refs": [],
+                "case_file_item_ids": [real_id],
+                "parameters": {"tool_experience_disposition": "retested"},
+            }
+            if surf in ("tool_experience_ref", "experience_ref"):
+                prop["parameters"][surf] = extended_fw
+            else:
+                prop[surf] = [extended_fw]
+            return [prop]
+
+        pkt = _run_isolated_consume_run_citation_case(
+            tmp_path / f"fw_{surface}",
+            experiences=[exp],
+            build_proposals=_build_fw,
+        )
+        cycle = pkt["persona_cycle"]
+        if surface == "case_file_item_ids":
+            assert pkt["status"] == "observing"
+            assert cycle.get("failure_reason") == "case_file_citation_invalid"
+            assert not cycle.get("tool_experience_decisions")
+        else:
+            assert pkt["status"] == "closed"
+            assert cycle.get("failure_reason") is None
+            decs = cycle["tool_experience_decisions"]
+            assert len(decs) == 1
+            assert decs[0]["cited_in_proposals"] is False
+            assert decs[0]["disposition"] == "not_referenced"
+
+    # 3. Positive Chinese prose control must still hit exact shown R.
+    zh_prompts: list[str] = []
+    pkt_zh = _run_isolated_consume_run_citation_case(
+        tmp_path / "zh_positive",
+        experiences=[exp],
+        captured_prompts=zh_prompts,
+        build_proposals=lambda real_id: [
+            {
+                "kind": "no_action",
+                "reason": f"引用{cref}重測",
+                "evidence_refs": [],
+                "case_file_item_ids": [real_id],
+                "parameters": {"tool_experience_disposition": "retested"},
+            }
+        ],
+    )
+    assert len(zh_prompts) == 1 and cref in zh_prompts[0]
+    assert pkt_zh["status"] == "closed"
+    assert pkt_zh["persona_cycle"].get("failure_reason") is None
+    zh_decs = pkt_zh["persona_cycle"]["tool_experience_decisions"]
+    assert len(zh_decs) == 1
+    assert zh_decs[0]["cited_in_proposals"] is True
+    assert zh_decs[0]["disposition"] == "retested"
+
+
+def test_consume_run_natural_language_prose_and_combining_mark_boundaries(tmp_path: Path) -> None:
+    exp = _make_citation_exp()
+    cref = exp["canonical_ref"]
+    cases = [
+        ("zh_full_open_paren", f"參考{cref}（上次逾時），本輪重測。", True, "retested"),
+        ("zh_ascii_open_paren", f"參考{cref}(上次逾時)，本輪重測。", True, "retested"),
+        ("zh_brackets_open_paren", f"【重測】{cref}（上次逾時），本輪重測。", True, "retested"),
+        ("qmark_bang", f"Retest {cref}?!", True, "retested"),
+        ("ellipsis", f"Retest {cref}...", True, "retested"),
+        ("zh_inline", f"引用{cref}重測", True, "retested"),
+        ("cjk_combining_3099", f"Retest: {cref}\u3099v2.", False, "not_referenced"),
+        ("cjk_combining_309a", f"Retest: {cref}\u309av2.", False, "not_referenced"),
+        ("latin_combining_0301", f"Retest: {cref}\u0301v2.", False, "not_referenced"),
+        ("qmark_bang_ext", f"Retest: {cref}?!v2.", False, "not_referenced"),
+        ("ellipsis_ext", f"Retest: {cref}...v2.", False, "not_referenced"),
+        ("double_colon_ext", f"Retest: {cref}::x.", False, "not_referenced"),
+    ]
+    for name, reason, expected_cited, expected_disp in cases:
+        prompts: list[str] = []
+        pkt = _run_isolated_consume_run_citation_case(
+            tmp_path / name,
+            experiences=[exp],
+            captured_prompts=prompts,
+            build_proposals=lambda real_id, r=reason: [
+                {
+                    "kind": "no_action",
+                    "reason": r,
+                    "evidence_refs": [],
+                    "case_file_item_ids": [real_id],
+                    "parameters": {"tool_experience_disposition": "retested"},
+                }
+            ],
+        )
+        assert len(prompts) == 1 and cref in prompts[0], name
+        cycle = pkt["persona_cycle"]
+        assert pkt["status"] == "closed", name
+        assert cycle.get("failure_reason") is None, name
+        decs = cycle["tool_experience_decisions"]
+        assert len(decs) == 1, name
+        assert decs[0]["cited_in_proposals"] is expected_cited, f"{name}: {decs[0]}"
+        assert decs[0]["disposition"] == expected_disp, f"{name}: {decs[0]}"
+        tu = cycle.get("tool_use") or {}
+        assert (tu.get("cited_tools") or []) == [], name
+        assert (tu.get("cited_native_targets") or []) == [], name
+
+
+@pytest.mark.parametrize("suffix", ["７７", "@v2", "Ａ", ".７"])
+def test_consume_run_mixed_short_and_extended_ids(tmp_path: Path, suffix: str) -> None:
+    exp_short = _make_citation_exp()
+    raw_id = exp_short["memory_id"]
+    short_ref = exp_short["canonical_ref"]
+    long_id = f"{raw_id}{suffix}"
+    long_ref = f"{short_ref}{suffix}"
+    exp_long = _make_citation_exp(memory_id=long_id, canonical_ref=long_ref, source_event_id="evt-te-long")
+
+    # 1. Reason cites ONLY long_ref -> ONLY exp_long is credited.
+    prompts_long: list[str] = []
+    pkt_long = _run_isolated_consume_run_citation_case(
+        tmp_path / "long_only",
+        experiences=[exp_short, exp_long],
+        captured_prompts=prompts_long,
+        build_proposals=lambda real_id: [
+            {
+                "kind": "no_action",
+                "reason": f"Retest: {long_ref}.",
+                "evidence_refs": [],
+                "case_file_item_ids": [real_id],
+                "parameters": {"tool_experience_disposition": "retested"},
+            }
+        ],
+    )
+    assert len(prompts_long) == 1 and short_ref in prompts_long[0] and long_ref in prompts_long[0]
+    assert pkt_long["status"] == "closed"
+    assert pkt_long["persona_cycle"].get("failure_reason") is None
+    by_long = {d["memory_id"]: d for d in pkt_long["persona_cycle"]["tool_experience_decisions"]}
+    assert by_long[raw_id]["cited_in_proposals"] is False
+    assert by_long[raw_id]["disposition"] == "not_referenced"
+    assert by_long[long_id]["cited_in_proposals"] is True
+    assert by_long[long_id]["disposition"] == "retested"
+    tu = pkt_long["persona_cycle"].get("tool_use") or {}
+    assert (tu.get("cited_tools") or []) == []
+    assert (tu.get("cited_native_targets") or []) == []
+
+    # 2. Reason cites ONLY short_ref -> ONLY exp_short is credited.
+    pkt_short = _run_isolated_consume_run_citation_case(
+        tmp_path / "short_only",
+        experiences=[exp_short, exp_long],
+        build_proposals=lambda real_id: [
+            {
+                "kind": "no_action",
+                "reason": f"Retest: {short_ref}.",
+                "evidence_refs": [],
+                "case_file_item_ids": [real_id],
+                "parameters": {"tool_experience_disposition": "retested"},
+            }
+        ],
+    )
+    assert pkt_short["status"] == "closed"
+    by_short = {d["memory_id"]: d for d in pkt_short["persona_cycle"]["tool_experience_decisions"]}
+    assert by_short[raw_id]["cited_in_proposals"] is True
+    assert by_short[raw_id]["disposition"] == "retested"
+    assert by_short[long_id]["cited_in_proposals"] is False
+    assert by_short[long_id]["disposition"] == "not_referenced"
+
+    # 3. Reason cites BOTH short_ref and long_ref -> BOTH are credited.
+    pkt_both = _run_isolated_consume_run_citation_case(
+        tmp_path / "both",
+        experiences=[exp_short, exp_long],
+        build_proposals=lambda real_id: [
+            {
+                "kind": "no_action",
+                "reason": f"Compare {short_ref} and {long_ref}.",
+                "evidence_refs": [],
+                "case_file_item_ids": [real_id],
+                "parameters": {"tool_experience_disposition": "retested"},
+            }
+        ],
+    )
+    assert pkt_both["status"] == "closed"
+    by_both = {d["memory_id"]: d for d in pkt_both["persona_cycle"]["tool_experience_decisions"]}
+    assert by_both[raw_id]["cited_in_proposals"] is True
+    assert by_both[raw_id]["disposition"] == "retested"
+    assert by_both[long_id]["cited_in_proposals"] is True
+    assert by_both[long_id]["disposition"] == "retested"
