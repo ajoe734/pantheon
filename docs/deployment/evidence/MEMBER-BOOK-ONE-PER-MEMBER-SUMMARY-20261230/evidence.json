@@ -1,0 +1,77 @@
+{
+  "task_id": "MEMBER-BOOK-ONE-PER-MEMBER-SUMMARY-20261230",
+  "register_class": "RC4 member virtual books",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "scope": "Functional verification in the task worktree only. No hosted access or deployment. Hosted verification belongs to the operator acceptance task.",
+  "reader_audit": [
+    "services/knowledge/case_file.py:1571 emits a fact for every matching row under the member id. It does not select historical bindings.",
+    "services/evolution/auto_consumer_runtime.py:333-336 and services/persona-evaluator-agent/persona_evaluator_agent.py:439-442 reject duplicate ids before use.",
+    "services/persona/persona_cycle_controller.py:4750-4751 keys books by member, keeping the last. Prompt projection at 484 and the removal filter at 1091 use this observation. Removed member policy stays with the persona owner.",
+    "services/control-plane/bff/management_read_models/trading_performance.py:240, services/control-plane/bff/agora/performance/service.py:2774 and acceptance/trading_pulse_facts.py:72 inspect currency. The persona pool port and official-open probe consume the observed member surface.",
+    "services/evaluation/main.py:253 and services/evaluation/attribution/outliers.py:733 use supplied observations. Telemetry heartbeat retention preserves event carriers. No summary reader found that requests a superseded binding for member history."
+  ],
+  "fixture": {
+    "source": "Task brief at 2026-12-30T23:02:15Z. Local deterministic reproduction using MemberVirtualBooks.snapshot(), synthetic prices, sessions and source refs. Envelope values are the supplied prefixes. The member checksum and symbol follow the pinned member in PAPER-RISK-POLICY-PROVENANCE-20261121/runtime-readback.json.",
+    "runtime": "rt-3b65a843",
+    "member": "artifact-persona-paper-a81b4fd15944698341aa",
+    "effective_at": "2026-12-15T10:04:48Z",
+    "both": {
+      "observation_count": 35,
+      "as_of_date": "2026-12-29"
+    },
+    "previous": {
+      "binding_id": "rb-2a0ee9b30df6470685761d85511e188f",
+      "envelope_prefix": "39414750fa5e",
+      "net_return_rounded": -0.2295,
+      "last_exposure": -0.38
+    },
+    "current": {
+      "binding_id": "rb-f9387b87d88d452d8a390e6ed976995c",
+      "envelope_prefix": "307fc5109e5d",
+      "net_return_rounded": -0.1261,
+      "last_exposure": 1.0
+    }
+  },
+  "acceptance": {
+    "AC1": "The public event projection, rejected reclaim, get and list apply one view. The unique current binding wins even when both books have the same as_of and count, in either order.",
+    "AC2": "The latest unscoped carrier supplies earlier books in the switch gap. For multiple prior rows, require matching artifact_id and checksum and retain the selected row including its original binding_id. Never resurrect rows absent from a replacement snapshot.",
+    "AC3": "Prefer complete ordered paper account lineage ending at the current binding over daily session marks. Otherwise compare parsed as_of instants. Missing, invalid or tied times with conflicting records, or conflicting fallback identities, leave that member out and list its id under projection_diagnostics.ambiguous_member_virtual_books.",
+    "AC4": "Same binding, different envelope checksums are tested for both current and predecessor bindings. Hashes have no chronological order. Use a strictly newer observed window for the same artifact and checksum. Equal marks cannot distinguish different envelopes. Identical copies carry the same information.",
+    "AC5": "Unique lists pass through byte-for-byte. Removed singleton rows remain in place while supplied and an explicit empty snapshot clears them.",
+    "AC6": "The output view retains the original stored snapshot. Input event JSON was unchanged. Incremental, restarted and fresh JSON replay stores selected the same complete row at each step. A rejected predecessor did not reclaim the book.",
+    "AC7": "Baseline origin/dev returned both rows and PoolOwner.books raised ambiguous member virtual books. The new test calls compose_case_file and PoolOwner.books unchanged with local owner responses. Both input orders yield one member_virtual_book fact naming the current binding and one evolution entry with net return -0.1261 rounded.",
+    "AC8": "Only new tests added. Zero existing assertions changed or removed."
+  },
+  "runtime_budget": "Read-only view over the existing projection. No change to writers, retained bytes, event cadence, cleanup or storage limits. Zero additional writes and zero daily storage growth.",
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "RC4 register row added in #9580 says the evaluator keeps the last record. persona_evaluator_agent.py:439-442 rejects duplicates before ranking as the corrected task states. Coordinator to reconcile the register wording. The separate continued marking of removed and superseded books remains with the existing register instance."
+  ],
+  "tested_blobs": {
+    "services/telemetry/runtime_summary.py": "07991955e4221f0aabdaa739892c77c2eb5a4e9a",
+    "services/telemetry/test_runtime_summary_projection.py": "244792d7b93bb0ae4fb8f6401215472e85c06f8d"
+  },
+  "verification": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py --venv-dir \"$WORK/venv\" --print-python",
+      "result": "exit 0. WORK is a mktemp -d directory under TMPDIR. PY is the resulting interpreter."
+    },
+    {
+      "command": "\"$PY\" -m pytest -q services/telemetry/test_runtime_summary*.py services/telemetry/test_pool_risk_snapshot.py --tb=short",
+      "result": "exit 0, 324 passed, 127 subtests passed, 1 skipped (opt-in wall-clock CPU/write-rate benchmark)"
+    },
+    {
+      "command": "\"$PY\" -m pytest -q services/knowledge/test_case_file.py services/evolution/test_auto_consumer_runtime.py --tb=short",
+      "result": "exit 0, 87 passed, 45 subtests passed, 3 dependency deprecation warnings"
+    },
+    {
+      "command": "git diff --exit-code 17c104cd49 HEAD -- services/telemetry",
+      "result": "exit 0, identical telemetry files after rebasing both unpublished anchors onto 745ee3468b8fec87fd878333705dea6196383111 (register update only)"
+    },
+    {
+      "command": "\"$PY\" -m pytest -q services/telemetry/test_runtime_summary_projection.py::TestMemberBookSummary --tb=short",
+      "result": "exit 0, 4 passed again after rebase"
+    }
+  ]
+}
