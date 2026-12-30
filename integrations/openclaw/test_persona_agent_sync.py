@@ -819,9 +819,13 @@ def _registry_lock_child(lock, events):
             # its blocking flock run on that same descriptor.
             info = os.fstat(fd)
             assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
-            with _pytest_chain.raises(BlockingIOError):
+            try:
                 real_flock(fd, operation | fcntl.LOCK_NB)
-            events.send(("contended", info.st_dev, info.st_ino))
+            except BlockingIOError:
+                outcome = "contended"
+            else:
+                outcome = "acquired early"
+            events.send((outcome, info.st_dev, info.st_ino))
         return real_flock(fd, operation)
 
     with events, _pytest_chain.MonkeyPatch.context() as patch:
