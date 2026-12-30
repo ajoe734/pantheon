@@ -511,8 +511,8 @@ def test_run_without_cut_adds_nothing_and_invalid_override_returns_one(probe, mo
 
 
 @pytest.mark.parametrize("override,cut", [
-    (None, "2026-12-30T21:34:31Z"),
-    ("  ", "2026-12-30T21:34:31Z"),
+    (None, "2026-12-30T21:11:02Z"),
+    ("  ", "2026-12-30T21:11:02Z"),
     ("2026-12-23T08:00:00+08:00", "2026-12-23T00:00:00Z"),
 ])
 def test_main_splits_at_the_proven_deploy_unless_overridden(probe, monkeypatch, capsys, override, cut):
@@ -633,7 +633,8 @@ def test_only_pre_cut_case_files_skips_and_only_no_question_after_cut_fails(prob
 
 
 @pytest.mark.parametrize("passing,post_timeout,code", [
-    (0, False, 77), (1, False, 0), (100, False, 0), (0, True, 1), (100, True, 1),
+    (0, None, 77), (1, None, 0), (100, None, 0), (0, "2026-12-30T21:11:03Z", 1),
+    (100, "2026-12-30T21:32:00Z", 1), (100, "2026-12-30T21:34:31Z", 1),
 ])
 def test_pre_9552_meeting_timeout_is_history_and_any_later_timeout_fails(probe, monkeypatch, capsys,
                                                                         passing, post_timeout, code):
@@ -645,7 +646,7 @@ def test_pre_9552_meeting_timeout_is_history_and_any_later_timeout_fails(probe, 
 
     meetings = {"old": timed_out("2026-12-30T16:00:00Z")}
     if post_timeout:
-        meetings["new"] = timed_out("2026-12-30T21:34:32Z")
+        meetings["new"] = timed_out(post_timeout)
     rows = [dict(case(f"ok-{i}"), composed_at="2026-12-30T22:00:00Z") for i in range(passing)]
     responses = {"/bff/auth/dev-login": {"access_token": "t"},
                  "/bff/meetings?page_size=50": {"items": [{"meeting_id": m} for m in meetings]},
@@ -666,7 +667,7 @@ def test_pre_9552_meeting_timeout_is_history_and_any_later_timeout_fails(probe, 
     assert {key: history[key] for key in expected} == expected
     assert '"time_split":' + json.dumps(report["diagnostics"]["time_split"], sort_keys=True,
                                         separators=(",", ":")) in tail
-    assert report["failed"] == int(post_timeout) and report["relevant"] == passing
+    assert report["failed"] == int(post_timeout is not None) and report["relevant"] == passing
 
 
 def _hosted_demand_page(demand_id="rd-49da96dd116b34d280f6", when="2026-12-24T10:10:32Z",

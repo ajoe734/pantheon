@@ -22,9 +22,9 @@ It never sends a Search query, never convenes a meeting and never starts a cycle
 numeric examples and a full-population summary. Only aggregate fingerprints of the sample keys leave the probe.
 This is cumulative history. The fixed offline cohort in test_case_file_research_evidence.py
 is evaluated separately. Neither public projection attests a composer release.
-From the command line the report always carries ``diagnostics.time_split``. The cut is POST_9552_AFTER, the end of
-the switch job of nonprod deploy run 52836377534 that first served #9552 (Search timeout retry) as backend
-d0f985227c (2026-12-30T21:34:31Z). Earlier case files, including timeouts composed without the retry, stay counted
+From the command line the report always carries ``diagnostics.time_split``. The cut is POST_9552_AFTER, the backend
+release_switched_at that nonprod deploy run 52836377534 recorded when it first served #9552 (Search timeout retry)
+as backend d0f985227c (2026-12-30T21:11:02Z), not the later end of the deploy or switch job. Earlier case files, including timeouts composed without the retry, stay counted
 in ``at_or_before``. FIXED_AFTER (2026-12-23T01:52:36Z, deploy run 51214753490) is the previous window, kept for
 offline replay. ACCEPTANCE_CASE_FILE_AFTER (ISO-8601 with a UTC offset or Z) overrides the cut; unset or blank
 keeps POST_9552_AFTER. run() called without a cut judges the cumulative population and adds no split. With a cut,
@@ -53,7 +53,7 @@ import urllib.request
 REQUIRED = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET")
 QUESTION_VERSION = "evidence_question.v1"
 FIXED_AFTER = "2026-12-23T01:52:36Z"
-POST_9552_AFTER = "2026-12-30T21:34:31Z"
+POST_9552_AFTER = "2026-12-30T21:11:02Z"
 NO_CASE_FILE = "no_case_file_from_question_aware_composer"
 NO_CASE_FILE_AFTER_CUT = "no_case_file_after_cut"
 MIN_EXCERPTS = 3
