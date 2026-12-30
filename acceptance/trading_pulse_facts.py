@@ -197,6 +197,19 @@ def _source_bound(value):
     return at if at is not None and at <= datetime.now(timezone.utc) else None
 
 
+def _report_value(raw):
+    """The time this report is attributed to, as supplied.
+
+    collected_at, else last_event_at, else the heartbeat's last_known_at. The
+    owner's event watermark is not one: it can raise a valuation bound but does
+    not say when this report was made.
+    """
+    stale = raw.get("staleness")
+    values = (raw.get("collected_at"), raw.get("last_event_at"),
+              stale.get("last_known_at") if isinstance(stale, dict) else None)
+    return next((value for value in values if value is not None), None)
+
+
 def _valuation_bound(raw):
     """The latest time this report's book and valuations may claim; None refuses them.
 
@@ -517,14 +530,13 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     # The product joins a summary to its binding on this stage and on its time.
     if (raw.get("deployment_stage") or raw.get("environment")) not in (None, "", "paper"):
         return None
-    summary_at = raw.get("collected_at") or raw.get("last_event_at")
-    if summary_at:
-        at = _time(summary_at)
-        if at is None or at > datetime.now(timezone.utc):
-            return None
-        bound_from = binding and (binding.get("activated_at") or binding.get("created_at"))
-        if bound_from and (_time(bound_from) is None or at < _time(bound_from)):
-            return None
+    # Whichever time is adopted must have happened, within this binding.
+    reported_at = _source_bound(_report_value(raw))
+    if reported_at is None:
+        return None
+    bound_from = binding and (binding.get("activated_at") or binding.get("created_at"))
+    if bound_from and (_time(bound_from) is None or reported_at < _time(bound_from)):
+        return None
     if raw.get("positions_source") != "ledger_book":
         return None
     book = raw.get("ledger_book")
@@ -631,20 +643,16 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
         return None
     if raw.get("last_event_at") is not None and last_event is None:
         return None
-    source_bound = _valuation_bound(raw)
-    if collected is None and last_event is None and isinstance(raw.get("staleness"), dict):
-        source_bound = _source_bound(raw["staleness"].get("last_known_at"))
+    source_bound = reported_at if collected is None and last_event is None else _valuation_bound(raw)
     if source_bound is None:
         return None
     if booked_at > source_bound:
         return None
     if raw.get("ledger_cash_as_of") is not None:
         # When this cash was first seen: never later than the book, nor than the
-        # report carrying it (collected_at, else last_event_at), as the product reads.
+        # report carrying it.
         cash_seen_at = _time(raw["ledger_cash_as_of"])
-        reported_at = collected if collected is not None else last_event
-        if (cash_seen_at is None or cash_seen_at > booked_at
-                or (reported_at is not None and cash_seen_at > reported_at)):
+        if cash_seen_at is None or cash_seen_at > booked_at or cash_seen_at > reported_at:
             return None
     filled_at = None
     if raw.get("last_fill") is not None:

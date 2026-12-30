@@ -3506,6 +3506,67 @@ def test_formal_witness_bounds_valuation_time_by_the_report_carrying_it(
         assert report["passed"], report
 
 
+# Which time Qinghe's report is attributed to, against the binding start:
+# (collected_at, last_event_at, last_known_at, _binding_latest_event_at, start, members).
+_KNOWN, _LATER, _AFTER = "05:57:13", "06:00:00", "06:01:00"
+_ATTRIBUTION_TIMES = {
+    # Only the heartbeat's last_known_at is left.
+    "known_before_start": (None, None, _KNOWN, None, _LATER, 2),
+    "known_at_start": (None, None, _KNOWN, None, _KNOWN, 3),
+    "known_after_start": (None, None, _KNOWN, None, "05:00:00", 3),
+    "known_unreadable": (None, None, "unreadable", None, "05:00:00", 2),
+    "known_future": (None, None, "2099-01-01T00:00:00Z", None, "05:00:00", 2),
+    "no_report_time": (None, None, None, None, "05:00:00", 2),
+    "watermark_is_no_report_time": (None, None, _KNOWN, _AFTER, _LATER, 2),
+    # A primary time outranks the heartbeat's, in order.
+    "collected_after_start": (_AFTER, None, _KNOWN, None, _LATER, 3),
+    "last_event_after_start": (None, _AFTER, _KNOWN, None, _LATER, 3),
+    "collected_outranks_last_event": (_KNOWN, _AFTER, _AFTER, None, _LATER, 2),
+    "last_event_outranks_known": (None, _KNOWN, _AFTER, None, _LATER, 2),
+    "collected_at_start": (_LATER, _LATER, _KNOWN, None, _LATER, 3),
+    # A late heartbeat: the watermark never moves a report into the binding.
+    "late_heartbeat_after_start": (_AFTER, _AFTER, _KNOWN, "06:05:00", _LATER, 3),
+    "late_heartbeat_before_start": (_KNOWN, _KNOWN, _KNOWN, "06:05:00", _LATER, 2),
+}
+
+
+def attribute_qinghe_report(bindings, raws, case, field, scalar):
+    """Apply one attribution case; return the members both witnesses must count."""
+    collected, last_event, known, latest, start, members = _ATTRIBUTION_TIMES[case]
+    binding, raw, _ = _qinghe(bindings, raws)
+
+    def at(value):
+        return f"2026-12-30T{value}Z" if value and value[:1] == "0" else value
+
+    binding.pop("activated_at", None)
+    binding.pop("created_at", None)
+    binding[field] = at(start)
+    for record, key, value in ((raw, "collected_at", collected), (raw, "last_event_at", last_event),
+                               (raw, "_binding_latest_event_at", latest),
+                               (raw["staleness"], "last_known_at", known)):
+        record.pop(key, None)
+        if value is not None:
+            record[key] = at(value)
+    if scalar:
+        publish_qinghe_scalar(raws)
+    return members
+
+
+@pytest.mark.parametrize("scalar", [False, True])
+@pytest.mark.parametrize("field", ["activated_at", "created_at"])
+@pytest.mark.parametrize("case", sorted(_ATTRIBUTION_TIMES))
+def test_formal_witness_attributes_a_report_within_its_binding(case, field, scalar):
+    people, bindings, raws = paused_three_row_world()
+    members = attribute_qinghe_report(bindings, raws, case, field, scalar)
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    subtotal_codes = [code for code in report["failed"] if "pnl_group_" in code]
+    assert bool(subtotal_codes) is (group["covered_runtime_count"] != members), report
+    if members == 3:
+        assert report["passed"], report
+
+
 @pytest.mark.parametrize("collected,last_event,latest,accepted", [
     ("23:36:19", "23:36:21", None, False), ("23:36:20", "23:36:21", None, True),
     (None, "23:36:21", None, True), (None, "23:36:19", None, False),

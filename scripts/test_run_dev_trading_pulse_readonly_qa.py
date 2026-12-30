@@ -1229,6 +1229,7 @@ from acceptance.test_trading_pulse_operator import (  # noqa: E402
     PAUSED_SOURCE_MUTATIONS, TWO_MEMBER_SUBTOTAL, _PAUSED_ROOT_ROWS, mutate_paused_source, paused_three_row_world,
     publish_qinghe_scalar, _CASH_REPORT_TIMES, time_qinghe_report,
     _VALUATION_BOUND_TIMES, bound_qinghe_valuation,
+    _ATTRIBUTION_TIMES, attribute_qinghe_report,
 )
 
 # --- TRADING-PULSE-WITNESS-PAUSED-PAPER-PNL-20261230 -------------------------
@@ -1713,3 +1714,23 @@ def test_browser_witness_bounds_valuation_time_by_the_report_carrying_it(
     group, = src["pnl_groups"]
     assert group["covered_persona_count"] == members
     assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL if members == 2 else 17978.110563, abs=1e-6)
+
+
+@pytest.mark.parametrize("scalar", [False, True])
+@pytest.mark.parametrize("field", ["activated_at", "created_at"])
+@pytest.mark.parametrize("case", sorted(_ATTRIBUTION_TIMES))
+def test_browser_witness_attributes_a_report_within_its_binding(tmp_path, case, field, scalar):
+    people, bindings, raws = paused_three_row_world()
+    members = attribute_qinghe_report(bindings, raws, case, field, scalar)
+    for b in bindings:
+        b["strategy_id"] = "s1"
+
+    _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    group, = src["pnl_groups"]
+    assert group["covered_persona_count"] == members
+    assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL if members == 2 else 17978.110563, abs=1e-6)
+    if members == 2:
+        assert group["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843"]
+    if not scalar and members == 2:
+        row = next(r for r in src["rows"] if r["runtime_id"] == "rt-ad81501b")
+        assert row["pnl"] is None
