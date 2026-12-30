@@ -2935,6 +2935,7 @@ class RuntimeSummaryProjectionStore:
             _pool_risk_snapshot.UNBOUNDED_READS_KEY,
             _pool_risk_snapshot.UNSEEN_READ_KEY,
             _pool_risk_snapshot.HEARTBEAT_SEEN_KEY,
+            _pool_risk_snapshot.LAST_ARRIVAL_KEY,
             "last_heartbeat_at",
             "last_heartbeat_event_id",
         )

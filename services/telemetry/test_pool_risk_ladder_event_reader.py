@@ -1604,3 +1604,79 @@ def test_r45_hosted_shaped_claims_of_three_pools_stay_within_the_bound(tmp_path,
         counts.append(len(rows))
         assert all(_claim_bytes(document, r) <= _R45_CLAIM_BYTES_PER_ROW for r in rows)
     assert counts == [23, 23, 27]
+
+
+# R50: a stored policy claim stands only on the read that made it, not on an equal one elsewhere.
+
+
+def _r50_case(shape, account):
+    """Events of one history: what the older writer stored, what this writer read, the omitted read."""
+    rt = f"rt-r50-{shape}"
+    days, prefix = snap._r49_twenty_days("idle", rt)
+    last = days[20]
+    switched = shape.endswith("switch")
+
+    def read(day, hour, *, limits=True, binding="rtb-paper-001", **kwargs):
+        extra = {} if limits else {"off": None, "warn": None}
+        return snap._r49_read("idle", rt, day, hour, binding=binding, **extra, **kwargs)
+
+    now = {"binding": "rtb-paper-002"} if switched else {}
+    first_now = dict(now, effective_at=f"{last}T01:00:00Z") if switched else {}
+    omitted = read(last, "04", limits=False, account=account, **now)
+    if shape.startswith("no_facts"):
+        omitted["metadata"]["risk_policy_facts"] = {"unavailable_reason": "risk_policy_facts_missing"}
+        today = [omitted]
+    elif shape.startswith("earlier_day"):
+        prefix = [read(days[0], "03", limits=False), *prefix]
+        today = [read(last, "03", **first_now), omitted]
+    else:  # same_day: the equal read precedes a read that states the limit
+        early = read(last, "00" if switched else "02", limits=False)
+        today = [early, read(last, "03", **first_now), omitted]
+    tail = read(last, "05", **now)
+    del tail["metadata"]["risk_policy_facts"]
+    today.append(tail)
+    carry = read(last, "06", **now)
+    del carry["metadata"]["risk_policy_facts"]
+    return prefix, today, omitted, carry
+
+
+@pytest.mark.parametrize("account", [False, True])
+@pytest.mark.parametrize("writer", ["older", "this"])
+@pytest.mark.parametrize("shape", [
+    "earlier_day", "earlier_day_switch", "same_day", "same_day_switch", "no_facts",
+])
+def test_r50_an_equal_read_elsewhere_does_not_excuse_an_omitted_one(
+    postgres, tmp_path, monkeypatch, shape, writer, account,
+):
+    prefix, today, omitted, carry = _r50_case(shape, account)
+    path = tmp_path / "legacy.json"
+    if writer == "older":
+        snap._write_real_b9495a9d_summary(path, [*prefix, *today])
+    else:  # the older writer stops before the day; this writer reads it after an unproven start
+        snap._write_real_b9495a9d_summary(path, prefix)
+        _boot_without_inventory(path, prefix)
+        store = RuntimeSummaryProjectionStore(path=str(path))
+        for event in today:
+            store.project_event(copy.deepcopy(event))
+        store.close()
+    listed = [e for e in (*prefix, *today) if e is not omitted]
+    source = postgres(listed)
+    _upgrade(path, listed, source, listed, _through(listed))
+    store = RuntimeSummaryProjectionStore(path=str(path))
+    store.project_event(copy.deepcopy(carry))
+    store.close()
+
+    full = [*prefix, *today, carry]
+    fresh = _fresh(tmp_path, full)
+    listed.append(carry)
+    source = postgres(listed)
+    for _ in range(2):
+        served = _upgrade(path, listed, source, listed, _through(listed))
+        assert served["pool_observations"][-1]["drawdown_limit"] is None
+        assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
+        _assert_probes(monkeypatch, served, fresh, full, passes=False)
+
+    source = postgres(full)
+    served = _upgrade(path, full, source, full, _through(full))
+    assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+    assert _risk(served) == _risk(fresh)

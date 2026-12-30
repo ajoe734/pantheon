@@ -1168,6 +1168,7 @@ _MAX_PRECLOSE_READ_DAYS = 64
 UNBOUNDED_READS_KEY = "_pool_risk_unbounded_reads"  # per day, latest read refused for its counters (64 days)
 UNSEEN_READ_KEY = "_pool_risk_unseen_read_day"  # latest day of a pre-upgrade account read nothing retains
 HEARTBEAT_SEEN_KEY = "_pool_risk_heartbeat_seen"  # last heartbeat this writer folded, "" for none
+LAST_ARRIVAL_KEY = "_pool_risk_older_writer_last_event_at"  # noted once, only over an older writer's policy
 _UNBOUNDED_REFUSAL = "_unbounded_refusal"  # row marker: refused read time (<=40 B) a proven reading must pass
 _NON_EQUITY_REFUSAL = "_non_equity_read"  # row refused because its day's reading is not an equity
 _PRECLOSE_REFUSAL = "_preclose_refusal"  # row refused for a pre-close read; judged again on every pass
@@ -1605,7 +1606,6 @@ def _has_pre_upgrade_state(current: Mapping[str, Any], pool_str: str) -> bool:
 
 
 _LEGACY_POLICY_CLAIM = "legacy_policy"  # ladder-evidence key: the older writer's last POLICY_KEY
-_UNSTATED_REASONS = (None, "risk_policy_facts_missing", _QUARANTINE_UNAVAILABLE_REASON)
 
 
 def _policy_key_facts(policy: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -1631,6 +1631,13 @@ def _bounded_policy_claim(policy: Mapping[str, Any], day_iso: Optional[str]) -> 
             return {"oversize": True}
     for key in ("gross_limit", "max_leverage", "drawdown_risk_off", "drawdown_warn"):
         kept[key] = _finite(policy.get(key))
+    side = policy.get("_unavailable")
+    if isinstance(side, Mapping):
+        reason = _bounded_ladder_text(side.get("reason"), _MAX_POLICY_UNAVAILABLE_REASON_BYTES)
+        at = _bounded_ladder_text(side.get("observed_at"), _MAX_POLICY_OBSERVED_AT_BYTES)
+        if (side.get("reason") is not None and reason is None) or (side.get("observed_at") and at is None):
+            return {"oversize": True}
+        kept["_unavailable"] = {"reason": reason, "observed_at": at}
     return kept
 
 
@@ -1638,11 +1645,15 @@ def stored_evidence_unlisted(stored: Mapping[str, Any], events: Sequence[Mapping
     """True when dated policy evidence kept outside the rows names a read the events do not list.
 
     A rebuild from such events would erase it: an older ladder day, a pre-ladder error or policy,
-    or a later read that removed a limit.
+    or a later read that removed a limit or found no facts. A claim with a read time needs the
+    read of that instant. The older writer kept none, so its claim needs the day's latest listed
+    read, the one a rebuild ends on; reads after its last arrival, once this writer noted it, are
+    ones it never saw. It did let a late delivery of an earlier day replace a later day's facts,
+    which only a last arrival before that day shows.
     """
     listed: dict[str, Any] = {}
-    reads: set[tuple[Optional[str], tuple[Any, ...]]] = set()
-    errors: set[tuple[Optional[str], str]] = set()
+    resolved: list[tuple[datetime, Optional[str], tuple[Any, ...]]] = []
+    unresolved: list[tuple[datetime, Optional[str], str]] = []
     for ev in events:
         meta = ev.get("metadata") if isinstance(ev.get("metadata"), Mapping) else {}
         raw = meta.get("risk_policy_facts")
@@ -1651,33 +1662,58 @@ def stored_evidence_unlisted(stored: Mapping[str, Any], events: Sequence[Mapping
         day = _taipei_date(ev.get("created_at"))
         day_iso = day.isoformat() if day is not None else None
         _record_ladder_evidence_fact(listed, raw, day_iso)
-        for d in (day_iso, None):  # an undated claim is explained by a read of any day
-            if raw.get("risk_policy_digest"):
-                reads.add((d, _policy_key_facts(raw)))
-            if raw.get("unavailable_reason"):
-                errors.add((d, str(raw["unavailable_reason"])))
+        at = _parse(ev.get("created_at"))
+        if at is None:
+            continue
+        if raw.get("risk_policy_digest"):
+            resolved.append((at, day_iso, _policy_key_facts(raw)))
+        if raw.get("unavailable_reason"):
+            unresolved.append((at, day_iso, str(raw["unavailable_reason"])))
 
-    read_days = {day for day, _ in reads if day is not None}
+    def found(reads: Sequence[tuple[Any, ...]], value: Any, day_iso: Optional[str], read_at: Any,
+              last_arrival: Any, noted: bool) -> bool:
+        if read_at:
+            at = _parse(read_at)
+            return any(seen_at == at and seen == value for seen_at, _, seen in reads)
+        arrived = _parse(last_arrival)
+        dated = [read for read in reads if (day_iso is None or read[1] == day_iso)
+                 and not (noted and arrived is not None and read[0] > arrived)]
+        if not dated:
+            return False
+        latest = max(read[0] for read in dated)
+        return all(seen == value for seen_at, _, seen in dated if seen_at == latest)
 
-    def unexplained(policy: Any, day_iso: Optional[str], *, read_at: Any = None) -> bool:
+    def delivered_late(value: Any, day_iso: Optional[str], last_arrival: Any) -> bool:
+        arrived = _taipei_date(last_arrival)
+        if day_iso is None or arrived is None or arrived.isoformat() >= day_iso:
+            return False
+        return any(day == day_iso for _, day, _ in resolved) and any(
+            day is not None and day < day_iso and seen == value for _, day, seen in resolved)
+
+    noted = stored.get(LAST_ARRIVAL_KEY) is not None
+    older_arrival = stored.get(LAST_ARRIVAL_KEY) if noted else stored.get("last_event_at")
+
+    def unexplained(policy: Any, day_iso: Optional[str], *, read_at: Any = None,
+                    claim_arrival: Any = None) -> bool:
+        last_arrival = older_arrival if claim_arrival is None else claim_arrival
+        bounded = noted or claim_arrival is not None
         if not isinstance(policy, Mapping):
             return False
         if policy.get("oversize"):
             return True
         if policy.get("risk_policy_digest"):
             facts = _policy_key_facts(policy)
-            # The older writer (no read time) let a late read of an earlier day replace a later day's facts.
-            late = read_at is None and day_iso in read_days and any(
-                day is not None and day < day_iso and key == facts for day, key in reads)
-            if (day_iso, facts) not in reads and not late:
+            if not found(resolved, facts, day_iso, read_at, last_arrival, bounded) and not (
+                    not read_at and delivered_late(facts, day_iso, last_arrival)):
                 return True
-        elif (reason := policy.get("unavailable_reason")) not in _UNSTATED_REASONS:
-            if (day_iso, str(reason)) not in errors:
+        elif (reason := policy.get("unavailable_reason")) not in (None, _QUARANTINE_UNAVAILABLE_REASON):
+            if not found(unresolved, str(reason), day_iso, read_at, last_arrival, bounded):
                 return True
         side = policy.get("_unavailable")
-        if isinstance(side, Mapping) and side.get("reason") not in _UNSTATED_REASONS:
+        if isinstance(side, Mapping) and side.get("reason") not in (None, _QUARANTINE_UNAVAILABLE_REASON):
             u_day = _taipei_date(side.get("observed_at"))
-            return (u_day.isoformat() if u_day is not None else None, str(side["reason"])) not in errors
+            return not found(unresolved, str(side["reason"]), u_day.isoformat() if u_day is not None else None,
+                             side.get("observed_at"), last_arrival, bounded)
         return False
 
     current_policy = stored.get(POLICY_KEY)
@@ -1701,7 +1737,7 @@ def stored_evidence_unlisted(stored: Mapping[str, Any], events: Sequence[Mapping
     if not isinstance(entry, Mapping):
         return False
     claim = entry.get(_LEGACY_POLICY_CLAIM)
-    if isinstance(claim, Mapping) and unexplained(claim, claim.get("day")):
+    if isinstance(claim, Mapping) and unexplained(claim, claim.get("day"), claim_arrival=claim.get("last_arrival")):
         return True
     # The older writer dated no unresolved read, so any listed read of the kind explains an undated one.
     for flag, dated in (("ladder_without_day", "first_ladder_day"), ("error_without_day", "first_error_day")):
@@ -1765,7 +1801,12 @@ def preserve_stored_policy_evidence(current: dict[str, Any], *, pool_id: Any = N
     _record_ladder_evidence_fact(entry, stored, obs_iso, record_unresolved_error=True)
     # Only the older writer left no read time. The evidence above drops its amounts, so keep them once.
     if not current.get(POLICY_OBSERVED_AT_KEY):
-        entry.setdefault(_LEGACY_POLICY_CLAIM, _bounded_policy_claim(stored, obs_iso))
+        claim = _bounded_policy_claim(stored, obs_iso)
+        arrival = current.get(LAST_ARRIVAL_KEY) or current.get("last_event_at")
+        arrival = _bounded_ladder_text(arrival, _MAX_POLICY_OBSERVED_AT_BYTES)
+        if arrival is not None:
+            claim["last_arrival"] = arrival
+        entry.setdefault(_LEGACY_POLICY_CLAIM, claim)
     if has_unavail_side:
         u_map = stored["_unavailable"]
         u_reason = u_map.get("reason")
@@ -3751,6 +3792,11 @@ def note_unseen_reads(current: dict[str, Any]) -> bool:
     gap = bool(current.get("last_heartbeat_at")) and seen != beat
     if seen is None:
         current[HEARTBEAT_SEEN_KEY] = beat
+        if POLICY_KEY in current and not current.get(POLICY_OBSERVED_AT_KEY):
+            # The older writer's last arrival, before this one replaces it.
+            arrival = _bounded_ladder_text(current.get("last_event_at"), _MAX_POLICY_OBSERVED_AT_BYTES)
+            if arrival is not None:
+                current[LAST_ARRIVAL_KEY] = arrival
         cur_binding = _current_runtime_binding_id(current)
         gap = gap or any(b != cur_binding for b in _known_summary_bindings(current, pool_str))
     if not gap:
@@ -8066,6 +8112,7 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
         UNBOUNDED_READS_KEY,
         UNSEEN_READ_KEY,
         HEARTBEAT_SEEN_KEY,
+        LAST_ARRIVAL_KEY,
     )
     rows = served_rows(summary)
     if rows is None:
