@@ -26,7 +26,7 @@ from pathlib import Path
 from queue import Queue
 import threading
 import time
-from typing import Any, Collection, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from services.execution.shioaji_adapter import normalize_taiwan_symbol
 from services.registry.alpha_template import (
@@ -831,6 +831,7 @@ def gate_market_fundamental_coverage_gaps(
     *,
     dataset: Mapping[str, Any] | None = None,
     load_mixed: bool = True,
+    before_mixed_read: Callable[[], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Check filings on filers and mixed daily inputs on the full PIT history boundary."""
     from services.registry.candidate_pool import _cutoff
@@ -939,11 +940,14 @@ def gate_market_fundamental_coverage_gaps(
                 # An inline market cannot attest which index or venue was read.
                 read_error = "mixed_input_source_unverified"
             else:
-                if load_mixed:
+                if ds not in market.mixed_reads:
+                    if not load_mixed:
+                        # The post-admission tally only reports gaps from reads already attempted.
+                        continue
+                    if before_mixed_read is not None:
+                        # Resource deferrals must never be cached as source errors.
+                        before_mixed_read()
                     market.attach_mixed(ds)
-                elif ds not in market.mixed_reads:
-                    # The post-admission tally can only report gaps from reads already attempted.
-                    continue
                 read_error = market.mixed_reads.get(ds, "mixed_input_not_loaded")
         covered = 0
         uncovered: list[str] = []
