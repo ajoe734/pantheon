@@ -2681,6 +2681,124 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         self.assertEqual(launches, [1], record)
         self.assertEqual(self._full_snapshot(), before)
 
+    def _advance_base(self, name, content="upstream\n"):
+        upstream = self.root / "upstream"
+        self._git(self.repo, "worktree", "add", "--detach", str(upstream), self.source_head)
+        path = upstream / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        self._git(upstream, "add", "-f", name)
+        self._git(upstream, "commit", "-qm", "upstream adds a path")
+        base = self._git(upstream, "rev-parse", "HEAD")
+        self._git(self.repo, "worktree", "remove", "--force", str(upstream))
+        for ref in ("refs/heads/dev", "refs/remotes/origin/dev"):
+            self._git(self.repo, "update-ref", ref, base)
+
+    def _ignored_file(self, name="docs/evidence/local.bin"):
+        exclude = Path(self._git(self.worktree, "rev-parse", "--git-path", "info/exclude"))
+        exclude = self.worktree / exclude
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text(name + "\n", encoding="utf-8")
+        path = self.worktree / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("local wip\n", encoding="utf-8")
+        return path
+
+    def test_fast_forward_never_overwrites_ignored_content(self) -> None:
+        # Same path, a directory where the file is, and a file where its
+        # parent directory is.
+        for ignored, incoming in (
+            ("docs/evidence/local.bin", "docs/evidence/local.bin"),
+            ("docs/evidence/local.bin", "docs/evidence/local.bin/child"),
+            ("docs/evidence/cache/local.bin", "docs/evidence/cache"),
+        ):
+            with self.subTest(incoming=incoming):
+                self.setUp()
+                config, task, state = self._exited_fixture()
+                local = self._ignored_file(ignored)
+                self._advance_base(incoming)
+                before = self._full_snapshot()
+                launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+                self.assertEqual(launches, [1], record)
+                self.assertEqual(local.read_text(encoding="utf-8"), "local wip\n")
+                self.assertEqual(self._full_snapshot(), before)
+                self.assertEqual(self._git(self.worktree, "rev-parse", "HEAD"), self.source_head)
+
+    def test_unreadable_holder_of_an_unlisted_file_is_not_an_exited_writer(self) -> None:
+        config, task, state = self._exited_fixture()
+        local = self._ignored_file()
+        exclude = self.worktree / self._git(self.worktree, "rev-parse", "--git-path", "info/exclude")
+        with exclude.open("a", encoding="utf-8") as handle:
+            handle.write("docs/evidence/nested/\n")
+        nested = self.worktree / "docs" / "evidence" / "nested"
+        nested.mkdir()
+        self._git(nested, "init", "-q")
+        (nested / "inner.txt").write_text("nested\n", encoding="utf-8")
+        for path in (local, nested / "inner.txt"):
+            with self.subTest(path=path.name), path.open("r+b") as held:
+                with ReviewIndexLockTests.nondumpable(self, held.fileno()):
+                    held.close()
+                    self._assert_no_launch_untouched(config, task, state)
+
+    def test_conflicting_retry_and_approval_parents_prove_nothing(self) -> None:
+        config, task, state = self._exited_fixture()
+        state["queue"]["events"]["evt-0"] = {
+            "status": "queued", "intent": state["queue"]["events"]["evt-0"]["intent"],
+            "approval_parent_run_id": "run-new", "retry_parent_run_id": "run-old",
+        }
+        state["workers"]["run-old"] = self._worker("run-old", status="retry_queued")
+        self._assert_no_launch_untouched(config, task, state)
+
+    def test_worker_record_for_another_checkout_is_not_exit_evidence(self) -> None:
+        config, task, state = self._exited_fixture()
+        events = state["queue"]["events"]
+        events["evt-0"] = {**events["evt-0"], "status": "queued", "lease_released_at": None}
+        for field in (
+            "workspace_path", "workspace_branch", "workspace_repository_id",
+            "workspace_source_root",
+        ):
+            with self.subTest(field=field):
+                state["workers"] = {"run-0": self._worker(**{field: str(self.root / "other")})}
+                self._assert_no_launch_untouched(config, task, state)
+
+    def test_refused_admissions_do_not_pile_up_archives(self) -> None:
+        config, task, state = self._exited_fixture()
+        stray = self.worktree / "unrelated.py"
+        original = stray.read_text(encoding="utf-8")
+
+        def late_write(*args):
+            stray.write_text("late\n", encoding="utf-8")
+            return []
+
+        with mock.patch.object(worker_workspace, "materialize_worker_context_files", late_write):
+            for _ in range(2):
+                launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+                self.assertEqual(launches, [], record)
+                stray.write_text(original, encoding="utf-8")
+        self.assertEqual(len(list(self.root.rglob("manifest.json"))), 1)
+
+    def test_archive_damaged_by_this_admission_is_removed_but_older_ones_kept(self) -> None:
+        config, task, state = self._exited_fixture()
+        real = worker_workspace._preserve_owner_wip
+        damaged = []
+
+        def preserve_then_damage(*args):
+            preserved = real(*args)
+            damaged.append(Path(preserved["archive"]))
+            (damaged[-1] / "diff-staged.patch").unlink()
+            return preserved
+
+        with mock.patch.object(worker_workspace, "_preserve_owner_wip", preserve_then_damage):
+            for _ in range(2):
+                self._assert_no_launch_untouched(config, task, state)
+            self.assertEqual(list(self.root.rglob("manifest.json")), [])
+        # A reused archive is not this call's copy, so it stays for inspection.
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+        with mock.patch.object(worker_workspace, "_preserve_owner_wip", preserve_then_damage):
+            self._assert_no_launch_untouched(config, task, state)
+        self.assertTrue((damaged[-1] / "manifest.json").exists())
+
     # -- real planner -> reservation -> process_queue reopen regression ------
 
     def _real_flow_fixture(self, *, owner="Claude2", reviewer="Codex"):

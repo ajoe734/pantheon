@@ -31,7 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -1692,12 +1692,16 @@ def _exited_owner_resume_refusal(
     named = {str(record[key]) for key in ("lease_owner", "run_id") if record.get(key)}
     if len(named) > 1:
         return "queue.run_conflict"
+    if not named and not record.get("requeued_at"):
+        named = {
+            str(record[key])
+            for key in ("retry_parent_run_id", "approval_parent_run_id") if record.get(key)
+        }
+        # Both parents can be set and neither is known to be the newer one.
+        if len(named) > 1:
+            return "queue.run_conflict"
     run = next(iter(named), "")
-    if not run and not record.get("requeued_at"):
-        run = str(
-            record.get("retry_parent_run_id") or record.get("approval_parent_run_id") or ""
-        )
-    proven = bool(run) and _run_exit_proven(config, state, event_id, intent, run)
+    proven = bool(run) and _run_exit_proven(config, state, event_id, intent, run, lease)
     if run and run in (state.get("workers") or {}) and not proven:
         return "writer_identity_conflict"
     released = bool(
@@ -1716,11 +1720,21 @@ def _exited_owner_resume_refusal(
 
 def _run_exit_proven(
     config: dict[str, Any], state: Mapping[str, Any], event_id: str,
-    intent: Mapping[str, Any], run: str,
+    intent: Mapping[str, Any], run: str, lease: Mapping[str, Any],
 ) -> bool:
     """True if run's own record matches this delivery and shows it exited."""
     worker = (state.get("workers") or {}).get(run)
     if not isinstance(worker, Mapping):
+        return False
+    # A record that places the run somewhere else is not about this checkout.
+    if any(
+        worker.get(field) and str(worker[field]) != str(lease.get(key) or "")
+        for field, key in (
+            ("workspace_path", "path"), ("workspace_branch", "branch"),
+            ("workspace_repository_id", "repository_id"),
+            ("workspace_source_root", "source_root"),
+        )
+    ):
         return False
     canonical = _supervisor_module().canonical_agent_name
     agent = str(worker.get("logical_agent_id") or worker.get("agent_id") or "")
@@ -1737,12 +1751,13 @@ def _run_exit_proven(
 
 def _unreleased_delivery(config: dict[str, Any], state: Mapping[str, Any], task_id: str) -> bool:
     """True if a delivery of this task still leases a run not shown to have exited."""
+    lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id) or {}
     for event_id, record in ((state.get("queue") or {}).get("events") or {}).items():
         intent = record.get("intent") or {}
         named = {str(record[key]) for key in ("lease_owner", "run_id") if record.get(key)}
         if intent.get("task_id") != task_id or not named or record.get("lease_released_at"):
             continue
-        if len(named) > 1 or not _run_exit_proven(config, state, event_id, intent, *named):
+        if len(named) > 1 or not _run_exit_proven(config, state, event_id, intent, *named, lease):
             return True
     return False
 
@@ -1754,15 +1769,19 @@ def _worktree_has_live_process(worktree_path: Path) -> bool:
         gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()).resolve()
         if not _scan_process_users((str(root), str(gitdir)), prefix="checkout"):
             return False
-        names = _bounded_git_bytes(
-            worktree_path, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], None,
-        ).split(b"\0")
-        paths = {root / os.fsdecode(name) for name in names if name}
-        paths.update(path for path in gitdir.rglob("*"))
-        for path in paths:
-            if os.path.lexists(path) and stat.S_ISREG(path.lstat().st_mode):
-                with ExitStack() as guards:
-                    _take_write_lease(path, guards, prefix="checkout")
+
+        def unlisted(error: OSError) -> None:
+            raise error
+
+        # Walk the disk, not git's listing: ignored files and nested
+        # repositories can be held open for writing too.
+        for top in (root, gitdir):
+            for directory, _, names in os.walk(top, onerror=unlisted):
+                for name in names:
+                    path = Path(directory, name)
+                    if stat.S_ISREG(path.lstat().st_mode):
+                        with ExitStack() as guards:
+                            _take_write_lease(path, guards, prefix="checkout")
         return False
     except (OSError, RuntimeError):
         return True
@@ -1990,13 +2009,28 @@ def _owner_archive_matches(
 def _preserve_owner_wip(
     config: dict[str, Any], lease: Mapping[str, Any], worktree_path: Path, digest: str,
 ) -> dict[str, str] | None:
-    """Archive WIP before a new writer gets it; an intact equal archive is reused."""
+    """Archive WIP before a new writer gets it; an intact equal archive is reused.
+
+    Reuse does not depend on the lease: an admission refused after archiving
+    records nothing, and must not add a copy on every retry. ``created`` marks
+    an archive made by this call.
+    """
     previous = lease.get("wip_resume") or {}
-    archive = Path(str(previous.get("archive") or ""))
-    if previous.get("digest") != digest or not _owner_archive_matches(config, archive, worktree_path):
+    root = _worktree_archive_root(config)
+    candidates = [path.parent for path in sorted(root.glob("*/manifest.json"), reverse=True)]
+    if previous.get("digest") == digest and previous.get("archive"):
+        candidates.insert(0, Path(str(previous["archive"])))
+    archive = next(
+        (path for path in candidates if _owner_archive_matches(config, path, worktree_path)), None,
+    )
+    created = archive is None
+    if archive is not None:
+        with suppress(OSError):
+            os.utime(archive)  # the disposal sweep drops the oldest first
+    else:
         max_file, max_total = _owner_wip_limits(config)
         archive = _archive_dirty_worktree(
-            worktree_path, _worktree_archive_root(config),
+            worktree_path, root,
             reason="owner_wip_resume_preserve",
             max_file_bytes=max_file, max_total_bytes=max_total, bound_patches=True,
         )
@@ -2006,7 +2040,7 @@ def _preserve_owner_wip(
             # Never admitted, so keeping it would only pile up one copy per retry.
             shutil.rmtree(archive, ignore_errors=True)
             return None
-    return {"digest": digest, "archive": str(archive)}
+    return {"digest": digest, "archive": str(archive), "created": created}
 
 
 def _same_owner_reopen_wip_may_resume(
@@ -2150,16 +2184,27 @@ def _same_owner_reopen_wip_may_resume(
                     exit_refusal or "wip_preservation_failed"
                 )
                 return None
+            if preserved.pop("created", False):
+                request.metadata["owner_wip_new_archive"] = preserved["archive"]
             request.metadata["owner_wip_preserved"] = {**preserved, "event_id": queue_event_id}
     return verify, snapshot
 
 
 def _fast_forward_would_alter_wip(worktree_path: Path, base_sha: str, dirty: list[str]) -> bool:
-    """True if moving HEAD to base could change the status of owner WIP.
+    """True if moving HEAD to base could change or overwrite local content.
 
     Incoming changes to a dirty path, to ignore or attribute rules, or to a
     submodule pointer all can, even when git itself accepts the fast-forward.
+    So can an incoming file or directory where an untracked or ignored one is.
     """
+    # No exclude rules: git silently overwrites ignored files.
+    local = {
+        name.rstrip("/") for name in os.fsdecode(_bounded_git_bytes(
+            worktree_path, ["ls-files", "-z", "--others"], None,
+        )).split("\0") if name
+    }
+    local.update(dirty)
+    local_dirs = {str(parent) for name in local for parent in Path(name).parents}
     fields = os.fsdecode(_bounded_git_bytes(
         worktree_path, ["diff", "--raw", "--no-renames", "-z", "HEAD", base_sha, "--"], None,
     )).split("\0")[:-1]
@@ -2167,9 +2212,8 @@ def _fast_forward_would_alter_wip(worktree_path: Path, base_sha: str, dirty: lis
         modes = meta.lstrip(":").split()[:2]
         if "160000" in modes or Path(path).name in {".gitignore", ".gitattributes"}:
             return True
-        if any(
-            path == name or path.startswith(name + "/") or name.startswith(path + "/")
-            for name in dirty
+        if path in local_dirs or any(
+            str(part) in local for part in (Path(path), *Path(path).parents)
         ):
             return True
     return False
@@ -2198,7 +2242,7 @@ def _resume_owner_wip_worktree(worktree_path: Path, base_sha: str) -> tuple[bool
         return True, "owner_wip_resumed"
     merged = git(
         "-c", "merge.autoStash=false", "-c", "rebase.autoStash=false",
-        "merge", "--ff-only", "--no-autostash", base_sha,
+        "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", base_sha,
     )
     after, stashes_after = snapshot()
     unmerged = git("diff", "--name-only", "--diff-filter=U").stdout.strip()
@@ -2786,6 +2830,7 @@ def prepare_worker_workspace(
     request.metadata.pop("owner_wip_resume_refusal", None)
     request.metadata.pop("exited_owner_resume_refusal", None)
     request.metadata.pop("owner_wip_preserved", None)
+    request.metadata.pop("owner_wip_new_archive", None)
     request.metadata.pop("owner_wip_resume_applies", None)
     wip_verify: Callable[[], tuple[str, str]] | None = None
     wip_expected: tuple[str, str] | None = None
@@ -2897,16 +2942,24 @@ def prepare_worker_workspace(
         materialized_context_files = bind_external_worker_context(
             config, request, repository_id
         )
+    new_archive = request.metadata.pop("owner_wip_new_archive", None)
     if wip_verify is not None and wip_expected is not None:
         preserved = request.metadata.get("owner_wip_preserved")
+        damaged = False
         try:
-            unchanged = wip_verify() == wip_expected and (
-                not preserved
-                or _owner_archive_matches(config, Path(preserved["archive"]), worktree_path)
-            )
+            unchanged = wip_verify() == wip_expected
+            if unchanged and preserved:
+                unchanged = _owner_archive_matches(
+                    config, Path(preserved["archive"]), worktree_path
+                )
+                damaged = not unchanged
         except (OSError, RuntimeError, ValueError):
             unchanged = False
         if not unchanged:
+            # Only this call's copy, and only while the checkout still holds
+            # everything it was meant to preserve.
+            if damaged and new_archive:
+                shutil.rmtree(new_archive, ignore_errors=True)
             request.metadata.pop("owner_wip_resume_admitted", None)
             return False, (
                 f"Cannot lease isolated worker worktree for {workspace_task_id}: "

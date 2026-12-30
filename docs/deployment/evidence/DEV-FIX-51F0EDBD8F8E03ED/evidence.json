@@ -25,12 +25,12 @@
   "manifest_sync_required": true,
   "runtime_budget": {
     "writer": ".orchestrator/rewrite/worker_workspace.py::_preserve_owner_wip via _archive_dirty_worktree (reason owner_wip_resume_preserve)",
-    "cadence": "Event-driven: only when an exited owner's dirty checkout is admitted for resume. No timer. Unchanged bytes on retry reuse the previous archive.",
+    "cadence": "Event-driven: only when an exited owner's dirty checkout is admitted for resume. No timer. Any intact archive equal to the current WIP is reused, whether or not the earlier admission reached the lease.",
     "count_at_hosted_scale": "0 hosted product files. Development host only, at most one archive directory per distinct WIP content per task.",
     "size": "Per file archive_max_file_bytes (default 20 MiB), including old blob contents, and per admission archive_max_total_bytes (default 1 GiB) covering file copies and patches; patch generation stops at the remaining budget.",
-    "growth_per_day": "0 bytes without an interrupted worker. Unchanged WIP reuses an intact archive; a damaged one is rebuilt. Expected a few archives per day (typically under 10 MB each); estimate, not measured.",
+    "growth_per_day": "0 bytes without an interrupted worker. Unchanged WIP, including repeated refused admissions, reuses one intact archive. A copy made and damaged within one admission is deleted while the checkout still holds the same WIP; older archives are never deleted here. Expected a few archives per day (typically under 10 MB each); estimate, not measured.",
     "cap": "Shared disposal pool: archive_retention_days and archive_max_total_gb, oldest first, entries younger than one hour kept.",
-    "cleanup": "Existing sweep_host_storage -> host_storage.sweep_worktree_archives. A partial archive, or a new one failing verification, is deleted at once."
+    "cleanup": "Existing sweep_host_storage -> host_storage.sweep_worktree_archives; reuse refreshes the directory mtime. A partial archive, a new one failing verification, or a new one damaged before the lease is written is deleted at once."
   },
   "proposed_manifest_entry": {
     "action": "Add this writer to the existing 'Worker worktree disposal archives' entry; no new directory or entry is needed.",
@@ -49,7 +49,10 @@
     "Test runs before the fixture pinned its archive root left a few small test archives in /tmp/pantheon-worker-worktree-archive; they fall under the existing sweep.",
     "The snapshot is re-verified just before the lease is written; a writer starting after that instant is not detectable here.",
     "core.fsmonitor results are trusted as git reports them.",
-    "A non-dumpable, non-git process whose cwd is inside the checkout but which holds no file open cannot be seen without privileges; it is treated as a bystander, as in the review index-lock path."
+    "A non-dumpable, non-git process whose cwd is inside the checkout but which holds no file open cannot be seen without privileges; it is treated as a bystander, as in the review index-lock path.",
+    "A newly damaged archive is kept when the checkout also changed during the same admission, because it may be the only copy of what changed; the disposal sweep bounds it.",
+    "The fast-forward collision check and --no-overwrite-ignore apply to owner-WIP resume. The ordinary refresh of a tree without real WIP keeps git's default treatment of ignored files, unchanged by this task.",
+    "When an unreadable process exists, every regular file under the checkout and its private git directory must accept a write lease, ignored trees included; large or foreign-owned ignored files can therefore refuse a resume."
   ],
   "review_round_2": {
     "reviewed_head": "0fb60e14d610",
@@ -91,6 +94,22 @@
       "test_worker_workspace": "142 passed, 42 subtests passed, exit 0",
       "recovery_group": "67 passed, 139 subtests passed, exit 0",
       "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1",
+      "not_rerun": "shared_quota and dev_plan"
+    }
+  },
+  "review_round_5": {
+    "reviewed_head": "1948dff73b9f",
+    "fixes": [
+      "Owner-WIP fast-forward is skipped when an incoming path collides with any untracked or ignored file or directory; the merge also passes --no-overwrite-ignore.",
+      "Unreadable-process leases walk every regular file on disk, ignored files and nested repositories included.",
+      "Distinct retry and approval parents refuse; a worker record naming another workspace path, branch, repository or source root is not exit evidence.",
+      "Intact equal archives are reused without a lease record; a new copy damaged before the lease is written is removed."
+    ],
+    "new_regressions": "6 tests in RecoveryCurrentbaseDeliveryTests; all 6 fail on the reviewed implementation",
+    "validation": {
+      "test_worker_workspace": "148 passed, 51 subtests passed, exit 0",
+      "recovery_group": "67 passed, 139 subtests passed, exit 0",
+      "test_supervisor": "517 passed, 1 failed, 218 subtests passed, exit 1; the failing test (known_failure above) fails the same way on an untouched origin/dev copy in this sandbox",
       "not_rerun": "shared_quota and dev_plan"
     }
   }
