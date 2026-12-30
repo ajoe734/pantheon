@@ -8404,7 +8404,7 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
             mismatch_cases = [
                 ("event_type", {"status": "applied", "event": {**deepcopy(ev2_payload), "event_type": "order_rejection"}}),
                 ("causal_parent_mismatch", {"status": "applied", "event": {**deepcopy(ev2_payload), "causal_parent_id": str(uuid.uuid4())}}),
-                ("causal_parent_none", {"status": "applied", "event": {**deepcopy(ev2_payload), "causal_parent_id": None}}),
+                ("causal_parent_none", {"status": "applied", "event": {**deepcopy(ev2_payload), "causal_parent_id": None, "applied": True}}),
                 ("metrics_value", {"status": "applied", "event": {**deepcopy(ev2_payload), "metrics": {"qty": 20}}}),
                 ("metrics_int_vs_float", {"status": "applied", "event": {**deepcopy(ev2_payload), "metrics": {"qty": 10.0}}}),
                 ("metadata_value", {"status": "applied", "event": {**deepcopy(ev2_payload), "metadata": {"symbol": "MSFT"}}}),
@@ -8418,6 +8418,12 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
             for label, result_obj in mismatch_cases:
                 outcome, _info, _src = pfr._verify_applied_event_result(ev2_rec, result_obj)
                 self.assertEqual(outcome, "mismatch", label)
+            # Without an explicit positive assertion on the inner event, causal_parent_id=None fails closed as "error".
+            cp_none_err, _cp_none_info, _cp_none_src = pfr._verify_applied_event_result(
+                ev2_rec,
+                {"status": "applied", "event": {**deepcopy(ev2_payload), "causal_parent_id": None}},
+            )
+            self.assertEqual(cp_none_err, "error")
 
             # End-to-end apply blocks on event_type mismatch and preserves both files.
             r_bad = meta / "r6-f1-bad.receipt.json"
@@ -9113,6 +9119,502 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
             self.assertFalse(temp.exists())
             snap = LifecycleTelemetryOutbox(target).snapshot()
             self.assertEqual(snap["status"], "ok")
+
+    def test_pr9532_r8_finding1_identity_only_proof_rejected(self) -> None:
+        from copy import deepcopy
+
+        import paper_fleet_reconciler as pfr
+
+        ev1 = self._make_event_record(note="base")
+        payload = deepcopy(ev1[0])
+        temp_rec = {
+            "admission_no": 1,
+            "journey_id": ev1[1],
+            "event_id": payload["event_id"],
+            "sequence_no": ev1[2]["sequence_no"],
+            "payload": payload,
+        }
+        truncated_4 = {
+            "event_id": payload["event_id"],
+            "aggregate_id": payload["aggregate_id"],
+            "sequence_no": payload["sequence_no"],
+            "correlation_envelope": deepcopy(payload["correlation_envelope"]),
+        }
+        truncated_6_missing_note = {
+            **deepcopy(truncated_4),
+            "aggregate_type": payload["aggregate_type"],
+            "causal_parent_id": payload["causal_parent_id"],
+        }
+
+        self.assertFalse(pfr.validate_positive_applied_event_proof(truncated_4)[0])
+        self.assertEqual(
+            pfr._verify_applied_event_result(
+                temp_rec,
+                {"status": "applied", "source": "applied_events_file", "event": truncated_4},
+            )[0],
+            "error",
+        )
+        self.assertTrue(pfr.validate_positive_applied_event_proof(truncated_6_missing_note)[0])
+        self.assertEqual(
+            pfr._verify_applied_event_result(
+                temp_rec,
+                {"status": "applied", "source": "applied_events_file", "event": truncated_6_missing_note},
+            )[0],
+            "mismatch",
+        )
+
+        # Positive controls: explicit positive flag OR validated complete persisted event.
+        self.assertTrue(pfr.validate_positive_applied_event_proof({"event_id": payload["event_id"], "applied": True})[0])
+        self.assertEqual(
+            pfr._verify_applied_event_result(
+                temp_rec,
+                {
+                    "status": "applied",
+                    "source": "applied_events_file",
+                    "event": {"event_id": payload["event_id"], "applied": True},
+                },
+            )[0],
+            "already_applied_by_proof",
+        )
+        self.assertTrue(pfr.validate_positive_applied_event_proof(deepcopy(payload))[0])
+        self.assertEqual(
+            pfr._verify_applied_event_result(
+                temp_rec,
+                {
+                    "status": "applied",
+                    "source": "applied_events_file",
+                    "event": deepcopy(payload),
+                },
+            )[0],
+            "already_applied_by_proof",
+        )
+
+    def test_pr9532_r8_finding2_protection_health_initial_refresh_and_resume(self) -> None:
+        from copy import deepcopy
+
+        import paper_fleet_reconciler as pfr
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+
+        bid = "rb-pr9532-r8-f2"
+        target_name = f"{pfr._binding_state_filename(bid)}.lifecycle-outbox.json"
+        empty_desired = {"bindings": [], "excluded": []}
+        retired_desired = {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]}
+        good_fleet = {
+            "reconciler": "paper_fleet_reconciler",
+            "cycle_count": 1,
+            "is_leader": True,
+            "last_error": None,
+            "worker_count": 0,
+            "running_count": 0,
+            "workers": [],
+        }
+        good_proof = {
+            "binding_id": bid,
+            "status": "retired",
+            "source": "runtime-manager",
+            "verified_at": "2026-12-30T11:00:00Z",
+            "verified": True,
+        }
+        bad_proof = {
+            **good_proof,
+            "verified": False,
+            "failed": True,
+            "error": "lookup_failed",
+        }
+
+        for label, bad_rp in (
+            ("combined", bad_proof),
+            ("verified_false", {**good_proof, "verified": False}),
+            ("failed_true", {**good_proof, "failed": True}),
+            ("error_str", {**good_proof, "error": "lookup_failed"}),
+            ("partial_true", {**good_proof, "partial": True}),
+            ("incomplete_true", {**good_proof, "incomplete": True}),
+            ("paused_true", {**good_proof, "paused": True}),
+            ("retired_false", {**good_proof, "retired": False}),
+        ):
+            r_empty = pfr.classify_outbox_binding_protection(
+                target_name, desired_state=empty_desired, fleet_state=good_fleet, retirement_proof=bad_rp
+            )
+            self.assertFalse(r_empty["eligible"], label)
+            self.assertEqual(r_empty["status"], "unverified_binding_status", label)
+
+            r_ret = pfr.classify_outbox_binding_protection(
+                target_name, desired_state=retired_desired, fleet_state=good_fleet, retirement_proof=bad_rp
+            )
+            self.assertFalse(r_ret["eligible"], label)
+            self.assertEqual(r_ret["status"], "contradictory_retirement_proof", label)
+
+        for label, bad_des in (
+            ("failed", {**retired_desired, "failed": True}),
+            ("partial", {**retired_desired, "partial": True}),
+            ("truncated", {**retired_desired, "truncated": True}),
+            ("error", {**retired_desired, "error": "boom"}),
+            ("status_failed", {**retired_desired, "status": "failed"}),
+            ("next_cursor", {**retired_desired, "next_cursor": "p2"}),
+            ("include_excluded_false", {**retired_desired, "include_excluded": False}),
+            ("entry_verified_false", {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired", "verified": False}]}),
+        ):
+            r = pfr.classify_outbox_binding_protection(target_name, desired_state=bad_des, fleet_state=good_fleet)
+            self.assertFalse(r["eligible"], label)
+            self.assertEqual(r["status"], "malformed_desired_state", label)
+
+        for label, bad_flt in (
+            ("failed", {**good_fleet, "failed": True}),
+            ("partial", {**good_fleet, "partial": True}),
+            ("last_error", {**good_fleet, "last_error": "poll_failed"}),
+            ("cycle_zero", {**good_fleet, "cycle_count": 0}),
+            ("not_leader", {**good_fleet, "is_leader": False}),
+            ("status_degraded", {**good_fleet, "status": "degraded"}),
+        ):
+            r = pfr.classify_outbox_binding_protection(target_name, desired_state=retired_desired, fleet_state=bad_flt)
+            self.assertFalse(r["eligible"], label)
+            self.assertEqual(r["status"], "malformed_fleet_state", label)
+
+        ok = pfr.classify_outbox_binding_protection(
+            target_name, desired_state=retired_desired, fleet_state=good_fleet, retirement_proof=good_proof
+        )
+        self.assertTrue(ok["eligible"])
+        self.assertEqual(ok["status"], "verified_retired")
+
+        # Refresh & resume checks.
+        with tempfile.TemporaryDirectory() as sd, tempfile.TemporaryDirectory() as rd:
+            root = Path(sd)
+            meta = Path(rd)
+            now_ns = 1_800_000_000 * 10**9
+            old_ns = now_ns - 90_000 * 10**9
+            target = root / target_name
+            temp = root / f"{target_name}.deadbeef.tmp"
+            ev1 = self._make_event_record(note="base")
+            LifecycleTelemetryOutbox(target).admit(payload=ev1[0], journey_id=ev1[1], checkpoint=ev1[2])
+            t_state = json.loads(target.read_text(encoding="utf-8"))
+            ev2 = self._make_event_record(note="ev2", prior=t_state["pending"][0])
+            tmp_state = deepcopy(t_state)
+            tmp_state["pending"].append(
+                {
+                    "admission_no": tmp_state["next_admission_no"],
+                    "journey_id": ev2[1],
+                    "event_id": ev2[0]["event_id"],
+                    "sequence_no": ev2[2]["sequence_no"],
+                    "payload": ev2[0],
+                }
+            )
+            tmp_state["next_admission_no"] += 1
+            tmp_state["chains"][ev2[1]] = ev2[2]
+            orig_target = target.read_bytes()
+            orig_temp = json.dumps(tmp_state, sort_keys=True, allow_nan=False).encode("utf-8")
+
+            for fail_call in (1, 2, 3):
+                target.write_bytes(orig_target)
+                temp.write_bytes(orig_temp)
+                os.utime(temp, ns=(old_ns, old_ns))
+                rp = meta / f"r8-f2-ref-{fail_call}.receipt.json"
+                calls = {"n": 0}
+
+                def _prov(_fc: int = fail_call, _c: Dict[str, int] = calls):
+                    _c["n"] += 1
+                    if _c["n"] == _fc:
+                        return {"desired_state": empty_desired, "fleet_state": good_fleet, "retirement_proof": bad_proof}
+                    return {"desired_state": retired_desired, "fleet_state": good_fleet, "retirement_proof": good_proof}
+
+                res = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=rp,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=retired_desired,
+                    fleet_state=good_fleet,
+                    retirement_proof=good_proof,
+                    protection_state_provider=_prov,
+                )
+                self.assertEqual(res["status"], "blocked", f"fail_call={fail_call}")
+                self.assertIn("unverified_binding_status", res["blocking_reasons"], f"fail_call={fail_call}")
+                self.assertEqual(temp.read_bytes(), orig_temp, f"fail_call={fail_call}")
+                if fail_call in (1, 2):
+                    self.assertEqual(target.read_bytes(), orig_target, f"fail_call={fail_call}")
+                    self.assertFalse(rp.exists(), f"fail_call={fail_call}")
+                else:
+                    self.assertEqual(res.get("unlink_status"), "pending_unlink")
+                    # Resume with failed/partial fleet_state blocks.
+                    res_rb = pfr.apply_paper_outbox_temp_reconciliation(
+                        temp,
+                        target,
+                        receipt_path=rp,
+                        operator_authorization="op-auth",
+                        now_ns=now_ns,
+                        desired_state=retired_desired,
+                        fleet_state={**good_fleet, "partial": True},
+                        retirement_proof=good_proof,
+                    )
+                    self.assertEqual(res_rb["status"], "blocked")
+                    self.assertIn("malformed_fleet_state", res_rb["blocking_reasons"])
+                    self.assertTrue(temp.exists())
+
+    def test_pr9532_r8_finding3_tenant_binding_across_outboxes_refreshes_and_resume(self) -> None:
+        from copy import deepcopy
+
+        import paper_fleet_reconciler as pfr
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+        from services.trade_journey.correlation_envelope import propagate_envelope
+
+        bid = "rb-pr9532-r8-f3"
+        target_name = f"{pfr._binding_state_filename(bid)}.lifecycle-outbox.json"
+        good_fleet = {"workers": []}
+
+        def _des(tenant: str) -> Dict[str, Any]:
+            return {
+                "bindings": [],
+                "excluded": [{"binding_id": bid, "status": "retired", "metadata": {"tenant_id": tenant}}],
+            }
+
+        with tempfile.TemporaryDirectory() as sd, tempfile.TemporaryDirectory() as rd:
+            root = Path(sd)
+            meta = Path(rd)
+            now_ns = 1_800_000_000 * 10**9
+            old_ns = now_ns - 90_000 * 10**9
+            target = root / target_name
+            temp = root / f"{target_name}.deadbeef.tmp"
+
+            # Single-journey mixed tenant (ev1 default, ev2+checkpoint other-x) blocked without expected_tenant_id.
+            ev1 = self._make_event_record(note="base-default")
+            LifecycleTelemetryOutbox(target).admit(payload=ev1[0], journey_id=ev1[1], checkpoint=ev1[2])
+            t_state = json.loads(target.read_text(encoding="utf-8"))
+            other_env = propagate_envelope(
+                ev1[0]["correlation_envelope"],
+                producer="paper_runtime",
+                event_id=str(uuid.uuid4()),
+                event_time="2026-10-15T00:01:00Z",
+            )
+            other_env["tenant_id"] = "other-x"
+            mixed_state = deepcopy(t_state)
+            mixed_state["pending"].append(
+                {
+                    "admission_no": mixed_state["next_admission_no"],
+                    "journey_id": ev1[1],
+                    "event_id": other_env["event_id"],
+                    "sequence_no": 2,
+                    "payload": {
+                        "event_id": other_env["event_id"],
+                        "aggregate_type": "trade_journey",
+                        "aggregate_id": ev1[1],
+                        "sequence_no": 2,
+                        "causal_parent_id": other_env["causation_event_id"],
+                        "correlation_envelope": other_env,
+                        "note": "other-x",
+                    },
+                }
+            )
+            mixed_state["next_admission_no"] += 1
+            mixed_state["chains"][ev1[1]] = {
+                "sequence_no": 2,
+                "event_id": other_env["event_id"],
+                "correlation_envelope": other_env,
+            }
+            temp.write_bytes(json.dumps(mixed_state, sort_keys=True, allow_nan=False).encode("utf-8"))
+            os.utime(temp, ns=(old_ns, old_ns))
+            for label, des in (
+                ("with_des_tenant", _des("default")),
+                ("no_des_tenant", {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]}),
+            ):
+                mixed_plan = pfr.plan_paper_outbox_temp_reconciliation(
+                    temp, target, now_ns=now_ns, desired_state=des, fleet_state=good_fleet
+                )
+                self.assertFalse(mixed_plan["eligible_for_apply"], label)
+                self.assertIn("event_tenant_mismatch", mixed_plan["blocking_reasons"], label)
+
+            # Rebuild clean default-only files and test tenant drift at apply calls 1/2/3 and resume calls 1/2.
+            ev2 = self._make_event_record(note="ev2-default", prior=t_state["pending"][0])
+            clean_temp_state = deepcopy(t_state)
+            clean_temp_state["pending"].append(
+                {
+                    "admission_no": clean_temp_state["next_admission_no"],
+                    "journey_id": ev2[1],
+                    "event_id": ev2[0]["event_id"],
+                    "sequence_no": ev2[2]["sequence_no"],
+                    "payload": ev2[0],
+                }
+            )
+            clean_temp_state["next_admission_no"] += 1
+            clean_temp_state["chains"][ev2[1]] = ev2[2]
+            orig_target = target.read_bytes()
+            orig_temp = json.dumps(clean_temp_state, sort_keys=True, allow_nan=False).encode("utf-8")
+
+            for fail_call in (1, 2, 3):
+                target.write_bytes(orig_target)
+                temp.write_bytes(orig_temp)
+                os.utime(temp, ns=(old_ns, old_ns))
+                rp = meta / f"r8-f3-app-{fail_call}.receipt.json"
+                calls = {"n": 0}
+
+                def _prov(_fc: int = fail_call, _c: Dict[str, int] = calls):
+                    _c["n"] += 1
+                    tenant = "other-x" if _c["n"] == _fc else "default"
+                    return {"desired_state": _des(tenant), "fleet_state": good_fleet}
+
+                res = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=rp,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=_des("default"),
+                    fleet_state=good_fleet,
+                    expected_tenant_id="default",
+                    protection_state_provider=_prov,
+                )
+                self.assertEqual(res["status"], "blocked", f"fail_call={fail_call}")
+                self.assertIn("event_tenant_mismatch", res["blocking_reasons"], f"fail_call={fail_call}")
+                self.assertEqual(temp.read_bytes(), orig_temp, f"fail_call={fail_call}")
+                if fail_call in (1, 2):
+                    self.assertEqual(target.read_bytes(), orig_target, f"fail_call={fail_call}")
+                    self.assertFalse(rp.exists(), f"fail_call={fail_call}")
+                else:
+                    self.assertEqual(res.get("unlink_status"), "pending_unlink")
+                    self.assertEqual(json.loads(rp.read_text(encoding="utf-8"))["tenant_id"], "default")
+                    for res_fail_call in (1, 2):
+                        rcalls = {"n": 0}
+
+                        def _rprov(_rfc: int = res_fail_call, _rc: Dict[str, int] = rcalls):
+                            _rc["n"] += 1
+                            tenant = "other-x" if _rc["n"] == _rfc else "default"
+                            return {"desired_state": _des(tenant), "fleet_state": good_fleet}
+
+                        res_rb = pfr.apply_paper_outbox_temp_reconciliation(
+                            temp,
+                            target,
+                            receipt_path=rp,
+                            operator_authorization="op-auth",
+                            now_ns=now_ns,
+                            desired_state=_des("default"),
+                            fleet_state=good_fleet,
+                            expected_tenant_id="default",
+                            protection_state_provider=_rprov,
+                        )
+                        self.assertEqual(res_rb["status"], "blocked", f"resume fail_call={res_fail_call}")
+                        self.assertIn("event_tenant_mismatch", res_rb["blocking_reasons"], f"resume fail_call={res_fail_call}")
+                        self.assertTrue(temp.exists(), f"resume fail_call={res_fail_call}")
+
+                    # Positive resume control succeeds and records default.
+                    res_ok = pfr.apply_paper_outbox_temp_reconciliation(
+                        temp,
+                        target,
+                        receipt_path=rp,
+                        operator_authorization="op-auth",
+                        now_ns=now_ns,
+                        desired_state=_des("default"),
+                        fleet_state=good_fleet,
+                        expected_tenant_id="default",
+                    )
+                    self.assertEqual(res_ok["status"], "reconciled")
+                    self.assertFalse(temp.exists())
+                    self.assertEqual(json.loads(rp.read_text(encoding="utf-8"))["tenant_id"], "default")
+
+                    # already_reconciled with wrong expected_tenant_id blocks.
+                    res_ar_bad = pfr.apply_paper_outbox_temp_reconciliation(
+                        temp,
+                        target,
+                        receipt_path=rp,
+                        operator_authorization="op-auth",
+                        now_ns=now_ns,
+                        desired_state=_des("default"),
+                        fleet_state=good_fleet,
+                        expected_tenant_id="other-x",
+                    )
+                    self.assertEqual(res_ar_bad["status"], "blocked")
+                    self.assertIn("event_tenant_mismatch", res_ar_bad["blocking_reasons"])
+
+    def test_pr9532_r8_finding4_lossy_float_conversion_rejected(self) -> None:
+        import paper_fleet_reconciler as pfr
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+
+        for raw_num in (
+            b"100.000000000000001",
+            b"100.000000000000002",
+            b"1e-999",
+            b"2e-999",
+            b"-1e-999",
+            b"9007199254740993.0",
+            b"1.7976931348623158e308",
+        ):
+            with self.assertRaises(ValueError, msg=raw_num.decode("ascii")):
+                pfr._strict_json_loads(b'{"price":' + raw_num + b"}")
+
+        for ok_raw, expected in (
+            (b"100.0", 100.0),
+            (b"123.45", 123.45),
+            (b"0.1", 0.1),
+            (b"1.0000000000000002", 1.0000000000000002),
+            (b"0.0", 0.0),
+            (b"-0.0", -0.0),
+            (b"9007199254740992.0", 9007199254740992.0),
+        ):
+            parsed = pfr._strict_json_loads(b'{"price":' + ok_raw + b"}")
+            self.assertTrue(pfr._json_exact_equal(parsed["price"], expected), ok_raw.decode("ascii"))
+
+        with tempfile.TemporaryDirectory() as sd, tempfile.TemporaryDirectory() as rd:
+            root = Path(sd)
+            meta = Path(rd)
+            bid = "rb-pr9532-r8-f4"
+            now_ns = 1_800_000_000 * 10**9
+            old_ns = now_ns - 90_000 * 10**9
+            target = root / f"{pfr._binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp = root / f"{target.name}.deadbeef.tmp"
+            ev1 = self._make_event_record(note="base")
+            holder = meta / "holder.json"
+            LifecycleTelemetryOutbox(holder).admit(payload=ev1[0], journey_id=ev1[1], checkpoint=ev1[2])
+            base_state = json.loads(holder.read_text(encoding="utf-8"))
+            base_state["pending"][0]["payload"]["price"] = "__PRICE_SENTINEL__"
+            template = json.dumps(base_state, sort_keys=True, allow_nan=False)
+            desired = {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]}
+            fleet = {"workers": []}
+
+            for label, tgt_num, tmp_num in (
+                ("precision_loss", "100.000000000000001", "100.000000000000002"),
+                ("underflow", "1e-999", "2e-999"),
+            ):
+                raw_target = template.replace('"__PRICE_SENTINEL__"', tgt_num).encode("utf-8")
+                raw_temp = template.replace('"__PRICE_SENTINEL__"', tmp_num).encode("utf-8")
+                target.write_bytes(raw_target)
+                temp.write_bytes(raw_temp)
+                os.utime(temp, ns=(old_ns, old_ns))
+                rp = meta / f"r8-f4-{label}.receipt.json"
+                plan = pfr.plan_paper_outbox_temp_reconciliation(
+                    temp, target, now_ns=now_ns, desired_state=desired, fleet_state=fleet
+                )
+                self.assertFalse(plan["eligible_for_apply"], label)
+                self.assertIn("temp_invalid_json", plan["blocking_reasons"], label)
+                res = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=rp,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                )
+                self.assertEqual(res["status"], "blocked", label)
+                self.assertIn("temp_invalid_json", res["blocking_reasons"], label)
+                self.assertEqual(target.read_bytes(), raw_target, label)
+                self.assertEqual(temp.read_bytes(), raw_temp, label)
+                self.assertFalse(rp.exists(), label)
+
+            ok_raw = template.replace('"__PRICE_SENTINEL__"', "100.25").encode("utf-8")
+            target.write_bytes(ok_raw)
+            temp.write_bytes(ok_raw)
+            os.utime(temp, ns=(old_ns, old_ns))
+            rp_ok = meta / "r8-f4-ok.receipt.json"
+            res_ok = pfr.apply_paper_outbox_temp_reconciliation(
+                temp,
+                target,
+                receipt_path=rp_ok,
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+            )
+            self.assertEqual(res_ok["status"], "reconciled")
+            self.assertFalse(temp.exists())
+            self.assertEqual(target.read_bytes(), ok_raw)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ from services.foundation.reliable_delivery import (  # noqa: E402
 from services.paper_fleet_reconciler.paper_fleet_reconciler import (  # noqa: E402
     _RETIRED_BINDING_STORE_RE,
     _strict_json_loads,
+    _validate_refreshed_protection_binding,
     apply_paper_outbox_temp_reconciliation,
     classify_outbox_binding_protection,
     extract_strict_event_tenant_id,
@@ -898,6 +899,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 expected_tenant_id=args.telemetry_tenant_id,
             )
             if applied_checker is not None and plan["eligible_for_apply"]:
+                orig_binding = plan.get("binding_protection") if isinstance(plan.get("binding_protection"), Mapping) else {}
+                orig_binding_id = orig_binding.get("binding_id")
+                orig_prot_tenant = orig_binding.get("tenant_id")
+                bound_tenant = args.telemetry_tenant_id or plan.get("tenant_id")
                 refreshed = _refresh_protection()
                 if refreshed["errors"]:
                     plan["eligible_for_apply"] = False
@@ -918,6 +923,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                         plan["blocking_reasons"].append(fresh_binding["status"])
                         if fresh_binding.get("reason"):
                             plan["details"][fresh_binding["status"]] = fresh_binding["reason"]
+                    else:
+                        ok_bind, drift_reason, drift_err = _validate_refreshed_protection_binding(
+                            fresh_binding,
+                            expected_binding_id=orig_binding_id,
+                            bound_tenant_id=bound_tenant,
+                            initial_protection_tenant_id=orig_prot_tenant,
+                        )
+                        if not ok_bind:
+                            plan["eligible_for_apply"] = False
+                            plan["action"] = "blocked"
+                            reason_key = drift_reason or "ambiguous_binding_identity"
+                            if reason_key not in plan["blocking_reasons"]:
+                                plan["blocking_reasons"].append(reason_key)
+                            if drift_err:
+                                plan["details"][reason_key] = drift_err
             results.append(plan)
             if not plan["eligible_for_apply"]:
                 any_blocked = True

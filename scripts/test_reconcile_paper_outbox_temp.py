@@ -420,18 +420,8 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
                 {
                     "complete": True,
                     "events": {
-                        ev1_rec2["event_id"]: {
-                            "event_id": ev1_rec2["event_id"],
-                            "aggregate_id": ev1_rec2["journey_id"],
-                            "sequence_no": ev1_rec2["sequence_no"],
-                            "correlation_envelope": ev1_rec2["payload"]["correlation_envelope"],
-                        },
-                        ev2_rec2["event_id"]: {
-                            "event_id": ev2_rec2["event_id"],
-                            "aggregate_id": ev2_rec2["journey_id"],
-                            "sequence_no": ev2_rec2["sequence_no"],
-                            "correlation_envelope": ev2_rec2["payload"]["correlation_envelope"],
-                        },
+                        ev1_rec2["event_id"]: deepcopy(ev1_rec2["payload"]),
+                        ev2_rec2["event_id"]: deepcopy(ev2_rec2["payload"]),
                     },
                 },
             )
@@ -3894,6 +3884,606 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
             self.assertEqual(out_ok["results"][0]["action"], "unlink_only_identical")
             self.assertFalse(temp.exists())
             self.assertEqual(LifecycleTelemetryOutbox(target).snapshot()["status"], "ok")
+
+    def test_pr9532_r8_finding1_truncated_applied_events_file_rejected_17mb(self) -> None:
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r8-f1"
+            temp, target, _target_state, temp_state = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+            ev2_rec = temp_state["pending"][1]
+            ev2_id = ev2_rec["event_id"]
+            ev2_payload = ev2_rec["payload"]
+
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+
+            truncated_4 = {
+                "event_id": ev2_id,
+                "aggregate_id": ev2_rec["journey_id"],
+                "sequence_no": ev2_rec["sequence_no"],
+                "correlation_envelope": ev2_payload["correlation_envelope"],
+            }
+            truncated_6_missing_note = {
+                **deepcopy(truncated_4),
+                "aggregate_type": ev2_payload["aggregate_type"],
+                "causal_parent_id": ev2_payload["causal_parent_id"],
+            }
+
+            for label, row, expect_reason in (
+                ("truncated_4_fields", truncated_4, "input_load_error"),
+                ("truncated_6_missing_note", truncated_6_missing_note, "telemetry_event_identity_mismatch"),
+            ):
+                pf = self._write_json(
+                    meta / f"r8-f1-{label}.json",
+                    {"complete": True, "events": [row]},
+                )
+                rp = meta / f"r8-f1-{label}.receipt.json"
+                rc_d, out_d = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--applied-events-file", str(pf),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                rc_a, out_a = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--applied-events-file", str(pf),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_d, 0, label)
+                self.assertEqual(rc_a, 1, label)
+                if expect_reason == "input_load_error":
+                    self.assertEqual(out_d["status"], "blocked", label)
+                    self.assertIn(expect_reason, out_d["blocking_reasons"], label)
+                    self.assertIn(expect_reason, out_a["blocking_reasons"], label)
+                else:
+                    self.assertEqual(out_d["status"], "dry_run_blocked", label)
+                    self.assertIn(expect_reason, out_d["results"][0]["blocking_reasons"], label)
+                    self.assertIn(expect_reason, out_a["results"][0]["blocking_reasons"], label)
+                self.assertEqual(temp.read_bytes(), raw_temp, label)
+                self.assertEqual(target.read_bytes(), raw_target, label)
+                self.assertFalse(rp.exists(), label)
+
+            # Positive control 1: explicit positive exact-ID assertion succeeds (dry-run).
+            pos_explicit = self._write_json(
+                meta / "r8-f1-pos-explicit.json",
+                {"complete": True, "events": [{"event_id": ev2_id, "applied": True}]},
+            )
+            rc_pe, out_pe = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--applied-events-file", str(pos_explicit),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_pe, 0)
+            self.assertEqual(out_pe["status"], "dry_run_eligible")
+            self.assertEqual(out_pe["results"][0]["action"], "unlink_only_all_accounted")
+
+            # Positive control 2: validated complete persisted event payload reconciles cleanly.
+            pos_full = self._write_json(
+                meta / "r8-f1-pos-full.json",
+                {"complete": True, "events": [deepcopy(ev2_payload)]},
+            )
+            rp_ok = meta / "r8-f1-ok.receipt.json"
+            rc_ok, out_ok = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp_ok),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--applied-events-file", str(pos_full),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(out_ok["status"], "reconciled")
+            self.assertEqual(out_ok["results"][0]["action"], "unlink_only_all_accounted")
+            self.assertFalse(temp.exists())
+            self.assertEqual(target.read_bytes(), raw_target)
+
+    def test_pr9532_r8_finding2_failed_or_partial_protection_evidence_rejected_17mb(self) -> None:
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r8-f2"
+            temp, target, _target_state, _temp_state = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+
+            empty_desired = self._write_json(meta / "empty_desired.json", {"bindings": [], "excluded": []})
+            retired_desired = self._write_json(
+                meta / "retired_desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            good_fleet = self._write_json(
+                meta / "good_fleet.json",
+                {
+                    "reconciler": "paper_fleet_reconciler",
+                    "cycle_count": 1,
+                    "is_leader": True,
+                    "last_error": None,
+                    "worker_count": 0,
+                    "running_count": 0,
+                    "workers": [],
+                },
+            )
+            bad_proof = self._write_json(
+                meta / "bad_proof.json",
+                {
+                    "binding_id": bid,
+                    "status": "retired",
+                    "source": "runtime-manager",
+                    "verified_at": "2026-12-30T11:00:00Z",
+                    "verified": False,
+                    "failed": True,
+                    "error": "lookup_failed",
+                },
+            )
+            good_proof = self._write_json(
+                meta / "good_proof.json",
+                {
+                    "binding_id": bid,
+                    "status": "retired",
+                    "source": "runtime-manager",
+                    "verified_at": "2026-12-30T11:00:00Z",
+                    "verified": True,
+                },
+            )
+
+            cases = [
+                ("failed_retirement_proof_empty_desired", empty_desired, good_fleet, bad_proof, "unverified_binding_status"),
+                ("failed_retirement_proof_retired_desired", retired_desired, good_fleet, bad_proof, "contradictory_retirement_proof"),
+                ("desired_failed", self._write_json(meta / "d_fail.json", {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}], "failed": True}), good_fleet, None, "malformed_desired_state"),
+                ("desired_partial", self._write_json(meta / "d_part.json", {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}], "partial": True}), good_fleet, None, "malformed_desired_state"),
+                ("desired_status_failed", self._write_json(meta / "d_st.json", {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}], "status": "failed"}), good_fleet, None, "malformed_desired_state"),
+                ("desired_include_excluded_false", self._write_json(meta / "d_inc.json", {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}], "include_excluded": False}), good_fleet, None, "malformed_desired_state"),
+                ("fleet_failed", retired_desired, self._write_json(meta / "f_fail.json", {"workers": [], "failed": True}), None, "malformed_fleet_state"),
+                ("fleet_partial", retired_desired, self._write_json(meta / "f_part.json", {"workers": [], "partial": True}), None, "malformed_fleet_state"),
+                ("fleet_last_error", retired_desired, self._write_json(meta / "f_lerr.json", {"workers": [], "last_error": "poll_failed"}), None, "malformed_fleet_state"),
+                ("fleet_cycle_zero", retired_desired, self._write_json(meta / "f_cyc.json", {"workers": [], "cycle_count": 0}), None, "malformed_fleet_state"),
+                ("fleet_not_leader", retired_desired, self._write_json(meta / "f_ldr.json", {"workers": [], "is_leader": False}), None, "malformed_fleet_state"),
+            ]
+            for label, des_f, flt_f, prf_f, expected_reason in cases:
+                rp = meta / f"r8-f2-{label}.receipt.json"
+                extra = ["--retirement-proof-file", str(prf_f)] if prf_f else []
+                rc_d, out_d = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(des_f),
+                        "--fleet-state-file", str(flt_f),
+                        *extra,
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                rc_a, out_a = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp),
+                        "--desired-state-file", str(des_f),
+                        "--fleet-state-file", str(flt_f),
+                        *extra,
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_d, 0, label)
+                self.assertEqual(out_d["status"], "dry_run_blocked", label)
+                self.assertIn(expected_reason, out_d["results"][0]["blocking_reasons"], label)
+                self.assertEqual(rc_a, 1, label)
+                self.assertIn(expected_reason, out_a["results"][0]["blocking_reasons"], label)
+                self.assertEqual(temp.read_bytes(), raw_temp, label)
+                self.assertEqual(target.read_bytes(), raw_target, label)
+                self.assertFalse(rp.exists(), label)
+
+            # Positive control: healthy reconciler snapshot + verified retired proof reconciles.
+            rp_ok = meta / "r8-f2-ok.receipt.json"
+            rc_ok, out_ok = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp_ok),
+                    "--desired-state-file", str(retired_desired),
+                    "--fleet-state-file", str(good_fleet),
+                    "--retirement-proof-file", str(good_proof),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(out_ok["status"], "reconciled")
+            self.assertEqual(out_ok["results"][0]["action"], "merge_and_unlink")
+            self.assertFalse(temp.exists())
+
+    def test_pr9532_r8_finding3_tenant_drift_and_mixed_tenant_outbox_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r8-f3"
+            temp, target, _target_state, temp_state = self._build_binding_files(root, bid)
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+            ev2_id = temp_state["pending"][1]["event_id"]
+
+            # Part A: Dry-run post-telemetry refresh catches metadata.tenant_id flip default -> other-x.
+            def _make_des_body(tenant: str) -> bytes:
+                return json.dumps(
+                    {
+                        "bindings": [],
+                        "excluded": [
+                            {
+                                "binding_id": bid,
+                                "status": "retired",
+                                "metadata": {"tenant_id": tenant},
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+
+            des_seq = [0]
+
+            class _FlipDesiredHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    des_seq[0] += 1
+                    tenant = "default" if des_seq[0] == 1 else "other-x"
+                    body = _make_des_body(tenant)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv = HTTPServer(("127.0.0.1", 0), _FlipDesiredHandler)
+            srv_url = f"http://127.0.0.1:{srv.server_port}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+            proof_ev2 = self._write_json(
+                meta / "ev2_applied.json",
+                {"complete": True, "events": [{"event_id": ev2_id, "applied": True}]},
+            )
+            try:
+                rc_d, out_d = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--runtime-manager-url", srv_url,
+                        "--fleet-state-file", str(fleet_file),
+                        "--applied-events-file", str(proof_ev2),
+                        "--telemetry-tenant-id", "default",
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_d, 0)
+                self.assertEqual(out_d["status"], "dry_run_blocked")
+                self.assertIn("event_tenant_mismatch", out_d["results"][0]["blocking_reasons"])
+
+                des_seq[0] = 0
+                rp_bad = meta / "r8-f3-flip.receipt.json"
+                rc_a, out_a = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp_bad),
+                        "--runtime-manager-url", srv_url,
+                        "--fleet-state-file", str(fleet_file),
+                        "--applied-events-file", str(proof_ev2),
+                        "--telemetry-tenant-id", "default",
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_a, 1)
+                self.assertIn("event_tenant_mismatch", out_a["results"][0]["blocking_reasons"])
+                self.assertEqual(temp.read_bytes(), raw_temp)
+                self.assertEqual(target.read_bytes(), raw_target)
+                self.assertFalse(rp_bad.exists())
+
+                # Apply with flip on 3rd refresh leaves pending_unlink receipt (never unlinks, never writes other-x).
+                des_seq_r = [0]
+
+                class _FlipOnThirdHandler(BaseHTTPRequestHandler):
+                    def log_message(self, format: str, *args: Any) -> None:
+                        return
+
+                    def do_GET(self) -> None:
+                        des_seq_r[0] += 1
+                        tenant = "other-x" if des_seq_r[0] >= 3 else "default"
+                        body = _make_des_body(tenant)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                srv3 = HTTPServer(("127.0.0.1", 0), _FlipOnThirdHandler)
+                srv3_url = f"http://127.0.0.1:{srv3.server_port}"
+                th3 = threading.Thread(target=srv3.serve_forever, daemon=True)
+                th3.start()
+                try:
+                    rp_pu = meta / "r8-f3-pending.receipt.json"
+                    rc_pu, out_pu = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--temp-path", str(temp),
+                            "--apply",
+                            "--operator-authorization", OP_AUTH,
+                            "--receipt-path", str(rp_pu),
+                            "--runtime-manager-url", srv3_url,
+                            "--fleet-state-file", str(fleet_file),
+                            "--applied-events-file", str(proof_ev2),
+                            "--telemetry-tenant-id", "default",
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                        ]
+                    )
+                    self.assertEqual(rc_pu, 1)
+                    self.assertIn("event_tenant_mismatch", out_pu["results"][0]["blocking_reasons"])
+                    self.assertEqual(out_pu["results"][0].get("unlink_status"), "pending_unlink")
+                    self.assertTrue(temp.exists())
+                    self.assertEqual(
+                        json.loads(rp_pu.read_text(encoding="utf-8"))["tenant_id"],
+                        "default",
+                    )
+
+                    # Resume with tenant flipped to other-x MUST block before unlink.
+                    des_other = self._write_json(
+                        meta / "des_other.json",
+                        json.loads(_make_des_body("other-x").decode("utf-8")),
+                    )
+                    rc_rb, out_rb = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--temp-path", str(temp),
+                            "--apply",
+                            "--operator-authorization", OP_AUTH,
+                            "--receipt-path", str(rp_pu),
+                            "--desired-state-file", str(des_other),
+                            "--fleet-state-file", str(fleet_file),
+                            "--applied-events-file", str(proof_ev2),
+                            "--telemetry-tenant-id", "default",
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                        ]
+                    )
+                    self.assertEqual(rc_rb, 1)
+                    self.assertIn("event_tenant_mismatch", out_rb["results"][0]["blocking_reasons"])
+                    self.assertTrue(temp.exists())
+
+                    # Resume with consistent tenant default succeeds and receipt records default.
+                    des_def = self._write_json(
+                        meta / "des_def.json",
+                        json.loads(_make_des_body("default").decode("utf-8")),
+                    )
+                    rc_ok, out_ok = _run_cli(
+                        [
+                            "--state-root", str(root),
+                            "--temp-path", str(temp),
+                            "--apply",
+                            "--operator-authorization", OP_AUTH,
+                            "--receipt-path", str(rp_pu),
+                            "--desired-state-file", str(des_def),
+                            "--fleet-state-file", str(fleet_file),
+                            "--applied-events-file", str(proof_ev2),
+                            "--telemetry-tenant-id", "default",
+                            "--now-epoch", str(FIXED_NOW_EPOCH),
+                        ]
+                    )
+                    self.assertEqual(rc_ok, 0)
+                    self.assertEqual(out_ok["status"], "reconciled")
+                    self.assertFalse(temp.exists())
+                    self.assertEqual(
+                        json.loads(rp_pu.read_text(encoding="utf-8"))["tenant_id"],
+                        "default",
+                    )
+                finally:
+                    srv3.shutdown()
+                    srv3.server_close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # Part B: Without explicit --telemetry-tenant-id, ev2+checkpoint other-x after ev1 default blocks.
+            bid_m = "rb-pr9532-r8-f3-mixed"
+            m_target = root / f"{_binding_state_filename(bid_m)}.lifecycle-outbox.json"
+            m_temp = root / f"{m_target.name}.deadbeef.tmp"
+            ev1 = _make_event(note="base-default")
+            LifecycleTelemetryOutbox(m_target).admit(payload=ev1[0], journey_id=ev1[1], checkpoint=ev1[2])
+            m_t_state = json.loads(m_target.read_text(encoding="utf-8"))
+            other_env = propagate_envelope(
+                ev1[0]["correlation_envelope"],
+                producer="paper_runtime",
+                event_id=str(uuid.uuid4()),
+                event_time="2026-10-15T00:01:00Z",
+            )
+            other_env["tenant_id"] = "other-x"
+            ev2_other_payload = {
+                "event_id": other_env["event_id"],
+                "aggregate_type": "trade_journey",
+                "aggregate_id": ev1[1],
+                "sequence_no": 2,
+                "causal_parent_id": other_env["causation_event_id"],
+                "correlation_envelope": other_env,
+                "note": "other-tenant-ev2",
+            }
+            ev2_other_cp = {
+                "sequence_no": 2,
+                "event_id": other_env["event_id"],
+                "correlation_envelope": other_env,
+            }
+            m_tmp_state = deepcopy(m_t_state)
+            m_tmp_state["pending"].append(
+                {
+                    "admission_no": m_tmp_state["next_admission_no"],
+                    "journey_id": ev1[1],
+                    "event_id": other_env["event_id"],
+                    "sequence_no": 2,
+                    "payload": ev2_other_payload,
+                }
+            )
+            m_tmp_state["next_admission_no"] += 1
+            m_tmp_state["chains"][ev1[1]] = ev2_other_cp
+            m_raw_target = m_target.read_bytes()
+            m_raw_temp = json.dumps(m_tmp_state, sort_keys=True, allow_nan=False).encode("utf-8")
+            m_temp.write_bytes(m_raw_temp)
+            os.utime(m_temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+            m_des = self._write_json(
+                meta / "m_des.json",
+                {"bindings": [], "excluded": [{"binding_id": bid_m, "status": "retired"}]},
+            )
+            rp_m = meta / "r8-f3-mixed.receipt.json"
+            rc_md, out_md = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(m_temp),
+                    "--desired-state-file", str(m_des),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            rc_ma, out_ma = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(m_temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp_m),
+                    "--desired-state-file", str(m_des),
+                    "--fleet-state-file", str(fleet_file),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_md, 0)
+            self.assertEqual(out_md["status"], "dry_run_blocked")
+            self.assertIn("event_tenant_mismatch", out_md["results"][0]["blocking_reasons"])
+            self.assertEqual(rc_ma, 1)
+            self.assertIn("event_tenant_mismatch", out_ma["results"][0]["blocking_reasons"])
+            self.assertEqual(m_target.read_bytes(), m_raw_target)
+            self.assertEqual(m_temp.read_bytes(), m_raw_temp)
+            self.assertFalse(rp_m.exists())
+
+    def test_pr9532_r8_finding4_lossy_json_numeric_conversion_rejected_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r8-f4"
+            target = root / f"{_binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp = root / f"{target.name}.deadbeef.tmp"
+            ev1 = _make_event(note="base")
+            holder = meta / "holder.json"
+            LifecycleTelemetryOutbox(holder).admit(payload=ev1[0], journey_id=ev1[1], checkpoint=ev1[2])
+            base_state = json.loads(holder.read_text(encoding="utf-8"))
+            base_state["pending"][0]["payload"]["price"] = "__PRICE_SENTINEL__"
+            template = json.dumps(base_state, sort_keys=True, allow_nan=False)
+
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+
+            for label, tgt_num, tmp_num in (
+                ("precision_loss", "100.000000000000001", "100.000000000000002"),
+                ("underflow", "1e-999", "2e-999"),
+            ):
+                raw_target = template.replace('"__PRICE_SENTINEL__"', tgt_num).encode("utf-8")
+                raw_temp = template.replace('"__PRICE_SENTINEL__"', tmp_num).encode("utf-8")
+                target.write_bytes(raw_target)
+                temp.write_bytes(raw_temp)
+                os.utime(temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+                rp_bad = meta / f"r8-f4-{label}.receipt.json"
+                rc_d, out_d = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                rc_a, out_a = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp_bad),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_d, 0, label)
+                self.assertEqual(out_d["status"], "dry_run_blocked", label)
+                self.assertIn("temp_invalid_json", out_d["results"][0]["blocking_reasons"], label)
+                self.assertEqual(rc_a, 1, label)
+                self.assertIn("temp_invalid_json", out_a["results"][0]["blocking_reasons"], label)
+                self.assertEqual(target.read_bytes(), raw_target, label)
+                self.assertEqual(temp.read_bytes(), raw_temp, label)
+                self.assertFalse(rp_bad.exists(), label)
+
+            # Positive control: exact IEEE-754 representable numbers reconcile cleanly.
+            for ok_label, ok_num in (("exact_100_25", "100.25"), ("exact_1_plus_eps", "1.0000000000000002")):
+                ok_raw = template.replace('"__PRICE_SENTINEL__"', ok_num).encode("utf-8")
+                target.write_bytes(ok_raw)
+                temp.write_bytes(ok_raw)
+                os.utime(temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+                rp_ok = meta / f"r8-f4-{ok_label}.receipt.json"
+                rc_ok, out_ok = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp_ok),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_ok, 0, ok_label)
+                self.assertEqual(out_ok["status"], "reconciled", ok_label)
+                self.assertFalse(temp.exists(), ok_label)
+                self.assertEqual(target.read_bytes(), ok_raw, ok_label)
 
 
 if __name__ == "__main__":
