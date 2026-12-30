@@ -1,0 +1,82 @@
+{
+  "task_id": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209-OPENCLAW-REGISTRY-20261230",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "follow_up_of": "TEST-WALL-CLOCK-SWEEP-TOOLING-20261209",
+  "register_class": "RC1 Required check that fails under CI load",
+  "source": "PR #9524 independent review of PERSONA-TOOL-R1-AUTONOMOUS-CHILD-DISCOVERY-20261230 at 2662f99b45cf4a2ad8bce9b446f13ba340456268",
+  "node": "integrations/openclaw/test_persona_agent_sync.py::test_registry_lock_read_only_existing_file_still_shared_across_processes",
+  "before": {
+    "base": "be18614f91b72aa885ada2933c8cf28f8c6e0542",
+    "test_blob": "a6ab1b3439955b74703bf78fc73e95faebb5341a",
+    "reported": "The child measured 0.466 s against a minimum of 0.5 s. The parent started its 1 s sleep before child imports, while the child's clock started after imports.",
+    "coordinator_sample": "0.6472 s before request and 0.358 s waiting without injected delay, per the task brief (persona-consumers-52685981233.json SHA256 71f215a0e343506beca3bc368ca69e0f18e84616bb9348da83799438b10d3995).",
+    "local_control": "Unmodified node passed once.",
+    "local_reproduction": {
+      "method": "A temporary pytest plugin prepended a 0.55 s startup delay to _LOCK_CHILD, traced flock operations and tried LOCK_EX | LOCK_NB before forwarding the child's real blocking request. The original assertion ran unchanged.",
+      "monotonic_trace_seconds": {
+        "parent_lock_request": 483337.639257182,
+        "child_lock_request": 483338.490335088,
+        "child_would_block": 483338.490400177,
+        "parent_unlock_request": 483338.642386088,
+        "child_acquired": 483338.644124219
+      },
+      "inode_both_processes": 22023153,
+      "result": "1 failed, exit 1 at assert 0.154 >= 0.5 despite correct exclusion"
+    }
+  },
+  "after": {
+    "test_blob": "b233daf7ba742cf35e1ba915ad4d259851211f0c",
+    "protocol": [
+      "Keep the pre-existing 0444 file. Deny writable opens of that path even under privilege. Spawn a new interpreter with its own TMPDIR while the parent holds the production lock.",
+      "At the child's actual LOCK_EX call verify O_RDONLY and require BlockingIOError from real LOCK_EX | LOCK_NB. Report fstat device and inode to the parent before it leaves the lock context. Forward the blocking call to the kernel on the same descriptor.",
+      "After release, receive entry from inside the child's critical section. Require the parent's independent nonblocking attempt on the original inode to fail while the child holds it, then acknowledge and reap the child.",
+      "A single 20 s deadline bounds waits only. Check no private lock was left in the gateway TMPDIR. The separate unavailable-path test still requires OSError and no fallback."
+    ],
+    "slow_start": "An external sitecustomize delayed only the spawned interpreter with TMPDIR basename gateway-tmp and --multiprocessing-fork by 1.25 s. The marker confirmed injection. The unmodified new node passed (exit 0)."
+  },
+  "isolated_controls": {
+    "method": "For each case copy conftest.py, test_persona_agent_sync.py and persona_agent_sync.py from integrations/openclaw into a separate mktemp directory. Use pytest --confcutdir on that directory and run just the copied node. Mutate only the copied implementation.",
+    "unmodified": "1 passed, exit 0",
+    "remove_exclusive_flock": "Delete fcntl.flock(handle.fileno(), fcntl.LOCK_EX). Failed with entered instead of contended, exit 1.",
+    "wrong_inode": "Replace _open_shared_registry_lock(path) with os.open(path + '.wrong', os.O_RDONLY | os.O_CREAT, 0o444) for both processes. Contention still occurred but inode 22046130 differed from 22046113. Failed on tuple index 2, exit 1.",
+    "child_private_fallback": "Only when TMPDIR basename is gateway-tmp, open .pantheon-agent-registry.lock there with O_RDONLY | O_CREAT. The child reported acquired early instead of contended. Failed at tuple index 0, exit 1."
+  },
+  "environment": "Python 3.12.3, pytest 9.2.0 via scripts/dev/provision_python_distribution.py --venv-dir in a mktemp directory",
+  "validation": [
+    {
+      "command": "python -m pytest -q integrations/openclaw/test_persona_agent_sync.py",
+      "passed": 76,
+      "exit": 0
+    },
+    {
+      "command": "python -m pytest -q --disable-warnings --tb=short integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_persona_ooda_runtime.py integrations/openclaw/test_trading_persona_agent_adapter.py integrations/openclaw/test_governed_mcp_registration.py",
+      "passed": 227,
+      "exit": 0,
+      "note": "Includes the 76 tests above."
+    },
+    {
+      "command": "python -m pytest -q --tb=short services/openclaw-gateway-adapter/tests/test_persona_agent_sync_real_openclaw.py",
+      "passed": 101,
+      "exit": 0,
+      "note": "Local pinned OpenClaw 2026.7.1 image, network disabled. Started at anchor aea6c4bafe. This suite imports the unchanged reconciler, independent of the test diagnostic refinement."
+    },
+    {
+      "command": "python -m pytest -q scripts/test_check_test_wall_clock.py",
+      "passed": 24,
+      "exit": 0
+    },
+    {
+      "command": "python scripts/check_test_wall_clock.py check",
+      "result": "test wall-clock check: ok",
+      "exit": 0
+    }
+  ],
+  "runtime_budget": "Test-only change. No hosted job, emitter or persistent writer. Hosted count, size and daily growth are zero. The fixture uses pytest tmp_path and one child process with pipe endpoints closed on exit.",
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "RC1 follow-up to the registry timing finding from #9524. The coordinator should record the first completed dev Branch CI receipt that includes this change under TEST-WALL-CLOCK-SWEEP-TOOLING-20261209. Hosted Persona deployment and read-only verification for #9524 remain with its own chain.",
+    "Separate unmodified integration test integrations/openclaw/test_dev_gates.py::test_sync_persona_agents_reconciliation_and_model_drift. The file is already exempt in docs/operations/ci-test-inventory.json under domain:integrations for setup failure. Without a ranking DSN collection failed (exit 4). With the repository test RANKING_STORE_DSN the expanded run had 227 passed and 1 failed, reproduced separately (exit 1). mock_runner_create returns {} for config get agents.list --json, where _reconcile_agent_model_policy requires a list. test_dev_gates.py:362 expected one creation and got zero. Both files match origin/dev. Route the fixture to the integrations owner.",
+    "Two adjacent adapter synchronization tests in integrations/openclaw/test_trading_persona_agent_adapter.py still use sleeps to arrange overlap (test_concurrent_persona_syncs_do_not_lose_each_others_tool_policy and test_standalone_cli_reconcile_and_http_ensure_share_one_registry_lock). Both passed here. Flag these for RC1 follow-up."
+  ]
+}
