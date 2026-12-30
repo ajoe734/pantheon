@@ -89,9 +89,9 @@ class _StubReadSurface:
         return "read_store"
 
 
-def _auth_headers(tenant: str = "tenant-a") -> Dict[str, str]:
+def _auth_headers(tenant: str = "tenant-a", *, role: str = "operator") -> Dict[str, str]:
     token = encode_jwt_hs256(
-        {"sub": "op-inbox", "roles": ["operator"], "tenant_id": tenant, "exp": 4102444800},
+        {"sub": "op-inbox", "roles": [role], "tenant_id": tenant, "exp": 4102444800},
         secret=SECRET,
     )
     return {"Authorization": f"Bearer {token}", "X-Tenant-Id": tenant}
@@ -654,7 +654,7 @@ def parallel_owners_stack(budget_stack, monkeypatch):
             assert url.path == "/api/research/tickets"
             assert parse_qs(url.query) == {"meeting_linked": ["true"],
                                           "human_actionable": ["true"], "page_size": ["100"]}
-            assert req.get_header("Authorization") == _auth_headers()["Authorization"]
+            assert req.get_header("Authorization") == _auth_headers(role=controls.get("role", "operator"))["Authorization"]
             assert req.get_header("X-tenant-id") == "tenant-a"
         else:
             assert req.get_header("Authorization") == f"Bearer {SERVICE_TOKEN}"
@@ -900,6 +900,97 @@ def _force_contributor_timeout(service, monkeypatch):
             raise TimeoutError("meetings contributor timed out")
         return {"meetings": timed_out}
     monkeypatch.setattr(service, "_human_inbox_contributor_readers", readers)
+
+
+@pytest.mark.parametrize("prewarm", [False, True])
+@pytest.mark.parametrize("role", ["operator", "viewer"])
+def test_action_detail_skips_consultation_even_when_projection_stalls(
+    parallel_owners_stack, monkeypatch, prewarm, role,
+):
+    client, _, _, controls = parallel_owners_stack
+    controls["role"] = role
+    headers = _auth_headers(role=role)
+    path = "/bff/management/human-inbox"
+    if prewarm:
+        listing = client.get(path + "?source_type=meeting_action", headers=headers)
+        assert _meeting_surface(listing)["status"] == "ok"
+        assert sum(e["owner"] == "consultation" for e in controls["events"]) == 3
+        controls["events"].clear()
+
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def stalled(**kwargs):
+        entered.set()
+        try:
+            assert release.wait(timeout=5)
+            return []
+        finally:
+            finished.set()
+
+    def detail(suffix):
+        response = client.get(path + "/meeting_action%3Art-action-" + suffix * 32, headers=headers)
+        research, = controls["events"]
+        assert research["owner"] == "research" and research["end"] < research["deadline"]
+        assert not entered.is_set()
+        controls["events"].clear()
+        return response
+
+    monkeypatch.setattr(meetings_client, "project_human_inbox_meeting_items", stalled)
+    try:
+        assert detail("b").status_code == 404
+        response = detail("a")
+        surface = _meeting_surface(response)
+        item = response.json()["data"]
+        assert item["id"] == "meeting_action:rt-action-" + "a" * 32
+        assert item["can_respond"] is (role == "operator")
+        assert item["response_action"] == "provide_input" and item["revision"] == 3
+        assert surface["status"] == "ok" and set(surface["surfaces"]) == {"research"}
+        if prewarm:
+            assert listing.json()["data"]["items"] == [item]
+    finally:
+        release.set()
+        if entered.is_set():
+            assert finished.wait(timeout=5)
+
+
+@pytest.mark.parametrize("failure", ["denied", "unavailable", "more", "timeout"])
+def test_action_detail_incomplete_research_cannot_prove_absence(
+    parallel_owners_stack, monkeypatch, failure,
+):
+    client, service, _, controls = parallel_owners_stack
+    path = "/bff/management/human-inbox"
+    first = client.get(path + "?source_type=meeting", headers=_auth_headers())
+    _assert_owner_items(first)
+    controls["events"].clear()
+    if failure == "timeout":
+        _force_contributor_timeout(service, monkeypatch)
+    elif failure == "more":
+        controls["research_next_page"] = "more"
+    else:
+        controls["research_status"] = 403 if failure == "denied" else 503
+
+    def detail(suffix):
+        return client.get(path + "/meeting_action:rt-action-" + suffix * 32, headers=_auth_headers())
+
+    missing = detail("b")
+    assert missing.status_code == 503
+    assert missing.json()["error"]["details"]["precondition_failed"] == "human_inbox_partial_read"
+    if failure == "denied":
+        # Denial on a miss must also invalidate the earlier authorized hit.
+        controls["research_status"] = 503
+        denied = detail("a")
+        assert denied.status_code == 503 and "Licensed observations" not in denied.text
+    else:
+        found = detail("a")
+        surface = _meeting_surface(found)
+        assert found.json()["meta"]["partial"] is True
+        assert set(surface["surfaces"]) == {"research"}
+        research = surface["surfaces"]["research"]
+        if failure == "more":
+            assert research["reason"] == "owner_page_has_more" and "staleness" not in research
+        else:
+            assert research["staleness"]["served_from"] == "cache"
+    assert [e["owner"] for e in controls["events"]] == ([] if failure == "timeout" else ["research"] * 2)
 
 
 def test_last_good_complete_read_then_contributor_timeout(parallel_owners_stack, monkeypatch):

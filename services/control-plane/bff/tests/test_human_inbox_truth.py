@@ -928,6 +928,29 @@ def test_readiness_blocker_detail_returns_503_when_persona_readiness_itself_degr
     assert calls == {"meetings": 0, "approvals": 0}
 
 
+def test_action_detail_needs_research_even_with_a_healthy_meeting_store(
+    tmp_path, closed_port_url, monkeypatch,
+) -> None:
+    from services.consultation.client import ConsultationServiceClient
+
+    for name in (*ConsultationServiceClient.ENV_NAMES, "PANTHEON_RESEARCH_ORCHESTRATOR_API_URL",
+                 "RESEARCH_ORCHESTRATOR_URL", "RESEARCH_ORCHESTRATOR_API_URL"):
+        monkeypatch.delenv(name, raising=False)
+    path = "/bff/management/human-inbox/"
+    with _inbox_app(tmp_path, incidents_url=closed_port_url) as (client, store):
+        calls = []
+        for with_store in (False, True):
+            if with_store:
+                store.list_meetings = lambda: calls.append("meetings") or []  # type: ignore[attr-defined]
+            result = client.get(path + "meeting_action:missing", headers=HEADERS)
+            assert result.status_code == 503
+            assert result.json()["detail"]["error"]["details"]["precondition_failed"] == "human_inbox_partial_read"
+            assert calls == []
+        assert client.get(path + "meeting:missing", headers=HEADERS).status_code == 404
+        assert client.get(path + "meeting_action:", headers=HEADERS).status_code == 503
+        assert calls == ["meetings", "meetings"]
+
+
 def test_all_prefix_typed_detail_reads_scope_to_matching_contributors_and_untyped_preserves_503(
     tmp_path, closed_port_url,
 ) -> None:
