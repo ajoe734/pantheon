@@ -6051,6 +6051,69 @@ def _advisory_entry(c, revision):
     return persona, obs, case, build
 
 
+def _review_material_turn(widths, revision):
+    """Neutral UTF-8 widths from the Dec 30 brief, never a hosted decision replay."""
+    from services.consultation.meeting_outputs import source_identity
+
+    c = regime_consumer
+    persona, obs, case = _neutral_turn_1223()
+    rows = obs["meeting_actions"]["runnable"]
+    del rows[len(widths):]
+    facts = case["groups"]["facts"]["items"]
+    del facts[2 + len(rows):5]
+    for ticket, (row, sizes) in enumerate(zip(rows, widths)):
+        refs = []
+        for i, size in enumerate(sizes):
+            version, index = divmod(i, 4)
+            label = f"{ticket}/{version}/{index} "
+            text = label + "證" * ((size - len(label)) // 3)
+            refs.append(dict(kind="meeting_case_item", artifact_id=f"facts:{index}",
+                             checksum=str(version) * 64, meeting_id=f"meeting-{version}",
+                             case_file_id=f"cf-{version}", excerpt=text + "." * (size - len(text.encode()))))
+        row["evidence_refs"] = refs
+        facts[2 + ticket]["evidence_refs"] = [source_identity(ref) for ref in refs]
+    draft = c.CaseFileTurnOutput(proposals=[CaseFileProposal.model_validate(OUTPUT["proposals"][0])])
+    proposal = {"groups": {"evidence": {"items": [dict(item_id="extra", kind="search_excerpt",
+                                                       excerpt="搜" * 1300, checksum="z" * 64)]}}}
+    args = (draft, {0: proposal}) if revision else ()
+    # Match the reconstructed 64,730 / 65,211 byte pressure with zero search on the pre-fix renderer.
+    padding = (1589, 432) if len(widths) == 1 else (2127, 1077)
+    persona["mandate"] = "x" * (padding[revision] + 2)
+    return persona, obs, case, args
+
+
+@pytest.mark.parametrize("revision", [False, True])
+@pytest.mark.parametrize("widths", [
+    [[340, 148, 148]],
+    [[375, 402, 402, 340, 148, 148, 148], [340, 148], [370]],
+])
+def test_runnable_meeting_excerpts_survive_search_and_old_results(widths, revision):
+    c = regime_consumer
+    persona, obs, case, args = _review_material_turn(widths, revision)
+    before = copy.deepcopy((obs, case))
+    cuts = {}
+    prompt = c._build_budgeted_case_prompt(persona, obs, case, *args, advisory_cuts=cuts)
+    assert len(prompt.encode()) <= c.TURN_INPUT_BYTES_BUDGET == 65536
+    assert (obs, case) == before
+    instructions, sent, cycle = _prompt_parts(prompt)
+    assert "discovery.recheck" in instructions and "never yield via tool_call" in instructions
+    assert sent["retrieved_memory"] == obs["retrieved_memory"]
+    assert c.case_file_item_ids(cycle) == c.case_file_item_ids(case)
+    assert ("ProposalCaseFiles: " in prompt) == revision
+    for row, original in zip(sent["meeting_actions"]["runnable"], obs["meeting_actions"]["runnable"], strict=True):
+        assert "source_excerpts_omitted" not in row
+        for key in ("ticket_id", "revision", "assignee", "acceptance_criterion", "review_decision", "reviewer_sources"):
+            assert row.get(key) == original.get(key)
+        expanded = [{**row["source_snapshots"][ref["snapshot"]],
+                     **{k: v for k, v in ref.items() if k != "snapshot"}} if "snapshot" in ref else ref
+                    for ref in row["evidence_refs"]]
+        assert expanded == original["evidence_refs"]
+    if len(widths) == 1:
+        assert not cuts and sent["tool_experiences"] == obs["tool_experiences"]
+    else:
+        assert cuts and all(cut["after"] == 0 for cut in cuts.values())
+
+
 @pytest.mark.parametrize("revision", [False, True])
 def test_advisory_tier_fits_the_dec_23_turn_without_touching_decision_inputs(monkeypatch, revision):
     c = regime_consumer
