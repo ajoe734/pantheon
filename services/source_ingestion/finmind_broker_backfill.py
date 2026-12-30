@@ -46,6 +46,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from .chip_publication_schedule import governed_chip_session_day
 from .connectors.finmind_taiwan import (
     FINMIND_BROKER_REPORT_DATASET,
     FinMindCredentialError,
@@ -771,6 +772,11 @@ def aggregate_branch_rows(raw: bytes, *, expected_trade_date: str | None = None)
             clean = False
         if not clean:
             raise FinMindFetchError(f"whole-day parquet rows carry an error or container column {name!r}")
+    for name in sym_cols:
+        for val in pc.unique(table[name]).to_pylist():
+            val = val.decode("utf-8", "replace") if isinstance(val, bytes) else val
+            if not _broker_absent(val) and _broker_symbol(val) is None:
+                raise FinMindFetchError(f"whole-day parquet has invalid symbol {val!r} in {name!r}")
     primary_sym_str = table[sym_col].cast(pa.string())
     if primary_sym_str.null_count > 0:
         raise FinMindFetchError(f"whole-day parquet has null value in {sym_col!r}")
@@ -1050,11 +1056,20 @@ def _save_cursor(path: Path, cursor: dict[str, Any]) -> None:
 
 
 def oldest_pending_broker_session(root: Path, latest: str) -> str:
-    """Drain an unfinished session before advancing; a delayed session cannot disappear at 10:00Z."""
+    """Drain an unfinished session before advancing; a delayed session cannot disappear at 10:00Z.
+
+    The file name says which session a cursor belongs to; a body naming another one proves nothing complete.
+    """
     for path in sorted((root / "progress" / "tw_broker_whole_market").glob("date=*.json")):
+        day = path.stem.removeprefix("date=")
+        try:
+            session = date.fromisoformat(day)
+        except ValueError:
+            continue
+        if session.isoformat() != day or day > latest or not governed_chip_session_day(session):
+            continue
         cursor = json.loads(path.read_text())
-        day = str(cursor.get("trade_date") or "")
-        if day and day <= latest and not cursor.get("complete"):
+        if cursor.get("trade_date") != day or not cursor.get("complete"):
             return day
     return latest
 
@@ -1102,6 +1117,8 @@ def run_whole_market_session(
     try:
         cursor = json.loads(path.read_text())
     except FileNotFoundError:
+        cursor = {}
+    if cursor.get("trade_date") != trade_date:  # no cursor, or one that describes another session
         cursor = {"schema": "finmind_broker_per_symbol_cursor.v1", "trade_date": trade_date,
                   "attempted_symbols": [], "first_observed_at": None, "last_empty_at": None}
     expected: set[str] = set()
@@ -1286,6 +1303,7 @@ def verify_whole_market_session(root: str | Path, trade_date: str, *, expected_s
         cursor = {}
     passed = bool(readback["status"] == "complete" and receipt.get("status") in {"complete", "already_complete"}
                   and receipt.get("collection_mode") == "per_symbol" and cursor.get("complete")
+                  and receipt.get("trade_date") == cursor.get("trade_date") == trade_date
                   and expected and set(cursor.get("attempted_symbols", [])) >= expected
                   and store.read_manifest(trade_date) == before)
     return {**readback, "status": "pass" if passed else "fail", "passed": passed, "read_only": True,

@@ -311,5 +311,24 @@
   },
   "behaviour_change": "a stored broker record whose job day differs from its session is collected again",
   "preexisting_failures_fixed": "two cases in scripts/test_deploy_nonprod_vm.py (finmind partial preflight and readback union) failed at 8ffb727ac9 and passed on origin/dev; their fixtures now state the broker stock and session, assertions unchanged"
+ },
+ "round_18": {
+  "reviewed_head": "bedd2c292c2dba092ea2bc19fafe53de57ab0045",
+  "fixes": {
+   "1": "margin and short previous/current balances are parsed without loss; a fraction, percent sign or other shape refuses the batch before the write, and refutes a stored row on preflight, readback and next-day lookup",
+   "2": "one rule (stated_row_date_conflicts) judges every date on every layer before the write, on preflight, readback and next-day lookup",
+   "3": "SSF contract, month, contract_id and underlying identity is judged on both stored layers; a venue-suffixed zero underlying is refused at the writer",
+   "4": "a broker batch cannot claim more stocks than its stored rows and its records must name one job; record identity includes raw_row levels and refuses False/0 codes; parquet symbol columns are judged before the string cast",
+   "5": "the cursor file name names the session; a body naming another one is not complete and is rebuilt; non-session files are ignored; the probe requires cursor, receipt and target dates to agree"
+  },
+  "behaviour_change": "a stored run or cursor with any of these contradictions is collected again; a margin response with a malformed balance fails the whole batch",
+  "verification": {
+   "source_tests": "ten changed source test files: 1001 passed, 1 live skipped",
+   "market_refresh": "python3 -m pytest -q scripts/test_dev_tw_market_refresh.py: 574 passed, 402.95s (wall 404s, limit 600s)",
+   "deploy_selected": "test_deploy_nonprod_vm.py -k 'finmind or broker or transport or size or shared_helpers': 59 passed, 1 skipped",
+   "workflow_diagnostics_selected": "39 passed",
+   "syntax": "bash -n and git diff --check passed",
+   "counterexamples": "the new round 18 cases fail on the reviewed head"
+  }
  }
 }

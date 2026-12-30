@@ -1150,3 +1150,30 @@ def test_r17_two_chain_layers_that_contradict_each_other_prove_nothing(tmp_path)
         "first_load_accepted": False}} for r in records])
     with pytest.raises(SourceEvidenceError, match="contradict"):
         fetch([{**row, "融資前日餘額": row["融資今日餘額"], "融資今日餘額": "1000"} for row in payload])
+
+
+@pytest.mark.parametrize("field", ["融資前日餘額", "融資今日餘額", "融券前日餘額", "融券今日餘額"])
+@pytest.mark.parametrize("suffix", [".99", "%"])
+def test_r18_a_lossy_margin_balance_is_refused(tmp_path: Path, monkeypatch, field: str, suffix: str) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path))
+    _r11_margin_run(tmp_path, _r11_margin(10, 20), 24)  # stores 12/23
+    payload = [{**row, field: row[field] + suffix} for row in _r11_margin(20, 30)]
+    with pytest.raises(SourceEvidenceError, match="invalid margin balance"):
+        _r11_margin_run(tmp_path, payload, 25)
+    assert not (tmp_path / "normalized" / "tw_margin_short_balance" / "date=2026-12-24").exists()
+
+
+def test_r18_zero_and_thousands_balances_are_kept_exactly(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path))
+    records = _r11_margin_run(tmp_path, [{**_r11_margin(10, 20, 1)[0], "融資前日餘額": "1,234", "融資今日餘額": "0"}], 24)
+    row = records[0].metadata["normalized_row"]
+    assert (row["margin_previous_balance"], row["margin_balance"]) == (1234, 0)
+
+
+@pytest.mark.parametrize("extra", [{"payload_raw_dates": {"Date": "20261223"}}, {"as_of_date": "2026-12-23"}])
+def test_r18_a_date_on_any_layer_is_refused_before_the_write(tmp_path: Path, monkeypatch, extra: dict) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path))
+    rows = [{**row, "Date": "1151224", **extra} for row in _r11_margin(10, 20)]
+    with pytest.raises(SourceEvidenceError, match="conflict"):
+        _r11_margin_run(tmp_path, rows, 25)
+    assert not (tmp_path / "normalized").exists()

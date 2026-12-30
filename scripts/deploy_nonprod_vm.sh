@@ -2295,7 +2295,7 @@ if connector_id == "tw-finmind-broker-daily-report":
   # Called for every run record; only those stating the expected session contribute coverage.
   if not finmind_coverage([rec], expected_symbols, accept=lambda _: True, expected_date=_fm_expected_session)[2]:
    return False
-  error = finmind_batch_storage_error(rec, receipts, _fm_expected_session, freshness, latest_record)
+  error = finmind_batch_storage_error(rec, receipts, _fm_expected_session, freshness, latest_record, all_records)
   if error:
    _batch_errors.append(error)
   else:
@@ -2304,7 +2304,7 @@ if connector_id == "tw-finmind-broker-daily-report":
  seen, missing_syms, covered_syms, _ = finmind_coverage(
  all_records, expected_symbols, accept=_fm_accept, expected_date=_fm_expected_session,
  )
- _latest_error = finmind_batch_storage_error(latest_record, receipts, _fm_expected_session, freshness, latest_record)
+ _latest_error = finmind_batch_storage_error(latest_record, receipts, _fm_expected_session, freshness, latest_record, all_records)
  if _batch_errors or _latest_error:
   raise SystemExit((_batch_errors or [_latest_error])[0])
  if not seen or missing_syms:
@@ -2510,6 +2510,7 @@ chip_ssf_scope_error,
 margin_session_chain_error,
 latest_published_chip_session as _slpcs,
 )
+from services.source_ingestion.connectors.finmind_taiwan import _broker_absent, _broker_holders, _broker_symbol
 CHIP_RECORD_DATE_FIELDS = ("metadata.date", "metadata.normalized_row.date", "provenance.trade_date")
 CHIP_RECORD_EVENT_TIME_FIELDS = (
 "provenance.event_time", "metadata.event_time", "provenance.available_time",
@@ -2647,10 +2648,19 @@ def finmind_record_run_id(record):
  row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), dict) else {}
  ids = {str(x.get("source_ingest_run_id") or "").strip() for x in (prov, meta, row)} - {""}
  return ids.pop() if len(ids) == 1 else ""
-def finmind_batch_storage_error(record, receipts, session, freshness=None, latest_record=None):
+def finmind_batch_storage_error(record, receipts, session, freshness=None, latest_record=None, records=()):
  # A source record is not a stored row: its batch receipt must prove the write of this session.
  rid, lid = finmind_record_run_id(record), finmind_record_run_id(latest_record)
  count = lambda run_id: next((r.get("normalized_count") for r in reversed(receipts) if isinstance(r, dict) and r.get("ingest_run_id") == run_id), None)
+ job = lambda rec: ((rec.get("metadata") or {}).get("ingest_job") or {}).get("symbols")
+ # Judge the whole batch, old or latest: its stocks need stored rows and its records name one job.
+ peers = [(x, covered) for x in records if x.get("connector_id") == record.get("connector_id") and finmind_record_run_id(x) == rid
+ for covered in [finmind_coverage([x], (), accept=lambda _: True, expected_date=session)[2]] if covered]
+ stocks = {s for _, covered in peers for s in covered}
+ if stocks and (type(count(rid)) is not int or len(stocks) > count(rid)):
+  return f"batch {rid!r} claims {len(stocks)} stocks but stored {count(rid)!r} rows"
+ if any(job(x) != job(record) for x, _ in peers):
+  return f"records of batch {rid!r} disagree on its job symbols"
  state = freshness if isinstance(freshness, dict) else {}
  latest, run = (state.get(k) if isinstance(state.get(k), dict) else {} for k in ("latest_receipt", "latest_run"))
  check = lambda rec, run_id, last_run, fresh: chip_receipt_storage_error(
@@ -2663,7 +2673,6 @@ def finmind_batch_storage_error(record, receipts, session, freshness=None, lates
   return f"latest_source_record/latest_run/latest_receipt are not one receipted batch: {lid!r}/{run.get('ingest_run_id')!r}/{latest.get('ingest_run_id')!r}"
  if not finmind_coverage([latest_record], (), accept=lambda _: True, expected_date=session)[0]:
   return f"latest_source_record does not state its batch, stock and session {session!r} consistently"
- job = lambda rec: ((rec.get("metadata") or {}).get("ingest_job") or {}).get("symbols")
  if job(record) != job(latest_record):
   return f"records of batch {rid!r} disagree on its job symbols: {job(record)!r} != {job(latest_record)!r}"
  return check(latest_record, lid, run, freshness) or check(record, rid, run, freshness)
@@ -2699,7 +2708,8 @@ def finmind_coverage(records, expected, *, accept, expected_date=None):
   sp=str(rec.get("source_id") or "").strip().split(":")
   ok_s=len(sp)>=4 and sp[0]=="finmind-broker-top"
   ss,sd=(sp[1].strip(),sp[2].strip()) if ok_s else("","")
-  dr=[(x.get(k),k=="event_time") for x in(m,p,rw) for k in("trade_date","date","mdate","Date","as_of_date","event_time")]+[(sd,0)]
+  holders=[h for x in(m,p,rw) for h in _broker_holders(x)]
+  dr=[(x.get(k),k=="event_time") for x in holders for k in("trade_date","date","mdate","Date","as_of_date","event_time")]+[(sd,0)]
   if isinstance(cv,dict) and cv.get("trade_date") not in(None,""):dr.append((cv.get("trade_date"),0))
   ds,bad=set(),False
   for v,a in dr:
@@ -2716,8 +2726,8 @@ def finmind_coverage(records, expected, *, accept, expected_date=None):
   rd=next(iter(ds))
   if exp_d and rd!=exp_d:continue
   if len({str(x.get("source_ingest_run_id") or "").strip() for x in(p,m,rw)}-{""})>1:continue
-  sy={finmind_bare_symbol(v) for v in[x.get(k) for x in(m,p,rw) for k in("symbol","stock_id","data_id","stock_code")]+[ss] if str(v or "").strip()}
-  if len(sy)!=1:continue
+  sy={_broker_symbol(v) for v in[x.get(k) for x in holders for k in("symbol","stock_id","data_id","stock_code")]+[ss] if not _broker_absent(v)}
+  if len(sy)!=1 or None in sy:continue
   rs=next(iter(sy))
   if isinstance(cv,dict):
    cc={finmind_bare_symbol(x) for x in(cv.get("covered_symbols") or []) if str(x or "").strip()}
@@ -3501,10 +3511,10 @@ if connector_id in CHIP_CONNECTORS:
   _seen, missing_syms, covered_syms, _pm = finmind_coverage(
   all_records, symbols,
   accept=lambda rec: rec.get("connector_id") == connector_id
-  and not finmind_batch_storage_error(rec, batch_receipts, str(session_date), freshness, latest_record),
+  and not finmind_batch_storage_error(rec, batch_receipts, str(session_date), freshness, latest_record, all_records),
   expected_date=str(session_date),
   )
-  if not _seen or missing_syms or finmind_batch_storage_error(latest_record, batch_receipts, str(session_date), freshness, latest_record):
+  if not _seen or missing_syms or finmind_batch_storage_error(latest_record, batch_receipts, str(session_date), freshness, latest_record, all_records):
    emit(
    "proceed",
    reason="coverage_incomplete",

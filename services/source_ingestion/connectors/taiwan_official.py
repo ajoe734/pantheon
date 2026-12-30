@@ -796,6 +796,40 @@ def _float(value: Any) -> float | None:
         return None
 
 
+_BALANCE_TEXT_RE = re.compile(r"-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.0+)?")
+
+
+def _balance(value: Any) -> int | None:
+    """A margin/short balance read without loss: ``None`` for a placeholder, ``ValueError`` for any other shape."""
+    if value in (None, "", "-", "--", "---", "N/A", "X"):
+        return None
+    if type(value) is int:
+        return value
+    if type(value) is float and value.is_integer():
+        return int(value)
+    text = value.strip() if isinstance(value, str) else None
+    if text == "":
+        return None
+    if text is None or not _BALANCE_TEXT_RE.fullmatch(text):
+        raise ValueError(f"invalid margin balance {value!r}")
+    return int(text.replace(",", "").split(".")[0])
+
+
+def margin_raw_balance_error(row: Mapping[str, Any]) -> str | None:
+    """Why a raw margin row (any spelling, any ``raw_row`` level) states a balance that cannot be compared."""
+    columns = {_squash_key(alias) for aliases in _FULL_MARKET_COLUMN_ALIASES[1:] for alias in aliases}
+    level: Any = row
+    while isinstance(level, Mapping):
+        for key, value in level.items():
+            if _squash_key(str(key)) in columns:
+                try:
+                    _balance(value)
+                except ValueError as exc:
+                    return f"{str(key)!r}: {exc}"
+        level = level.get("raw_row")
+    return None
+
+
 _STRICT_TW_DATE_RE = re.compile(r"(\d{3,4})(?:([-/])(\d{2})\2(\d{2})|(\d{2})(\d{2}))")
 _FULL_MARKET_SYMBOL_COLUMNS = ("股票代號", "SecuritiesCompanyCode", "Code", "證券代號", "symbol")
 
@@ -2060,6 +2094,15 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             if not avail or avail == provided or avail == str(row.get("date") or "").strip():
                 stamped["available_time"] = ""
             out.append(stamped)
+        from ..chip_publication_schedule import stated_row_date_conflicts
+
+        for row in out:
+            bad = stated_row_date_conflicts((row,), date.fromisoformat(row["date"]))
+            if bad:
+                raise SourceEvidenceError(
+                    f"{self.connector_id} {dataset} {row.get('symbol')}: raw dates {bad} conflict with "
+                    f"session {row['date']}"
+                )
         if len({r["date"] for r in out}) > 1:
             raise SourceEvidenceError(
                 f"{self.connector_id} {dataset}: mixed resolved session dates in one full-market batch: "
@@ -2486,6 +2529,9 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         date = _roc_date_to_iso(raw_date_text if raw_date_text is not None else trade_date)
         if not symbol:
             return None
+        problem = margin_raw_balance_error(row)
+        if problem:
+            raise SourceEvidenceError(f"{self.connector_id} tw_margin_short_balance {symbol}: {problem}")
         return {
             "dataset": "tw_margin_short_balance",
             "date": date,
@@ -2497,14 +2543,14 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             "margin_buy": _int(_first(row, "融資買進", "MarginPurchase")),
             "margin_sell": _int(_first(row, "融資賣出", "MarginSales")),
             "margin_cash_redemption": _int(_first(row, "融資現金償還", "CashRedemption")),
-            "margin_previous_balance": _int(_first(row, "融資前日餘額", "MarginPurchaseBalancePreviousDay")),
-            "margin_balance": _int(_first(row, "融資今日餘額", "MarginPurchaseBalance")),
+            "margin_previous_balance": _balance(_first(row, "融資前日餘額", "MarginPurchaseBalancePreviousDay")),
+            "margin_balance": _balance(_first(row, "融資今日餘額", "MarginPurchaseBalance")),
             "margin_quota": _int(_first(row, "融資限額", "MarginPurchaseQuota")),
             "short_buy": _int(_first(row, "融券買進", "ShortConvering")),
             "short_sell": _int(_first(row, "融券賣出", "ShortSale")),
             "short_stock_redemption": _int(_first(row, "融券現券償還", "StockRedemption")),
-            "short_previous_balance": _int(_first(row, "融券前日餘額", "ShortSaleBalancePreviousDay")),
-            "short_balance": _int(_first(row, "融券今日餘額", "ShortSaleBalance")),
+            "short_previous_balance": _balance(_first(row, "融券前日餘額", "ShortSaleBalancePreviousDay")),
+            "short_balance": _balance(_first(row, "融券今日餘額", "ShortSaleBalance")),
             "short_quota": _int(_first(row, "融券限額", "ShortSaleQuota")),
             "offsetting": _int(_first(row, "資券互抵", "Offsetting")),
             "note": _text(_first(row, "註記", "Note")),
@@ -3276,9 +3322,12 @@ def _refuse_conflicting_aliases(table: str, row: Mapping[str, Any], groups: Sequ
 def _refuse_broken_identity(table: str, row: Mapping[str, Any]) -> None:
     """0 or False in a contract, underlying, month or session column is a broken value, never an absent one."""
     names = {_squash_key(alias) for aliases in _TAIFEX_SSF_COLUMN_ALIASES[:4] for alias in aliases}
+    underlying = {_squash_key(alias) for alias in ("UnderlyingSecurityCode", "標的證券代號")}
     for key, value in row.items():
-        if _squash_key(str(key)) in names and _is_stated(value) and (
-                isinstance(value, bool) or not str(value).strip().strip("0.")):
+        squashed = _squash_key(str(key))
+        if squashed in names and _is_stated(value) and (
+                isinstance(value, bool) or not str(value).strip().strip("0.")
+                or (squashed in underlying and not _normalize_ssf_underlying_code(value).strip("0."))):
             raise SourceEvidenceError(f"{table} row has invalid {str(key)!r}: {value!r}")
 
 
@@ -3397,6 +3446,10 @@ def taifex_ssf_normalized_rows(
                 raise SourceEvidenceError(
                     f"taifex_ssf_contracts stockLists invalid entry for family {fam!r}: {u_entry!r}"
                 )
+    for fam, u_entry in units.items():
+        stated = u_entry.get("underlying_code") if isinstance(u_entry, Mapping) else None
+        if _is_stated(stated) and not _normalize_ssf_underlying_code(stated).strip("0."):
+            raise SourceEvidenceError(f"taifex_ssf_contracts stockLists invalid entry for family {fam!r}: {u_entry!r}")
     last_final: dict[str, dict[str, Any]] = {}
     final_settlement_rows = (
         ()

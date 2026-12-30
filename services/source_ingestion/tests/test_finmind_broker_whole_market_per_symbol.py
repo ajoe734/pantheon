@@ -868,3 +868,27 @@ def test_r17_parquet_zero_symbol_alias_is_refused(column):
     pq.write_table(pa.Table.from_pylist([{**_R17_ROW, "securities_trader_id": "1", "price": 10.0, column: 0}]), sink)
     with pytest.raises(fbb.FinMindFetchError, match="symbol"):
         fbb.aggregate_branch_rows(sink.getvalue(), expected_trade_date="2026-12-24")
+
+
+@pytest.mark.parametrize("value", [False, True])
+def test_r18_parquet_boolean_symbol_is_refused_before_the_string_cast(value):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    buffer = io.BytesIO()
+    pq.write_table(pa.table({"date": ["2026-12-24"], "stock_id": [value], "securities_trader_id": ["1001"],
+                             "buy": [1], "sell": [0]}), buffer)
+    with pytest.raises(fbb.FinMindFetchError, match="invalid symbol"):
+        fbb.aggregate_branch_rows(buffer.getvalue(), expected_trade_date="2026-12-24")
+
+
+@pytest.mark.parametrize("body,complete,latest,pending", [
+    ("2026-12-24", False, "2026-12-28", "2026-12-24"),
+    ("2026-12-20", False, "2026-12-28", "2026-12-24"),  # a body naming a Sunday never becomes the target
+    ("2026-12-23", True, "2026-12-28", "2026-12-24"),  # "complete" for another session proves nothing
+    ("2026-12-24", True, "2026-12-28", "2026-12-28"),
+])
+def test_r18_pending_session_is_named_by_its_cursor_file(tmp_path, body, complete, latest, pending):
+    path = fbb._cursor_path(tmp_path, "2026-12-24")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"trade_date": body, "complete": complete}))
+    assert fbb.oldest_pending_broker_session(tmp_path, latest) == pending

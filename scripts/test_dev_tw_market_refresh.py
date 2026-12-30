@@ -10420,6 +10420,8 @@ def test_r9_ssf_scope_cannot_claim_an_underlying_without_contracts(tmp_path: Pat
         "latest_state_missing", "latest_state_other_batch", "job_symbols", "declared_missing",
         "latest_source_date", "older_batch_rejected", "older_batch_run_date", "wrong_day_batch_empty",
         "wrong_day_batch_preserved")),
+    *(("dual", None, fault) for fault in (
+        "more_stocks_than_rows", "batch_job_mismatch", "stock_code_false", "stock_code_zero", "raw_row_date")),
 ])
 def test_r9_finmind_broker_every_batch_needs_its_write(
     tmp_path: Path, monkeypatch, mode: str, failing_batch, fault
@@ -10477,6 +10479,7 @@ def test_r9_finmind_broker_every_batch_needs_its_write(
                                  "metadata": last["metadata"],
                                  "provenance": {"source_ingest_run_id": "run-b2", "dataset": ds, "trade_date": day}}}]}
     state, latest_record = readback["connectors"][0]["freshness"], readback["connectors"][0]["latest_source_record"]
+    active = "2330.TW,2317.TW"
     if fault == "latest_receipt_count":
         state["latest_receipt"]["normalized_count"] = 0
     elif fault in {"latest_receipt_status", "latest_run_status"}:
@@ -10496,6 +10499,20 @@ def test_r9_finmind_broker_every_batch_needs_its_write(
         state["latest_run"]["rejected_count"] = 5
     elif fault == "job_symbols":
         records[0]["metadata"]["ingest_job"]["symbols"] = ["2317"]
+    elif fault in {"more_stocks_than_rows", "batch_job_mismatch"}:
+        # run-b1 stored two rows; copies of its record claim more stocks, or the copy names another job.
+        copies = ["2331", "2332"] if fault == "more_stocks_than_rows" else ["2331"]
+        for symbol in copies:
+            copy = json.loads(json.dumps(records[0]).replace("2330", symbol))
+            records.insert(1, copy)
+        if fault == "more_stocks_than_rows":
+            for record in records[:3]:
+                record["metadata"]["ingest_job"]["symbols"] = ["2330", "2331", "2332"]
+        active = ",".join(f"{x}.TW" for x in ["2330", *copies, "2317"])
+    elif fault in {"stock_code_false", "stock_code_zero"}:
+        records[0]["metadata"]["stock_code"] = False if fault == "stock_code_false" else 0
+    elif fault == "raw_row_date":
+        records[0]["metadata"]["raw_row"] = {"date": "2026-12-23"}
     elif fault == "declared_missing":
         records[0]["metadata"]["refresh_coverage"] = {"covered_symbols": [], "missing_symbols": ["2330"]}
     elif fault == "latest_source_date":
@@ -10526,7 +10543,7 @@ def test_r9_finmind_broker_every_batch_needs_its_write(
     body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
     proc = _exec_embedded_python(
         body, [cid, "2026-12-26T00:25:00Z", str(tmp_path / "receipts.json"), str(tmp_path / "readback.json"),
-               str(tmp_path / "projection.json"), "2330.TW,2317.TW", ds],
+               str(tmp_path / "projection.json"), active, ds],
         env={"TW_REFRESH_SHARED_HELPERS_PY": _shared_tw_refresh_helpers_py(script),
              "FINMIND_SOURCE_RECORDS_PATH": str(tmp_path / "records.json"),
              "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(tmp_path / "scheduler.log"),
@@ -10535,7 +10552,7 @@ def test_r9_finmind_broker_every_batch_needs_its_write(
     pf = _run_preflight_script(
         False, datetime.fromisoformat("2026-12-26T08:28:00+08:00"),
         _preflight_snapshot(day, calendar_day="2026-12-26"), profile=(cid, ds), readback=readback,
-        receipts=receipts, source_records=records, active_symbols="2330.TW,2317.TW")
+        receipts=receipts, source_records=records, active_symbols=active)
     if fault and fault.startswith("wrong_day_batch"):  # the two good batches already cover every stock
         assert proc.returncode != 0 and "run-b3" in proc.stderr, (proc.stderr, proc.stdout)
     elif fault:
@@ -10547,6 +10564,41 @@ def test_r9_finmind_broker_every_batch_needs_its_write(
         assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
         missing = {"run-b1": "2330", "run-b2": "2317"}[failing_batch]
         assert (pf["status"], pf["reason"], pf["missing_symbols"]) == ("proceed", "coverage_incomplete", [missing]), pf
+
+
+@pytest.mark.parametrize("field,value", [
+    ("contract", False), ("underlying_code", 0), ("contract_month", 0), ("contract_id", 0), ("underlying_code", "0.TW"),
+])
+def test_r18_ssf_broken_normalized_identity_is_not_masked_by_the_outer_layer(
+    tmp_path: Path, monkeypatch, field: str, value
+) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call = ssf_call(2, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00", symbols="2000.TW,2001.TW",
+        tamper=lambda meta, stored: meta["normalized_row"].update({field: value}))
+    assert proc.returncode != 0, proc.stdout
+    assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+@pytest.mark.parametrize("extra", [{"payload_raw_dates": {"Date": "20261223"}}, {"as_of_date": "2026-12-23"}])
+def test_r18_a_date_on_any_layer_is_judged_alike_on_readback(tmp_path: Path, monkeypatch, extra: dict) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    cid = "tw-official-twse-margin-balances"
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW",
+        tamper=lambda meta, stored: meta["normalized_row"]["raw_row"].update(extra))
+    assert proc.returncode != 0, proc.stdout
+    assert pf["status"] == "proceed", pf
 
 
 def _r10_chain(connector: str, session: str = "2026-12-24", status: str = "chain_verified", matched: int = 1) -> dict:

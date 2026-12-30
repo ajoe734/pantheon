@@ -1111,6 +1111,8 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
         held,_=gl("snapshot_contracts",sl)
         named={x.split(":")[1] for x in cids if x.count(":")==2}|(held or set())|{str(s["contract"]).strip() for s in(m,row) if str(s.get("contract") or "").strip()}
         if er or ab&named:return er or e(f"contracts {sorted(ab&named)} are both present and absent")
+    bad_identity=_ssf_identity_error(m,row)
+    if bad_identity:return e(bad_identity)
     mdi,er=gl("snapshot_market_date",pd)
     rs=record_session.isoformat() if hasattr(record_session,"isoformat") else str(record_session or "").strip()[:10]
     if er or(rs and mdi!=rs) or any(str(s.get(k) or "").strip()[:10] not in("",mdi) for s in(m,row) for k in("date","price_date","as_of_date")):return er or e(f"snapshot_market_date {mdi!r}!={rs!r}")
@@ -1157,6 +1159,21 @@ def _ssf_raw_rows(meta, row, key, side):
     return [x for x in (meta.get(key), row.get(key), *(w.get(side) for w in wrapped)) if isinstance(x, dict) and x]
 
 
+def _ssf_identity_error(meta, row):
+    """Every stated contract identity field, on both layers, must be usable text that agrees."""
+    got = {}
+    for key in ("contract", "contract_month", "contract_id", "underlying_code"):
+        stated = [x[key] for x in (meta, row) if key in x and x[key] is not None]
+        if any(not isinstance(v, str) or (v.strip() and not v.strip().upper().split(".")[0].strip("0"))
+               for v in stated) or len({v.strip() for v in stated}) > 1:
+            return f"invalid or contradicting {key}: {stated!r}"
+        got[key] = stated[0].strip() if stated else ""
+    if got["contract_id"] and got["contract"] and got["contract_month"] and (
+            got["contract_id"] != f"ssf:{got['contract']}:{got['contract_month']}"):
+        return f"contract_id {got['contract_id']!r} does not name {got['contract']} {got['contract_month']}"
+    return None
+
+
 def _ssf_raw_rows_error(row, meta, day):
     """The raw rows of one contract record, read with the adapter's own column aliases."""
     from .connectors.taiwan_official import ssf_raw_row_identity
@@ -1201,6 +1218,15 @@ def _raw_session_error(row, meta, day):
 
 def _margin_row_date_error(connector_id: str, row: Mapping[str, Any], meta: Mapping[str, Any], day: str) -> str | None:
     """A row is dated by the provider's raw date; a chained row whose raw rows state none, by its acquisition time."""
+    from .connectors.taiwan_official import margin_raw_balance_error
+
+    for holder in (meta, row):
+        problem = margin_raw_balance_error(holder.get("raw_row") or {})
+        if problem:
+            return f"raw balance refused: {problem}"
+    bad = stated_row_date_conflicts((meta, row), date.fromisoformat(day))
+    if bad:
+        return f"raw provider dates {bad} conflict with session {day}"
     problem = _raw_session_error(row, meta, day)
     chained = any(x.get("session_chain") is not None for x in (meta, row))
     if problem and chained and problem.startswith("raw provider dates []"):
@@ -1508,21 +1534,15 @@ def _margin_store_root() -> Path:
     return Path(os.environ.get("SOURCE_INGEST_DATA_DIR", "/data/source-ingest")) / "market_data_store"
 
 
-def _stored_row_is_of_session(connector_id: str, meta: Mapping[str, Any], nrow: Mapping[str, Any], session: date) -> bool:
-    """True for a row dated ``session``, False for an undated legacy row; a contradicting or broken date fails closed."""
+def stated_row_date_conflicts(holders: Sequence[Any], session: date, extra: Sequence[Any] = ()) -> list[str]:
+    """Every date a row states, on any layer, that is not ``session``. Write, preflight, readback and the
+    next-day chain share this one rule."""
     from .connectors.taiwan_official import _CHIP_RAW_DATE_SQUASHED_KEYS, _parse_strict_tw_date, _squash_key
 
     keys = _CHIP_RAW_DATE_SQUASHED_KEYS | {"asofdate"}
-    chains = [x["session_chain"] for x in (meta, nrow) if x.get("session_chain") is not None]
-    if any(chain != chains[0] for chain in chains):
-        raise ChipSessionUndecidable(
-            f"{connector_id}: stored margin partition {session.isoformat()} holds a row whose session_chain "
-            "layers contradict each other (conflict)"
-        )
-    values = [chain.get("session") for chain in chains[:1] if isinstance(chain, Mapping)]
-    broken: list[Any] = []
-    pending: list[Any] = [meta, nrow]
-    while pending:  # both layers with every raw_row and payload_raw_dates level under them
+    values, broken = list(extra), []
+    pending = list(holders)
+    while pending:  # every layer with every raw_row and payload_raw_dates level under it
         source = pending.pop()
         if source is None or (isinstance(source, str) and not source.strip()):
             continue
@@ -1531,10 +1551,22 @@ def _stored_row_is_of_session(connector_id: str, meta: Mapping[str, Any], nrow: 
             continue
         values += [v for k, v in source.items() if _squash_key(str(k)) in keys]
         pending += [source.get("raw_row"), source.get("payload_raw_dates")]
-    values += [_taipei_day(source.get("event_time")) for source in (meta, nrow)]
+    values += [_taipei_day(source.get("event_time")) for source in holders if isinstance(source, Mapping)]
     # Only None and blank text are absent: 0 or False is a broken date, never an undated row.
-    bad = sorted({str(v) for v in values if v is not None and str(v).strip() and _parse_strict_tw_date(v) != session}
-                 | {str(v) for v in broken})
+    return sorted({str(v) for v in values if v is not None and str(v).strip() and _parse_strict_tw_date(v) != session}
+                  | {str(v) for v in broken})
+
+
+def _stored_row_is_of_session(connector_id: str, meta: Mapping[str, Any], nrow: Mapping[str, Any], session: date) -> bool:
+    """True for a row dated ``session``, False for an undated legacy row; a contradicting or broken date fails closed."""
+    chains = [x["session_chain"] for x in (meta, nrow) if x.get("session_chain") is not None]
+    if any(chain != chains[0] for chain in chains):
+        raise ChipSessionUndecidable(
+            f"{connector_id}: stored margin partition {session.isoformat()} holds a row whose session_chain "
+            "layers contradict each other (conflict)"
+        )
+    stated = [chain.get("session") for chain in chains[:1] if isinstance(chain, Mapping)]
+    bad = stated_row_date_conflicts((meta, nrow), session, stated)
     if bad:
         raise ChipSessionUndecidable(
             f"{connector_id}: stored margin partition {session.isoformat()} holds a row dated {bad} (conflict)"

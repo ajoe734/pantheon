@@ -481,3 +481,11 @@ def test_r17_ssf_readback_refuses_a_zero_or_false_identity(value):
 
     with pytest.raises(SourceEvidenceError, match="invalid"):
         ssf_raw_row_identity({"Contract": "AAF", "raw_row": {"ContractMonth": value}})
+
+
+def test_r18_ssf_zero_underlying_with_a_venue_suffix_is_refused():
+    call = ssf_call(2, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    payload["SingleStockFuturesMargining"][0]["UnderlyingSecurityCode"] = "0.TW"
+    with pytest.raises(SourceEvidenceError, match="invalid"):
+        execute_provider_owned_adapter(**call)
