@@ -770,6 +770,7 @@ def validate_and_normalize_receipt(
         "artifact_refs": _clean_evidence_refs(raw.get("artifact_refs")),
         "recorded_at": _utc_now(now_fn),
     }
+    _keep_simulation_class(raw, normalized)
     # Deterministic content digest over the immutable receipt identity + metrics (excluding recorded_at).
     digest_body = {k: v for k, v in normalized.items() if k != "recorded_at"}
     normalized["receipt_digest"] = _canonical_digest(digest_body)
@@ -827,7 +828,7 @@ def validate_and_normalize_replay_receipt(
     raw_tol = raw.get("tolerance") if isinstance(raw.get("tolerance"), Mapping) else {}
     abs_tol = raw_tol.get("abs_tol")
     rel_tol = raw_tol.get("rel_tol")
-    return {
+    normalized = {
         "schema_version": REPLAY_RECEIPT_SCHEMA_VERSION,
         "replay_receipt_id": replay_receipt_id,
         "original_attempt_id": original_attempt_id,
@@ -853,6 +854,8 @@ def validate_and_normalize_replay_receipt(
         "artifact_refs": _clean_evidence_refs(raw.get("artifact_refs")),
         "recorded_at": _utc_now(now_fn),
     }
+    _keep_simulation_class(raw, normalized)
+    return normalized
 
 
 def _receipt_dedup_key(receipt: Mapping[str, Any]) -> str:
@@ -873,19 +876,25 @@ def _is_simulated_evidence(evidence: Mapping[str, Any]) -> bool:
     return _is_simulated_receipt(evidence) or any(t in _SIMULATION_PRODUCER_TOKENS for t in verifier_tokens)
 
 
+def _keep_simulation_class(raw: Mapping[str, Any], normalized: dict[str, Any]) -> None:
+    """Persist ``is_simulation`` when normalization would otherwise turn simulated evidence into real."""
+    if _is_simulated_evidence(raw) and not _is_simulated_evidence(normalized):
+        normalized["is_simulation"] = True
+
+
 def _replay_identifies_receipt(replay: Mapping[str, Any], receipt: Mapping[str, Any]) -> bool:
-    """True when the replay names this receipt: tenant, persona, work, attempt and any source event."""
+    """True when the replay names this receipt: tenant, persona, work, attempt and source event."""
     for replay_key, receipt_key in (
         ("tenant_id", "tenant_id"),
         ("persona_id", "persona_id"),
         ("work_ref", "work_ref"),
         ("original_attempt_id", "attempt_id"),
+        ("original_source_event_id", "source_event_id"),
     ):
         value = str(replay.get(replay_key) or "")
         if not value or value != str(receipt.get(receipt_key) or ""):
             return False
-    source_event_id = str(replay.get("original_source_event_id") or "")
-    return not source_event_id or source_event_id == str(receipt.get("source_event_id") or "")
+    return True
 
 
 def _default_measurement_state() -> dict[str, Any]:
@@ -1477,8 +1486,8 @@ class PersistentToolMeasurementOwner:
             expected_persona_id=persona_id,
             now_fn=self._now_fn,
         )
-        # Normalization drops simulation markers, so classify the raw payload too.
-        replay_simulated = _is_simulated_evidence(replay_receipt) or _is_simulated_evidence(norm_replay)
+        replay_simulated = _is_simulated_evidence(norm_replay)
+        supplied_source = norm_replay["original_source_event_id"]
         # A retry must repeat every supplied field; server-stamped times are not compared.
         unstable_keys = {"recorded_at"} | (set() if replay_receipt.get("replayed_at") else {"replayed_at"})
 
@@ -1494,7 +1503,15 @@ class PersistentToolMeasurementOwner:
                 None,
             )
             if prior is not None:
-                if any(prior.get(k) != v for k, v in norm_replay.items() if k not in unstable_keys):
+                # A resolved source was not part of a request that omitted it.
+                requested = (
+                    {**prior, "original_source_event_id": None}
+                    if prior.get("original_source_event_id_omitted")
+                    else prior
+                )
+                if _is_simulated_evidence(prior) != replay_simulated or any(
+                    requested.get(k) != v for k, v in norm_replay.items() if k not in unstable_keys
+                ):
                     raise ToolMeasurementError(
                         "replay_receipt_conflict",
                         409,
@@ -1510,7 +1527,14 @@ class PersistentToolMeasurementOwner:
                 }
 
             # The replay must identify exactly one original receipt of the same provenance.
-            targets = [r for r in state["receipts"] if _replay_identifies_receipt(norm_replay, r)]
+            # An omitted source may resolve only to a match that is unique right now.
+            targets = [
+                r
+                for r in state["receipts"]
+                if _replay_identifies_receipt(
+                    {**norm_replay, "original_source_event_id": supplied_source or r.get("source_event_id")}, r
+                )
+            ]
             if not targets:
                 raise ToolMeasurementError(
                     "original_attempt_not_found",
@@ -1531,6 +1555,12 @@ class PersistentToolMeasurementOwner:
                     "simulated and real evidence cannot verify each other",
                 )
 
+            # Bind the replay to its resolved receipt so later or surviving events cannot inherit it.
+            stored_replay = dict(norm_replay)
+            if not supplied_source:
+                stored_replay["original_source_event_id"] = targets[0]["source_event_id"]
+                stored_replay["original_source_event_id_omitted"] = True
+
             # Update the original receipt's reproducibility block in place (never adding a new attempt!).
             updated_receipts: list[dict[str, Any]] = []
             for rec in state["receipts"]:
@@ -1549,7 +1579,7 @@ class PersistentToolMeasurementOwner:
                 updated_receipts.append(r_copy)
 
             expected_state = copy.deepcopy(state)
-            existing_replays.append(norm_replay)
+            existing_replays.append(stored_replay)
             state["receipts"] = updated_receipts
             state["replay_receipts"] = existing_replays
             state["updated_at"] = _utc_now(self._now_fn)
@@ -1572,7 +1602,7 @@ class PersistentToolMeasurementOwner:
                     "persona_id": persona_id,
                     "tenant_id": tenant_id,
                     "deduplicated": False,
-                    "replay_receipt": norm_replay,
+                    "replay_receipt": stored_replay,
                     "work_summary": bounded["work_summaries"].get(norm_replay["work_ref"]),
                 }
 
