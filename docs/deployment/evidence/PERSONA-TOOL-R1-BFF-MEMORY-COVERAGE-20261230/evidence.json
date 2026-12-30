@@ -1,0 +1,35 @@
+{
+  "task_id": "PERSONA-TOOL-R1-BFF-MEMORY-COVERAGE-20261230",
+  "root_cause_class": "RC2",
+  "follow_up_of": "CI-EVERY-TEST-FILE-RUNS-20261119",
+  "base_sha": "0693aaedb812bbe240407de5b9cc194aef9ab503",
+  "scope": "Local synthetic BFF and Memory tests and one CI exemption. No product, workflow, hosted data or writer changes.",
+  "facade_file": "services/control-plane/bff/tests/test_bff_b2_list_detail_facade.py",
+  "facade_blob": "7f303cc36214c9eb7fd7380f1d970409363cc716",
+  "baseline": {
+    "command": "python -m pytest -q services/control-plane/bff/tests/test_bff_b2_list_detail_facade.py --tb=short",
+    "result": "Exit 1, 42 passed and 9 failed. Adding -k memory in a separate process gave exit 1, 2 passed and 4 failed.",
+    "seed": "Eight failures including all four seeded Memory cases stopped in POST /bff/personas before the GET. The test coordinator overwrote ProvisioningRecord.references with a list. personas/service.py:7688 calls get on that map. Keep the native dict default from persona_provisioning.py:57.",
+    "detail": "The ninth failure at the original line 2071 compared the bare directory projection with an enriched detail DTO. The failing identity assertion preceded the CPU checks."
+  },
+  "contracts": {
+    "memory_reference": "docs/deployment/evidence/BFF-PERSONA-MEMORY-AUTH-20261107/evidence.json",
+    "memory": "The mounted persona router uses production identity and role checks. A locally signed tenant-alpha JWT creates and reads the same persona. Assert one scoped GET with matching bearer and tenant, empty actor_roles and persona-only hits. A downstream 403 remains degraded and empty without fallback. Selecting tenant-beta sends zero requests and reports memory_plane_tenant_unbound with 403. A guest receives BFF 403 before transport. Missing auth and unknown personas retain 401 and 404.",
+    "facade": "List and detail match the seeded ID and name. Route policy uses the owner default and evaluations match the seeded persona teaching session. Management fixtures use their own tenant-default JWT. Strategy reads use the fixture ranking snapshot to avoid Postgres localhost resolution observed during isolation checks.",
+    "detail_reference": "docs/deployment/evidence/BFF-PERSONA-DETAIL-BOUNDED-READS-20261109/evidence.json",
+    "detail": "personas/routes/detail.py composes the detail over the single-record projection. Compare all serialized data fields to the full directory and full strategy-list baseline plus explicit fixture expectations. The sole running persona-0 binding rb-0 selects rt-0 and plan-unlisted-0 ahead of the provisioning plan. All pause fields and the unavailable reason are null. A seed without an active binding has null paperRuntime and no_paper_binding.",
+    "missing_owners": "personas/risk_changes.py has no Capital readback here, so riskPolicyChange is unavailable with null requested and effective risk, policy version and approval ID. ports/persona_pool.py and personas/cycle_views.py preserve all seven strategy pool fields and six cycle fields as null. Assert cycle_owner_unavailable and memory_owner_unconfigured explicitly.",
+    "performance": "Unchanged 160-persona legacy directory versus bounded detail and fleet versus management comparisons using process_time require at least 50% CPU reduction each. The simulated Registry full-spec versus count-only HTTP comparison requires at least 70%. Existing bounded read counts and exact error response comparisons remain enabled."
+  },
+  "validation": {
+    "environment": "Provisioned checkout-scoped Python 3.12 under worker TMPDIR, clean environment with PATH, TMPDIR and temporary HOME. A temporary sys.addaudithook rejected and counted socket.connect and socket.getaddrinfo for the facade and Memory owner checks.",
+    "facade": "python -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_b2_list_detail_facade.py --tb=short --disable-warnings via pytest.main, 52 passed including the original 51 and the new read-role case, zero network attempts. Separate -k memory run passed 7.",
+    "memory_owner": "services/memory/test_main.py::test_memory_retrieve_persona_entries_are_tenant_scoped and ::test_persona_retrieve_tenant_filter_precedes_ranking_limit passed with temporary stores and zero network attempts.",
+    "inventory": "Removed only the domain:bff exemption after the full file passed. python3 scripts/ci_test_inventory.py check exited 0. python -m pytest -q scripts/test_ci_test_inventory.py passed 38. Before removal the file was exempt and absent from covered_files and sweep_files. After removal covered_files reports sweep and sweep_files contains it once. Both this file and integrations/openclaw/test_dev_gates.py from #9536 map to shard 2 of 3.",
+    "static_comparison": "Compared ASTs against origin/dev. All 51 original names remain and the legacy and bounded CPU measurement block is identical. JSON comparison confirmed deletion of just the one facade exemption.",
+    "sweep_runner": "python scripts/ci_test_inventory.py run-shard --shard 2 --of 3 --jobs 4 --batch-size 10 --timeout 150 --files-from <facade-only-list> exited 0 with 52 passed. This checks execution separately from automatic selection.",
+    "limit": "An additional local pytest run of the ten files in the shard 2 batch under a network audit hook with an isolated ranking DSN reached the local 210 second timeout (exit 124). No result claimed for that batch or the full CI shard. Required CI and independent review remain pending at submission."
+  },
+  "residual_findings_outside_scope": [],
+  "hosted_completion_claimed": false
+}
