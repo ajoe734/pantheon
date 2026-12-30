@@ -10748,10 +10748,9 @@ def _pm12_summary_owned_by_row(record: Dict[str, Any], row: Dict[str, Any]) -> b
 
 
 def _pm12_row_is_running(row: Dict[str, Any]) -> bool:
-    """An active session, or none joined to a binding that market input has not paused."""
-    session_resolution = str(row.get("session_resolution") or "missing")
-    return session_resolution == "active" or (
-        session_resolution == "missing" and not row.get("market_input_paused"))
+    """An active or missing session on a binding that market input has not paused."""
+    return (not row.get("market_input_paused")
+            and str(row.get("session_resolution") or "missing") in {"active", "missing"})
 
 
 def _pm12_owner_heartbeat_unproven(record: Any, row: Dict[str, Any]) -> bool:
@@ -10783,13 +10782,15 @@ def _pm12_persona_league_ranking_item(
     disowned: Dict[str, None] = {}
     if quarter_window is not None and not _pm12_row_is_running(row):
         # Fills the cache, then hides from this row only what it does not own.
-        # The row stays excluded as degraded.
+        # A paused row's summary must be its own whatever its heartbeat says;
+        # the row stays excluded as degraded.
         owned_ids = _pm12_persona_runtime_ids(row, telemetry_cache=local_cache)
         _pm12_persona_telemetry_records(row, runtime_ids=owned_ids, telemetry_cache=local_cache)
         disowned = {
             r: None for r in owned_ids
-            if _pm12_owner_heartbeat_unproven(local_cache.get(r), row)
-            and not _pm12_summary_owned_by_row(local_cache[r], row)
+            if isinstance(record := local_cache.get(r), dict)
+            and (row.get("market_input_paused") or _pm12_owner_heartbeat_unproven(record, row))
+            and not (str(record.get("runtime_id") or "") == r and _pm12_summary_owned_by_row(record, row))
         }
         if disowned:
             local_cache = {**local_cache, **disowned}
@@ -10958,6 +10959,9 @@ def _pm12_persona_league_ranking_item(
         _add_exclusion("inactive_runtime", "RuntimeBinding has no authoritative deployment_mode", {"runtime_resolution": runtime_resolution})
     elif runtime_resolution in {"ambiguous", "identity_mismatch"}:
         _add_exclusion("runtime_identity_mismatch", "RuntimeBinding identity is not authoritative", {"runtime_resolution": runtime_resolution})
+    if row.get("market_input_paused"):
+        # Neither a session nor a heartbeat lifts a pause the owner has not resumed.
+        _add_exclusion("inactive_runtime", "RuntimeBinding is paused on market input", {"market_input_paused": True})
     # Missing paper runtime monitoring stays visible in row health / session_resolution
     # and no longer withholds rank for paper personas with a valued ledger sample.
     if session_resolution in {"missing", "missing_runtime", "inactive"}:

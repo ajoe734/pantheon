@@ -3103,3 +3103,55 @@ def test_close_pause_viewer_ranking_adopts_nothing_from_an_unowned_summary(
     item = _close_item(store, tmp_path)
     assert item["pnl"] is None and item["return_on_capital"] is None and item["evidence_refs"] == []
     assert item["rank"] is None and "ended_session" in item["exclusion_codes"]
+
+
+def _close_other_runtime(summary):
+    summary["runtime_id"] = "rt-elsewhere"
+
+
+def _close_session_active(store):
+    """The monitoring session alone reads active; the binding stays paused on market input."""
+    ended = store.list_authoritative_paper_runtime_monitoring_sessions
+
+    def sessions():
+        return [{**x, "status": "active", "ended_at": None, "last_heartbeat_at": "2026-12-29T06:12:59Z"}
+                for x in ended()]
+    store.list_authoritative_paper_runtime_monitoring_sessions = sessions
+    store.list_paper_runtime_monitoring_sessions = sessions
+
+
+_CLOSE_SESSIONS = {"ended": lambda store: None, "active": _close_session_active, "missing": _close_no_sessions}
+
+
+@pytest.mark.parametrize("session", _CLOSE_SESSIONS)
+@pytest.mark.parametrize("degrade", [None, _close_degraded_connectivity], ids=["healthy", "degraded_heartbeat"])
+def test_close_pause_unresumed_row_is_never_ranked(degrade, session, tmp_path, monkeypatch):
+    store = _ClosePauseStore()
+    apply = _close_projected_events(_HEARTBEATS[1], read=_close_listed(tmp_path, monkeypatch))
+    degrade(monkeypatch, apply, store) if degrade else apply(store)
+    _CLOSE_SESSIONS[session](store)
+    item = _close_item(store, tmp_path)
+    assert item["session_resolution"] == session
+    assert item["eligible"] is False and item["rank"] is None
+    assert "inactive_runtime" in item["exclusion_codes"]
+    assert item["telemetry_resolution"] == ("degraded" if degrade else "fresh")
+    assert item["pnl"] == pytest.approx(_CLOSE_PNL["close-a"]) and item["evidence_refs"]
+
+    # The same book and summary under a resumed binding and session ranks as before.
+    _close_activate(store)
+    item = _close_item(store, tmp_path)
+    assert "inactive_runtime" not in item["exclusion_codes"]
+    assert item["rank"] is not None
+
+
+@pytest.mark.parametrize("disown", [_close_other_tenant, _close_other_binding, _close_other_runtime],
+                         ids=["tenant", "binding", "runtime"])
+@pytest.mark.parametrize("session", _CLOSE_SESSIONS)
+def test_close_pause_healthy_unowned_summary_supplies_nothing(session, disown, tmp_path, monkeypatch):
+    store = _ClosePauseStore()
+    _close_projected_events(_HEARTBEATS[1], read=_close_listed(tmp_path, monkeypatch))(store)
+    _CLOSE_SESSIONS[session](store)
+    disown(store.summaries["rt-close-a"])
+    item = _close_item(store, tmp_path)
+    assert item["pnl"] is None and item["return_on_capital"] is None and item["evidence_refs"] == []
+    assert item["eligible"] is False and item["rank"] is None

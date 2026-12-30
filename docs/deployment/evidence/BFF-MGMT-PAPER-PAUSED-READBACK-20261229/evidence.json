@@ -347,5 +347,25 @@
       "Unchanged by this round: the new ownership filter does not cover healthy-heartbeat summaries or the rolling league surfaces."
     ],
     "hosted": "not checked"
+  },
+  "review_round_19": {
+    "findings": [
+      "A paused row with a healthy heartbeat adopted another tenant's or binding's summary as P&L and evidence, and ranked when no session was joined.",
+      "A paused row whose monitoring session read active was treated as running: a degraded heartbeat was promoted to fresh and ranked; a healthy one ranked."
+    ],
+    "change": "A market-input-paused row is never running. In quarterly ranking its summary must name the row's runtime, the caller's tenant and the binding (or a covering lineage) before any metric, ledger fallback or reference, whatever the heartbeat says. Every unresumed paused row carries the existing inactive_runtime exclusion, so it has no rank; telemetry_resolution still reports the summary's own verdict.",
+    "controls": "Viewer quarterly-ranking reads over full projections: healthy and degraded heartbeats with ended, active and missing sessions; other tenant, binding and runtime; the same data under an active binding ranks. 12 of the 15 new cases fail with the production file at the reviewed head.",
+    "tests_at_fix": {
+      "test_bff_pm12_persona_league.py": "292 passed",
+      "test_bff_b3_trading_pulse.py": "104 passed",
+      "test_ranking_evidence_surfaces_default_composition.py": "5 passed",
+      "test_quarterly_ranking_read_latency.py": "36 passed",
+      "test_bff_pm12_portfolio_book_contract.py": "88 passed"
+    },
+    "residual_for_coordinator": [
+      "The ownership filter covers quarterly ranking only; the rolling league surfaces still read an unowned summary's metrics, though a paused row is no longer ranked there.",
+      "An active (not paused) row with a degraded heartbeat is still promoted by the quarterly ledger fallback, as on the base."
+    ],
+    "hosted": "not checked"
   }
 }
