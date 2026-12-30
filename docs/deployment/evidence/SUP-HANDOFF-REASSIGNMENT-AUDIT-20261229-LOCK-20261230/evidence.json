@@ -1,0 +1,55 @@
+{
+  "task_id": "SUP-HANDOFF-REASSIGNMENT-AUDIT-20261229-LOCK-20261230",
+  "work_package": "RC4 WP4.3 handoff reassignment audit, follow-up to #9498",
+  "owner": "Codex",
+  "assigned_reviewer": "Antigravity2",
+  "source": {
+    "baseline": "23f049577415c5fd0420fbd4aab4beb1b28101a0",
+    "rebased_onto": "57aac7850a4bea0d1f959f8ab1912e8d41afb808",
+    "baseline_ai_status_blob_on_both": "7624501c726530c60429e7115662656277fc3d61",
+    "tested_ai_status_blob": "b8ec9300720d7675eae15379c2d34cb61547f514",
+    "tested_test_ai_status_blob": "bd3c909ddb99ea04dfb64ca7b8e13bbfe621af0c",
+    "review": "The governed handoff binds this manifest, PR and exact head. Independent review, CI and integration are recorded outside this owner evidence."
+  },
+  "finding": "Before editing, a real isolated handoff held task-state EX for 105.86 ms with current trailers and 3159.08 ms with 9 prior-owner trailers at 32 segments. All 32 gzip event reads ran under task-state EX. The worker and supervisor contenders both encountered lock contention, taking 3144.34 and 3146.50 ms to acquire. The dispatch samples of #9452 and #9519 cannot establish continuous hold times. No live replay or process intervention.",
+  "change": [
+    "Preflight reads Git trailers as a hint. Only drift triggers archive enumeration under audit SH. Strict archive decoding runs with runtime, task, TaskStore and audit locks released. It retains source signatures and validated target hops only, plus the current source payload and its lines.",
+    "Compare the gzip file descriptor with the enumerated path, mode, device, inode, size and nanosecond mtime and ctime. Recheck full PR admission after a successful pre-read. The canonical mutation still checks the lease, task digest, generation and authority, then recovers outboxes before the handoff.",
+    "Under the existing write transaction, check the task digest, delivery, log root, full ordered source list and archive prefix signatures. Re-read new archives and the entire live tail under audit SH. Sort combined hops stably by time, then re-read Git evidence and apply the reviewer and per-commit owner walks and author exclusion. Unavailable partial reads cannot seed the walks. The original reader handles unavailable evidence with its existing role-specific rules."
+  ],
+  "isolated_replay": {
+    "environment": "Linux, Python 3.12.3 from scripts/dev/provision_python_distribution.py with --venv-dir under worker TMPDIR. Three runs per case and revision in order before, after, after, before, before, after. Medians per column. Host load varies. No time-based pass thresholds.",
+    "method": [
+      "Load baseline scripts/ai_status.py from Git or the candidate in fresh processes with PANTHEON_* and ORCH_* removed. Use ReviewApprovedWorkflowTests.setUp, REG-002 in_progress, no pending handoff, and append_state_commit(source=migration) in a separate temporary authoritative journal bound to that root. Invoke ai_status.main for Codex handoff to Claude. Verify the actual journal task enters review.",
+      "Each segment contains 4096 lines. Use json.dumps(dict(task_id='OTHER-%04d-%04d' % (segment, row), type='note', message='x'*128)).ljust(255) plus LF. Replace the first line of segment 0 with audited_reassignment_event from Codex2 to Codex, Claude unchanged, at 2026-11-18T06:00:00Z. Legacy cases use gzip.compress with mtime=0, level 1, filenames ai-activity-log.jsonl-NNNN.gz starting at 0000. Lineage cases append each segment and call common.rotate_activity_log_unlocked under audit EX with max_bytes=1, keep_lines=0.",
+      "Stub runtime and root identity, lease, projection refresh, GitHub admission, Git and author conflict lookup. Supply 11 task trailers at 05:00 UTC that day, either all Codex or 9 Codex2 then 2 Codex. Keep actual source validation, role checks, lock order, TaskStore, sync and audit writes. Time the whole command and the exclusive canonical_task_state_lock interval with perf_counter.",
+      "Fork contenders before handoff. Signal both at the first gzip.open for historical events, or the locked owner Git read for clean trailers. Each tries a real nonblocking EX lock, signals the result and retries blocking on contention. Parent waits for both initial attempts before proceeding. Worker probes task-state EX directly to isolate that plane. Supervisor probes runtime-admission EX. Acquisition includes setup and scheduling. Both contended in every baseline and clean case. Both immediately acquired on every candidate old-owner case. The committed concurrency test also exercises runtime SH, task EX, journal and audit locks in worker order."
+    ],
+    "columns": ["command_ms", "task_exclusive_ms", "worker_acquire_ms", "supervisor_acquire_ms", "gzip_event_reads_outside_task_ex", "gzip_event_reads_inside_task_ex"],
+    "legacy_2_current": {"before": [85.86, 69.94, 57.90, 59.39, 0, 0], "after": [98.90, 59.80, 54.72, 56.31, 0, 0]},
+    "legacy_2_old": {"before": [216.08, 192.58, 185.06, 187.00, 0, 2], "after": [230.16, 54.74, 2.01, 6.22, 2, 0]},
+    "legacy_32_current": {"before": [79.43, 56.52, 52.79, 54.14, 0, 0], "after": [69.76, 53.40, 50.44, 52.38, 0, 0]},
+    "legacy_32_old": {"before": [1641.28, 1624.91, 1616.92, 1618.84, 0, 32], "after": [1466.11, 56.37, 1.74, 6.83, 32, 0]},
+    "lineage_2_old": {"before": [201.75, 176.79, 144.19, 142.69, 0, 2], "after": [218.18, 65.57, 1.99, 9.27, 2, 0]},
+    "lineage_8_old": {"before": [516.98, 492.37, 402.03, 403.48, 0, 8], "after": [672.48, 115.22, 2.34, 6.89, 8, 0]},
+    "limits": "Counts cover event decoding. Full lineage validation still reads and hashes archive content before and during commit. Its cost is included in the timing. Admission and source checks repeat on successful pre-read, so total latency can rise. Network latency is excluded. This measures isolated contention at decode, not fleet throughput."
+  },
+  "verification": [
+    "Worker-local temporary Git parent with an empty fixture commit as TMPDIR for pytest. Remove inherited PANTHEON_* and ORCH_* from test processes. No live TaskStore or audit input.",
+    "python -m pytest -p no:cacheprovider -q --tb=short scripts/test_ai_status.py scripts/test_loop_done_guardrail.py .orchestrator/rewrite/test_dev_closeout_owner_family.py scripts/git/test_task_review_merge_gate.py passed 853 tests and 818 subtests in 174.90 seconds, exit 0. Both tested file blobs were unchanged by the unrelated dev rebase.",
+    "After rebase, python -m pytest -p no:cacheprovider -q --tb=short scripts/test_ai_status.py -k 'archive_handoff or handoff_reads_owner or shares_only_complete_audit or reviewer_roundtrip or handoff_refuses_prior_owner or handoff_rejects_head_trailer or handoff_cas_failure' passed 15 tests and 86 subtests.",
+    "Six archive_handoff cases cover real interprocess acquisition during decode, nine role walks and one journal handoff, lease loss, simultaneous reviewer and generation change, changed head and local range, duplicate keys, bad gzip, substituted FD, insertion, replacement, deletion, stale timestamps, append, rotation, backdated hops, clean trailers and reviewer-only drift."
+  ],
+  "runtime_budget": {
+    "new_or_changed_persistent_writers": 0,
+    "new_jobs_or_emitters": 0,
+    "additional_hosted_files": 0,
+    "additional_hosted_bytes_per_day": 0,
+    "cleanup": "Preflight evidence is process-local for one invocation. Temporary test fixtures are confined to worker TMPDIR. Existing journal, outbox, lock and retention contracts stay unchanged."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "Full source validation under audit SH can delay audit writers. Commit validation still scales with lineage size. Newly rotated archives, live rows and fallback reads can add work under the task lock. No runtime promotion, supervisor restart or changes to #9429 or #9519.",
+    "The existing temporary Git parent issue recorded in #9498 persists on this worker. An ancestor has a .git directory where git rev-parse fails. The isolated Git fixture avoids changing host or archive logic."
+  ]
+}
