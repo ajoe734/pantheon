@@ -5803,7 +5803,7 @@ def _neutral_turn(day):
     return {"persona_id": text(30)}, observe, case
 
 
-@pytest.mark.parametrize("day,raw,case_size", [(11, 115804, 32592), (14, 116019, 32434)])
+@pytest.mark.parametrize("day,raw,case_size", [(11, 115849, 32592), (14, 116064, 32434)])
 @pytest.mark.parametrize("revision", [False, True])
 def test_neutral_turn_decision_view_and_floor(day, raw, case_size, revision):
     c = regime_consumer
@@ -6051,6 +6051,45 @@ def _advisory_entry(c, revision):
         return c._build_budgeted_case_prompt(persona, obs, case, *args, **kwargs)
 
     return persona, obs, case, build
+
+
+@pytest.mark.parametrize("remaining", [0, 225, 690])
+def test_runnable_partial_previews_keep_snapshot_identity_and_segment_position(remaining):
+    c = regime_consumer
+    persona = {"persona_id": "p"}
+    case = {"groups": {}}
+    note = dict(kind="research_note", artifact_id="n", checksum="c", excerpt="筆" * 800,
+                excerpt_truncated=True, excerpt_offset_bytes=60, excerpt_kept_bytes=2400,
+                excerpt_original_bytes=3000, continuation_hint=dict(kind="research_note", ticket_id="t",
+                artifact_id="n", checksum="c", next_offset_bytes=2460, remaining_bytes=540))
+    refs = [dict(kind="meeting_case_item", meeting_id="m", case_file_id="cf", checksum="d" * 64,
+                 artifact_id=f"facts:{i}", excerpt="證據" * 200) for i in range(3)]
+    row = dict(ticket_id="t", revision=5, evidence_refs=[note, *refs])
+    obs = {"meeting_actions": {"runnable": [row], "verified_results": []}}
+    original = copy.deepcopy(obs)
+    floor = c._bound_action_source_excerpts(c._compact_action_snapshot_fields(obs), 0)
+    size = len(c._render_case_file_prompt(persona, floor, case, projected=True).encode())
+    persona["mandate"] = "x" * (65536 - size - remaining + 2)
+    prompt = c.build_case_file_prompt(persona, obs, case)
+    assert len(prompt.encode()) <= 65536 and obs == original
+    assert "Expand snapshot via this ticket's source_snapshots" in prompt
+    _, sent, _ = _prompt_parts(prompt)
+    ticket, = sent["meeting_actions"]["runnable"]
+    assert ticket["source_excerpts_omitted"] is True and ticket["revision"] == 5
+    segment, *meetings = ticket["evidence_refs"]
+    assert "excerpt" not in segment and segment["excerpt_kept_bytes"] == 0
+    assert segment["continuation_hint"] == dict(note["continuation_hint"], next_offset_bytes=60, remaining_bytes=2940)
+    assert len(meetings) == 3
+    assert sum("excerpt" in ref for ref in meetings) == {0: 0, 225: 1, 690: 3}[remaining]
+    for ref, source in zip(meetings, refs):
+        assert ref["artifact_id"] == source["artifact_id"]
+        assert ticket["source_snapshots"][ref["snapshot"]] == {
+            k: source[k] for k in ("kind", "meeting_id", "case_file_id", "checksum")}
+        assert "continuation_hint" not in ref
+        if "excerpt" in ref:
+            assert ref["excerpt_truncated"] and ref["excerpt_original_bytes"] == 1200
+            assert ref["excerpt"] and source["excerpt"].startswith(ref["excerpt"])
+            assert ref["excerpt_kept_bytes"] == len(ref["excerpt"].encode())
 
 
 def _review_material_turn(widths, revision):

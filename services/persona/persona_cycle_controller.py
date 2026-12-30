@@ -754,6 +754,36 @@ def _largest_fitting_preview(render, maximum, best, budget):
     return best
 
 
+def _fit_partial_meeting_excerpts(shown, minimal, render, floor, budget):
+    """Only runnable meeting excerpts remain. Try a shared UTF-8 cap across all snapshots."""
+    def fit(obs):
+        return _largest_fitting_preview(
+            lambda n: render(_bound_action_source_excerpts(obs, n)),
+            _action_source_excerpt_max_bytes(obs), floor, budget)
+
+    best = fit(shown)
+    if best != floor:
+        return best
+
+    # Truncation markers alone may exceed the spare bytes. Restore whole
+    # short excerpts in place on the private floor copy, keeping row omissions
+    # until all of that row's missing text is accounted for.
+    rows = shown["meeting_actions"]["runnable"]
+    candidates = sorted((len(_compact_json(ref["excerpt"]).encode()), i, j)
+                        for i, row in enumerate(rows) for j, ref in enumerate(row.get("evidence_refs", []))
+                        if ref.get("excerpt"))
+    for _, i, j in candidates:
+        row = minimal["meeting_actions"]["runnable"][i]
+        row["evidence_refs"][j] = rows[i]["evidence_refs"][j]
+        if not rows[i].get("source_excerpts_omitted") and row["evidence_refs"] == rows[i]["evidence_refs"]:
+            row.pop("source_excerpts_omitted", None)
+        candidate = render(minimal)
+        if len(candidate.encode()) > budget:
+            return fit(minimal) if best == floor else best
+        best = candidate
+    return best
+
+
 def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_details=None,
                               advisory_cuts=None, budget=TURN_INPUT_BYTES_BUDGET):
     """Keep runnable meeting evidence ahead of old results and search, even after compaction.
@@ -807,40 +837,14 @@ def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_
             if size <= budget:
                 break
     if size > budget:
-        # Even without advisory data the complete set may not fit. A common
-        # UTF-8 cap preserves both snapshots and every ticket when possible.
         minimal = _bound_action_source_excerpts(shown, 0)
         floor = render(minimal, cycle, proposals)
         size = len(floor.encode())
         if size <= budget:
             if advisory_cuts is not None:
                 advisory_cuts.update(_advisory_cuts(required, shown))
-            def fit_sources(obs):
-                full = render(obs, cycle, proposals)
-                if len(full.encode()) <= budget:
-                    return full
-                return _largest_fitting_preview(
-                    lambda n: render(_bound_action_source_excerpts(obs, n), cycle, proposals),
-                    _action_source_excerpt_max_bytes(obs), floor, budget)
-
-            best = fit_sources(shown)
-            if best != floor:
-                return best
-            # Markers alone may cost more than the remaining space. Try a
-            # complete short source before giving up on every ticket at once.
-            rows = shown["meeting_actions"]["runnable"]
-            candidates = [(len(_compact_json(ref["excerpt"]).encode()), i, j)
-                          for i, row in enumerate(rows) for j, ref in enumerate(row["evidence_refs"])
-                          if ref.get("excerpt")]
-            if candidates:
-                _, i, j = min(candidates)
-                row = minimal["meeting_actions"]["runnable"][i]
-                row["evidence_refs"][j] = rows[i]["evidence_refs"][j]
-                if not rows[i].get("source_excerpts_omitted") and all(
-                        r.get("excerpt") for r in row["evidence_refs"]):
-                    row.pop("source_excerpts_omitted", None)
-                return fit_sources(minimal)
-            return floor
+            return _fit_partial_meeting_excerpts(
+                shown, minimal, lambda obs: render(obs, cycle, proposals), floor, budget)
         shown = minimal
     if size <= budget:
         if advisory_cuts is not None:
@@ -874,15 +878,18 @@ def _compact_json(value):
 
 def _render_case_file_prompt(persona: Mapping[str, Any], observe_for_prompt: Mapping[str, Any],
                              case_for_prompt: Mapping[str, Any], *, projected: bool = False) -> str:
+    runnable = (observe_for_prompt.get("meeting_actions") or {}).get("runnable", [])
     returned_context = (
         "On returns, correct the same ticket per review_decision. prior_submission is neither accepted nor evidence. "
         "Use only relevant ticket evidence_refs. reviewer_sources lists the verified review snapshot and gaps. "
         "Copy full refs including checksum and issuing or reviewing meeting_id. Equal artifact_id may span versions. "
-        "Expand snapshot via this ticket's source_snapshots (kind, checksum, meeting_id, case_file_id) plus artifact_id. "
-        "Never infer omitted previews.\n"
-        if any(r.get("state") == "returned" or r.get("prior_submission")
-               for r in (observe_for_prompt.get("meeting_actions") or {}).get("runnable", []))
+        if any(r.get("state") == "returned" or r.get("prior_submission") for r in runnable)
         else "")
+    if returned_context or any(r.get("source_snapshots") for r in runnable):
+        returned_context += (
+            "Expand snapshot via this ticket's source_snapshots (kind, checksum, meeting_id, case_file_id) "
+            "plus artifact_id. Never infer omitted previews.\n"
+        )
     projection_context = (
         "\nPrompt projection: *_elided identifies omitted historical data with original count, digest, "
         "and retained window. Long source_ref lists show count, sha256 and last only. "

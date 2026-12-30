@@ -92,7 +92,7 @@ def build_brokered_cycle_prompt(persona: Mapping[str, Any], observe: Mapping[str
         "tool_call(id=openclaw:core:sessions_spawn, args={agentId: entry.approved_child_agent_id, task: string}). "
         "Give question, minimum approved shareable excerpts and refs, budget, deadline, output, counter-test "
         "and acceptance. Never share private memory. "
-        "Assume no child data access or writes. "
+        "Assume no child data access or writes. Never spawn for metrics or without approval. "
         "If unnecessary, unverified or refused, do not spawn; work solo or state the gap.\n"
         if isinstance(actions, Mapping) and actions.get("runnable") else ""
     )
