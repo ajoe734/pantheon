@@ -56,7 +56,7 @@ def open_demand(demand_route, monkeypatch):
             if path != SEARCH:
                 return original(endpoint, path, **kwargs)
             requests.append(kwargs["body"])
-            assert kwargs["timeout"] == 8
+            assert 7 < kwargs["timeout"] <= 8  # a retry only gets what is left of the demand budget
             if isinstance(response, str):
                 raise cf.OwnerUnavailable(response)
             return response(kwargs["body"]["request_id"]) if callable(response) else response

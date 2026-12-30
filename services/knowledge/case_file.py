@@ -223,10 +223,10 @@ def search_timeout_seconds(env: Optional[Mapping[str, str]] = None) -> float:
 # every query it serves, so an attempt whose response was lost may leave its own row under the same request_id.
 SEARCH_QUERY_MAX_ATTEMPTS = 2
 SEARCH_RETRY_BACKOFF_SECONDS = 0.25
-# A research demand is composed inside a caller that waits 15 s (the Persona cycle's owner call), so its
-# retry may only use what is left of this budget, counted from the start of the composition; the rest is
-# for saving the demand and answering.
-RESEARCH_DEMAND_SEARCH_BUDGET_SECONDS = 13.0
+# A research demand is composed inside callers that wait 10 s (meeting output dispatch) or 15 s (the Persona
+# cycle's owner call), so its retry may only use what is left of this budget, counted from the start of
+# the composition; the rest of the shorter wait is for transit, saving the demand and answering.
+RESEARCH_DEMAND_SEARCH_BUDGET_SECONDS = 8.0
 
 
 def _is_search_timeout(reason: str) -> bool:

@@ -28,7 +28,7 @@
     "total_search_wait_seconds_max_timeout_15": 30.25,
     "note": "the urllib timeout applies per socket operation, so these are nominal bounds, not a hard wall-clock deadline",
     "applies_to": "decision types other than research_demand",
-    "research_demand_default_timeout_8": "nominal Search wait 8 + 0.25 + at most 4.7 s when the first attempt starts at composition start"
+    "research_demand_default_timeout_8": "a first attempt that uses the full 8 s is not retried; a shorter search_timeout is retried with what is left of the 8 s budget"
   },
   "query_log_effect": {
     "rule": "Search writes one query-log row with its own query_log_id for every query it serves; no deduplication by request_id and none is added",
@@ -43,9 +43,9 @@
     "ResearchDemandStore.open composes while holding the store file lock, so the extra wait also delays other demand writes.",
     "The consultation panel composes one file per strategy family, so the bound applies per family; it renews its lease while composing.",
     "A timeout on both attempts still leaves the case without search evidence (fail closed).",
-    "The budget starts at composition: waiting for the demand store lock, request transit and the save are outside it and have about 2 s of margin.",
-    "urllib timeouts apply per socket operation, and the first attempt and the other owner reads are not bounded by the budget; slow owners can still outlast the 15 s caller.",
-    "A research-demand retry now has less than the first attempt's 8 s, so a second response slower than the remaining budget is reported as no evidence."
+    "The budget starts at composition: waiting for the demand store lock, request transit and the save are outside it and have about 2 s of margin under the 10 s caller.",
+    "urllib timeouts apply per socket operation, and the first attempt and the other owner reads are not bounded by the budget; slow owners can still outlast the 10 s or 15 s caller.",
+    "For research_demand a default 8 s client timeout is now never retried; only a faster failure (such as Search's own search_timeout before about 6.75 s) is, with the time left."
   ],
   "prior_failures_retained": [
     "Dev State Probes 52758674664: of 22 case files after 2026-12-23T01:52:36Z, 21 were relevant and 1 meeting case file failed with a single search_timeout. Offline results here do not change that record and do not show hosted behavior.",
@@ -90,11 +90,21 @@
       "test_template_demand_search.py as one 590 s batch (exit 124); rerun in four batches",
       "a ten-minute multi-file batch containing test_persona_cycle_controller.py (exit 124); the unfinished files were rerun",
       "after that merge, two template-search batches (43 and 18 tests) exceeded 295 s and 195 s; both were rerun to completion in smaller or longer batches"
-    ]
+    ],
+    "after_budget_change": {
+      "services/knowledge/test_case_file.py": "71 passed, 45 subtests",
+      "services/research/tests/test_research_demand_case_citations.py": 20,
+      "services/search/tests/test_query_path_statements.py": 51,
+      "services/control-plane/bff/tests/test_case_file_views.py": 109,
+      "services/research/tests/test_retrieval_influence_case_file.py": 21,
+      "services/research/tests/test_research_demand.py": 8,
+      "services/research/test_research_demand_case_file_search.py": 3,
+      "note": "other counts in 'passed' predate this change and were not rerun"
+    }
   },
   "research_demand_budget": {
     "applies_to": "decision_type research_demand only",
-    "seconds_from_composition_start": 13.0,
+    "seconds_from_composition_start": 8.0,
     "retry_timeout": "min(configured timeout, budget - elapsed - 0.25 s backoff), rounded down to 0.1 s",
     "retry_skipped_when_under_seconds": 1.0,
     "unchanged": "first attempt, other decision types, refusal codes, request_id"
@@ -106,5 +116,27 @@
     "after_fix_second_0_2s": "caller 201 at 8.58 s, evidence ok, search timeouts [8.0, 4.7]",
     "after_fix_second_7_25s": "caller 201 at 13.05 s, evidence unavailable owner_timeout:4.7s",
     "resend_same_body": "created=false, same demand id, no new Search call"
+  },
+  "short_caller_replay": {
+    "review_finding": "at b733b8e659 (13 s budget) the meeting dispatcher's 10 s caller could time out while Research still saved the demand",
+    "setup": "meeting_outputs._urllib_transport (10 s) to the real demand route under uvicorn and a delayed Search stub, both on 127.0.0.1; budget 13.0 set by monkeypatch for the before runs; one client, no lock contention",
+    "first_8_05s_second_3_15s": {
+      "budget_13": "caller TimeoutError at 10.08 s, 2 Search calls, demand saved",
+      "budget_8": "201 at 8.09 s, 1 call, evidence unavailable owner_timeout:8s"
+    },
+    "first_504_6s_second_0_5s": {
+      "budget_13": "201 at 6.85 s, evidence ok",
+      "budget_8": "201 at 6.85 s, evidence ok"
+    },
+    "first_504_6s_second_5s": {
+      "budget_13": "caller TimeoutError at 10.02 s, demand saved",
+      "budget_8": "201 at 8.05 s, evidence unavailable owner_timeout:1.7s"
+    }
+  },
+  "acceptance_residual_19_06_utc": {
+    "source": "reported in the task brief; not rerun by the owner",
+    "state_artifacts": "18258247869 (16:43:44) and 18268976390 (18:57:28): all-sample digest 767aeabd914b, rejected-sample digest 70451f4f974d, each 21 relevant and 1 timeout after the cutoff",
+    "isolated_replay": "acceptance/test_case_file_research_evidence.py at b733b8e659 with the fixed 12/23 cutoff: keeping the meeting timeout and adding 0, 1 or 100 passing samples still yields search_timeout; all-passing controls pass; 64 tests passed; SHA-256 5acdb444f7ecb3a1022508f1961f7db7cbb7b8c78c8c00fb026ff049fab3fb09",
+    "scope": "this change can only prevent new failures; old decisions are not backfilled. Probe, dates, history and hosted state are unchanged. After release the acceptance owner reports new compositions and cumulative results separately."
   }
 }

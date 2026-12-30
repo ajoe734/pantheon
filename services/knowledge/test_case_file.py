@@ -877,14 +877,15 @@ def test_search_refusal_after_a_timeout_stops_and_reports_the_refusal():
     assert evidence["unavailable"] == [{"owner": "search_gateway", "reason": "http_403:authz_denied"}]
 
 
-@pytest.mark.parametrize("decision_type,before,second_timeout", [
-    ("research_demand", 0.0, 4.7),   # 13 s budget - 8 s first attempt - 0.25 s backoff
-    ("research_demand", 2.0, 2.7),   # time spent on the other sources counts too
-    ("research_demand", 3.7, 1.0),
-    ("research_demand", 3.8, None),  # under the minimum Search timeout: no retry
-    ("evolution_proposal", 3.8, 8.0),  # only the research-demand caller is bounded
+@pytest.mark.parametrize("decision_type,before,first,second_timeout", [
+    ("research_demand", 0.0, 8.0, None),  # a default client timeout leaves no room inside a 10 s caller
+    ("research_demand", 0.0, 6.0, 1.7),   # 8 s budget - 6 s first attempt - 0.25 s backoff
+    ("research_demand", 0.5, 6.0, 1.2),   # time spent on the other sources counts too
+    ("research_demand", 1.0, 6.0, None),  # under the minimum Search timeout: no retry
+    ("research_demand", 0.0, 3.0, 4.7),
+    ("evolution_proposal", 3.8, 8.0, 8.0),  # only the research-demand caller is bounded
 ])
-def test_research_demand_retry_waits_only_for_the_remaining_budget(decision_type, before, second_timeout):
+def test_research_demand_retry_waits_only_for_the_remaining_budget(decision_type, before, first, second_timeout):
     other, now, timeouts, waits, spent = fake(), [100.0], [], [], [before]
 
     def call(endpoint, path, **kw):
@@ -892,23 +893,30 @@ def test_research_demand_retry_waits_only_for_the_remaining_budget(decision_type
             now[0] += spent.pop() if spent else 0.0  # earlier sources, charged once
             return other(endpoint, path, **kw)
         timeouts.append(kw["timeout"])
-        now[0] += kw["timeout"]
-        raise cf.OwnerUnavailable(f"owner_timeout:{kw['timeout']:g}s")
+        now[0] += first if len(timeouts) == 1 else kw["timeout"]
+        raise cf.OwnerUnavailable("http_504:search_timeout" if first < kw["timeout"] and len(timeouts) == 1
+                                  else f"owner_timeout:{kw['timeout']:g}s")
+
+    def sleep(seconds):
+        waits.append(seconds)
+        now[0] += seconds
 
     owners = cf.Owners(*(cf.OwnerEndpoint("http://x") for _ in range(6)))
     with mock.patch.object(cf, "http_json", call):
         out = cf.compose_case_file(subject(decision_type=decision_type), OP, owners,
-                                   sleep=waits.append, clock=lambda: now[0])
+                                   sleep=sleep, clock=lambda: now[0])
     assert timeouts == [8.0] + ([second_timeout] if second_timeout else [])
     assert len(waits) == len(timeouts) - 1
-    assert out["groups"]["evidence"]["unavailable"] == [
-        {"owner": "search_gateway", "reason": f"owner_timeout:{timeouts[-1]:g}s"}]
+    assert out["groups"]["evidence"]["status"] == "unavailable"
+    if decision_type == "research_demand":
+        # The meeting dispatcher gives up after 10 s; keep 2 s for transit and the save.
+        assert now[0] - 100.0 <= 8.0 == cf.RESEARCH_DEMAND_SEARCH_BUDGET_SECONDS
 
 
 def test_research_demand_short_retry_still_succeeds():
     answer = {"retrieval_mode": "hybrid", "results": [
         {"result_id": "ko-1", "answer_context": "2330 news", "citations": ["c1"]}]}
-    other, queue, sent = fake(), ["owner_timeout:8s", answer], []
+    other, queue, sent = fake(), ["http_504:search_timeout", answer], []
 
     def call(endpoint, path, **kw):
         if path != "/api/search/v2/query":
@@ -923,7 +931,7 @@ def test_research_demand_short_retry_still_succeeds():
     with mock.patch.object(cf, "http_json", call):
         out = cf.compose_case_file(subject(decision_type="research_demand"), OP, owners,
                                    sleep=lambda _: None, clock=lambda: 0.0)
-    assert len(sent) == 2 and sent[0][1] == sent[1][1] and sent[1][0] == 8.0
+    assert len(sent) == 2 and sent[0][1] == sent[1][1] and sent[1][0] == 7.7
     assert [i["source_id"] for i in out["groups"]["evidence"]["items"]] == ["ko-1"]
 
 
