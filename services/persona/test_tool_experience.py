@@ -7052,6 +7052,16 @@ def test_evaluate_tool_experience_decisions_accepts_exact_canonical_surfaces(sur
         "Check {cref}!",
         "({cref}.)",
         "Ignored {cref}７７ and {cref}@v2 earlier, then cited {cref}.",
+        "參考{cref}（上次逾時），本輪重測。",
+        "參考{cref}(上次逾時)，本輪重測。",
+        "【重測】{cref}（上次逾時），本輪重測。",
+        "Retest {cref}?!",
+        "Retest {cref}...",
+        "Retest {cref}... (see prior)",
+        "Retest {cref}?! Next step.",
+        "({cref}...)",
+        "參考{cref}...（上次逾時）",
+        "參考{cref}...本輪重測。",
     ],
 )
 def test_evaluate_tool_experience_decisions_reason_natural_language_boundaries(reason_text: str) -> None:
@@ -7107,6 +7117,15 @@ def test_evaluate_tool_experience_decisions_reason_natural_language_boundaries(r
         "suffix_bang_ext",
         "suffix_plus",
         "suffix_latin_ext",
+        "prefix_cjk_combining",
+        "suffix_cjk_combining",
+        "suffix_cjk_semi_voiced_combining",
+        "suffix_latin_combining",
+        "suffix_cjk_prolonged",
+        "suffix_qmark_bang_ext",
+        "suffix_ellipsis_ext",
+        "suffix_double_dot_digit",
+        "suffix_double_colon_end",
     ],
 )
 @pytest.mark.parametrize(
@@ -7159,6 +7178,15 @@ def test_evaluate_tool_experience_decisions_rejects_non_canonical_forms(surface:
         "suffix_bang_ext": f"{cref}!v2",
         "suffix_plus": f"{cref}+1",
         "suffix_latin_ext": f"{cref}é",
+        "prefix_cjk_combining": f"\u3099{cref}",
+        "suffix_cjk_combining": f"{cref}\u3099v2",
+        "suffix_cjk_semi_voiced_combining": f"{cref}\u309av2",
+        "suffix_latin_combining": f"{cref}\u0301v2",
+        "suffix_cjk_prolonged": f"{cref}\u30fc",
+        "suffix_qmark_bang_ext": f"{cref}?!v2",
+        "suffix_ellipsis_ext": f"{cref}...v2",
+        "suffix_double_dot_digit": f"{cref}..2",
+        "suffix_double_colon_end": f"{cref}::",
     }
     bad_val = values[form]
     # In natural-language reason text, whitespace padding around a complete canonical_ref is a valid token boundary.
@@ -7640,6 +7668,9 @@ def _run_isolated_consume_run_citation_case(
         ("tool_experience_ref", "nested", "closed", None, False, "not_referenced"),
         ("tool_experience_ref", "longer", "closed", None, False, "not_referenced"),
         ("experience_ref", "raw", "closed", None, False, "not_referenced"),
+        ("experience_ref", "event", "closed", None, False, "not_referenced"),
+        ("experience_ref", "nested", "closed", None, False, "not_referenced"),
+        ("experience_ref", "longer", "closed", None, False, "not_referenced"),
         ("experience_ref", "canonical", "closed", None, True, "retested"),
         ("evidence_refs", "raw", "closed", None, False, "not_referenced"),
         ("evidence_refs", "event", "closed", None, False, "not_referenced"),
@@ -7985,7 +8016,7 @@ def test_consume_run_tool_experience_packet_list_bound_64_vs_65(
             assert cycle.get("tool_experience_decisions") == []
 
 
-@pytest.mark.parametrize("suffix", ["７７", "@v2", "Ａ", ".７", ":７", "重"])
+@pytest.mark.parametrize("suffix", ["７７", "@v2", "Ａ", ".７", ":７", "重", "\u3099v2"])
 def test_evaluate_tool_experience_decisions_mixed_short_and_extended_ids(suffix: str) -> None:
     from services.persona.tool_experience import evaluate_tool_experience_decisions
 
@@ -8123,6 +8154,52 @@ def test_consume_run_extended_id_single_item_boundaries(tmp_path: Path) -> None:
     assert len(zh_decs) == 1
     assert zh_decs[0]["cited_in_proposals"] is True
     assert zh_decs[0]["disposition"] == "retested"
+
+
+def test_consume_run_natural_language_prose_and_combining_mark_boundaries(tmp_path: Path) -> None:
+    exp = _make_citation_exp()
+    cref = exp["canonical_ref"]
+    cases = [
+        ("zh_full_open_paren", f"參考{cref}（上次逾時），本輪重測。", True, "retested"),
+        ("zh_ascii_open_paren", f"參考{cref}(上次逾時)，本輪重測。", True, "retested"),
+        ("zh_brackets_open_paren", f"【重測】{cref}（上次逾時），本輪重測。", True, "retested"),
+        ("qmark_bang", f"Retest {cref}?!", True, "retested"),
+        ("ellipsis", f"Retest {cref}...", True, "retested"),
+        ("zh_inline", f"引用{cref}重測", True, "retested"),
+        ("cjk_combining_3099", f"Retest: {cref}\u3099v2.", False, "not_referenced"),
+        ("cjk_combining_309a", f"Retest: {cref}\u309av2.", False, "not_referenced"),
+        ("latin_combining_0301", f"Retest: {cref}\u0301v2.", False, "not_referenced"),
+        ("qmark_bang_ext", f"Retest: {cref}?!v2.", False, "not_referenced"),
+        ("ellipsis_ext", f"Retest: {cref}...v2.", False, "not_referenced"),
+        ("double_colon_ext", f"Retest: {cref}::x.", False, "not_referenced"),
+    ]
+    for name, reason, expected_cited, expected_disp in cases:
+        prompts: list[str] = []
+        pkt = _run_isolated_consume_run_citation_case(
+            tmp_path / name,
+            experiences=[exp],
+            captured_prompts=prompts,
+            build_proposals=lambda real_id, r=reason: [
+                {
+                    "kind": "no_action",
+                    "reason": r,
+                    "evidence_refs": [],
+                    "case_file_item_ids": [real_id],
+                    "parameters": {"tool_experience_disposition": "retested"},
+                }
+            ],
+        )
+        assert len(prompts) == 1 and cref in prompts[0], name
+        cycle = pkt["persona_cycle"]
+        assert pkt["status"] == "closed", name
+        assert cycle.get("failure_reason") is None, name
+        decs = cycle["tool_experience_decisions"]
+        assert len(decs) == 1, name
+        assert decs[0]["cited_in_proposals"] is expected_cited, f"{name}: {decs[0]}"
+        assert decs[0]["disposition"] == expected_disp, f"{name}: {decs[0]}"
+        tu = cycle.get("tool_use") or {}
+        assert (tu.get("cited_tools") or []) == [], name
+        assert (tu.get("cited_native_targets") or []) == [], name
 
 
 @pytest.mark.parametrize("suffix", ["７７", "@v2", "Ａ", ".７"])

@@ -3503,20 +3503,33 @@ _REF_UNAMBIGUOUS_PROSE_PUNCT = frozenset({
     ",", ";",
     "。", "，", "、", "；", "：", "！", "？", "—", "–", "…",
 })
-_REF_RIGHT_SENTENCE_PUNCT = frozenset({".", ":", "?", "!", "．"})
+_REF_RIGHT_TERMINAL_PUNCT = frozenset({".", "．", "?", "!"})
+_REF_BRACKET_QUOTE_CATS = frozenset({"Ps", "Pi", "Pe", "Pf"})
 
 
 def _is_cjk_prose_char(ch: str) -> bool:
+    if unicodedata.category(ch) != "Lo":
+        return False
     code = ord(ch)
     return (
-        0x3040 <= code <= 0x30FF       # Hiragana & Katakana
-        or 0x3100 <= code <= 0x312F    # Bopomofo
+        0x3040 <= code <= 0x30FF       # Hiragana & Katakana letters
+        or 0x3100 <= code <= 0x312F    # Bopomofo letters
         or 0x31F0 <= code <= 0x31FF    # Katakana Phonetic Extensions
         or 0x3400 <= code <= 0x4DBF    # CJK Unified Ideographs Extension A
         or 0x4E00 <= code <= 0x9FFF    # CJK Unified Ideographs
         or 0xAC00 <= code <= 0xD7AF    # Hangul Syllables
         or 0xF900 <= code <= 0xFAFF    # CJK Compatibility Ideographs
         or 0x20000 <= code <= 0x2FA1F  # CJK Unified Ideographs Ext B-F & Compat Supplement
+    )
+
+
+def _is_immediate_right_boundary_char(ch: str) -> bool:
+    return (
+        ch.isspace()
+        or ch in _REF_RIGHT_CLOSING_CHARS
+        or ch in _REF_UNAMBIGUOUS_PROSE_PUNCT
+        or _is_cjk_prose_char(ch)
+        or unicodedata.category(ch) in _REF_BRACKET_QUOTE_CATS
     )
 
 
@@ -3528,29 +3541,22 @@ def _is_valid_left_boundary(text: str, start: int) -> bool:
         return True
     if _is_cjk_prose_char(ch):
         return True
-    return unicodedata.category(ch) in {"Ps", "Pi"}
+    return unicodedata.category(ch) in _REF_BRACKET_QUOTE_CATS
 
 
 def _is_valid_right_boundary(text: str, end: int) -> bool:
     if end == len(text):
         return True
     ch = text[end]
-    if ch.isspace() or ch in _REF_RIGHT_CLOSING_CHARS or ch in _REF_UNAMBIGUOUS_PROSE_PUNCT:
+    if _is_immediate_right_boundary_char(ch):
         return True
-    if _is_cjk_prose_char(ch):
-        return True
-    if unicodedata.category(ch) in {"Pe", "Pf"}:
-        return True
-    if ch in _REF_RIGHT_SENTENCE_PUNCT:
-        if end + 1 == len(text):
-            return True
-        nxt = text[end + 1]
-        return (
-            nxt.isspace()
-            or nxt in _REF_RIGHT_CLOSING_CHARS
-            or nxt in _REF_UNAMBIGUOUS_PROSE_PUNCT
-            or unicodedata.category(nxt) in {"Pe", "Pf"}
-        )
+    if ch == ":":
+        return end + 1 == len(text) or _is_immediate_right_boundary_char(text[end + 1])
+    if ch in _REF_RIGHT_TERMINAL_PUNCT:
+        idx = end + 1
+        while idx < len(text) and text[idx] in _REF_RIGHT_TERMINAL_PUNCT:
+            idx += 1
+        return idx == len(text) or _is_immediate_right_boundary_char(text[idx])
     return False
 
 
