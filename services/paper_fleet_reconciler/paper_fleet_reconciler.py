@@ -4050,29 +4050,26 @@ def _validate_strict_binding_id_value(
 
 
 _MAX_SCOPE_CONTAINER_DEPTH = 4
+_SCOPE_CONTAINER_KEYS = ("metadata", "policy_envelope", "correlation_envelope")
 
 
 def _iter_scope_containers(
     obj: Mapping[str, Any],
     *,
     label: str,
-    include_correlation: bool = False,
+    include_correlation: bool = True,
 ) -> tuple[List[tuple[Mapping[str, Any], str, bool]], Optional[str]]:
     """Collect ``obj`` plus nested ``metadata``/``policy_envelope`` (and optional ``correlation_envelope``) containers."""
     containers: List[tuple[Mapping[str, Any], str, bool]] = []
-    queue: List[tuple[Mapping[str, Any], str, int]] = [(obj, label, 0)]
+    sub_keys = _SCOPE_CONTAINER_KEYS if include_correlation else ("metadata", "policy_envelope")
+    queue: List[tuple[Mapping[str, Any], str, int, bool]] = [(obj, label, 0, False)]
     seen_ids: Set[int] = {id(obj)}
     q_idx = 0
     while q_idx < len(queue):
-        cur, cur_label, depth = queue[q_idx]
+        cur, cur_label, depth, is_corr = queue[q_idx]
         q_idx += 1
-        containers.append((cur, cur_label, False))
-        if include_correlation and "correlation_envelope" in cur and cur["correlation_envelope"] is not None:
-            env = cur["correlation_envelope"]
-            if not isinstance(env, Mapping):
-                return ([], f"{cur_label}.correlation_envelope must be a JSON object")
-            containers.append((env, f"{cur_label}.correlation_envelope", True))
-        for sub_key in ("metadata", "policy_envelope"):
+        containers.append((cur, cur_label, is_corr))
+        for sub_key in sub_keys:
             if sub_key in cur and cur[sub_key] is not None:
                 sub = cur[sub_key]
                 if not isinstance(sub, Mapping):
@@ -4080,13 +4077,15 @@ def _iter_scope_containers(
                 if depth >= _MAX_SCOPE_CONTAINER_DEPTH:
                     return (
                         [],
-                        f"{cur_label}.{sub_key} exceeds maximum metadata/policy_envelope nesting depth",
+                        f"{cur_label}.{sub_key} exceeds maximum scope container nesting depth",
                     )
                 sub_id = id(sub)
                 if sub_id in seen_ids:
                     return ([], f"{cur_label}.{sub_key} contains cyclic reference")
                 seen_ids.add(sub_id)
-                queue.append((sub, f"{cur_label}.{sub_key}", depth + 1))
+                queue.append(
+                    (sub, f"{cur_label}.{sub_key}", depth + 1, is_corr or (sub_key == "correlation_envelope"))
+                )
     return (containers, None)
 
 
@@ -4145,7 +4144,7 @@ def _validate_optional_binding_aliases(
     containers, container_err = _iter_scope_containers(
         entry,
         label=field_label,
-        include_correlation=False,
+        include_correlation=True,
     )
     if container_err is not None:
         return container_err
@@ -4341,7 +4340,7 @@ def _validate_paper_scope_fields(
         for key in _PAPER_SCOPE_SCALAR_KEYS:
             if key in cur and cur[key] != "paper":
                 return f"{cur_label}.{key} must be 'paper', got {cur[key]!r}"
-        if check_reconciler and not is_corr and "reconciler" in cur and cur["reconciler"] != "paper_fleet_reconciler":
+        if check_reconciler and "reconciler" in cur and cur["reconciler"] != "paper_fleet_reconciler":
             return f"{cur_label}.reconciler must be 'paper_fleet_reconciler', got {cur['reconciler']!r}"
     return None
 
@@ -4428,12 +4427,8 @@ def _extract_optional_tenant_ids(
     if container_err is not None:
         return (None, container_err)
     found: List[tuple[str, str]] = []
-    for cur, cur_label, is_corr in containers:
-        cur_keys = (
-            ("tenant_id",)
-            if is_corr
-            else (("tenant_id", "lookup_tenant_id") if include_lookup else ("tenant_id",))
-        )
+    for cur, cur_label, _is_corr in containers:
+        cur_keys = ("tenant_id", "lookup_tenant_id") if include_lookup else ("tenant_id",)
         for key in cur_keys:
             if key not in cur:
                 continue
@@ -4494,7 +4489,7 @@ def extract_strict_event_tenant_id(payload: Mapping[str, Any]) -> tuple[Optional
     merged_tid, merged_err = _extract_optional_tenant_ids(
         payload,
         label="event",
-        include_lookup=False,
+        include_lookup=True,
     )
     if merged_err is not None or merged_tid is None:
         return (None, merged_err or "event tenant_id mismatch")
@@ -4514,7 +4509,7 @@ def _validate_outbox_payload_tenants(
     top_tid, top_err = _extract_optional_tenant_ids(
         outbox_payload,
         label=source_label,
-        include_lookup=False,
+        include_lookup=True,
     )
     if top_err is not None:
         mismatches.append(top_err)
@@ -4543,7 +4538,7 @@ def _validate_outbox_payload_tenants(
             cp_opt_tid, cp_opt_err = _extract_optional_tenant_ids(
                 cp,
                 label=f"{source_label}.chains[{jid!r}]",
-                include_lookup=False,
+                include_lookup=True,
             )
             if cp_opt_err is not None:
                 mismatches.append(cp_opt_err)
@@ -4619,6 +4614,33 @@ _ACTIVE_MONITORING_SESSION_STATUSES = frozenset(
     }
 )
 _ENDED_MONITORING_SESSION_STATUSES = frozenset({"ended", "stale", "failed"})
+_ENDED_SESSION_CONTRADICTORY_BOOL_KEYS = (
+    "active",
+    "is_active",
+    "running",
+    "is_running",
+    "alive",
+    "is_alive",
+    "live",
+    "is_live",
+    "paused",
+    "is_paused",
+    "draining",
+    "is_draining",
+    "pending_pause",
+    "starting",
+    "stopping",
+)
+_ENDED_SESSION_ROOT_STATUS_KEYS = (
+    "state",
+    "session_status",
+    "session_state",
+    "binding_status",
+    "binding_state",
+    "lifecycle_status",
+    "lifecycle_state",
+)
+_ENDED_SESSION_NESTED_STATUS_KEYS = ("status",) + _ENDED_SESSION_ROOT_STATUS_KEYS
 _PROTECTION_NEGATIVE_BOOL_KEYS = (
     "failed",
     "partial",
@@ -4666,7 +4688,7 @@ def _validate_protection_evidence_health(
     containers, container_err = _iter_scope_containers(
         obj,
         label=label,
-        include_correlation=False,
+        include_correlation=True,
     )
     if container_err is not None:
         return container_err
@@ -4770,7 +4792,7 @@ def _validate_stopped_worker_evidence(
     containers, container_err = _iter_scope_containers(
         worker,
         label=label,
-        include_correlation=False,
+        include_correlation=True,
     )
     if container_err is not None:
         return container_err
@@ -4891,7 +4913,7 @@ def _validate_retirement_proof(
     _rp_tid, rp_tid_err = _extract_optional_tenant_ids(
         retirement_proof,
         label="retirement_proof",
-        include_lookup=False,
+        include_lookup=True,
     )
     if rp_tid_err is not None:
         return (False, binding_id, rp_tid_err)
@@ -4949,7 +4971,7 @@ def classify_outbox_binding_protection(
     desired_containers, desired_container_err = _iter_scope_containers(
         desired_state,
         label="desired_state",
-        include_correlation=False,
+        include_correlation=True,
     )
     if desired_container_err is not None:
         base_result["status"] = "malformed_desired_state"
@@ -4999,7 +5021,7 @@ def classify_outbox_binding_protection(
     desired_tid, desired_tid_err = _extract_optional_tenant_ids(
         desired_state,
         label="desired_state",
-        include_lookup=False,
+        include_lookup=True,
     )
     if desired_tid_err is not None:
         base_result["status"] = "malformed_desired_state"
@@ -5033,7 +5055,7 @@ def classify_outbox_binding_protection(
     fleet_containers, fleet_container_err = _iter_scope_containers(
         fleet_state,
         label="fleet_state",
-        include_correlation=False,
+        include_correlation=True,
     )
     if fleet_container_err is not None:
         base_result["status"] = "malformed_fleet_state"
@@ -5072,7 +5094,7 @@ def classify_outbox_binding_protection(
     fleet_tid, fleet_tid_err = _extract_optional_tenant_ids(
         fleet_state,
         label="fleet_state",
-        include_lookup=False,
+        include_lookup=True,
     )
     if fleet_tid_err is not None:
         base_result["status"] = "malformed_fleet_state"
@@ -5144,7 +5166,7 @@ def classify_outbox_binding_protection(
                 w_tid, w_tid_err = _extract_optional_tenant_ids(
                     worker,
                     label=f"fleet_state.workers[{bid}]",
-                    include_lookup=False,
+                    include_lookup=True,
                 )
                 if w_tid_err is not None and matched_worker_tenant_err is None:
                     matched_worker_tenant_err = (bid, w_tid_err)
@@ -5267,29 +5289,41 @@ def classify_outbox_binding_protection(
                             s_containers, s_container_err = _iter_scope_containers(
                                 session,
                                 label=f"fleet_state.monitoring_sessions[{s_bid}]",
-                                include_correlation=False,
+                                include_correlation=True,
                             )
                             if s_container_err is not None:
                                 matched_session_contra_err = (s_bid, s_container_err)
                             else:
-                                for s_meta, s_meta_label, _is_corr in s_containers[1:]:
-                                    for m_active_key in ("active", "is_active", "running", "is_running"):
-                                        if s_meta.get(m_active_key) is True:
+                                for s_idx, (s_obj, s_obj_label, _is_corr) in enumerate(s_containers):
+                                    for flag_key in _ENDED_SESSION_CONTRADICTORY_BOOL_KEYS:
+                                        if s_idx == 0 and flag_key == "active" and s_obj.get(flag_key) is None:
+                                            continue
+                                        if flag_key in s_obj and s_obj[flag_key] is not False:
                                             matched_session_contra_err = (
                                                 s_bid,
-                                                f"{s_meta_label} has contradictory {m_active_key}=true",
+                                                f"{s_obj_label} has contradictory {flag_key!r}: {s_obj[flag_key]!r}",
                                             )
                                             break
                                     if matched_session_contra_err is not None:
                                         break
-                                    if (
-                                        isinstance(s_meta.get("status"), str)
-                                        and s_meta["status"].strip().lower() in _ACTIVE_MONITORING_SESSION_STATUSES
-                                    ):
-                                        matched_session_contra_err = (
-                                            s_bid,
-                                            f"{s_meta_label} has contradictory active status {s_meta['status']!r}",
-                                        )
+                                    status_keys = (
+                                        _ENDED_SESSION_ROOT_STATUS_KEYS
+                                        if s_idx == 0
+                                        else _ENDED_SESSION_NESTED_STATUS_KEYS
+                                    )
+                                    for sk in status_keys:
+                                        if sk in s_obj and s_obj[sk] is not None:
+                                            raw_sk = s_obj[sk]
+                                            if (
+                                                not isinstance(raw_sk, str)
+                                                or raw_sk.strip().lower() in _ACTIVE_MONITORING_SESSION_STATUSES
+                                            ):
+                                                matched_session_contra_err = (
+                                                    s_bid,
+                                                    f"{s_obj_label} has contradictory {sk!r}: {raw_sk!r}",
+                                                )
+                                                break
+                                    if matched_session_contra_err is not None:
                                         break
                     if matched_session_scope_err is None:
                         s_scope_err = _validate_paper_scope_fields(
@@ -5301,7 +5335,7 @@ def classify_outbox_binding_protection(
                     s_tid, s_tid_err = _extract_optional_tenant_ids(
                         session,
                         label=f"fleet_state.monitoring_sessions[{s_bid}]",
-                        include_lookup=False,
+                        include_lookup=True,
                     )
                     if s_tid_err is not None and matched_session_tenant_err is None:
                         matched_session_tenant_err = (s_bid, s_tid_err)
@@ -5467,7 +5501,7 @@ def classify_outbox_binding_protection(
             item_tid, item_tid_err = _extract_optional_tenant_ids(
                 item,
                 label=f"desired_state.excluded[{first_bid}]",
-                include_lookup=False,
+                include_lookup=True,
             )
             if item_tid_err is not None:
                 base_result["status"] = "malformed_desired_state"
@@ -5543,7 +5577,7 @@ def classify_outbox_binding_protection(
             rp_tid, rp_tid_err = _extract_optional_tenant_ids(
                 retirement_proof,
                 label="retirement_proof",
-                include_lookup=False,
+                include_lookup=True,
             )
             if rp_tid_err is not None:
                 base_result["status"] = "contradictory_retirement_proof"
@@ -5592,7 +5626,7 @@ def classify_outbox_binding_protection(
             rp_tid, _rp_tid_err = _extract_optional_tenant_ids(
                 retirement_proof,
                 label="retirement_proof",
-                include_lookup=False,
+                include_lookup=True,
             )
             all_proof_tenants = set(base_tenants)
             if rp_tid is not None:
@@ -5660,27 +5694,67 @@ def validate_positive_applied_event_proof(
     if not isinstance(entry, Mapping):
         return (False, "proof entry must be a JSON object")
     pk = frozenset(payload_keys) if payload_keys is not None else frozenset()
-    for bad_key in ("error", "errors", "failure", "failures", "last_error", "not_found"):
-        if bad_key not in pk and bad_key in entry:
-            return (False, f"proof entry contains {bad_key!r} field")
-    for neg_key in ("failed", "partial", "truncated", "incomplete"):
-        if neg_key not in pk and neg_key in entry and entry[neg_key] is not False:
-            return (False, f"proof entry has non-false {neg_key!r} flag: {entry[neg_key]!r}")
+    proof_containers, proof_container_err = _iter_scope_containers(
+        entry,
+        label="proof entry",
+        include_correlation=True,
+    )
+    if proof_container_err is not None:
+        return (False, proof_container_err)
+    proof_bad_keys = ("error", "errors", "failure", "failures", "last_error", "not_found")
+    proof_neg_keys = (
+        "failed",
+        "partial",
+        "truncated",
+        "incomplete",
+        "paused",
+        "is_paused",
+        "draining",
+        "is_draining",
+        "pending_pause",
+    )
+    for c_idx, (cur, cur_label, is_corr) in enumerate(proof_containers):
+        if c_idx == 0:
+            for bad_key in proof_bad_keys:
+                if bad_key not in pk and bad_key in cur:
+                    return (False, f"{cur_label} contains {bad_key!r} field")
+            for neg_key in proof_neg_keys:
+                if neg_key not in pk and neg_key in cur and cur[neg_key] is not False:
+                    return (False, f"{cur_label} has non-false {neg_key!r} flag: {cur[neg_key]!r}")
+            for flag in _POSITIVE_APPLIED_BOOL_KEYS:
+                if flag not in pk and flag in cur and cur[flag] is not True:
+                    return (
+                        False,
+                        f"non-positive or non-boolean {flag!r} flag: {cur[flag]!r}",
+                    )
+            if "status" not in pk and "status" in cur:
+                raw_status = cur["status"]
+                if not isinstance(raw_status, str) or raw_status not in _POSITIVE_APPLIED_PROOF_STATUSES:
+                    return (False, f"unsupported or non-positive status: {raw_status!r}")
+        else:
+            top_seg = cur_label[len("proof entry."):].split(".", 1)[0]
+            if is_corr or top_seg not in pk:
+                for bad_key in proof_bad_keys:
+                    if bad_key in cur:
+                        return (False, f"{cur_label} contains {bad_key!r} field")
+                for neg_key in proof_neg_keys:
+                    if neg_key in cur and cur[neg_key] is not False:
+                        return (False, f"{cur_label} has non-false {neg_key!r} flag: {cur[neg_key]!r}")
+                for flag in _POSITIVE_APPLIED_BOOL_KEYS:
+                    if flag in cur and cur[flag] is not True:
+                        return (
+                            False,
+                            f"{cur_label} has non-positive or non-boolean {flag!r} flag: {cur[flag]!r}",
+                        )
+                if "status" in cur:
+                    raw_status = cur["status"]
+                    if not isinstance(raw_status, str) or raw_status not in _POSITIVE_APPLIED_PROOF_STATUSES:
+                        return (False, f"{cur_label} has unsupported or non-positive status: {raw_status!r}")
     scope_err = _validate_paper_scope_fields(entry, label="proof entry")
     if scope_err is not None:
         return (False, scope_err)
     if "event" not in pk and "event" in entry:
         return (False, "unsupported nested 'event' field in applied event proof")
-    for flag in _POSITIVE_APPLIED_BOOL_KEYS:
-        if flag not in pk and flag in entry and entry[flag] is not True:
-            return (
-                False,
-                f"non-positive or non-boolean {flag!r} flag: {entry[flag]!r}",
-            )
-    if "status" not in pk and "status" in entry:
-        raw_status = entry["status"]
-        if not isinstance(raw_status, str) or raw_status not in _POSITIVE_APPLIED_PROOF_STATUSES:
-            return (False, f"unsupported or non-positive status: {raw_status!r}")
     has_explicit_positive = _has_explicit_positive_applied_assertion(entry, pk)
     has_complete_persisted_event_shape = (
         isinstance(entry.get("event_id"), str)
@@ -5828,6 +5902,20 @@ def _verify_applied_event_result(
     if status == "not_found":
         if "error" in result or any(result.get(flag) is True for flag in _POSITIVE_APPLIED_BOOL_KEYS):
             return ("error", "contradictory not_found applied_event_checker result", None)
+        nf_containers, nf_container_err = _iter_scope_containers(
+            result,
+            label="not_found result",
+            include_correlation=True,
+        )
+        if nf_container_err is not None:
+            return ("error", f"contradictory not_found applied_event_checker result: {nf_container_err}", None)
+        for cur, cur_label, _is_corr in nf_containers[1:]:
+            for bad_key in ("error", "errors", "failure", "failures", "last_error"):
+                if bad_key in cur:
+                    return ("error", f"contradictory not_found {cur_label} contains {bad_key!r}", None)
+            for flag in _POSITIVE_APPLIED_BOOL_KEYS:
+                if cur.get(flag) is True:
+                    return ("error", f"contradictory not_found {cur_label} has {flag!r}=true", None)
         nf_scope_err = _validate_paper_scope_fields(result, label="not_found result")
         if nf_scope_err is not None:
             return ("error", nf_scope_err, None)
@@ -5927,6 +6015,24 @@ def _verify_applied_event_result(
         if not isinstance(result["event"], Mapping):
             return ("error", "applied_event_checker 'event' must be a mapping", None)
         event_obj = result["event"]
+        outer_containers, outer_container_err = _iter_scope_containers(
+            result,
+            label="outer proof",
+            include_correlation=True,
+        )
+        if outer_container_err is not None:
+            return ("error", outer_container_err, None)
+        for cur, cur_label, _is_corr in outer_containers[1:]:
+            for bad_key in ("error", "errors", "failure", "failures", "last_error", "not_found"):
+                if bad_key in cur:
+                    return ("error", f"contradictory {cur_label} contains {bad_key!r}", None)
+            for flag in _POSITIVE_APPLIED_BOOL_KEYS:
+                if flag in cur and cur[flag] is not True:
+                    return (
+                        "error",
+                        f"contradictory {cur_label} {flag!r} flag: {cur[flag]!r}",
+                        None,
+                    )
     else:
         event_obj = result
 
@@ -8071,7 +8177,7 @@ def _collect_plausible_affected_keys(
             _add_binding_alias_targets(cur)
             if depth >= _MAX_SCOPE_CONTAINER_DEPTH:
                 continue
-            for sub_key in ("metadata", "policy_envelope"):
+            for sub_key in _SCOPE_CONTAINER_KEYS:
                 sub = cur.get(sub_key)
                 if isinstance(sub, Mapping):
                     sub_id = id(sub)

@@ -373,6 +373,11 @@ _APPLIED_FILE_NEGATIVE_BOOL_KEYS = (
     "errored",
     "has_more",
     "more_available",
+    "paused",
+    "is_paused",
+    "draining",
+    "is_draining",
+    "pending_pause",
 )
 _APPLIED_FILE_POSITIVE_BOOL_KEYS = (
     "verified",
@@ -436,7 +441,7 @@ def _validate_applied_events_file_counts(
     containers, container_err = _iter_scope_containers(
         raw,
         label="--applied-events-file root",
-        include_correlation=False,
+        include_correlation=True,
     )
     if container_err is not None:
         return container_err
@@ -473,7 +478,7 @@ def _extract_applied_events_file_root_tenants(
     containers, container_err = _iter_scope_containers(
         raw,
         label="--applied-events-file root",
-        include_correlation=False,
+        include_correlation=True,
     )
     if container_err is not None:
         return (None, None, container_err)
@@ -563,7 +568,7 @@ def validate_applied_events_file_root(raw: Mapping[str, Any]) -> tuple[bool, Opt
     containers, container_err = _iter_scope_containers(
         raw,
         label="--applied-events-file root",
-        include_correlation=False,
+        include_correlation=True,
     )
     if container_err is not None:
         return (False, container_err)
