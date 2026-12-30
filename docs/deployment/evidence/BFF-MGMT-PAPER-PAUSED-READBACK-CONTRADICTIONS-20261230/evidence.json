@@ -28,7 +28,7 @@
     "witness_tests": "#9530 -k 'mutated_source or contradictory_paused_book or two_member_subtotal': 64 passed, 4 failed. The 4 are CONTRADICTORY_QINGHE_BOOK without summary scalars: the product group is the two-book subtotal, but the witness reports inline_pnl_mismatch, metric_mismatch:pnl and pulse_stale_against_unchanged_source instead of pnl_group_value_mismatch.",
     "test_bff_pm12_persona_league.py": "554 passed (213 s)",
     "related_suites": "trading pulse, snapshot freshness, monitoring session, account lineage, ledger book, strategy metrics, read-model router, paused paper readback, cockpit trading/P&L/management, real read models and acceptance/test_trading_pulse_operator.py on this branch: 532 passed (277 s)",
-    "guards": "see handoff"
+    "guards": "diff_budget exit 0 against origin/dev (production net +38, test +161, docs/evidence +44); git diff --check exit 0; no tracked execute-plans mirror"
   },
   "limits_and_residuals": [
     "deployment_stage is also read literally ahead of the paused proof, by scope admission (binding) and record matching (summary); identical on origin/dev and not changed here. Binding deployment_stage paper_running, blank or unknown: the binding is not admitted and total_pnl is the other two books (16072.837509). ' Paper ': a separate stage group, total_pnl null. live: not in the paper subtotal; total_pnl is null on an expired heartbeat and 16072.837509 on a fresh one. Summary deployment_stage other than the binding's exact value, including paper_running and ' Paper ': summary not matched, book excluded. Changing this would alter unpaused reads and global stage handling, outside this task.",
