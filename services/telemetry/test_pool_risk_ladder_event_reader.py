@@ -85,7 +85,8 @@ def postgres():
                         """)
                         await conn.copy_records_to_table(
                             "telemetry_events", columns=["event_id", "event_type", "created_at", "payload"],
-                            records=[(e["event_id"], e["event_type"], datetime.fromisoformat(e["created_at"]),
+                            records=[(e["event_id"], e["event_type"],
+                                      datetime.fromisoformat(e.get("stored_at", e["created_at"])),
                                       json.dumps(e)) for e in events],
                         )
                     finally:
@@ -1697,7 +1698,7 @@ def test_r50_an_equal_read_elsewhere_does_not_excuse_an_omitted_one(
 # R51: a row stamped with a read time needs that read, and an older row answers only to what its writer saw.
 
 
-def _assert_refused_until_complete(postgres, tmp_path, monkeypatch, path, listed, full):
+def _assert_refused_until_complete(postgres, tmp_path, monkeypatch, path, listed, full, *, ingest=None):
     """Starts over a list missing a read stay refused; the complete list then matches a fresh replay."""
     fresh = _fresh(tmp_path, full)
     source = postgres(listed)
@@ -1705,7 +1706,7 @@ def _assert_refused_until_complete(postgres, tmp_path, monkeypatch, path, listed
         served = _upgrade(path, listed, source, listed, _through(listed))
         assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
         _assert_probes(monkeypatch, served, fresh, full, passes=False)
-    source = postgres(full)
+    source = postgres(full if ingest is None else ingest)
     served = _upgrade(path, full, source, full, _through(full))
     assert served["pool_drawdown_ladder_history"]["history_complete"] is True
     assert _risk(served) == _risk(fresh)
@@ -1902,7 +1903,8 @@ def test_r53_a_late_day_without_policy_borrows_no_earlier_read(postgres, tmp_pat
     full = [*prefix, three, four, moved, carry]
     _assert_refused_until_complete(
         postgres, tmp_path, monkeypatch, path,
-        sorted(listed, key=lambda e: e["created_at"]), sorted(full, key=lambda e: e["created_at"]))
+        sorted(listed, key=lambda e: e["created_at"]), sorted(full, key=lambda e: e["created_at"]),
+        ingest=full)  # as it arrived: what follows the last arrival was never read
 
 
 @pytest.mark.parametrize("hours", [("07", "08", "09", "10"), ("05",)])
@@ -1929,3 +1931,119 @@ def test_r53_the_reader_returns_the_older_writers_plain_tail(
         assert served["pool_drawdown_ladder_history"]["history_complete"] is True
         assert _risk(served) == _risk(fresh)
     _assert_probes(monkeypatch, served, fresh, events, passes=True)
+
+
+# R54: only a read the older writer accepted and would write is a witness, up to what it had read.
+
+
+def _r54_case(variant):
+    """``(older, listed)`` in ingest order: what the older writer folded, and a list missing its 04Z read."""
+    shape = "same_day_switch" if variant == "retired_binding" else "same_day"
+    prefix, (early, three, four, tail), _, carry = _r50_case(shape, True)
+    if variant == "after_arrival":
+        early = dict(early, created_at=_r53_at(early, "04:30"))
+        return [*prefix, three, four, tail], [*prefix, three, tail, early, carry], four, carry
+    if variant in ("drawdown_snapshot", "unknown_valuation"):
+        early = copy.deepcopy(early)
+        early["event_type"] = "drawdown_snapshot" if variant == "drawdown_snapshot" else "pnl_snapshot"
+        early["metrics"] = {"drawdown_pct": 0}
+        early["metadata"].pop("account_facts", None)
+    return [*prefix, three, early, four, tail], [*prefix, three, early, tail, carry], four, carry
+
+
+def _r54_refused_until_complete(postgres, tmp_path, monkeypatch, path, start, listed, ingest):
+    """``ingest`` is the database order of the whole history; ``listed`` misses a read of it."""
+    by_time = sorted(ingest, key=lambda e: e["created_at"])
+    fresh = _fresh(tmp_path, by_time)
+    ordered = sorted(listed, key=lambda e: e["created_at"])
+    if start == "no_source":
+        _boot_without_inventory(path, ordered)
+    source = postgres(listed)
+    for _ in range(2):
+        served = _upgrade(path, ordered, source, ordered, _through(ordered))
+        assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
+        _assert_probes(monkeypatch, served, fresh, by_time, passes=False)
+    source = postgres(ingest)
+    for _ in range(2):
+        served = _upgrade(path, by_time, source, by_time, _through(by_time))
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert _risk(served) == _risk(fresh)
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+@pytest.mark.parametrize("variant", [
+    "retired_binding", "drawdown_snapshot", "unknown_valuation", "after_arrival",
+])
+def test_r54_a_read_that_wrote_nothing_excuses_no_omission(
+    postgres, tmp_path, monkeypatch, start, variant,
+):
+    older, listed, omitted, carry = _r54_case(variant)
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    # The whole history, ingested as the older writer saw it; later deliveries follow.
+    seen = {e["event_id"] for e in older}
+    ingest = [*older, *(e for e in listed if e["event_id"] not in seen)]
+    assert omitted["event_id"] not in {e["event_id"] for e in listed}
+    _r54_refused_until_complete(postgres, tmp_path, monkeypatch, path, start, listed, ingest)
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+@pytest.mark.parametrize("tail_read", [True, False])
+@pytest.mark.parametrize("lost", [False, True])
+def test_r54_an_earlier_days_late_policy_is_the_last_write(
+    postgres, tmp_path, monkeypatch, start, tail_read, lost,
+):
+    """The older writer kept the claimed day's date over a late earlier read, with or without a tail."""
+    prefix, (_, three, four, tail), _, carry = _r50_case("same_day", True)
+    day = date.fromisoformat(tail["created_at"][:10]) - timedelta(days=1)
+    late = _r53_copy(four, created_at=f"{day}T07{four['created_at'][13:]}")
+    _v4(late)
+    older = [*prefix, three, late, *([tail] if tail_read else [])]
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    ingest = [*older, carry]
+    by_time = sorted(ingest, key=lambda e: e["created_at"])
+    if lost:  # without the late read nothing states what the older writer held
+        listed = [e for e in ingest if e is not late]
+        _r54_refused_until_complete(postgres, tmp_path, monkeypatch, path, start, listed, ingest)
+        return
+    if start == "no_source":
+        _boot_without_inventory(path, by_time)
+    fresh = _fresh(tmp_path, by_time)
+    source = postgres(ingest)
+    for _ in range(2):
+        served = _upgrade(path, by_time, source, by_time, _through(by_time))
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert _risk(served) == _risk(fresh)
+    _assert_probes(monkeypatch, served, fresh, by_time, passes=True)
+
+
+@pytest.mark.parametrize("by", ["id", "instant"])
+@pytest.mark.parametrize("change, reason", [
+    ({}, None),
+    ({"padding": "x" * (32 * 1024 * 1024)}, "ladder_byte_limit"),
+    ({"stored_at": "03:00"}, "ladder_order_conflict"),
+    ({"runtime_id": "wrong"}, "ladder_identity_conflict"),
+    ({"event_type": "pnl_snapshot"}, None),
+])
+def test_r54_a_read_named_for_its_order_is_bounded_and_checked(postgres, by, change, reason):
+    anchor = _history(0, True)[0]
+    day = anchor["created_at"][:11]
+    anchor["created_at"] = f"{day}06:00:00+00:00"
+    named = {**anchor, "event_id": "named", "event_type": "heartbeat", "metadata": {},
+             "created_at": f"{day}02:00:00+00:00", **change}
+    if "stored_at" in change:  # the database disagrees with the payload about when it was read
+        named["stored_at"] = f"{day}{change['stored_at']}:00+00:00"
+    stored_at = named.get("stored_at", named["created_at"])
+    ask = {"order_event_ids": ["named"]} if by == "id" else {
+        "order_event_ids": ["absent"], "order_instants": [stored_at]}
+    scope = _scope([anchor])
+    read = postgres([named, anchor]).pool_risk_ladder_events
+    result = read(**scope, **ask)
+    if reason is not None:
+        assert result == {"complete": False, "reason": reason}
+    elif change.get("event_type") == "pnl_snapshot":  # a history event: the inventory must list it
+        assert result == {"complete": False, "reason": "ladder_coverage_gap"}
+    else:
+        assert result["complete"]
+        assert [a["event_id"] for a in result["order_anchors"]] == ["named"]

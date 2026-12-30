@@ -1303,15 +1303,22 @@ def build_postgres_event_reader(
         # The sample above can drop the reads an older writer ended on: fetch those by name, for
         # their ingest position only. They are not events of the history.
         order_sql = f"""
-            SELECT probe.* FROM unnest($1::text[]) AS ids(bid)
-            CROSS JOIN LATERAL (
-                (SELECT event_id, ingested_seq, payload FROM {table}
-                 WHERE {owned} AND event_id = ANY($3::text[]) LIMIT 8)
-                UNION
-                (SELECT DISTINCT ON (created_at) event_id, ingested_seq, payload FROM {table}
-                 WHERE {owned} AND created_at = ANY($4::timestamptz[])
-                 ORDER BY created_at, ingested_seq)
-            ) probe
+            SELECT event_id, event_type, created_at, ingested_seq,
+                   CASE WHEN sum(octet_length(payload::text)) OVER (
+                            ORDER BY created_at, ingested_seq, event_id) <= 33554432
+                        THEN payload END AS payload
+            FROM (
+                SELECT probe.* FROM unnest($1::text[]) AS ids(bid)
+                CROSS JOIN LATERAL (
+                    (SELECT event_id, event_type, created_at, ingested_seq, payload FROM {table}
+                     WHERE {owned} AND event_id = ANY($3::text[]) LIMIT 8)
+                    UNION
+                    (SELECT DISTINCT ON (created_at) event_id, event_type, created_at, ingested_seq, payload
+                     FROM {table}
+                     WHERE {owned} AND created_at = ANY($4::timestamptz[])
+                     ORDER BY created_at, ingested_seq)
+                ) probe
+            ) named
         """
         pool = await _get_pool(5.0)
         anchors: list[dict[str, Any]] = []
@@ -1326,11 +1333,23 @@ def build_postgres_event_reader(
                         order_sql, binding_ids, identity["tenant_id"], order_event_ids, order_instants,
                         timeout=5.0,
                     ):
+                        # A named read that cannot be checked proves no order, and hides what it was.
+                        if row["payload"] is None:
+                            return {"complete": False, "reason": "ladder_byte_limit"}
                         event = _json.loads(row["payload"])
-                        if (isinstance(event, dict) and event.get("event_id") == row["event_id"]
-                                and _ladder_binding(event, identity, binding_ids) is not None):
-                            anchors.append({"event_id": row["event_id"], "created_at": event.get("created_at"),
-                                            "ingested_seq": row["ingested_seq"]})
+                        if (not isinstance(event, dict) or event.get("event_id") != row["event_id"]
+                                or event.get("event_type") != row["event_type"]):
+                            return {"complete": False, "reason": "ladder_event_conflict"}
+                        if _ladder_binding(event, identity, binding_ids) is None:
+                            return {"complete": False, "reason": "ladder_identity_conflict"}
+                        try:
+                            created = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00"))
+                        except (KeyError, AttributeError, ValueError):
+                            created = None
+                        if (created != row["created_at"] or not isinstance(row["ingested_seq"], int)):
+                            return {"complete": False, "reason": "ladder_order_conflict"}
+                        anchors.append({"event_id": row["event_id"], "created_at": event["created_at"],
+                                        "ingested_seq": row["ingested_seq"]})
                 cursor = await conn.cursor(sql, binding_ids, identity["tenant_id"], timeout=5.0)
                 while True:
                     page = await cursor.fetch(100, timeout=5.0)
