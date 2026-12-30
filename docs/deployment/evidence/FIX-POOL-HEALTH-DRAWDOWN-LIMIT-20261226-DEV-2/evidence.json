@@ -1,4 +1,39 @@
 {
+  "r54": {
+    "scope": "Codex2 reopen of #9452 @e79512e5e8: rejected or non-writing reads excused an omitted read; the dated fallback read past the known arrival; a late earlier-day write was refused behind a later tail; reads named for their order fetched unbounded payloads and trusted payload time only.",
+    "fixes": [
+      "A witness must be a read that writes policy (runtime_state_snapshot, heartbeat, or a known-valuation pnl_snapshot) and, once the projection has counted a binding rejection, one the rollover rules accept in ingest order (the older writer) or in either ingest or time order (this writer and verified replay).",
+      "A claim without a read time must also end on its value among reads ingested up to the older writer's known arrival.",
+      "A late earlier-day write is judged from the last policy write up to that arrival plus a read of the claimed day before it; the tail's own day is not considered.",
+      "The order_anchors read returns payloads within 32 MiB cumulative (else ladder_byte_limit) and checks event id, type, identity and database time; a conflict makes the read incomplete."
+    ],
+    "persisted_state": "No new writer, table, schedule or persisted byte.",
+    "read_bound": "Order read: same read-only transaction and 30 s deadline, at most 8 ids and 8 instants per call over at most 64 bindings, payloads capped at 32 MiB in SQL.",
+    "limits": [
+      "Rejections are known only as the projection's counter; with no counted rejection every listed read of a writing kind may witness.",
+      "Ingest order must be the order the older writer projected. r53's late-day recovery now runs with the database in arrival order, not time order."
+    ],
+    "verification": [
+      {
+        "command": "pytest -k r54 test_pool_risk_ladder_event_reader.py with e79512e5e8 production code",
+        "result": "18 failed (6 reader, 12 upgrade); 8 controls passed"
+      },
+      {
+        "command": "pytest -n 6 test_pool_risk_snapshot.py test_pool_risk_ladder_event_reader.py",
+        "result": "1400 passed, 4 skipped, exit 0, 328 s"
+      },
+      {
+        "command": "pytest -n 6 services/telemetry --ignore=<the two pool-risk files>",
+        "result": "825 passed, 1 failed, 3 skipped; the failure compared timestamps one second apart in test_runtime_summary_ledger_book.py, which then passed 3 of 3 reruns"
+      },
+      {
+        "command": "pytest test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py",
+        "result": "53 passed, exit 0"
+      }
+    ],
+    "ci_grouping_note": "26 r54 cases join telemetry-pool-risk; only the remote run proves the group total.",
+    "manifest_sync_required": true
+  },
   "r53": {
     "scope": "Codex2 reopen of #9452 @68a43aae9f: a same-instant event moved the older writer's cutoff; a late earlier day borrowed an equal earlier read; the plain-heartbeat sample dropped the arrival that orders the reads.",
     "fixes": [
