@@ -3057,6 +3057,30 @@ def _duplicate_wake_holder(record: Any) -> str | None:
     return next(iter(holders)) if len(holders) == 1 else None
 
 
+def _holder_run_ended(
+    config: dict[str, Any], state: Mapping[str, Any], task_id: str, run: str,
+    records: Mapping[str, Any], lease: Mapping[str, Any],
+) -> bool:
+    """True if run held this task's lease and is shown to have ended.
+
+    Its own exit record, or else a delivery that records the lease it held:
+    another skipped wake naming the same run proves nothing.
+    """
+    worker = (state.get("workers") or {}).get(run)
+    if worker is not None:
+        return _worker_shows_exit(config, worker, run) and worker.get("task_id") == task_id
+    for event_id, record in records.items():
+        if _run_names(record, "lease_owner", "run_id") != {run}:
+            continue
+        intent = _delivery_intent(record)
+        if intent is None or intent.get("task_id") != task_id:
+            continue
+        refusal, exited = _prior_run_state(config, state, event_id, record, lease)
+        if not refusal and exited:
+            return True
+    return False
+
+
 def _unreleased_delivery(
     config: dict[str, Any], state: Mapping[str, Any], task_id: str, worktree_path: Path,
 ) -> bool:
@@ -3081,19 +3105,9 @@ def _unreleased_delivery(
         if valid_released:
             continue
         if holder := _duplicate_wake_holder(record):
-            # Its holder is judged through the delivery that actually leased;
-            # without one, only the holder's own exit record will do.
-            worker = (state.get("workers") or {}).get(holder)
-            if worker is not None:
-                if not _worker_shows_exit(config, worker, holder):
-                    return True
-                continue
-            if any(
-                _run_names(other, "run_id", "lease_owner", "active_run_id") == {holder}
-                for key, other in touching.items() if key != event_id
-            ):
-                continue
-            return True
+            if not _holder_run_ended(config, state, task_id, holder, touching, lease):
+                return True
+            continue
         if not (named or _has_lease_trace(record)):
             continue
         if _delivery_intent(record) is None:
@@ -4218,6 +4232,54 @@ def _verify_archive_payloads(
     return None, archived_bytes
 
 
+def _remove_archived_source(source: Path, holding: Path, checksum: str, mode: int) -> bool:
+    """Delete source only if it is still the archived file and nobody has it.
+
+    It is moved aside first, so a later write to the path makes a new file that
+    stays. The write lease then excludes every opener until the delete is done.
+    """
+    held = holding / "source"
+    os.rename(source, held)
+    try:
+        with ExitStack() as guards:
+            fd = _take_write_lease(held, guards, prefix="recovery_source")
+            info = os.fstat(fd)
+            digest = hashlib.sha256()
+            while chunk := os.read(fd, 1 << 20):
+                digest.update(chunk)
+            if (
+                stat.S_ISREG(info.st_mode)
+                and digest.hexdigest() == checksum
+                and stat.S_IMODE(info.st_mode) == mode
+            ):
+                held.unlink()
+                return True
+    finally:
+        if os.path.lexists(held):
+            # Never over whatever took the path meanwhile; then it stays held.
+            os.link(held, source, follow_symlinks=False)
+            held.unlink()
+    return False
+
+
+def _restore_would_overwrite_untracked(worktree_path: Path) -> bool:
+    """True if restoring tracked paths would write over a file git does not track."""
+    def names(*args: str) -> set[str]:
+        return set(_index_git(worktree_path, *args, "-z").split("\0")[:-1])
+
+    diff = ("--name-only", "--no-renames", "--ignore-submodules=none")
+    tracked = names("diff", *diff) | names("diff", "--cached", *diff)
+    # No exclude rules: restore overwrites ignored files too.
+    others = {name.rstrip("/") for name in names("ls-files", "--others")}
+
+    def parents(paths: set[str]) -> set[str]:
+        return {str(parent) for name in paths for parent in Path(name).parents}
+
+    return bool(
+        tracked & (others | parents(others)) or others & parents(tracked)
+    )
+
+
 def _quarantine_recovery_worktree(
     repo_root: Path,
     worktree_path: Path,
@@ -4250,6 +4312,8 @@ def _quarantine_recovery_worktree(
     source_head = current_head
     binding = dict(existing_archive) if existing_archive is not None else None
     try:
+        if _restore_would_overwrite_untracked(worktree_path):
+            return False, "recovery_tracked_untracked_overlap", binding
         if binding is None:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             ref_slug = _task_id_slug(task_id)
@@ -4441,17 +4505,25 @@ def _quarantine_recovery_worktree(
             )
             if restored.returncode:
                 return False, "recovery_wip_restore_failed", binding
-        for rel_path in remaining_untracked:
-            source = worktree_path / rel_path
-            payload, source_stat = read_regular_file_snapshot(source, source="recovery WIP")
-            if (hashlib.sha256(payload).hexdigest() != checksums[rel_path]
-                    or stat.S_IMODE(source_stat.st_mode) != file_modes[rel_path]):
-                return False, "recovery_untracked_changed_after_archive", binding
-            # The archive must still hold this file when the source goes.
-            if (_verify_archive_payloads(archive_dir, manifest)[0]
-                    or _tree_stamp(archive_dir) != sealed[1]):
+        if remaining_untracked:
+            # Checked once: rereading the whole archive between comparing and
+            # deleting a source would leave that source unguarded meanwhile.
+            if _verify_archive_payloads(archive_dir, manifest)[0]:
                 return False, "recovery_archive_changed_after_publication", binding
-            source.unlink()
+            holding = Path(tempfile.mkdtemp(prefix=".recovery-hold-", dir=worktree_path.parent))
+            try:
+                for rel_path in remaining_untracked:
+                    if _tree_stamp(archive_dir) != sealed[1]:
+                        return False, "recovery_archive_changed_after_publication", binding
+                    if not _remove_archived_source(
+                        worktree_path / rel_path, holding,
+                        checksums[rel_path], file_modes[rel_path],
+                    ):
+                        return False, "recovery_untracked_changed_after_archive", binding
+            finally:
+                # Fails, keeping the content, if a source could not be put back.
+                with suppress(OSError):
+                    holding.rmdir()
         final_status = git("status", "--porcelain", "--untracked-files=all")
         final_head = git("rev-parse", "HEAD")
         if (final_status.returncode or final_head.returncode
@@ -4734,6 +4806,18 @@ def prepare_worker_workspace(
             "lease",
             f"Cannot lease isolated worker worktree for {workspace_task_id}: malformed worker_worktrees.",
         )
+
+    def lease_binding() -> Any:
+        """This card's lease and the deliveries it rests on, as they are now."""
+        current = _runtime_leases(state)
+        lease = None if current is None else current.get(workspace_task_id)
+        queue = _layer(_layer(state.get("queue")).get("events"))
+        ids = (queue_event_id, _layer(lease).get("last_queue_event_id"))
+        return copy.deepcopy(
+            (current is None, lease, [queue.get(str(item)) for item in ids if item])
+        )
+
+    approved_binding = lease_binding()
 
     if request.reason == REASON_REVIEW_READY:
         cur_event = (state.get("queue", {}).get("events") or {}).get(queue_event_id) or {}
@@ -5250,9 +5334,6 @@ def prepare_worker_workspace(
         preserved = request.metadata.get("owner_wip_preserved")
         intact = unchanged = False
         archived = Path(preserved["archive"]) if preserved else None
-        writer_refusal = _checkout_writer_refusal(
-            config, state, task_id=workspace_task_id, worktree_path=worktree_path,
-        )
         try:
             sealed = _tree_stamp(archived) if archived else ()
             intact = not archived or _owner_archive_matches(config, archived, worktree_path)
@@ -5263,6 +5344,13 @@ def prepare_worker_workspace(
             intact = intact and (not archived or _tree_stamp(archived) == sealed)
         except (OSError, RuntimeError, ValueError):
             pass
+        # Ownership and occupancy are judged after the slow comparisons.
+        writer_refusal = (
+            "lease_changed_before_handover" if lease_binding() != approved_binding
+            else _checkout_writer_refusal(
+                config, state, task_id=workspace_task_id, worktree_path=worktree_path,
+            )
+        )
         if writer_refusal or not (intact and unchanged):
             # Only this call's copy, and only while the checkout still holds
             # everything it was meant to preserve.
@@ -5283,7 +5371,10 @@ def prepare_worker_workspace(
             and generated_context in materialized_context_files
             else set()
         )
-        if guard_refusal := pre_write_guard(allowed_untracked=allowed_after):
+        guard_refusal = pre_write_guard(allowed_untracked=allowed_after)
+        if lease_binding() != approved_binding:
+            guard_refusal = "lease_changed_before_handover"
+        if guard_refusal:
             restore_workspace_meta()
             return refuse(
                 guard_refusal,
@@ -6528,21 +6619,25 @@ def _cleanup_registered_worker_worktrees(
                 summary["details"].append({"path": str(wt_path), "error": str(exc)})
                 continue
 
-        # Last: nothing verified or attributed above may have changed since.
+        # Last: nothing verified or attributed above may have changed since,
+        # and no writer, lease or git operation may have appeared.
         try:
+            _check_checkout_clean_state(wt_path, include_leases=True)
             unchanged = (
                 bound is not None
                 and _cleanup_binding(repository_root, wt_path) == bound
-                and (workspace_id is None or leases.get(workspace_id) == leased)
                 and _seal(wt_path, archive_dir) == sealed
+                and (workspace_id is None or leases.get(workspace_id) == leased)
             )
-        except (OSError, RuntimeError):
-            unchanged = False
-        if not unchanged:
+            refusal = None if unchanged else "worktree_changed_before_remove"
+        except (OSError, RuntimeError) as exc:
+            refusal = str(exc)
+        refusal = refusal or _checkout_writer_refusal(
+            config, state, task_id=workspace_id or "", worktree_path=wt_path,
+        )
+        if refusal:
             summary["failed"] += 1
-            summary["details"].append(
-                {"path": str(wt_path), "error": "worktree_changed_before_remove"}
-            )
+            summary["details"].append({"path": str(wt_path), "error": refusal})
             continue
         remove_proc = _remove_worker_worktree(
             repository_root, wt_path, force=force_remove
@@ -7996,6 +8091,18 @@ def recover_currentbase_worktree(
 
     # A retry may find the lease already moved to the recovered branch.
     if refusal := lease_refusal(source_branch, target_branch or f"{source_branch}-v2"): return False, refusal, None
+
+    def unregistered() -> str | None:
+        # Matching lease strings do not make a clone this repository's worktree.
+        try:
+            validate_worker_workspace_binding(
+                Path(repo_root).resolve(), Path(worktree_path).resolve(),
+            )
+        except (OSError, RuntimeError):
+            return "workspace_binding_rejected"
+        return None
+
+    if refusal := unregistered(): return False, refusal, None
     res_base, _ = _git_resolve_commit(repo_root, base_sha); source_head, _ = _git_resolve_commit(repo_root, source_branch if source_branch.startswith("refs/") else f"refs/heads/{source_branch}")
     if not res_base or not source_head: return False, "base_or_source_unresolved", None
     if not task_branch_matches(source_branch, task_branch): return False, "source_branch_mismatch", None
@@ -8025,6 +8132,14 @@ def recover_currentbase_worktree(
                 return False, "worktree_dirty_cannot_recover", None
         except (OSError, RuntimeError) as exc:
             return False, str(exc), None
+        # Keep the original provenance: this retry preserved nothing new.
+        preserved_ref = str(existing_provenance.get("preserved_source_ref") or "")
+        if (
+            not preserved_ref.startswith(f"refs/pantheon/recovery/{_task_id_slug(task_id)}/")
+            or _git_resolve_commit(repo_root, preserved_ref)[0] != source_head
+        ):
+            return False, "recovery_provenance_mismatch", None
+        prov.update(preserved_source_ref=preserved_ref, recovered_at=existing_provenance.get("recovered_at"))
         return True, "already_recovered", prov
     if curr != source_branch: return False, "source_branch_mismatch", None
     if not callable(publish_provenance): return False, "publication_callback_required", None
@@ -8052,6 +8167,7 @@ def recover_currentbase_worktree(
         if subprocess.run(["git", "-C", str(repo_root), "read-tree", res_base], env=env, capture_output=True).returncode != 0: return False, "read_tree_failed", None
         if diff_p.stdout and subprocess.run(["git", "-C", str(repo_root), "apply", "--check", "--cached", "-"], env=env, input=diff_p.stdout, capture_output=True).returncode != 0: return False, "patch_conflict", None
     if not publish_provenance(prov): return False, "provenance_publication_failed", None
+    if refusal := unregistered(): return False, refusal, None
     if next((c for ref in ("refs/remotes/origin/dev", "refs/heads/dev") if (c := _git_resolve_commit(repo_root, ref)[0])), None) != res_base: return False, "stale_base", None
     if refusal := lease_refusal(source_branch): return False, refusal, None
     if subprocess.run(["git", "-C", str(worktree_path), "symbolic-ref", "--quiet", "--short", "HEAD"], capture_output=True, text=True).stdout.strip() != source_branch: return False, "source_branch_mismatch", None
