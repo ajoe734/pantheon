@@ -695,5 +695,60 @@ def test_partition_sibling_cannot_supply_missing_or_mismatched_proof(tmp_path, f
         value = target.get(field) or ""
         target[field] = value[:-1] + ("0" if value.endswith("1") else "1")
         path.write_text(json.dumps(row))
-    with pytest.raises(SourceEvidenceError, match="missing normalized rows"):
+    with pytest.raises(SourceEvidenceError, match="missing normalized rows|normalized partition is missing or invalid"):
         collector_market_bundle_records(result, refs)
+
+
+def test_same_session_overlap_keeps_completed_pages_and_rejects_wrong_receipt(tmp_path):
+    from services.source_ingestion.pipeline import (
+        IngestPipelineService, SourceEvidenceError, persist_ingest_receipt,
+    )
+    from services.foundation import DeadLetterQueue
+    from services.source_ingestion.scheduler import IngestBatch, IngestionScheduler, JsonlIngestScheduleStore
+
+    manager = IngestManager()
+    store = JsonlIngestScheduleStore(tmp_path / "schedule.jsonl")
+    scheduler = IngestionScheduler(manager=manager, store=store, dead_letter_queue=DeadLetterQueue(tmp_path / "dlq"))
+    repo = InMemoryEvidenceRepository()
+    queue = DistillationJobQueue(tmp_path / "queue.jsonl")
+    pipeline = IngestPipelineService(types.SimpleNamespace(
+        manager=manager, store=store, market_data_storage_writer=MarketDataStorageWriter(tmp_path / "store")))
+    first, _, _ = bundle(tmp_path / "first", SPECS[0], count=2)
+    second, _, _ = bundle(tmp_path / "second", SPECS[0], count=4)
+    manager.register_connector(first.connector())
+
+    def save(records):
+        result = scheduler.run_once(connector_id=first.connector_id, trace_id="pages", defer_commit=True,
+                                    fetch_batch=lambda _: IngestBatch(
+                                        records=records, collector_delivery=CollectorDelivery(records, lambda: None)))
+        assert result.run.status.value == "completed"
+        storage = pipeline._persist_collector_market_storage(result)
+        evidence = persist_source_evidence_refs(manager, repo, EvidenceBundleBuilder(repo), queue, result, storage)
+        return persist_ingest_receipt(store, result, {**evidence, "storage_refs": storage})
+
+    initial_rows = first.pull().records
+    original = save(initial_rows)
+    next_rows = second.pull().records
+    overlap = save(next_rows[1:3])
+    assert overlap.storage_refs["summary"]["reused_record_count"] == 1
+    assert overlap.storage_refs["summary"]["new_normalized_row_count"] == 1
+    save(next_rows[3:])
+    store.reload()
+    replay = save(next_rows)
+    assert replay.storage_refs["summary"]["reused_record_count"] == 4
+    assert replay.storage_refs["summary"]["new_normalized_row_count"] == 0
+    summaries = repo.list_source_records()
+    assert len(summaries) == 2
+    assert [r.metadata["collector_market_bundle"]["row_count"] for r in summaries] == [2, 2]
+    assert len(replay.evidence_refs["evidence_bundle_ids"]) == 2
+    assert len(replay.storage_refs["normalized_refs"]) == 3
+    assert queue.count() == 0
+    store.upsert_receipt(replace(original, evidence_refs={"evidence_bundle_ids": ["wrong-bundle"]}))
+    with pytest.raises(SourceEvidenceError, match="completed bundle receipt"):
+        save(next_rows)
+    # Restoring the receipt cannot authorize an absent normalized partition.
+    store.upsert_receipt(original)
+    Path(original.storage_refs["normalized_refs"][0]["uri"]).unlink()
+    store.reload()
+    with pytest.raises(SourceEvidenceError, match="missing the normalized partition|missing or invalid"):
+        save(initial_rows)

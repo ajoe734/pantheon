@@ -251,21 +251,26 @@ def _collector_row_identity(record: SourceRecord) -> tuple[str, ...]:
 def _collector_partition_rows(path: Path, *, raw_path: Path | None = None) -> Iterable[SourceRecord]:
     """The writer emits raw and normalized rows in the same order for a run file."""
     try:
-        normalized = _iter_normalized_rows(path)
-        if raw_path is not None:
-            def checked_rows() -> Iterable[Mapping[str, Any]]:
-                for row, raw in zip(normalized, _iter_normalized_rows(raw_path), strict=True):
-                    if any(row[k] != raw[k] for k in ("connector_id", "source_id", "content_ref", "metadata")):
-                        raise SourceEvidenceError("Collector normalized row differs from recorded source")
-                    yield row
-
-            rows = checked_rows()
-        else:
-            rows = normalized
-        for row in rows:
+        raw_rows = iter(_iter_normalized_rows(raw_path)) if raw_path else None
+        count = 0
+        for row in _iter_normalized_rows(path):
+            if raw_rows is not None:
+                raw = next(raw_rows, None)
+                if not raw or any(row[k] != raw[k] for k in ("connector_id", "source_id", "content_ref", "metadata")):
+                    raise ValueError("normalized row differs from recorded source")
+            if row["dataset"] != row["metadata"]["dataset"]:
+                raise ValueError("normalized dataset mismatch")
+            count += 1
             yield SourceRecord.from_dict({**row, "source_type": "market", "title": "partition row"})
+        if raw_rows is not None and (not count or next(raw_rows, None) is not None):
+            raise ValueError("missing normalized rows")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise SourceEvidenceError("Collector normalized partition is missing or invalid") from exc
+
+
+def _collector_run_file(ref: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Match raw, normalized and feature refs without inheriting unrelated dates."""
+    return (ref.get("source_dataset") or ref["dataset"], ref["date"], Path(ref["uri"]).name.removesuffix(".gz"))
 
 
 class _CollectorMarketRefs(dict):
@@ -285,7 +290,7 @@ def collector_market_bundle_records(result: Any, storage_refs: Mapping[str, Any]
     proportional to row count. Recompute from disk so retries cannot double count.
     """
     grouped: dict[tuple[str, ...], list[SourceRecord]] = {}
-    required_by_group = {}
+    required_by_group: dict[tuple[str, ...], dict[tuple[str, ...], str | None]] = {}
     for record in result.records:
         if record.is_rejected:
             continue
@@ -1874,20 +1879,46 @@ class IngestPipelineService:
         refs = _CollectorMarketRefs()
         fresh = []
         reused_files = {}
-        refs_by_partition: dict[tuple[str, str], dict[str, IngestReceipt]] = {}
+        requested = {_collector_market_group(r)[-2:] for r in result.records
+                     if not r.is_rejected and r.metadata.get("dataset") not in SURVIVORSHIP_AUX_KEYED_DATASETS}
+        owners: dict[tuple[str, str, str], tuple[IngestReceipt, Path, str]] = {}
         for receipt in self.store.read_freshness_snapshot()["receipts"]:
             if receipt.status != "completed" or receipt.connector_id != connector.connector_id:
                 continue
+            # Compacted receipts rebuild refs from files that still exist.
+            # A surviving raw run must not mask a missing normalized file.
+            raw_paths = {_collector_run_file(r): Path(r["uri"]) for r in receipt.storage_refs.get("raw_refs", ())
+                         if (r["dataset"], r["date"]) in requested}
             for ref in receipt.storage_refs.get("normalized_refs", ()):
-                key = (str(ref.get("dataset") or ""), str(ref.get("date") or ""))
+                key = (ref["dataset"], ref["date"])
+                if key not in requested:
+                    continue
                 uri = str(ref["uri"])
-                # Replays also reference older files. Prefer their producing
-                # receipt, whose evidence covers the original bundle groups.
-                owners = refs_by_partition.setdefault(key, {})
-                if uri not in owners or Path(uri).stem == receipt.ingest_run_id:
-                    owners[uri] = receipt
+                run_file = _collector_run_file(ref)
+                raw_path = raw_paths.pop(run_file, None)
+                if key[0] in CORPORATE_ACTION_RUN_FILE_DATASETS and not Path(uri).exists():
+                    continue
+                if raw_path is None:
+                    raise SourceEvidenceError("Collector completed receipt is missing the source partition")
+                # Prefer the producing receipt over a subsequent replay.
+                if run_file not in owners or Path(uri).stem == receipt.ingest_run_id:
+                    owners[run_file] = receipt, raw_path, uri
+            if any(k[0] not in CORPORATE_ACTION_RUN_FILE_DATASETS for k in raw_paths):
+                raise SourceEvidenceError("Collector completed receipt is missing the normalized partition")
 
-        partitions = {}
+        # Keep the delivery's own bundle when available. Otherwise reuse
+        # only a row whose physical bundle is attested by its receipt.
+        origins_by_identity = {}
+        for run_file, (receipt, raw_path, uri) in owners.items():
+            evidence_ids = set(receipt.evidence_refs.get("evidence_bundle_ids", ()))
+            for stored in _collector_partition_rows(Path(uri), raw_path=raw_path):
+                origin = _collector_market_group(stored)
+                if (origin[0] != connector.connector_id or origin[-2:] != run_file[:2]
+                        or stable_ref("evbundle", _collector_bundle_source_id(origin)) not in evidence_ids):
+                    raise SourceEvidenceError("Collector normalized row does not match completed bundle receipt")
+                refs.pages.setdefault(origin, set()).add(uri)
+                origins_by_identity.setdefault(_collector_row_identity(stored), {})[origin[3]] = (origin, uri)
+
         for record in result.records:
             group = _collector_market_group(record)
             key = group[-2:]
@@ -1895,30 +1926,13 @@ class IngestPipelineService:
                 # Keyed auxiliary partitions deduplicate unchanged records and preserve coverage idempotently.
                 fresh.append(record)
                 continue
-            if key not in partitions:
-                partitions[key] = {}
-                for uri, receipt in refs_by_partition.get(key, {}).items():
-                    if key[0] in CORPORATE_ACTION_RUN_FILE_DATASETS and not Path(uri).exists():
-                        continue
-                    evidence_ids = set(receipt.evidence_refs.get("evidence_bundle_ids", ()))
-                    raw_path = next((Path(r["uri"]) for r in receipt.storage_refs.get("raw_refs", ())
-                                     if (r["dataset"], r["date"]) == key
-                                     and Path(r["uri"]).name.removesuffix(".gz") == Path(uri).name), None)
-                    if raw_path is None:
-                        raise SourceEvidenceError("Collector completed receipt is missing the source partition")
-                    for stored in _collector_partition_rows(Path(uri), raw_path=raw_path):
-                        origin = _collector_market_group(stored)
-                        if (origin[0] != connector.connector_id or origin[-2:] != key or
-                                stable_ref("evbundle", _collector_bundle_source_id(origin)) not in evidence_ids):
-                            raise SourceEvidenceError("Collector normalized row does not match completed bundle receipt")
-                        refs.pages.setdefault(origin, set()).add(uri)
-                        partitions[key].setdefault(_collector_row_identity(stored), {})[origin[3]] = (origin, uri)
             identity = _collector_row_identity(record)
-            matches = partitions[key].get(identity)
+            matches = origins_by_identity.get(identity)
             if matches:
                 origin, uri = matches.get(group[3]) or next(iter(matches.values()))
                 refs.origins[(*identity, group[3])] = (origin, uri)
-                reused_files[uri] = (key, refs_by_partition[key][uri].storage_refs)
+                run_file = (*key, Path(uri).name)
+                reused_files[run_file] = owners[run_file][0].storage_refs
             else:
                 fresh.append(record)
         protected = self._pending_corporate_action_protected_paths(connector.connector_id)
@@ -1929,15 +1943,14 @@ class IngestPipelineService:
         new_paths = {(r["dataset"], r["date"]): r["uri"] for r in refs["normalized_refs"]}
         for record in fresh:
             group = _collector_market_group(record)
-            if group[-2:] in new_paths:
+            if not record.is_rejected and group[-2:] in new_paths:
                 refs.pages.setdefault(group, set()).add(new_paths[group[-2:]])
         new_count = refs["summary"]["normalized_row_count"]
         for key in ("raw_refs", "normalized_refs", "feature_refs"):
             by_uri = {r["uri"]: r for r in refs[key]}
-            for uri, (partition, stored) in reused_files.items():
+            for run_file, stored in reused_files.items():
                 for ref in stored.get(key, ()):
-                    if ((ref.get("source_dataset") or ref["dataset"], ref["date"]) == partition
-                            and Path(ref["uri"]).name.removesuffix(".gz") == Path(uri).name):
+                    if _collector_run_file(ref) == run_file:
                         by_uri.setdefault(ref["uri"], ref)
             refs[key] = list(by_uri.values())
         refs["summary"] = {
