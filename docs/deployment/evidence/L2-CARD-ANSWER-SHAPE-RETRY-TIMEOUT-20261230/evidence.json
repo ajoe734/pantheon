@@ -1,0 +1,201 @@
+{
+  "task_id": "L2-CARD-ANSWER-SHAPE-RETRY-TIMEOUT-20261230",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "register_class": "RC2 WP2.1 Discovery",
+  "prerequisite": "RC3-DISTILL-PERM-INDEX-COMPACTION-DESIGN-20261230 (#9533, merged at 178cba0c9fe590eea2c471a55a255ddd1dcccb47)",
+  "source_status": "ready_for_independent_review",
+  "delivery_status": "unmerged; not deployed or accepted",
+  "related_delivery": "L2-CARD-ANSWER-SHAPE-RETRY-ONCE-20261130 (#8137)",
+  "counterexample_reproduction": {
+    "setup": "Isolated local DistillationJobQueue + ExtractionLedger (reserve_compile_slot=True, daily_cap=400) + fake SemanticExtractionClient transport raising [INVALID_SCHEMA(OPENCLAW_TOOL_ARGS_INVALID_JSON), TIMEOUT, INVALID_SCHEMA(OPENCLAW_TOOL_ARGS_INVALID_JSON)] across 4 run_pending() passes (+700s test clock each). Unmodified #8137 hosted_acceptance.read_only_python probe executed against the resulting SQLite files.",
+    "pre_fix_head_0693aaedb8": {
+      "transport_calls": 3,
+      "ledger_calls_today": 3,
+      "phase2_selections": 1,
+      "runs": [
+        {
+          "run": 1,
+          "status": "skipped",
+          "attempts": 1,
+          "processed": 1,
+          "skipped": 1,
+          "retried": 0,
+          "extraction_retried": 0,
+          "model_answer_shape_retried": 0,
+          "skip_reason": "hypothesis_extraction_failed: invalid_schema: OPENCLAW_TOOL_ARGS_INVALID_JSON: bad json 1"
+        },
+        {
+          "run": 2,
+          "status": "retry_wait",
+          "attempts": 1,
+          "processed": 1,
+          "skipped": 0,
+          "retried": 1,
+          "extraction_retried": 1,
+          "model_answer_shape_retried": 1,
+          "error": "hypothesis_extraction_unavailable: timeout: HTTP request timed out"
+        },
+        {
+          "run": 3,
+          "status": "skipped",
+          "attempts": 2,
+          "processed": 1,
+          "skipped": 1,
+          "retried": 0,
+          "extraction_retried": 0,
+          "model_answer_shape_retried": 0,
+          "skip_reason": "hypothesis_extraction_failed: invalid_schema: OPENCLAW_TOOL_ARGS_INVALID_JSON: bad json 2"
+        },
+        {
+          "run": 4,
+          "status": "skipped",
+          "attempts": 2,
+          "processed": 0,
+          "skipped": 0,
+          "retried": 0,
+          "extraction_retried": 0,
+          "model_answer_shape_retried": 0,
+          "skip_reason": "hypothesis_extraction_failed: invalid_schema: OPENCLAW_TOOL_ARGS_INVALID_JSON: bad json 2"
+        }
+      ],
+      "probe_8137": {
+        "retries_made": 2,
+        "rows_retried_twice": {
+          "distill-8a2c96c3ea72ee7de346ce4c": 2
+        },
+        "selected_without_paid_outcome": [],
+        "retry_outcomes": {
+          "failed_again": 1,
+          "unavailable": 1
+        },
+        "answer_shape_failures": {
+          "OPENCLAW_TOOL_ARGS_INVALID_JSON": 2
+        },
+        "calls_by_utc_day_n": 3,
+        "calls_by_utc_day_timeouts": 1
+      }
+    },
+    "post_fix": {
+      "transport_calls": 2,
+      "ledger_calls_today": 2,
+      "phase2_selections": 1,
+      "restart_processed": 0,
+      "runs": [
+        {
+          "run": 1,
+          "status": "skipped",
+          "attempts": 1,
+          "processed": 1,
+          "skipped": 1,
+          "retried": 0,
+          "extraction_retried": 0,
+          "model_answer_shape_retried": 0,
+          "skip_reason": "hypothesis_extraction_failed: invalid_schema: OPENCLAW_TOOL_ARGS_INVALID_JSON: bad json 1"
+        },
+        {
+          "run": 2,
+          "status": "skipped",
+          "attempts": 1,
+          "processed": 1,
+          "skipped": 1,
+          "retried": 0,
+          "extraction_retried": 0,
+          "model_answer_shape_retried": 1,
+          "skip_reason": "hypothesis_extraction_unavailable: timeout: HTTP request timed out"
+        },
+        {
+          "run": 3,
+          "status": "skipped",
+          "attempts": 1,
+          "processed": 0,
+          "skipped": 0,
+          "retried": 0,
+          "extraction_retried": 0,
+          "model_answer_shape_retried": 0,
+          "skip_reason": "hypothesis_extraction_unavailable: timeout: HTTP request timed out"
+        },
+        {
+          "run": 4,
+          "status": "skipped",
+          "attempts": 1,
+          "processed": 0,
+          "skipped": 0,
+          "retried": 0,
+          "extraction_retried": 0,
+          "model_answer_shape_retried": 0,
+          "skip_reason": "hypothesis_extraction_unavailable: timeout: HTTP request timed out"
+        }
+      ],
+      "probe_8137": {
+        "retries_made": 1,
+        "rows_retried_twice": {},
+        "selected_without_paid_outcome": [],
+        "retry_outcomes": {
+          "unavailable": 1
+        },
+        "answer_shape_failures": {
+          "OPENCLAW_TOOL_ARGS_INVALID_JSON": 1
+        },
+        "calls_by_utc_day_n": 2,
+        "calls_by_utc_day_timeouts": 1
+      }
+    }
+  },
+  "root_cause_and_fix": {
+    "selection_vs_reexecution": "Phase 2 _reattempt_closed_records() (around distillation_worker.py:3602) selected the skipped row only once, stamping defect_reattempted=1 and appending model_answer_shape_retry to priority_reason. On Run 2, _distill_one() (around lines 4973-5040) called extract(..., reuse_answers=False), tagged the resulting unavailable (timeout) event with model_answer_shape_retry:<job_id>:, and then fell through into the generic unavailable handler calling mark_retry_or_dead_letter() -> status='retry_wait'. On Run 3 (+700s), Phase 1 claim_due() picked up that retry_wait row with job.defect_reattempted=True and next(reversed(job.defect_reattempts)) == MODEL_ANSWER_SHAPE_RETRY still active, calling extract(..., reuse_answers=False) a second time and tagging a second paid outcome event for the same job_id.",
+    "fix": [
+      "Added _ANSWER_SHAPE_PAID_OUTCOMES = frozenset({'card', 'no_hypothesis', 'rejected', 'failed', 'unavailable'}) matching the unmodified #8137 probe paid_outcomes.",
+      "Added DistillationWorker._prior_answer_shape_paid_outcome(job) scanning existing ledger events for that source_id and job_id prefix with zero schema/table/file changes.",
+      "In _distill_one(), computed answer_shape_retry once (next(reversed(job.defect_reattempts)) == MODEL_ANSWER_SHAPE_RETRY). When answer_shape_retry is True and no saved card exists in the ledger yet, an existing tagged paid outcome immediately closes the job skipped preserving the error/outcome (guards pre-fix in-flight retry_wait rows across restart and post-tag crash recoveries) without making another extraction call.",
+      "When answer_shape_retry is True and extract() returns outcome.status == 'unavailable' (timeout, transport_error, provider_billing), keep _tick_extractor_unavailable=True and keep the tagged ledger event, usage, and timeout/billing/unavailable counters, but close the job skipped with hypothesis_extraction_unavailable: <detail> instead of calling mark_retry_or_dead_letter() into retry_wait."
+    ],
+    "preserved_semantics": [
+      "Non-answer-shape timeout, 503 unavailable, and provider_billing keep mark_retry_or_dead_letter() backoff retry unchanged.",
+      "Unsent deferral (DEFERRAL_EXTRACTION_UNAVAILABLE), daily cap (DEFERRAL_BUDGET_EXHAUSTED), per-source daily deferral (DEFERRAL_ATTEMPTS_DEFERRED), and tick-budget deferral (DEFERRAL_EXTRACTION_TICK_BUDGET) spend 0 paid calls and remain unchanged.",
+      "Subsequent independent fixed-defect reattempts (e.g. openclaw_workspace_first_run_ritual) keep their own eligibility and ordinary timeout backoff.",
+      "New source versions receive distinct job_id/digest and remain bounded by shared 400/day, 3/day/source, and 6/total (5 extraction + 1 reserved compile slot).",
+      "#9533 skip-block packing and permanent identity compaction remain untouched.",
+      "Unmodified #8137 probe, ledger accounting, event tagging, rejection reasons, prompts, schemas, and provider selection remain untouched."
+    ],
+    "general_timeout_conflict": "None. Only the single extra retry selected for model_answer_shape_retry closes on unavailable instead of re-entering retry_wait; general timeout semantics are untouched."
+  },
+  "runtime_budget": {
+    "manifest_sync_required": false,
+    "new_writers": 0,
+    "new_tables_or_columns": 0,
+    "new_files_or_queues": 0,
+    "new_recurring_jobs_or_schedules": 0,
+    "cadence": "Existing distillation controller tick only (60 s); no new job or schedule.",
+    "growth_per_day": "Zero additional storage growth; removes duplicate paid-possible retry calls and their duplicate tagged events after an answer-shape retry timeout.",
+    "cleanup": "All existing cleanup remains unchanged: 7-day terminal outbox payload/inbox pruning and #9533 lossless skip-block packing outside the 24 h discovery windows; 30-day record_attempts pruning; 30-day / 12,000-row input_answers cap; 10,080-row unsent events cap; existing paid events table retention remains under RC3 WP3.1/WP3.3.",
+    "storage_manifest": "docs/operations/storage-manifest.json untouched; no new writer to register."
+  },
+  "validation": {
+    "status": "pending_task_106",
+    "provision": "timeout 90s python3 scripts/dev/provision_python_distribution.py; exit 0 (.venv-pantheon)",
+    "focused_initial_note": "Initial focused run had 4 test-expectation mismatches (test card testability string, missing _today monkeypatch, compile-slot day rollover) and 0 production failures; fixed in test_hypothesis_extraction.py. Second focused run exposed Phase 2 executing both answer-shape and independent fixed-defect retries inside the same run_pending() call; updated test assertion.",
+    "fixed_single_test": "timeout 60s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_extraction.py -k test_subsequent_independent_fixed_defect_keeps_timeout_backoff; 1 passed, 240 deselected in 8.64s (exit 0)",
+    "full_affected_suite": "pending_task_106"
+  },
+  "unverified_risks": [
+    "Pre-tag crash window inherited from #8137: if the worker crashes after ExtractionLedger.record() commits an event but before tag_model_answer_shape_retry() runs, neither the unmodified #8137 probe nor _prior_answer_shape_paid_outcome() can see the tag. The probe fails closed (selected_without_paid_outcome) rather than fabricating a pass.",
+    "Hosted dev deployment and first-24h unmodified #8137 read_only_python probe readback on the deployed release are pending PR review, merge, and governed deployment. No VM, hosted service, real model, credential, or trading/capital endpoint was accessed.",
+    "Existing _prior_answer_shape_paid_outcome() calls ledger.events(job.source_id), scanning the existing events table for that source_id only when answer_shape_retry is True and no saved card exists (bounded to the ~16/day baseline retry volume). Adding an index on events(source_id) belongs outside this task scope (hypothesis_card.py is untouched).",
+    "Existing paid events table has no total retention cap (owned by RC3 WP3.1/WP3.3)."
+  ],
+  "residual_findings": [
+    {
+      "class": "RC2 / #8137 pre-tag crash window",
+      "finding": "No atomic transaction ties ledger.record() and tag_model_answer_shape_retry(); inherited from #8137 and outside the 3 allowed artifacts here. Fails closed in the #8137 probe as selected_without_paid_outcome."
+    },
+    {
+      "class": "RC3 WP3.1/WP3.3",
+      "finding": "Existing paid events table lacks total retention cap and a source_id index; no new writer added in this task."
+    },
+    {
+      "class": "discovery hosted acceptance",
+      "finding": "Hosted dev verification with unmodified #8137 probe remains pending merge and governed deployment (do not self-deploy)."
+    }
+  ]
+}
