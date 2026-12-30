@@ -12208,6 +12208,60 @@ def _persona_fleet_telemetry_persona_ids(summary: Mapping[str, Any]) -> Set[str]
     )
 
 
+def _persona_fleet_telemetry_pool_ids(summary: Mapping[str, Any]) -> Set[str]:
+    return _persona_fleet_telemetry_tag_values(
+        summary,
+        ("capital_pool_id", "capitalPoolId", "pool_id", "poolId"),
+    )
+
+
+def _persona_fleet_telemetry_runtime_ids(summary: Mapping[str, Any]) -> Set[str]:
+    return _persona_fleet_telemetry_tag_values(
+        summary,
+        ("runtime_id", "runtimeId", "execution_runtime_id", "executionRuntimeId"),
+    )
+
+
+def _persona_fleet_retired_runtime_ids(
+    *,
+    persona_id: str,
+    p_binding_keys: Set[str],
+    all_candidate_runtimes: Sequence[Dict[str, Any]],
+    effective_runtime_ids: Set[str],
+    runtimes_by_owner: Mapping[str, List[Dict[str, Any]]],
+    runtimes_by_unresolved_cb: Mapping[str, List[Dict[str, Any]]],
+    retired_only_runtime_ids_all: Set[str],
+) -> Set[str]:
+    persona_active_rids = {
+        str(rid or "").strip() for rid in (effective_runtime_ids or set()) if str(rid or "").strip()
+    }
+    owned_runtimes: List[Dict[str, Any]] = list(runtimes_by_owner.get(persona_id, ()))
+    for key in p_binding_keys or ():
+        if key in runtimes_by_unresolved_cb:
+            owned_runtimes.extend(runtimes_by_unresolved_cb[key])
+    owned_retired_rids: Set[str] = set()
+    for rt in owned_runtimes:
+        if not isinstance(rt, dict):
+            continue
+        rid = str(rt.get("runtime_id") or "").strip()
+        if not rid:
+            continue
+        if _persona_fleet_runtime_is_retired_or_terminal(rt):
+            owned_retired_rids.add(rid)
+        else:
+            persona_active_rids.add(rid)
+    row_retired_rids: Set[str] = set()
+    for rt in all_candidate_runtimes or ():
+        if not isinstance(rt, dict):
+            continue
+        rid = str(rt.get("runtime_id") or "").strip()
+        if rid and _persona_fleet_runtime_is_retired_or_terminal(rt):
+            row_retired_rids.add(rid)
+    return (
+        row_retired_rids | owned_retired_rids | set(retired_only_runtime_ids_all or ())
+    ) - persona_active_rids
+
+
 def _persona_fleet_telemetry_eligible_for_binding(
     summary: Mapping[str, Any],
     *,
@@ -12218,6 +12272,9 @@ def _persona_fleet_telemetry_eligible_for_binding(
     effective_capital_binding_ids: Optional[Set[str]] = None,
     retired_capital_binding_ids: Optional[Set[str]] = None,
     cb_persona_by_id: Optional[Mapping[str, str]] = None,
+    effective_pool_ids: Optional[Set[str]] = None,
+    cb_pool_by_id: Optional[Mapping[str, str]] = None,
+    retired_runtime_ids: Optional[Set[str]] = None,
 ) -> bool:
     if not isinstance(summary, Mapping):
         return False
@@ -12234,6 +12291,9 @@ def _persona_fleet_telemetry_eligible_for_binding(
             return False
         if effective_binding_ids and not (s_bids & effective_binding_ids):
             return False
+    eff_pools = {
+        str(p or "").strip() for p in (effective_pool_ids or ()) if str(p or "").strip()
+    }
     # Check 3: Capital binding tag
     eff_cbids = effective_capital_binding_ids or set()
     ret_cbids = (retired_capital_binding_ids or set()) - eff_cbids
@@ -12244,9 +12304,24 @@ def _persona_fleet_telemetry_eligible_for_binding(
                 owner = str(cb_persona_by_id.get(cb_id) or "").strip()
                 if owner and owner != target_persona_id:
                     return False
+        if eff_pools and cb_pool_by_id:
+            for cb_id in s_cbids:
+                cb_pool = str(cb_pool_by_id.get(cb_id) or "").strip()
+                if cb_pool and cb_pool not in eff_pools:
+                    return False
         if s_cbids & ret_cbids:
             return False
         if eff_cbids and not (s_cbids & eff_cbids):
+            return False
+    # Check 4: Capital pool tag
+    s_pools = _persona_fleet_telemetry_pool_ids(summary)
+    if eff_pools and s_pools and not s_pools.issubset(eff_pools):
+        return False
+    # Check 5: Known retired runtime ID tag
+    ret_rids = retired_runtime_ids or set()
+    if ret_rids:
+        s_rids = _persona_fleet_telemetry_runtime_ids(summary)
+        if s_rids & ret_rids:
             return False
     return True
 
@@ -12261,8 +12336,14 @@ def _select_persona_fleet_telemetry_summary(
     effective_capital_binding_ids: Optional[Set[str]] = None,
     retired_capital_binding_ids: Optional[Set[str]] = None,
     cb_persona_by_id: Optional[Mapping[str, str]] = None,
+    effective_pool_ids: Optional[Set[str]] = None,
+    cb_pool_by_id: Optional[Mapping[str, str]] = None,
+    retired_runtime_ids: Optional[Set[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     eff_cbids = effective_capital_binding_ids or set()
+    eff_pools = {
+        str(p or "").strip() for p in (effective_pool_ids or ()) if str(p or "").strip()
+    }
     eligible: List[Tuple[int, Dict[str, Any]]] = [
         (idx, summary)
         for idx, summary in enumerate(candidates or ())
@@ -12276,6 +12357,9 @@ def _select_persona_fleet_telemetry_summary(
             effective_capital_binding_ids=eff_cbids,
             retired_capital_binding_ids=retired_capital_binding_ids,
             cb_persona_by_id=cb_persona_by_id,
+            effective_pool_ids=eff_pools,
+            cb_pool_by_id=cb_pool_by_id,
+            retired_runtime_ids=retired_runtime_ids,
         )
     ]
     if not eligible:
@@ -12285,12 +12369,15 @@ def _select_persona_fleet_telemetry_summary(
         idx, summary = item
         s_bids = _persona_fleet_telemetry_binding_ids(summary)
         s_cbids = _persona_fleet_telemetry_capital_binding_ids(summary)
+        s_pools = _persona_fleet_telemetry_pool_ids(summary)
         if effective_binding_ids and (s_bids & effective_binding_ids):
             match_tier = 0
         elif eff_cbids and (s_cbids & eff_cbids):
             match_tier = 1
-        else:
+        elif eff_pools and (s_pools & eff_pools):
             match_tier = 2
+        else:
+            match_tier = 3
         stamp = None
         for field in (
             "collected_at",
@@ -13712,17 +13799,25 @@ def _persona_fleet_slim_list_payload(
     runtime_by_pool = _index_preferred_runtime_bindings_by_pool(runtimes)
     retired_binding_ids_by_runtime: Dict[str, Set[str]] = {}
     retired_capital_binding_ids_by_runtime: Dict[str, Set[str]] = {}
+    retired_runtime_ids_by_all: Set[str] = set()
+    active_runtime_ids_by_all: Set[str] = set()
     for rt in runtimes:
-        if not isinstance(rt, dict) or not _persona_fleet_runtime_is_retired_or_terminal(rt):
+        if not isinstance(rt, dict):
             continue
         rt_id = str(rt.get("runtime_id") or "").strip()
+        if not _persona_fleet_runtime_is_retired_or_terminal(rt):
+            if rt_id:
+                active_runtime_ids_by_all.add(rt_id)
+            continue
         if rt_id:
+            retired_runtime_ids_by_all.add(rt_id)
             retired_binding_ids_by_runtime.setdefault(rt_id, set()).update(
                 _persona_fleet_runtime_binding_ids(rt)
             )
             retired_capital_binding_ids_by_runtime.setdefault(rt_id, set()).update(
                 _persona_fleet_runtime_capital_binding_ids(rt)
             )
+    retired_only_runtime_ids_all = retired_runtime_ids_by_all - active_runtime_ids_by_all
     retired_capital_binding_ids_all: Set[str] = set()
     for cb in bindings:
         if isinstance(cb, dict) and _persona_fleet_capital_binding_is_retired_or_revoked(cb):
@@ -13887,6 +13982,7 @@ def _persona_fleet_slim_list_payload(
         runtime_ids = set()
         effective_binding_ids_by_runtime: Dict[str, Set[str]] = {}
         effective_capital_binding_ids_by_runtime: Dict[str, Set[str]] = {}
+        effective_pool_ids_by_runtime: Dict[str, Set[str]] = {}
         for rt in effective_runtimes:
             val = str(rt.get("runtime_id") or "").strip()
             if val:
@@ -13897,6 +13993,9 @@ def _persona_fleet_slim_list_payload(
                 effective_capital_binding_ids_by_runtime.setdefault(val, set()).update(
                     _persona_fleet_runtime_capital_binding_ids(rt)
                 )
+                rt_pool = _persona_fleet_runtime_pool_id(rt, cb_pool_by_id)
+                if rt_pool:
+                    effective_pool_ids_by_runtime.setdefault(val, set()).add(rt_pool)
         if runtime:
             val = str(runtime.get("runtime_id") or "").strip()
             if val:
@@ -13907,8 +14006,20 @@ def _persona_fleet_slim_list_payload(
                 effective_capital_binding_ids_by_runtime.setdefault(val, set()).update(
                     _persona_fleet_runtime_capital_binding_ids(runtime)
                 )
+                rt_pool = _persona_fleet_runtime_pool_id(runtime, cb_pool_by_id)
+                if rt_pool:
+                    effective_pool_ids_by_runtime.setdefault(val, set()).add(rt_pool)
         active_persona_cbids = _persona_fleet_active_persona_capital_binding_ids(
             p_bindings, pool_id
+        )
+        row_retired_runtime_ids = _persona_fleet_retired_runtime_ids(
+            persona_id=persona_id,
+            p_binding_keys=p_binding_keys,
+            all_candidate_runtimes=all_candidate_runtimes,
+            effective_runtime_ids=runtime_ids,
+            runtimes_by_owner=runtimes_by_owner,
+            runtimes_by_unresolved_cb=runtimes_by_unresolved_cb,
+            retired_only_runtime_ids_all=retired_only_runtime_ids_all,
         )
         is_retired_persona = _persona_record_projected_state(persona) == "retired"
         active_incidents = (
@@ -13941,6 +14052,7 @@ def _persona_fleet_slim_list_payload(
                 | row_retired_capital_binding_ids
                 | retired_capital_binding_ids_all
             ) - eff_cbids
+            eff_pools = capital_pool_ids or effective_pool_ids_by_runtime.get(runtime_id, set())
             summary = _select_persona_fleet_telemetry_summary(
                 telemetry_by_runtime.get(runtime_id) or (),
                 effective_binding_ids=eff_bids,
@@ -13950,6 +14062,9 @@ def _persona_fleet_slim_list_payload(
                 effective_capital_binding_ids=eff_cbids,
                 retired_capital_binding_ids=ret_cbids,
                 cb_persona_by_id=cb_persona_by_id,
+                effective_pool_ids=eff_pools,
+                cb_pool_by_id=cb_pool_by_id,
+                retired_runtime_ids=row_retired_runtime_ids,
             )
             if summary:
                 telemetry_summaries.append(summary)
@@ -19369,17 +19484,25 @@ def _build_persona_health_items_impl(
     )
     retired_binding_ids_by_runtime: Dict[str, Set[str]] = {}
     retired_capital_binding_ids_by_runtime: Dict[str, Set[str]] = {}
+    retired_runtime_ids_by_all: Set[str] = set()
+    active_runtime_ids_by_all: Set[str] = set()
     for rt in all_runtimes:
-        if not isinstance(rt, dict) or not _persona_fleet_runtime_is_retired_or_terminal(rt):
+        if not isinstance(rt, dict):
             continue
         rt_id = str(rt.get("runtime_id") or "").strip()
+        if not _persona_fleet_runtime_is_retired_or_terminal(rt):
+            if rt_id:
+                active_runtime_ids_by_all.add(rt_id)
+            continue
         if rt_id:
+            retired_runtime_ids_by_all.add(rt_id)
             retired_binding_ids_by_runtime.setdefault(rt_id, set()).update(
                 _persona_fleet_runtime_binding_ids(rt)
             )
             retired_capital_binding_ids_by_runtime.setdefault(rt_id, set()).update(
                 _persona_fleet_runtime_capital_binding_ids(rt)
             )
+    retired_only_runtime_ids_all = retired_runtime_ids_by_all - active_runtime_ids_by_all
     retired_capital_binding_ids_all: Set[str] = set()
     for cb in all_bindings:
         if isinstance(cb, dict) and _persona_fleet_capital_binding_is_retired_or_revoked(cb):
@@ -19473,14 +19596,21 @@ def _build_persona_health_items_impl(
             rt for rt in candidate_runtimes if not _persona_fleet_runtime_is_retired_or_terminal(rt)
         ]
         effective_candidates = non_terminal_candidates or ([runtime] if runtime else [])
+        effective_runtime_ids: Set[str] = set()
         effective_binding_ids: Set[str] = set()
         effective_capital_binding_ids: Set[str] = set()
         for rt in effective_candidates:
+            rt_rid = str(rt.get("runtime_id") or "").strip()
+            if rt_rid:
+                effective_runtime_ids.add(rt_rid)
             effective_binding_ids.update(_persona_fleet_runtime_binding_ids(rt))
             effective_capital_binding_ids.update(
                 _persona_fleet_runtime_capital_binding_ids(rt)
             )
         if runtime:
+            rt_rid = str(runtime.get("runtime_id") or "").strip()
+            if rt_rid:
+                effective_runtime_ids.add(rt_rid)
             effective_binding_ids.update(_persona_fleet_runtime_binding_ids(runtime))
             effective_capital_binding_ids.update(
                 _persona_fleet_runtime_capital_binding_ids(runtime)
@@ -19501,6 +19631,10 @@ def _build_persona_health_items_impl(
             or metadata.get("runtime_binding_id")
         )
         runtime_id_key = str(runtime_id or "").strip()
+        if runtime_id_key and (
+            not effective_runtime_ids or runtime_id_key not in retired_runtime_ids_by_all
+        ):
+            effective_runtime_ids.add(runtime_id_key)
         row_retired_binding_ids: Set[str] = set()
         row_retired_capital_binding_ids: Set[str] = set()
         for rt in all_candidate_runtimes:
@@ -19509,14 +19643,29 @@ def _build_persona_health_items_impl(
                 row_retired_capital_binding_ids.update(
                     _persona_fleet_runtime_capital_binding_ids(rt)
                 )
-        retired_binding_ids = (
-            row_retired_binding_ids | retired_binding_ids_by_runtime.get(runtime_id_key, set())
-        ) - effective_binding_ids
+        retired_lookup_rids = effective_runtime_ids | (
+            {runtime_id_key} if runtime_id_key else set()
+        )
+        retired_binding_ids = set(row_retired_binding_ids)
         retired_capital_binding_ids = (
-            row_retired_capital_binding_ids
-            | retired_capital_binding_ids_by_runtime.get(runtime_id_key, set())
-            | retired_capital_binding_ids_all
-        ) - effective_capital_binding_ids
+            set(row_retired_capital_binding_ids) | retired_capital_binding_ids_all
+        )
+        for rid in retired_lookup_rids:
+            retired_binding_ids.update(retired_binding_ids_by_runtime.get(rid, set()))
+            retired_capital_binding_ids.update(
+                retired_capital_binding_ids_by_runtime.get(rid, set())
+            )
+        retired_binding_ids -= effective_binding_ids
+        retired_capital_binding_ids -= effective_capital_binding_ids
+        retired_runtime_ids = _persona_fleet_retired_runtime_ids(
+            persona_id=persona_id,
+            p_binding_keys=p_binding_keys,
+            all_candidate_runtimes=all_candidate_runtimes,
+            effective_runtime_ids=effective_runtime_ids,
+            runtimes_by_owner=runtimes_by_owner,
+            runtimes_by_unresolved_cb=runtimes_by_unresolved_cb,
+            retired_only_runtime_ids_all=retired_only_runtime_ids_all,
+        )
         deployment_stage = (
             league_entry.get("deployment_stage")
             or runtime.get("deployment_stage")
@@ -19681,18 +19830,22 @@ def _build_persona_health_items_impl(
             if str(incident.get("incident_id") or incident.get("id") or "").strip()
         }
 
+        effective_pool_ids: Set[str] = set(capital_pool_ids)
+        if not effective_pool_ids:
+            for rt in (*effective_candidates, runtime):
+                if isinstance(rt, dict):
+                    rt_pool = _persona_fleet_runtime_pool_id(rt, cb_pool_by_id)
+                    if rt_pool:
+                        effective_pool_ids.add(rt_pool)
         telemetry_summaries = [
             t
             for t in all_telemetry
             if isinstance(t, dict)
             and (
                 persona_id in _persona_fleet_telemetry_persona_ids(t)
-                or (
-                    runtime_id_key
-                    and _management_record_id(
-                        t, "runtime_id", "runtimeId", "execution_runtime_id"
-                    )
-                    == runtime_id_key
+                or bool(
+                    effective_runtime_ids
+                    and (_persona_fleet_telemetry_runtime_ids(t) & effective_runtime_ids)
                 )
             )
             and _persona_fleet_telemetry_eligible_for_binding(
@@ -19704,6 +19857,9 @@ def _build_persona_health_items_impl(
                 effective_capital_binding_ids=effective_capital_binding_ids,
                 retired_capital_binding_ids=retired_capital_binding_ids,
                 cb_persona_by_id=cb_persona_by_id,
+                effective_pool_ids=effective_pool_ids,
+                cb_pool_by_id=cb_pool_by_id,
+                retired_runtime_ids=retired_runtime_ids,
             )
         ]
         telemetry_rollup = _management_telemetry_rollup(telemetry_summaries)
