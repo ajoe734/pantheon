@@ -4,8 +4,8 @@
  "reviewer": "Codex",
  "phase": "RC6 WP6.5",
  "recorded_at": "2026-12-30",
- "base_commit": "35489d829db1e31364a4560eac2bc4a34f44c324",
- "code_commit": "17fb597322ebace01e8c969252b2f7fad8efe999",
+ "base_commit": "255f923f857279dded1f0db22b3755f85dd3bfab",
+ "code_commit": "06d438b124adc6ed6d5402637b518edeb33046a9",
  "delivery_state": "open_pr_pending_review",
  "hosted_receipt": {
   "root_run_id": "52685981233",
@@ -68,12 +68,13 @@
   "Review of 520401e20e: the paused-book proof refuses a ledger_cash_as_of later than the report carrying it (collected_at, else last_event_at), as well as later than the book; the probe compares every supplied last_fill time of a projection and its telemetry_summary (runtime rows, inline rankings, ranking items) with the independent read. Without the fix 7 of the new cases fail (both witnesses for the cash bound; rows, telemetry_summary and inline for last_fill).",
   "Review of f380f14bc6 (supersedes the max-of-source-times bound of every earlier entry): the book and every valuation are bounded by collected_at, and by last_event_at only when collected_at is absent; a future or unreadable time still bounds nothing. One further case is proven: when collected_at equals last_event_at, a later valid _binding_latest_event_at (the telemetry owner's own same-binding event watermark, already in the summary read) is the bound, so a heartbeat delivered after a newer event no longer drops a proven book. The ledger cash time is still bounded by the report time. 68 new cases cover fresh and paused boundaries with and without summary scalars in both witnesses, and all 10 delivery orders through the product projection and list read; 18 of them fail on f380f14bc6.",
   "Review of ff355f1bb7: with collected_at and last_event_at both absent, the paused-book proof bounded by staleness.last_known_at without checking it against the binding start. The adopted report time (collected_at, else last_event_at, else last_known_at) is now read once (_report_value) and must be readable, not future and not before activated_at (else created_at); the cash first-seen bound uses the same time; _binding_latest_event_at raises only the valuation bound. Replayed first: activated_at or created_at 06:00:00Z with last_known_at 05:57:13Z, with and without summary scalars, gave 4/4 false accepts (three members, 17978.110563); now two (16072.833438). A 14-case attribution matrix x 2 start fields x scalar x 2 witnesses adds 112 cases; 16 of them (before-start and watermark-only) fail on the previous helper.",
-  "Review of 1a291090b0: the probe refuses booleans as served amounts (same) and as inline rank claims, and refuses pnl_carry_basis on any layer (entry, performance_context, telemetry_summary) of a runtime row, inline ranking or ranking item not proven carried. 18 of the first 20 new cases failed before the fix."
+  "Review of 1a291090b0: the probe refuses booleans as served amounts (same) and as inline rank claims, and refuses pnl_carry_basis on any layer (entry, performance_context, telemetry_summary) of a runtime row, inline ranking or ranking item not proven carried. 18 of the first 20 new cases failed before the fix.",
+  "Review of 6bbdad90cc: with collected_at and last_event_at both absent, staleness.last_known_at is the report time only when it equals last_heartbeat_at, the field the telemetry owner derives it from and clears on rebind; the adopted time keeps the readable, not-future and binding-start checks, and primary times keep their priority. Paused fixtures now project both times. Cases: heartbeat missing, later, earlier, before the binding, future, unreadable, heartbeat without last_known_at, and a primary time without a heartbeat, on both witnesses; 48 of the selected 176 attribution runs fail on the previous helper."
  ],
  "changed_sha256": {
-  "acceptance/trading_pulse_facts.py": "152dbd07775e5e5cfcddf8766a98b76441b23258b4425b6ce3ea41a14c92193c",
+  "acceptance/trading_pulse_facts.py": "ee6791cbfebc9b4993ba566243199d60a810c63588dddc2d55fee80a930730c9",
   "acceptance/probes/trading-pulse-operator": "76c4906b18ed03611425e32e99f94494ad68ce8fa704c33b5f25e6d8c11ab557",
-  "acceptance/test_trading_pulse_operator.py": "9f8e48c4232dc88584ba0fc7cdc981bb829f6703738a2cb0531a5e2742dc1551",
+  "acceptance/test_trading_pulse_operator.py": "d5de0187f29c175649d368849dcf42c706b9afe3469940775a3b380f81bb3de9",
   "scripts/run_dev_trading_pulse_readonly_qa.py": "bde2e2018e53b4200e42f83841fb249036d5300bf75a4d2864768c4c383679e7",
   "scripts/test_run_dev_trading_pulse_readonly_qa.py": "2254b771a59da3b2211d4bc60674a9e72862be0067ed1738c4d02c9ae5c88692"
  },
@@ -81,7 +82,7 @@
   {
    "command": ".venv-pantheon/bin/python -m pytest -q acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
    "exit_code": 0,
-   "result": "1315 passed, 0 skipped (17fb597322)"
+   "result": "1379 passed (after merging dev 255f923f85, head ac0865f54e)"
   },
   {
    "command": ".venv-pantheon/bin/python -m pytest -q scripts/test_dev_acceptance_stage.py -k trading_pulse",
@@ -101,7 +102,12 @@
   {
    "command": "python3 scripts/git/diff_budget.py --base origin/dev",
    "exit_code": 0,
-   "result": "passed; production +1195/-131, test +2733/-4, docs/evidence +231 (before this evidence refresh)"
+   "result": "passed; production +1199/-131, test +2747/-4, docs/evidence +238 (before this evidence refresh)"
+  },
+  {
+   "command": "the two witness suites with -k attributes_a_report, _pulse_paused_book_is_proven loaded in isolation from PR #9555 (head da139dd37d, service.py blob 7aaa8bd2b7) by a temporary plugin outside the repository",
+   "exit_code": 0,
+   "result": "176 passed, 1203 deselected"
   },
   {
    "command": "git diff --check origin/dev...HEAD",
@@ -222,6 +228,12 @@
    "owning_work_package": "Trading Pulse stdlib witness",
    "finding": "A single-field contradiction in historical return fields or valuation_failure_reason still passes (reviewer of 1a291090b0; not re-measured).",
    "disposition": "Not a return condition of that review."
+  },
+  {
+   "class": "RC6 WP6.5",
+   "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
+   "finding": "With collected_at and last_event_at both absent and a missing, contradictory or invalid heartbeat, both witnesses count two members. The dev projection (255f923f85) counts three in all seven such cases; the #9555 function (blob 7aaa8bd2b7) still counts three when last_heartbeat_at is a later valid time than last_known_at, or when only last_heartbeat_at is present.",
+   "disposition": "Witness fails closed, so hosted QA would report the difference. No BFF file changed here."
   }
  ],
  "review": {
