@@ -348,7 +348,9 @@ def test_browser_witness_recovers_missing_pnl_from_raw_lineage_and_keeps_raw_dig
     ({"staleness": {"is_stale": True}}, "stale"),
     ({"staleness": {"status": "stale"}}, "stale"),
     ({"staleness": {"age_seconds": 301, "threshold_seconds": 300}}, "stale"),
-    ({"staleness": {"age_seconds": 300, "threshold_seconds": 300}}, "known"),
+    ({"staleness": {"age_seconds": 299, "threshold_seconds": 300}}, "known"),
+    ({"staleness": {"age_seconds": 300, "threshold_seconds": 300}}, "stale"),
+    ({"staleness": {}}, "stale"),
     ({"_valuation_failure": {"code": "missing_market_marks"}}, "stale"),
     ({"fill_rate_status": "unavailable"}, "unavailable"),
     ({"fill_rate_reason": "telemetry_unavailable"}, "unavailable"),
@@ -376,7 +378,7 @@ def test_source_availability_does_not_rewrite_historical_quantities_or_pnl(tmp_p
     assert row["pnl_currency"] == "TWD"
     assert (row["pnl_period"], row["pnl_period_start_at"], row["pnl_period_end_at"], row["pnl_definition"]) == (
         START, START, END, "fill_cash_ledger_mark_to_market")
-    source_stale = bool(raw.get("_valuation_failure") or patch.get("staleness") and state == "stale")
+    source_stale = bool(raw.get("_valuation_failure") or "staleness" in patch and state == "stale")
     assert bool(src["pnl_groups"]) is not source_stale
 
 
@@ -1229,7 +1231,7 @@ from acceptance.test_trading_pulse_operator import (  # noqa: E402
     PAUSED_SOURCE_MUTATIONS, TWO_MEMBER_SUBTOTAL, _PAUSED_ROOT_ROWS, mutate_paused_source, paused_three_row_world,
     publish_qinghe_scalar, _CASH_REPORT_TIMES, time_qinghe_report,
     _VALUATION_BOUND_TIMES, bound_qinghe_valuation,
-    _ATTRIBUTION_TIMES, attribute_qinghe_report, _ATTRIBUTION_FRESH,
+    _ATTRIBUTION_TIMES, attribute_qinghe_report, _ATTRIBUTION_FRESH, _ATTRIBUTION_BLOCKS,
 )
 
 # --- TRADING-PULSE-WITNESS-PAUSED-PAPER-PNL-20261230 -------------------------
@@ -1731,6 +1733,9 @@ def test_browser_witness_attributes_a_report_within_its_binding(tmp_path, case, 
     assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL if members == 2 else 17978.110563, abs=1e-6)
     if members == 2:
         assert group["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843"]
+    if case in _ATTRIBUTION_BLOCKS:
+        row = next(r for r in src["rows"] if r["runtime_id"] == "rt-ad81501b")
+        assert row["return_on_capital"] is None and row["fill_rate_state"] == "stale"
     # A fresh row keeps its own unchanged recovery; only the carried subtotal needs the report time.
     if not scalar and members == 2 and case not in _ATTRIBUTION_FRESH:
         row = next(r for r in src["rows"] if r["runtime_id"] == "rt-ad81501b")

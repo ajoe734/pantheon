@@ -3568,6 +3568,20 @@ for _case, _beat, _health, _members in (
     _ATTRIBUTION_FRESH[_case] = _health
 
 
+# A present expiry block that cannot show freshness, beside an otherwise fresh beat.
+_ATTRIBUTION_BLOCKS = {}
+_AT_THRESHOLD = {"age_seconds": 90, "threshold_seconds": 90}
+for _case, _block in (
+        ("block_age_at_threshold", _AT_THRESHOLD),
+        ("block_null_known", {**_AT_THRESHOLD, "last_known_at": None}),
+        ("block_empty", {}),
+        ("block_known_only", {"last_known_at": "2026-12-30T06:05:42.500000Z"}),
+        ("block_not_an_object", "expired")):
+    _ATTRIBUTION_TIMES[_case] = (None, None, None, None, _KNOWN, 2)
+    _ATTRIBUTION_BEATS[_case] = "06:05:42.500000"
+    _ATTRIBUTION_BLOCKS[_case] = _block
+
+
 def attribute_qinghe_report(bindings, raws, case, field, scalar):
     """Apply one attribution case; return the members both witnesses must count."""
     collected, last_event, known, latest, start, members = _ATTRIBUTION_TIMES[case]
@@ -3591,6 +3605,9 @@ def attribute_qinghe_report(bindings, raws, case, field, scalar):
         raw.pop("health_summary")
         if _ATTRIBUTION_FRESH[case]:
             raw["health_summary"] = dict(_ATTRIBUTION_FRESH[case])
+    if case in _ATTRIBUTION_BLOCKS:
+        raw["staleness"] = copy.deepcopy(_ATTRIBUTION_BLOCKS[case])
+        raw.pop("health_summary")
     if scalar:
         publish_qinghe_scalar(raws)
     return members
