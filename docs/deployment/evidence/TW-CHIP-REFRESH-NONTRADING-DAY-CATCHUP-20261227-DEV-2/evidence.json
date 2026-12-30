@@ -328,7 +328,8 @@
    "deploy_selected": "test_deploy_nonprod_vm.py -k 'finmind or broker or transport or size or shared_helpers': 59 passed, 1 skipped",
    "workflow_diagnostics_selected": "39 passed",
    "syntax": "bash -n and git diff --check passed",
-   "counterexamples": "the new round 18 cases fail on the reviewed head"
+   "counterexamples": "the new round 18 cases fail on the reviewed head",
+   "after_merge": "origin/dev 95402742e8 merged (no overlapping files): source tests 1001 passed, 1 skipped; market refresh 574 passed, 408.97s (wall 411s)"
   }
  }
 }
