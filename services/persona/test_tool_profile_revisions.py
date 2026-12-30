@@ -5443,6 +5443,16 @@ def _check_daily_ensure_after_last_revoke(env, scope, read, decision, monkeypatc
         policy = sync.resolve_persona_ensure_runtime_policy(invalid, existing_target=gw.lookup(pid))
         assert policy["profile_revision"] == baseline
         assert not policy["pantheon_tool_grants"]
+    for changes in ({"kill_switch_active": True}, {"tenant_id": "other"}, {"persona_id": "other"}):
+        invalid = copy.deepcopy(persona)
+        invalid["metadata"]["tool_profile_state"].update(changes)
+        policy = sync.resolve_persona_ensure_runtime_policy(invalid, existing_target=gw.lookup(pid))
+        assert policy["profile_revision"] == baseline
+    for changes in ({"tenant_id": "other"}, {"id": "other"}, {"tools": {}},
+                    {"pantheon_tool_grants": {"market_data_get_snapshot": {"expires_at": "2000-01-01T00:00:00Z"}}}):
+        policy = sync.resolve_persona_ensure_runtime_policy(scope, existing_target={**gw.lookup(pid), **changes})
+        assert policy["profile_revision"] == baseline
+        assert not policy["pantheon_tool_grants"]
     monkeypatch.setenv("PANTHEON_PERSONA_NATIVE_V3_ENABLED", "false")
     for record in (persona, scope):
         policy = sync.resolve_persona_ensure_runtime_policy(record, existing_target=gw.lookup(pid))
