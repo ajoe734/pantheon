@@ -304,7 +304,7 @@
   "commands_and_counts": [
    {
     "command": "pytest services/persona/test_persona_cycle_memory.py scripts/test_compose_memory_limits.py services/persona/test_tool_experience.py (after merging origin/dev)",
-    "result": "383 passed, 2 skipped"
+    "result": "383 passed, 2 skipped; at f0de2b9ea7 (driver waits no longer assert on the clock; runs above not repeated): 384 passed, 2 skipped, check_test_wall_clock ok"
    },
    {
     "command": "pytest test_persona_cycle_controller.py test_meeting_triggers.py test_case_file_outcomes.py test_tool_capability_requests.py test_persona_demand_discovery.py",
