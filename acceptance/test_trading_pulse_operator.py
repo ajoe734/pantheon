@@ -3611,3 +3611,80 @@ def test_formal_witness_checks_every_served_last_fill_time(projection):
     target["last_fill"] = {**fill, "at": "2026-12-08T00:00:00Z"}
     report = probe.check(after_close_fetcher(world), "tenant-dev")
     assert not report["passed"] and "row_last_fill_mismatch" in report["failed"], report
+
+
+def _single_paused_qinghe_world(amount):
+    """One proven paused book whose PnL is exactly `amount`, with a served card and total."""
+    pid, name, rid, bid, pred, sym, _, _, _, start, end, fill_at, book_at, fills, scalar = _PAUSED_ROOT_ROWS[1]
+    world = _build_bff_pulse_world(
+        [{"id": pid, "name": name, "tenant_id": "tenant-dev"}],
+        [paused_flat_paper_binding(pid, rid, bid)],
+        {rid: paused_flat_paper_raw(rid, bid, pred, sym, amount, amount, 0, start, end,
+                                    fill_at, book_at, fills, include_scalar=scalar)},
+    )
+    world["pulse"]["summary"]["total_pnl"] = amount
+    world["pulse"]["cards"] = [{"card_id": "pnl", "value": amount, "details": {}}]
+    return world
+
+
+_SERVED_AMOUNTS = {
+    "row_metric": lambda w: (w["pulse"]["runtime_rows"][0]["telemetry_summary"]["metrics"], "pnl"),
+    "inline": lambda w: (w["pulse"]["rankings"][0], "pnl"),
+    "pulse_group": lambda w: (w["pulse"]["summary"]["pnl_groups"][0], "value"),
+    "rankings_group": lambda w: (w["rankings"]["summary"]["pnl_groups"][0], "value"),
+    "total": lambda w: (w["pulse"]["summary"], "total_pnl"),
+    "card": lambda w: (w["pulse"]["cards"][0], "value"),
+}
+
+
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("surface", sorted(_SERVED_AMOUNTS))
+def test_formal_witness_rejects_boolean_served_as_an_amount(surface, flag):
+    world = _single_paused_qinghe_world(int(flag))
+    assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+    record, field = _SERVED_AMOUNTS[surface](world)
+    record[field] = flag
+    assert not probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+
+
+def test_amount_comparison_refuses_booleans_and_keeps_numeric_zero():
+    assert probe.same(0, 0.0) and probe.same(0.0, 0, carried=True)
+    for flag in (False, True):
+        assert not probe.same(flag, int(flag)) and not probe.same(int(flag), flag)
+        assert not probe.same(flag, flag)
+
+
+@pytest.mark.parametrize("location", ["entry", "performance_context", "telemetry_summary"])
+@pytest.mark.parametrize("projection", ["runtime_rows", "rankings"])
+def test_formal_witness_rejects_carry_claim_on_unproven_member(projection, location):
+    people, bindings, raws = paused_three_row_world()
+    raws[_PAUSED_ROOT_ROWS[0][2]]["ledger_book"]["refusal"] = {"code": "book_unsaved"}
+    world = _build_bff_pulse_world(people, bindings, raws)
+    assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+    entry = next(r for r in world["pulse"][projection] if r["runtime_id"] == _PAUSED_ROOT_ROWS[0][2])
+    if location == "entry":
+        target = entry
+    else:
+        target = entry[location] = copy.deepcopy(entry.get(location) or {})
+    target["pnl_carry_basis"] = "flat_ledger_book_market_input_paused"
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"] and "carried_row_membership_mismatch" in report["failed"], report
+
+
+def test_formal_witness_rejects_boolean_inline_rank_value_for_a_fresh_zero():
+    pid, name, rid, bid, pred, sym, _, _, _, start, end, fill_at, book_at, fills, _ = _PAUSED_ROOT_ROWS[1]
+    world = _build_bff_pulse_world(
+        [{"id": pid, "name": name, "tenant_id": "tenant-dev"}],
+        [paused_flat_paper_binding(pid, rid, bid, status="active", reason=None)],
+        {rid: paused_flat_paper_raw(rid, bid, pred, sym, 0, 0, 0, start, end, fill_at, book_at, fills,
+                                    include_scalar=True, stale=False)},
+    )
+    inline, = world["pulse"]["rankings"]
+    assert inline["ranking_eligible"] is True and inline["rank"] == 1
+    assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+    for field, flag in (("rank", True), ("ranking_metric_value", False)):
+        original = inline[field]
+        inline[field] = flag
+        report = probe.check(after_close_fetcher(world), "tenant-dev")
+        assert "inline_ranking_mismatch" in report["failed"], report
+        inline[field] = original

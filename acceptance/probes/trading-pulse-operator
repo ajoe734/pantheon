@@ -47,6 +47,9 @@ def same(a, b, *, carried=False):
     """carried amounts use a fixed precision that does not grow with their size."""
     if a is None or b is None:
         return a is b
+    # Python holds False == 0 and True == 1; a boolean is never a served amount.
+    if isinstance(a, bool) or isinstance(b, bool):
+        return False
     na, nb = number(a), number(b)
     if na is None or nb is None:
         return a == b
@@ -116,6 +119,12 @@ def pnl_group_failures(actual_groups, wanted, facts):
 
 
 RANK_CLAIMS = ("ranking_eligible", "rank", "ranking_metric_value", "ranking_unit", "comparison_scope")
+
+
+def claims_carry(entry):
+    """True when any layer of one projection says its PnL is carried from a paused book."""
+    return any((record or {}).get("pnl_carry_basis")
+               for record in (entry, entry.get("performance_context"), entry.get("telemetry_summary")))
 
 
 def last_fill_at(raw):
@@ -493,7 +502,7 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
         if c_book is not None:
             failures.extend(carried_entry_failures(row, c_book, tenant, binding))
         else:
-            if ctx.get("pnl_carry_basis"):
+            if claims_carry(row):
                 failures.append("carried_row_membership_mismatch")
             if ("pnl_period_start_at" in ctx and raw.get("pnl_period_start_at") is not None
                     and ctx.get("pnl_period_start_at") != raw.get("pnl_period_start_at")):
@@ -594,6 +603,8 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                 continue
             row = by_key.get(key) or {}
             failures.extend(served_claim_failures(item, raw_by_key[key], tenant, key, expected[key]))
+            if key not in carried_books and claims_carry(item):
+                failures.append("carried_row_membership_mismatch")
             metric = block.get("metric")
             value = ((row.get("telemetry_summary") or {}).get("metrics") or {}).get(metric)
             if metric == "pnl":
@@ -667,9 +678,12 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                 failures.append("inline_currency_mismatch")
         if book is not None:
             failures.extend(carried_entry_failures(entry, carried_books[key], tenant, expected[key]))
+        elif claims_carry(entry):
+            failures.append("carried_row_membership_mismatch")
         if key in pnl_eligible:
             ranked = pnl_ranked.get(key) or {}
-            if any(entry.get(field) != ranked.get(field) for field in RANK_CLAIMS):
+            claimed = [(entry.get(field), ranked.get(field)) for field in RANK_CLAIMS]
+            if any(a != b or isinstance(a, bool) != isinstance(b, bool) for a, b in claimed):
                 failures.append("inline_ranking_mismatch")
         elif (entry.get("ranking_eligible") not in (None, False)
                 or any(entry.get(field) is not None for field in RANK_CLAIMS if field != "ranking_eligible")):
