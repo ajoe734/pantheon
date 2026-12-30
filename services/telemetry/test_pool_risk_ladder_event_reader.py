@@ -2685,3 +2685,117 @@ def test_r61_the_switch_order_outlives_the_wait():
     assert not prs._named_event_unproven(stored, events, [])
     events[0]["created_at"] = "2026-12-08T05:00:00Z"  # no longer strictly earlier
     assert prs._named_event_unproven(stored, events, [])
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+@pytest.mark.parametrize("stated", ["plain_by_name", "listed_without_limit"])
+def test_r62_a_receipt_moved_before_the_binding_is_not_complete(
+    postgres, tmp_path, monkeypatch, start, stated,
+):
+    """Still earlier than the next switch beat, but before anything accepted of this binding."""
+    days = snap._trading_days_from(date(2026, 12, 8), 20)
+    rt = "rt-r62"
+
+    def state(day, hour, binding, **kw):
+        event = snap._idle_state_snapshot(
+            day, runtime=rt, binding=binding, created=f"{day}T{hour}:00:00Z", fill_count=1, **kw)
+        event.update(tenant_id="tenant-dev", capital_pool_id=snap.POOL, event_id=f"{rt}-{day}-{hour}")
+        event["metadata"]["runtime_binding_id"] = binding
+        return event
+
+    def policy(event, version, **limits):
+        event["metadata"]["risk_policy_facts"].update(
+            risk_policy_version=f"{version}.0", risk_policy_digest=str(version) * 64, **limits)
+
+    none = dict(drawdown_risk_off=None, drawdown_warn=None)
+    old = state(date(2026, 12, 7), "06", "rtb-paper-001")
+    first = state(days[0], "03", "rtb-paper-002", effective_at=f"{days[0]}T03:00:00Z")
+    first["metadata"].pop("account_facts")
+    beats = [dict(copy.deepcopy(first), event_type="heartbeat", metrics={},
+                  event_id=f"{rt}-{days[0]}-{hour}", created_at=f"{days[0]}T{hour}:00:00Z")
+             for hour in ("04", "05")]
+    beats[1]["metadata"].pop("risk_policy_facts")
+    rest = [snap._r49_read("valuation", rt, d, binding="rtb-paper-002", account=False) for d in days[1:]]
+    for event in (old, first, *rest[:5]):
+        policy(event, 2, **none)
+    policy(beats[0], 3, drawdown_risk_off=0.05, drawdown_warn=0.025)
+    for event in rest[5:]:
+        policy(event, 4)
+    older = [old, first, *beats, *rest]
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    altered = dict(copy.deepcopy(beats[0]), created_at=f"{days[0]}T02:59:00Z",
+                   metadata={} if stated == "plain_by_name" else copy.deepcopy(first["metadata"]))
+    database = [altered if e["event_id"] == altered["event_id"] else e for e in older]
+    listed = [old, first, *rest] if stated == "plain_by_name" else [old, altered, first, *rest]
+    fresh = _fresh(tmp_path, older)
+    if start == "no_source":
+        _boot_without_inventory(path, listed)
+    source_db = postgres(database)
+    for _ in range(2):
+        served = _upgrade(path, older, source_db, listed, _through(database))
+        assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
+        _assert_probes(monkeypatch, served, fresh, older, passes=False)
+    source_db = postgres(older)
+    inventory = [e for e in older if e["event_id"] != beats[1]["event_id"]]
+    for _ in range(2):
+        served = _upgrade(path, older, source_db, inventory, _through(older))
+        assert served["pool_drawdown_ladder_history"] == fresh["pool_drawdown_ladder_history"]
+        assert _risk(served) == _risk(fresh)
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source"])
+@pytest.mark.parametrize("moved", ["2026-12-08T03:59:00Z", "2027-01-06T06:01:00Z"])
+@pytest.mark.parametrize("source", ["recent_id", "counted_fill", "drawdown_as_of"])
+def test_r62_a_source_outside_the_binding_times_is_not_complete(
+    postgres, tmp_path, monkeypatch, start, moved, source,
+):
+    """The same id, kind and binding, without its policy, at a time the older writer never accepted."""
+    if source == "drawdown_as_of":
+        older, _, early = _r57_case(source)
+        unlisted = set()
+    else:
+        older, _, early, unlisted = _r59_case(source)
+    altered = dict(copy.deepcopy(early), created_at=moved)
+    altered["metadata"].pop("risk_policy_facts")
+    database = [altered if e["event_id"] == early["event_id"] else e for e in older]
+    # A metric source is in the history; a receipt only is fetched by name.
+    hidden = unlisted if source == "drawdown_as_of" else {*unlisted, early["event_id"]}
+    listed = sorted((e for e in database if e["event_id"] not in hidden), key=lambda e: e["created_at"])
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, older)
+    fresh = _fresh(tmp_path, older)
+    if start == "no_source":
+        _boot_without_inventory(path, listed)
+    source_db = postgres(database)
+    for _ in range(2):
+        served = _upgrade(path, older, source_db, listed, _through(database))
+        assert not (served.get("pool_drawdown_ladder_history") or {}).get("history_complete")
+        _assert_probes(monkeypatch, served, fresh, older, passes=False)
+    source_db = postgres(older)
+    inventory = [e for e in older if e["event_id"] not in unlisted]
+    for _ in range(2):
+        served = _upgrade(path, older, source_db, inventory, _through(older))
+        assert served["pool_drawdown_ladder_history"]["history_complete"] is True
+        assert _risk(served) == _risk(fresh)
+
+
+@pytest.mark.parametrize("stamp,refused", [
+    ("03:59:59", True), ("04:00:00", False), ("06:00:00", False), ("06:00:01", True),
+])
+def test_r62_the_older_binding_times_outlive_a_rollover_and_restart(stamp, refused):
+    events = [dict(event_id="one", event_type="heartbeat", binding_id="b", metadata={},
+                   created_at=f"2026-12-08T{stamp}Z")]
+    stored = dict(binding_id="b", runtime_id="rt", tenant_id="t", capital_pool_id="p",
+                  deployment_stage="paper", recent_lifecycle_event_ids=[],
+                  _counted_fill_ids=[], _binding_first_event_at="2026-12-08T04:00:00Z",
+                  _binding_latest_event_at="2026-12-08T06:00:00Z",
+                  _binding_switch={"heartbeat_ids": ["one"], "heartbeat_at": events[0]["created_at"]})
+    assert prs._named_event_unproven(stored, events, []) is refused  # before anything is noted
+    assert prs.note_unseen_reads(stored)
+    del stored["_binding_switch"]
+    stored.update(binding_id="next", _binding_first_event_at="2026-12-09T00:00:00Z",
+                  _binding_latest_event_at="2026-12-09T00:00:00Z")
+    stored = json.loads(json.dumps(stored))
+    assert prs._named_event_unproven(stored, events, []) is refused
+    assert prs.NAMED_BOUNDS_KEY not in prs.served_view(stored)

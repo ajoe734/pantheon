@@ -1,24 +1,23 @@
 {
-  "r61": {
-    "scope": "Codex2 review of #9452 @cdbcb4fa2a: the binding switch list kept ids without their order, and the named-event cap counted entries instead of distinct ids.",
-    "fixes": [
-      "Each switch_heartbeat receipt keeps [previous id, is last], and the last one heartbeat_at. A listed or by-name read must stay strictly later than the previous one, and the last must be at heartbeat_at, else the history stays incomplete.",
-      "_MAX_NAMED_EVENTS=5000 now counts distinct ids. The entries have their own cap, _MAX_NAMED_EVIDENCE_BYTES=2800000, so every condition of an id is kept up to it. Past either cap the refusal marker is stored."
-    ],
-    "trust_limit": "A switch receipt proves kind, binding and relative order, not content. A moved time that keeps the order is not detectable from ids alone.",
-    "verification": [
-      "r61 and out_of_order r59 tests against the cdbcb4fa2a production file: 8 failed; all pass with this change",
-        "pytest -n 8 services/telemetry, persona/test_pool_policy.py, acceptance/test_pool_risk_snapshot_day.py: 2465 passed, 11 skipped, 320 subtests passed, exit 0; scripts/test_ci_runtime_suite_bounds.py: 14 passed, exit 0"
-    ],
+  "r62": {
+    "scope": "Codex2 review of #9452 @ca976b1f9d: a read fetched by name or listed was not compared with the event times stored for the older writer's binding.",
+    "fixes": "At this writer's first contact, [binding, _binding_first_event_at, _binding_latest_event_at] is kept in _pool_risk_older_writer_binding_bounds, so it outlives the switch wait, a rollover and a restart. A file not yet noted is checked against its own bounds. A source of an older writer's name of that binding must lie within those times, else the history stays incomplete until the source is restored. A read naming no binding only has the upper bound. as_of and the new binding's times are not used.",
+    "trust_limit": "A source altered within the recorded times is not detected by this check. Bindings retired before the older file was written have no recorded times and are not checked by it.",
+    "verification": "r62 with the bounds check disabled: 18 failed, 2 passed (the on-boundary cases); with it: all 20 pass; pytest -n 8 services/telemetry, control-plane/persona/test_pool_policy.py, acceptance/test_pool_risk_snapshot_day.py: 2485 passed, 11 skipped, 320 subtests passed, exit 0; scripts/test_ci_runtime_suite_bounds.py: 14 passed, exit 0; Offline and local only; hosted was not operated.",
     "runtime_budget": {
       "writers": "No new writer, table or schedule.",
-      "trigger": "_pool_risk_older_writer_named_events is written once, at this writer's first contact with a paper summary.",
-      "hosted_count_and_bytes": "3 summaries. Entries <=2800000 B of json.dumps text per summary plus one refusal marker (8.4 MB for three). On disk (indent=2): densest admitted fixture 37601 entries, 2.65 MB compact / 5.21 MB indented per summary. 2501 dual-observation fills: 6002 entries, 0.72 / 1.12 MB. 5000: 11000 entries, 1.36 / 2.10 MB. Hosted entry counts are not measured.",
+      "trigger": "_pool_risk_older_writer_binding_bounds is written once, with _pool_risk_older_writer_named_events, at first contact with a paper summary.",
+      "hosted_count_and_bytes": "3 summaries. One binding id <=64 B and two times <=40 B each: under 300 B per summary on disk (indent=2), under 900 B for three. Entries and caps of r61 are unchanged (r61.runtime_budget, in the r61 blob).",
       "growth_per_day": "0 B after the first write.",
-      "cap": "_MAX_NAMED_EVENTS=5000 distinct ids and _MAX_NAMED_EVIDENCE_BYTES=2800000; past either the history stays unproven.",
+      "cap": "One triple per summary with the byte limits above.",
       "retention_cleanup": "Leaves with the summary; stripped from served_view(); delta journal compacted by the existing full persist.",
-      "startup_read": "Unchanged: <=5000 distinct ids by the existing bounded by-name cursor."
+      "startup_read": "Unchanged."
     },
+    "manifest_sync_required": true
+  },
+  "r61": {
+    "note": "Kept verbatim under r61 in this blob (git cat-file -p <blob>); its runtime_budget still applies, and r62 adds one bounded triple.",
+    "blob": "f96bcdeb320d5412546b254a5ced52329ccb5be9",
     "manifest_sync_required": true
   },
   "r60": {
@@ -326,8 +325,9 @@
   },
   "review_independence": {
     "owner": "Claude2",
-    "reviewer": "Codex",
-    "cross_family": true
+    "reviewer": "Codex2",
+    "cross_family": true,
+    "note": "Entries of earlier rounds name the reviewer as Codex; the assigned reviewer is Codex2."
   },
   "residuals": [
     "Trade-off for review: if hosted close events carry no account_facts while earlier same-day reads do, those days are now refused (pool_health_unknown) live as well as after upgrade. Hosted event shape was not inspected.",

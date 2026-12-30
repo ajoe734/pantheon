@@ -1172,6 +1172,7 @@ LAST_ARRIVAL_KEY = "_pool_risk_older_writer_last_event_at"  # noted once, only o
 LAST_SEEN_KEY = "_pool_risk_older_writer_latest_event_at"  # noted with it when that arrival moved time back
 LAST_ARRIVAL_ID_KEY = "_pool_risk_older_writer_last_event_id"  # which event that arrival was
 NAMED_EVENTS_KEY = "_pool_risk_older_writer_named_events"  # [id, time, kind, binding, source?, facts?] it held
+NAMED_BOUNDS_KEY = "_pool_risk_older_writer_binding_bounds"  # [binding, first, latest] of its events
 _MAX_NAMED_EVENTS = 5000  # distinct ids, the reader's event bound; more can never be proven
 _MAX_NAMED_EVIDENCE_BYTES = 2_800_000  # their entries as json.dumps text; past it nothing is proven
 _NAMED_METRICS = {  # summary metric -> the event keys that carry it
@@ -1927,10 +1928,35 @@ def _required_events(stored: Mapping[str, Any]) -> list[Sequence[Any]]:
     return [*(stored.get(NAMED_EVENTS_KEY) or []), *_summary_named_events(stored)]
 
 
+def _binding_bounds(summary: Mapping[str, Any]) -> Optional[list[Optional[str]]]:
+    """``[binding, first, latest]`` event time of the summary's binding, or ``None`` when not recorded."""
+    binding = _bounded_ladder_text(_current_runtime_binding_id(summary), _MAX_LADDER_BINDING_ID_BYTES)
+    first, latest = (_bounded_ladder_text(summary.get(key), _MAX_POLICY_OBSERVED_AT_BYTES)
+                     for key in ("_binding_first_event_at", "_binding_latest_event_at"))
+    return [binding, first, latest] if binding and (first or latest) else None
+
+
+def _outside_binding_bounds(bounds: Optional[Sequence[Any]], binding: Any, seen_binding: str, at: Any) -> bool:
+    """Whether a source of the older writer's name lies outside what it had accepted of that binding.
+
+    A read folded before the summary had a binding names none and can only precede the first one.
+    """
+    if not bounds or bounds[0] != (seen_binding or binding):
+        return False
+    seen_at, first, latest = _parse(at), _parse(bounds[1]), _parse(bounds[2])
+    if seen_at is None:
+        return True
+    if seen_binding and first is not None and seen_at < first:
+        return True
+    return latest is not None and seen_at > latest
+
+
 def _named_event_unproven(
     stored: Mapping[str, Any], events: Sequence[Mapping[str, Any]], order_anchors: Sequence[Mapping[str, Any]],
 ) -> bool:
     """True when a named event is gone, or is no longer of that time, kind and binding.
+
+    One the older writer named must also lie within the event times it recorded for that binding.
 
     Another read of equal value does not stand in for it. One the list leaves out must be
     fetched by name and shown to be a read the history never holds, such as a plain heartbeat.
@@ -1950,10 +1976,16 @@ def _named_event_unproven(
     claim = entry.get(_LEGACY_POLICY_CLAIM) if isinstance(entry, Mapping) else None
     if isinstance(claim, Mapping) and claim.get("last_arrival_id"):
         required.append([claim["last_arrival_id"], claim.get("last_arrival"), None, claim.get("binding_id")])
-    for event_id, at, kind, binding, *source in required:
+    # Only the older writer's names answer to its bounds; this writer's later events extend past them.
+    noted = stored.get(HEARTBEAT_SEEN_KEY) is not None
+    bounds = stored.get(NAMED_BOUNDS_KEY) if noted else _binding_bounds(stored)
+    older_names = len(stored.get(NAMED_EVENTS_KEY) or []) if noted else len(required)
+    for index, (event_id, at, kind, binding, *source) in enumerate(required):
         if event_id not in found:
             return True
         seen_at, seen_kind, seen_binding, ev = found[event_id]
+        if index < older_names and _outside_binding_bounds(bounds, binding, seen_binding, seen_at):
+            return True
         if source and source[0] in _RECEIPTS:
             # Only the id and the list were kept, so only what that list admits can be required.
             if not _receipt_written_by(stored, ev, source[0], binding):
@@ -4293,6 +4325,8 @@ def note_unseen_reads(current: dict[str, Any]) -> bool:
         current[HEARTBEAT_SEEN_KEY] = beat
         if named := _summary_named_events(current):  # before this writer's events replace the names
             current[NAMED_EVENTS_KEY] = named
+        if bounds := _binding_bounds(current):  # a rollover resets them
+            current[NAMED_BOUNDS_KEY] = bounds
         if POLICY_KEY in current and not current.get(POLICY_OBSERVED_AT_KEY):
             # The older writer's last arrival, before this one replaces it.
             arrival = _bounded_ladder_text(current.get("last_event_at"), _MAX_POLICY_OBSERVED_AT_BYTES)
@@ -8709,6 +8743,7 @@ def served_view(summary: Mapping[str, Any]) -> dict[str, Any]:
         LAST_SEEN_KEY,
         LAST_ARRIVAL_ID_KEY,
         NAMED_EVENTS_KEY,
+        NAMED_BOUNDS_KEY,
     )
     rows = served_rows(summary)
     if rows is None:
