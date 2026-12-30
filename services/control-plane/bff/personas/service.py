@@ -175,6 +175,7 @@ from services.control_plane.bff.management_read_models.service import (
     _management_first_non_empty,
     _shared_fleet_cycle_health,
     _snapshot_meta,
+    _market_input_pause_withholds_rank,
 )
 from services.control_plane.bff.management_read_models.trading_performance import (
     admit_trading_scope as _admit_trading_scope,
@@ -9637,6 +9638,7 @@ def _enrich_persona_item_with_bindings(
         "binding_resolution": binding_resolution,
         "runtime_resolution": runtime_resolution,
         "session_resolution": session_resolution,
+        "market_input_paused": _market_input_pause_withholds_rank(runtime or {}),
         "session_id": (
             runtime_session.get("session_id") or runtime_session.get("id")
             if runtime_session
@@ -10689,6 +10691,85 @@ def _pm12_aggregate_runtime_ledger_perf(
     return out
 
 
+def _pm12_exclusion_telemetry_refs(
+    row: Dict[str, Any],
+    runtime_ids: List[str],
+    telemetry_cache: Dict[str, Optional[Dict[str, Any]]],
+    quarter_window: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Cite the owner summary that shows a row's telemetry is stale or degraded.
+
+    Exclusion evidence only: it feeds no metric, coverage or eligibility. The
+    summary must itself name the runtime, the caller's tenant and the row's
+    binding (or a lineage holding both bindings) without contradicting itself
+    between its two binding fields, and be dated no later than
+    now and before the quarter ends. Anything unproven is not cited.
+    """
+    refs: List[Dict[str, Any]] = []
+    tenant = selected_tenant.get()
+    binding_id = str(row.get("runtime_binding_id") or "")
+    now = datetime.now(timezone.utc)
+    end = _audit_datetime(quarter_window.get("end_exclusive_at"))
+    if not tenant or not binding_id or end is None:
+        return refs
+    for runtime_id in runtime_ids:
+        record = telemetry_cache.get(runtime_id)
+        if not isinstance(record, dict) or str(record.get("runtime_id") or "") != runtime_id:
+            continue
+        resolution = _pm12_telemetry_record_resolution(record, runtime_id)
+        if resolution == "fresh" and _pm12_owner_heartbeat_unproven(record, row):
+            resolution = "degraded"
+        observed_at = _pm12_telemetry_record_timestamp(record)
+        if (resolution not in {"stale", "degraded"}
+                or observed_at is None or observed_at > now or observed_at >= end
+                or not _pm12_summary_owned_by_row(record, row)):
+            continue
+        refs.append({
+            "ref_id": f"telemetry-summary:{runtime_id}",
+            "source_type": "telemetry_summary",
+            "runtime_id": runtime_id,
+            "observed_at": _pm12_iso_z(observed_at),
+            "resolution": resolution,
+        })
+    return refs
+
+
+def _pm12_summary_owned_by_row(record: Dict[str, Any], row: Dict[str, Any]) -> bool:
+    """The summary names the caller's tenant and the row's binding, or a lineage holding both."""
+    tenant = selected_tenant.get()
+    binding_id = str(row.get("runtime_binding_id") or "")
+    record_binding = str(record.get("runtime_binding_id") or record.get("binding_id") or "")
+    return bool(
+        tenant and binding_id and record.get("tenant_id") == tenant
+        and str(record.get("binding_id") or record_binding) == record_binding
+        and (record_binding == binding_id
+             or {binding_id, record_binding} <= _pm12_record_lineage_binding_ids(record))
+    )
+
+
+def _pm12_row_is_running(row: Dict[str, Any]) -> bool:
+    """An active or missing session on a binding that market input has not paused."""
+    return (not row.get("market_input_paused")
+            and str(row.get("session_resolution") or "missing") in {"active", "missing"})
+
+
+def _pm12_owner_heartbeat_unproven(record: Any, row: Dict[str, Any]) -> bool:
+    """Telemetry's own verdict that a summary's heartbeat cannot vouch for it.
+
+    The staleness block is attached only to an expired heartbeat, with the age
+    cut to whole seconds (90.5s reads as 90). Degraded telemetry without that
+    block (no heartbeat ever, or one reporting a fault) counts only for a row
+    that is not running, so no running row loses eligibility by it.
+    """
+    if not isinstance(record, dict):
+        return False
+    stale = record.get("staleness")
+    if isinstance(stale, dict) and stale.get("last_known_at") and stale.get("threshold_seconds") is not None:
+        return True
+    return (not _pm12_row_is_running(row)
+            and (record.get("health_summary") or {}).get("telemetry") == "degraded")
+
+
 # --- _pm12_persona_league_ranking_item ---
 def _pm12_persona_league_ranking_item(
     row: Dict[str, Any],
@@ -10698,6 +10779,21 @@ def _pm12_persona_league_ranking_item(
     quarter_window: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     local_cache = telemetry_cache if telemetry_cache is not None else {}
+    disowned: Dict[str, None] = {}
+    if quarter_window is not None and not _pm12_row_is_running(row):
+        # Fills the cache, then hides from this row only what it does not own.
+        # A paused row's summary must be its own whatever its heartbeat says;
+        # the row stays excluded as degraded.
+        owned_ids = _pm12_persona_runtime_ids(row, telemetry_cache=local_cache)
+        _pm12_persona_telemetry_records(row, runtime_ids=owned_ids, telemetry_cache=local_cache)
+        disowned = {
+            r: None for r in owned_ids
+            if isinstance(record := local_cache.get(r), dict)
+            and (row.get("market_input_paused") or _pm12_owner_heartbeat_unproven(record, row))
+            and not (str(record.get("runtime_id") or "") == r and _pm12_summary_owned_by_row(record, row))
+        }
+        if disowned:
+            local_cache = {**local_cache, **disowned}
     metrics = (
         dict(metrics)
         if isinstance(metrics, dict)
@@ -10729,6 +10825,11 @@ def _pm12_persona_league_ranking_item(
         ledger_perf = _pm12_aggregate_runtime_ledger_perf(
             ledger_binding, ledger_perf, runtime_ids, local_cache, snap_ref, row,
         )
+    session_resolution = str(row.get("session_resolution") or "missing")
+    if disowned or any(_pm12_owner_heartbeat_unproven(local_cache.get(r), row) for r in runtime_ids):
+        ledger_perf = {**ledger_perf, "valuation_status": "stale"}
+        if metrics.get("telemetry_resolution") in (None, "fresh", "missing"):
+            metrics["telemetry_resolution"] = "degraded"
     quarter_series_fallback = False
     if (
         ledger_perf["has_valued_sample"] and metrics.get("pnl_return") is None
@@ -10775,7 +10876,6 @@ def _pm12_persona_league_ranking_item(
     active_stages = {"paper_running", "canary_running", "live_running"}
     lifecycle_operational = _is_persona_lifecycle_operational(state)
     runtime_resolution = str(row.get("runtime_resolution") or "missing")
-    session_resolution = str(row.get("session_resolution") or "missing")
     telemetry_resolution = str(
         metrics.get("telemetry_resolution") or (
             "fresh" if telemetry_count else "missing"
@@ -10859,6 +10959,9 @@ def _pm12_persona_league_ranking_item(
         _add_exclusion("inactive_runtime", "RuntimeBinding has no authoritative deployment_mode", {"runtime_resolution": runtime_resolution})
     elif runtime_resolution in {"ambiguous", "identity_mismatch"}:
         _add_exclusion("runtime_identity_mismatch", "RuntimeBinding identity is not authoritative", {"runtime_resolution": runtime_resolution})
+    if row.get("market_input_paused"):
+        # Neither a session nor a heartbeat lifts a pause the owner has not resumed.
+        _add_exclusion("inactive_runtime", "RuntimeBinding is paused on market input", {"market_input_paused": True})
     # Missing paper runtime monitoring stays visible in row health / session_resolution
     # and no longer withholds rank for paper personas with a valued ledger sample.
     if session_resolution in {"missing", "missing_runtime", "inactive"}:
@@ -10911,6 +11014,8 @@ def _pm12_persona_league_ranking_item(
         source_confidence = "formal"
 
     telemetry_evidence_refs = list(metrics.get("telemetry_evidence_refs") or [])
+    if quarter_window is not None and not telemetry_evidence_refs:
+        telemetry_evidence_refs = _pm12_exclusion_telemetry_refs(row, runtime_ids, local_cache, quarter_window)
     resolved_pnl = metrics.get("pnl") if metrics.get("pnl") is not None else ledger_perf["pnl"]
     resolved_return = metrics.get("pnl_return") if metrics.get("pnl_return") is not None else ledger_perf["return_on_capital"]
     resolved_initial_cash = metrics.get("pnl_capital") if metrics.get("pnl_capital") is not None else ledger_perf["initial_cash"]

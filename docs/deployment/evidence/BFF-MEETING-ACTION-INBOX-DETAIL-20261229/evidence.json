@@ -1,0 +1,49 @@
+{
+  "task_id": "BFF-MEETING-ACTION-INBOX-DETAIL-20261229",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "root_cause_class": "RC6 WP6.1 / RC1 WP1.2",
+  "functional_evidence_only": true,
+  "baseline": {
+    "origin_dev": "be18614f91b72aa885ada2933c8cf28f8c6e0542",
+    "hosted_context": "Coordinator readback before this change. On Root 52608877896 (BFF 8a225f921d and FE 31a8ffb9e8), the viewer received ticket 404, inbox 503 at 2026-12-29T21:30:23Z and ticket 404 again for returned Persona ticket 03bc. The replay below isolates a sufficient local cause. It does not establish every hosted timeout's origin.",
+    "receipt": "paired-03bc-52608877896-report-213120.txt",
+    "receipt_sha256": "a11f47cf35bef626ebe10ded5149cf8406c92a7d61d2c8e7295c01efdf5301ea",
+    "cause": "After selecting the meetings contributor, action detail still fetched all three Consultation collections. A stalled Consultation projection degraded that contributor and turned a complete Research miss into human_inbox_partial_read."
+  },
+  "change": "A nonempty meeting_action detail selects only Research inside the same meetings reader, including the outer timeout cache. It bypasses the Consultation store, GETs, projection and cache. Missing Research configuration still produces an incomplete read. Lists and other IDs keep their existing selection. No owner API, write, frontend, route, retry, role or deadline changes.",
+  "replay": {
+    "directory": "$HOME/pantheon-acceptance-evidence/meeting-followthrough-20261130.1uo81kGt/check-20261226-PyhrFe70",
+    "sha256": {
+      "test_targeted_action_detail.py": "33d629e132ea07613601c9081b13c2ff9d6da2c6144765aa4033c9b045ded2e0",
+      "test_typed_detail_followup.py": "699dff422fe1fa0500c5ffba05ea82f32312b653a5b57f7d1c5cdf30400e4d9c"
+    },
+    "command": "python3 -B -m pytest -p no:cacheprovider -q -s --tb=short $src/test_targeted_action_detail.py $src/test_typed_detail_followup.py",
+    "method": "Set src to the directory above. Same FastAPI fixtures before and after, with a bounded event blocking Consultation projection until the response. The warm case first reads the meeting list. Research returned before its deadline.",
+    "before": "Exit 1. 4 failed, 7 passed. Cold and warm misses each made 1 Research and 3 Consultation GETs, entered the blocked projection and returned 503. A match returned 200 after the same four GETs. Both visibility tests found extra Consultation requests.",
+    "after": "Exit 0. 11 passed. Cold and warm misses returned 404. Match returned 200. Each targeted read used 1 Research GET, 0 Consultation GETs and no Consultation projection. Denial, failure and an unfinished page without a match returned 503. Human and Persona response, viewer, nonrecipient, tenant, resubmission and return checks passed."
+  },
+  "verification": {
+    "environment": "Python 3.12 provisioned via scripts/dev/provision_python_distribution.py --venv-dir under the worker temporary directory. All test commands used that interpreter.",
+    "regressions": "9 parametrized cases in test_meetings_human_inbox.py and test_human_inbox_truth.py. Verify operator/viewer projection parity, single read, healthy misses, required-source absence, ambiguous prefix, partial-page hits and misses, denial invalidation and cache-only timeouts.",
+    "integration_command": "RESEARCH_MEETING_TEST_DSN=<isolated Unix socket DSN> python3 -B -m pytest -p no:cacheprovider -q --tb=short --disable-warnings services/control-plane/bff/tests/test_meeting_action_human_response.py::test_operator_inbox_real_research_recipient_recovery_and_response",
+    "integration_result": "Exit 0. 3 passed against a temporary PostgreSQL 16.16 cluster with TCP disabled. Confirmed server shutdown.",
+    "bff_command": "python3 -B -m pytest -p no:cacheprovider -q --tb=short --disable-warnings services/control-plane/bff/tests/test_{human_inbox_truth,meetings_human_inbox,meeting_action_human_response,bff_b3_human_inbox,human_inbox_owner_filtered_reads,human_inbox_governance_latency,human_inbox_persona_readiness_cost,meetings_views}.py",
+    "bff_result": "Exit 0. 373 passed, 3 skipped in 247.97 s. All three skipped database cases passed in the separate integration batch.",
+    "related_command": "python3 -B -m pytest -p no:cacheprovider -q --tb=short --disable-warnings acceptance/test_meeting_action_followthrough.py acceptance/test_meeting_review_disposition.py services/control-plane/bff/tests/test_management_display_names.py",
+    "related_result": "Exit 0. 470 passed in 104.63 s.",
+    "total": "846 repository cases across the three batches, plus 11 coordinator replay cases after the change."
+  },
+  "runtime_budget": {
+    "cadence": "On request only. One authorized Research GET for up to 100 meeting-linked human-actionable tickets. No Consultation calls for targeted action detail. Combined reads retain up to three Consultation GETs plus one Research GET. No new jobs, emitters or persistent writers.",
+    "limits": "Existing 1 s surface ceiling, 80% read and 90% projection deadlines subject to earlier parent deadlines. Four Research slots and twelve Consultation slots per process. No queue or pool added.",
+    "storage": "Existing BFF inbox meeting last-good owner snapshots (process memory). One entry per tenant and owner scope, additionally keyed by authorization digest, operator and roles for Research. Unchanged limit of 64 entries and 8 MiB charged bytes per BFF process. Only successful complete reads replace entries.",
+    "persistent_growth_bytes_per_day": 0,
+    "cleanup": "600 s TTL without hit renewal. Prune on lookup and write, evict oldest writes first, skip oversized entries, replace on complete empty reads, discard denied scopes and release all memory on restart."
+  },
+  "manifest_sync_required": false,
+  "hosted": "Coordinator owns exact-version verification. Recheck authorized and absent action detail, including viewer 03bc, against the deployed manifest. Existing acceptance/meeting_action_followthrough.py checks waiting recipients. No hosted acceptance claimed for this PR.",
+  "residual_findings": [
+    "WP6.3 tracks the existing execute-plans #1270/#1291 Citations React key warning for duplicate IDs. Counts are deduplicated. Coordinator found no duplicate meeting citations in daily decisions across three Personas from 2026-12-07 to 2026-12-29. #1291 merged at 067bc7c167, after Root 52608877896."
+  ]
+}
