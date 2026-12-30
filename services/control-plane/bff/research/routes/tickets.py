@@ -158,13 +158,17 @@ def build_tickets_router(ctx: ResearchRouteContext) -> APIRouter:
             if key:
                 payload["idempotency_key"] = key
         try:
-            return ctx.service.patch_research_ticket(
+            updated = ctx.service.patch_research_ticket(
                 ticket_id,
                 payload,
                 actor_id=str(getattr(identity, "operator_id", "")),
             )
         except Exception as exc:
             ctx.raise_service_error(exc)
+        if updated.get("meeting_action"):
+            from services.control_plane.bff.meetings.client import retire_human_inbox_ticket
+            retire_human_inbox_ticket(updated)
+        return updated
 
     async def endpoint_research_search(request: Request, **_kwargs: Any) -> Dict[str, Any]:
         ctx.identity(request)
