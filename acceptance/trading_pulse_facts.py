@@ -212,9 +212,6 @@ def _report_value(raw):
         return primary
     stale = raw.get("staleness")
     known = stale.get("last_known_at") if isinstance(stale, dict) else None
-    # An expiry block missing its age or threshold cannot date a report.
-    if known is not None and None in (number(stale.get("age_seconds")), number(stale.get("threshold_seconds"))):
-        return None
     beat = raw.get("last_heartbeat_at")
     if known is None:
         return None if _heartbeat_stale(raw) or _telemetry_degraded(raw) else beat

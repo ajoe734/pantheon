@@ -3569,6 +3569,7 @@ for _case, _beat, _health, _members in (
 
 
 # A present expiry block that cannot show freshness, beside an otherwise fresh beat.
+# Only a last_known_at naming that beat still dates the report, as a stale one.
 _ATTRIBUTION_BLOCKS = {}
 _AT_THRESHOLD = {"age_seconds": 90, "threshold_seconds": 90}
 for _case, _block in (
@@ -3577,7 +3578,7 @@ for _case, _block in (
         ("block_empty", {}),
         ("block_known_only", {"last_known_at": "2026-12-30T06:05:42.500000Z"}),
         ("block_not_an_object", "expired")):
-    _ATTRIBUTION_TIMES[_case] = (None, None, None, None, _KNOWN, 2)
+    _ATTRIBUTION_TIMES[_case] = (None, None, None, None, _KNOWN, 3 if _case == "block_known_only" else 2)
     _ATTRIBUTION_BEATS[_case] = "06:05:42.500000"
     _ATTRIBUTION_BLOCKS[_case] = _block
 
@@ -3623,6 +3624,11 @@ def test_formal_witness_attributes_a_report_within_its_binding(case, field, scal
     group, = world["pulse"]["summary"]["pnl_groups"]
     report = probe.check(after_close_fetcher(world), "tenant-dev")
     subtotal_codes = [code for code in report["failed"] if "pnl_group_" in code]
+    if case == "block_known_only":
+        # The product counts the same three but serves this row as current.
+        assert group["covered_runtime_count"] == members and group["stale_runtime_count"] == 2
+        assert {"row_stale_claimed_current", "inline_stale_claimed_current"} <= set(report["failed"]), report
+        return
     assert bool(subtotal_codes) is (group["covered_runtime_count"] != members), report
     if members == 3:
         assert report["passed"], report
