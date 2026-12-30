@@ -1501,8 +1501,65 @@ def test_r47_the_same_day_without_the_unlisted_write_is_accepted(
     _assert_probes(monkeypatch, served, fresh, events, passes=True)
 
 
+def _r48_cases():
+    """Codex's #9452 @5c81827cb6 findings: a value only another day or binding states spells nothing."""
+    def foreign(case, day, change):
+        def build():
+            arrivals, omitted, _ = _r47_cases()[case]()
+            change(next(e for e in arrivals if e["created_at"].startswith(f"2026-{day}")))
+            return arrivals, omitted
+        return build
+
+    def wider(value):
+        return lambda event: event["metadata"]["risk_policy_facts"].update(gross_limit=value)
+
+    return {
+        **{f"gross_limit_{value}_on_{day}": foreign("foreign_digest", day, wider(value))
+           for day, value in (("11-25", 1.5), ("12-11", 1.5), ("12-14", 1.5), ("12-17", 1.5),
+                              ("12-21", 1.5), ("12-24", 1.5), ("12-24", 0.35))},
+        **{f"{case}_no_limit_on_{day}": foreign(case, day, _no_limit)
+           for case in ("foreign_amount", "foreign_amount_carried_revision")
+           for day in ("11-25", "12-11", "12-24")},
+    }
+
+
+@pytest.mark.parametrize("start", ["upgrade", "no_source", "retained"])
+@pytest.mark.parametrize("case", sorted(_r48_cases()))
+def test_r48_another_day_or_binding_does_not_spell_a_stored_row(
+    postgres, tmp_path, monkeypatch, case, start,
+):
+    arrivals, omitted = _r48_cases()[case]()
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, arrivals)
+    events = sorted(arrivals, key=lambda e: e["created_at"])
+    listed = [e for e in events if e not in omitted]
+    if start == "no_source":
+        _boot_without_inventory(path, events)
+    elif start == "retained":
+        _upgrade(path, events, postgres(listed), None, None)
+    # The omitted read states no limit and closes the day, so the fresh replay is refused too.
+    _assert_refused_then_recovered(
+        postgres, tmp_path, monkeypatch, events, path, listed, passes=False)
+
+
+@pytest.mark.parametrize("case", sorted(_r48_cases()))
+def test_r48_the_same_history_without_the_unlisted_write_matches_fresh(
+    postgres, tmp_path, monkeypatch, case,
+):
+    arrivals, omitted = _r48_cases()[case]()
+    arrivals = [e for e in arrivals if e not in omitted]
+    path = tmp_path / "legacy.json"
+    snap._write_real_b9495a9d_summary(path, arrivals)
+    events = sorted(arrivals, key=lambda e: e["created_at"])
+    fresh = _fresh(tmp_path, events)
+    source = postgres(events[::-1])
+    for _ in range(2):
+        served = _upgrade(path, events, source, events, _through(events))
+        assert _risk(served) == _risk(fresh)
+
+
 # The largest claim one row can keep, as the store writes it; 400 retained rows per pool.
-_R45_CLAIM_BYTES_PER_ROW = 696
+_R45_CLAIM_BYTES_PER_ROW = 747
 
 
 def _claim_bytes(document, row):
@@ -1524,7 +1581,7 @@ def test_r45_a_kept_claim_stays_within_its_byte_bound(escaped):
     source = {
         "policy_ref": {"risk_policy_id": filled(64), "risk_policy_version": filled(32),
                        "risk_policy_digest": filled(64)},
-        "drawdown_limit": longest, "drawdown_warn_limit": longest, "revision": 2**63 - 1,
+        "gross_limit": longest, "drawdown_limit": longest, "drawdown_warn_limit": longest, "revision": 2**63 - 1,
         "digest": filled(64), "previous_digest": filled(64),
     }
     row = {"as_of": "2026-12-18", prs._PRE_QUARANTINE_KEY: prs._bounded_claim(source)}

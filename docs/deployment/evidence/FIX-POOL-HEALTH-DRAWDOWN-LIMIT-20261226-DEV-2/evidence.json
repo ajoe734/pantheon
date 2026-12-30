@@ -1,4 +1,25 @@
 {
+  "r48": {
+   "scope": "Codex reopen of #9452 @5c81827cb6: a flat row and the row it replaced were spelled from any listed amount and policy of the whole history.",
+   "fixes": [
+    "A flat row and its previous row are spelled only by two writes of that day: a closing event's own policy and amount; what it leaves unsaid comes from its own binding's reads.",
+    "A day a binding read without listing its close (unlisted close witness) may hold only what that binding read by that day.",
+    "gross_limit is compared with the reads in force and kept in the pre-quarantine claim."
+   ],
+   "persisted_state": "No new writer, table or schedule; daily increment 0 B. The pre-quarantine claim gains gross_limit: 696 -> 747 B per legacy row max, 896,400 B for three pools at 400 rows.",
+   "limits": [
+    "A day without a listed close whose row holds a value delivered late from a later day stays refused (fail closed)."
+   ],
+   "verification": [
+    {"command": "pytest -q test_pool_risk_ladder_event_reader.py -k r48 against 5c81827cb6 pool_risk_snapshot.py", "result": "36 failed, 16 passed (red before the fix)"},
+    {"command": "pytest -q services/telemetry/test_pool_risk_ladder_event_reader.py", "result": "294 passed, exit 0"},
+    {"command": "pytest -q services/telemetry/test_pool_risk_snapshot.py", "result": "955 passed, 4 skipped, exit 0"},
+    {"command": "pytest -q <all other services/telemetry/test_*.py>, two batches", "result": "789 passed, 3 skipped, 320 subtests, exit 0"},
+    {"command": "pytest -q services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py scripts/test_ci_runtime_suite_bounds.py", "result": "50 passed, exit 0"}
+   ],
+   "ci_runtime_risk": "The ladder reader file took about 330s on this host alone; the runtime job bound is 480s. branch-ci.yml is unchanged: the granted split applies only if the post-approval runtime job times out.",
+   "manifest_sync_required": true
+  },
  "task": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226-DEV-2",
  "development_for": "FIX-POOL-HEALTH-DRAWDOWN-LIMIT-20261226",
  "root_cause_class": "RC2",
@@ -245,7 +266,7 @@
     "name": "PoolRiskSnapshot pre-quarantine claim",
     "pattern": "runtime_summaries.json (and .delta.jsonl) -> _pool_risk_snapshot_rows[*]._pre_quarantine_policy",
     "cadence": "Once per legacy row, at the first startup without a complete inventory; never per event.",
-    "size": "696 B per row max (indent=2, sort_keys, as stored); 278,400 B at 400 rows per pool; 835,200 B for three pools",
+    "size": "747 B per row max (indent=2, sort_keys, as stored); 298,800 B at 400 rows per pool; 896,400 B for three pools",
     "growth_per_day": "0 B (only rows written before this writer get one)",
     "cap": "400 rows per pool; policy id<=64, version<=32, policy digest, row digest and previous_digest<=64 bytes after JSON escaping, else {\"oversize\": true}",
     "cleanup": "removed when the row is reconciled or leaves 400-day retention; leaves with the summary",

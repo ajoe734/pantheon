@@ -3732,6 +3732,64 @@ def _replaced_row_digests(row: Mapping[str, Any], replaced: Optional[tuple[Any, 
     return _flat_row_digests(flat, *replaced)
 
 
+def _flat_row_writers(
+    events: Sequence[Mapping[str, Any]]
+) -> Callable[[str], dict[tuple[frozenset, frozenset], int]]:
+    """Per day, what each closing event can have written on a flat row: ``{(policies, amounts): events}``.
+
+    A read the event states is the one it writes. Only what it leaves unsaid is whatever its binding held,
+    which late delivery can bring from any listed day; a higher fill count also keeps a held amount.
+    A binding that read on a day without listing its close may have written it by a close witness, which
+    states nothing and is not in the inventory: that holds only what was read by then.
+    """
+    bindings: dict[str, list[tuple[Any, ...]]] = {}
+    for ev in events:
+        steps = _legacy_steps(ev)
+        if steps:
+            # Every listed amount, over-limit reads included: the older writer had no bound on them.
+            acc = (ev.get("metadata") or {}).get("account_facts")
+            fills = acc.get("fill_count") if isinstance(acc, Mapping) else None
+            fills = fills if isinstance(fills, int) else None  # unbounded too: that writer compared it
+            bid = str(ev.get("binding_id") or ev.get("runtime_binding_id") or "").strip()
+            bindings.setdefault(bid, []).append((steps[0], _account_pair(acc), fills))
+
+    def held_values(held: Sequence[tuple[Any, ...]]) -> tuple[frozenset, frozenset]:
+        return (frozenset(value for step, _, _ in held for value in step[2:4] if value is not None) | {None},
+                frozenset(pair for _, pair, _ in held if pair is not None))
+
+    listed: dict[date, dict[tuple[str, tuple[frozenset, frozenset]], int]] = {}
+    for bid, held in bindings.items():
+        policies, amounts = held_values(held)
+        failures: dict[date, set[str]] = {}
+        for step, _, _ in held:
+            if step[3] is not None:
+                failures.setdefault(step[0], set()).add(step[3])
+        for step, _, _ in held:
+            day, closes, policy, _, account = step[:5]
+            if not closes:
+                continue
+            fields = policies if policy is None else frozenset({policy, *failures.get(day, ())})
+            pairs = amounts if account is None else frozenset(
+                {account[0], *(pair for _, pair, fills in held
+                               if pair is not None and fills is not None and fills > account[1])})
+            choices = listed.setdefault(day, {})
+            choices[(bid, (fields, pairs))] = choices.get((bid, (fields, pairs)), 0) + 1
+
+    def writers(day_iso: str) -> dict[tuple[frozenset, frozenset], int]:
+        day = date.fromisoformat(day_iso)
+        closed = listed.get(day, {})
+        choices: dict[tuple[frozenset, frozenset], int] = {}
+        for (_, choice), count in closed.items():
+            choices[choice] = choices.get(choice, 0) + count
+        reading = {bid for bid, held in bindings.items() if any(step[0] == day for step, _, _ in held)}
+        for bid in (reading or set(bindings)) - {bid for bid, _ in closed}:
+            choice = held_values([item for item in bindings[bid] if item[0][0] <= day])
+            choices[choice] = choices.get(choice, 0) + 1
+        return choices
+
+    return writers
+
+
 def _older_writer_rows(events: Sequence[Mapping[str, Any]]) -> Callable[..., tuple[bool, bool]]:
     """Ask whether the older writer could have left a row, given these events in any arrival order.
 
@@ -3741,20 +3799,23 @@ def _older_writer_rows(events: Sequence[Mapping[str, Any]]) -> Callable[..., tup
     amounts the day never leaves, and whose content and replaced row the listed values can both spell.
     """
     end_states = _legacy_row_revisions(events)[2]
-    steps = [step for ev in events for step in _legacy_steps(ev)]
-    # Every listed amount, over-limit reads included: the older writer had no bound on them.
-    pairs = {_account_pair((ev.get("metadata") or {}).get("account_facts")) for ev in events} - {None}
-    stated = {None} | {value for step in steps for value in step[2:4] if value is not None}
+    writers = _flat_row_writers(events)
 
     def spelled(row: Mapping[str, Any], pair: tuple[float, float], written: Any, replaced: Any) -> bool:
-        """Whether listed amounts and policies can spell a flat row and the one it replaced, in any order.
+        """Whether writes the day's own events can make spell a flat row and, by another of them, the one
+        it replaced.
 
-        Deliveries across days are not all searched, but none can bring a value no listed event carries.
+        Deliveries across days are not all searched, but only a closing event of the day writes its row,
+        with values its own binding can hold at that moment.
         """
-        if pair not in pairs or not any(written in _flat_row_digests(row, pair, fields) for fields in stated):
-            return False
-        return replaced is None or any(
-            replaced in _flat_row_digests(row, other, fields) for other in pairs for fields in stated)
+        choices = writers(str(row.get("as_of") or ""))
+        current = [c for c in choices if pair in c[1]
+                   and any(written in _flat_row_digests(row, pair, fields) for fields in c[0])]
+        if replaced is None or not current:
+            return bool(current)
+        earlier = [c for c in choices if any(
+            replaced in _flat_row_digests(row, other, fields) for other in c[1] for fields in c[0])]
+        return any(w != e or choices[w] > 1 for w in current for e in earlier)
 
     def reached(day: str, rank: int) -> tuple[set[tuple[Any, ...]], bool]:
         states, complete = end_states(day)
@@ -3941,10 +4002,10 @@ def stored_policy_contradicted(
     account's past rows, at most once per policy change the events hold; and it created a
     late-delivered day that states no policy.
     """
-    def fact(ref: Any, limit: Any, warn: Any) -> tuple[Any, ...]:
+    def fact(ref: Any, gross: Any, limit: Any, warn: Any) -> tuple[Any, ...]:
         ref = ref if isinstance(ref, Mapping) else {}
         return (ref.get("risk_policy_id"), ref.get("risk_policy_version"), ref.get("risk_policy_digest"),
-                _finite(limit), _finite(warn))
+                _finite(gross), _finite(limit), _finite(warn))
 
     reads: list[tuple[datetime, str, tuple[Any, ...]]] = []
     for ev in events:
@@ -3952,8 +4013,8 @@ def stored_policy_contradicted(
         at, day = _parse(ev.get("created_at")), _taipei_date(ev.get("created_at"))
         if at is None or day is None or not isinstance(meta.get("risk_policy_facts"), Mapping):
             continue
-        ref, _, limit, warn, _, _ = _extract_policy_fields(meta["risk_policy_facts"])
-        reads.append((at, day.isoformat(), fact(ref, limit, warn)))
+        ref, gross, limit, warn, _, _ = _extract_policy_fields(meta["risk_policy_facts"])
+        reads.append((at, day.isoformat(), fact(ref, gross, limit, warn)))
     reads.sort(key=lambda read: read[0])
     silent: set[str] = {day.isoformat() for day in (
         _taipei_date(ev.get("created_at")) for ev in events) if day is not None}
@@ -3976,11 +4037,13 @@ def stored_policy_contradicted(
         # A stated policy without a limit is a claim too: the read that removed the limit must be listed.
         if exact or (_finite(claim.get("drawdown_limit")) is None and _policy_claim(claim) is None):
             continue
-        held = fact(claim.get("policy_ref"), claim.get("drawdown_limit"), claim.get("drawdown_warn_limit"))
+        held = fact(claim.get("policy_ref"), claim.get("gross_limit"), claim.get("drawdown_limit"),
+                    claim.get("drawdown_warn_limit"))
         day_iso = str(row.get("as_of") or "")
         closing = closes.get(day_iso) if int(row.get("_rank", 0)) == 2 else None
         if closing and closing["policy_ref"].get("risk_policy_id"):
-            in_force = [fact(closing["policy_ref"], closing["drawdown_limit"], closing["drawdown_warn_limit"])]
+            in_force = [fact(closing["policy_ref"], closing["gross_limit"], closing["drawdown_limit"],
+                             closing["drawdown_warn_limit"])]
         else:
             # Any read of the latest day that states one: which of them the writer folded last is not recorded.
             stated = [(day, key) for _, day, key in reads if day <= day_iso and key[0]]
@@ -4521,6 +4584,7 @@ def _bounded_claim(row: Mapping[str, Any]) -> dict[str, Any]:
         return {"oversize": True}
     return {
         "policy_ref": kept,
+        "gross_limit": _finite(row.get("gross_limit")),
         "drawdown_limit": _finite(row.get("drawdown_limit")),
         "drawdown_warn_limit": _finite(row.get("drawdown_warn_limit")),
         "revision": _ledger_count(row.get("revision")),
