@@ -2911,7 +2911,8 @@ def test_component_manifest_timeout_over_budget_isolates_across_turns_advances_p
     assert cur and cur.endswith(f"{PRICE_RUN}-later"), [r.next_cursor for r in results]
     assert any(r.records for r in results)
     assert not _stored(root) and not _cache_dirs(root)
-    assert calls_per_pull == [1, 0, 1], calls_per_pull
+    # At cadence 1800 the second pull reads no new row, so it reads the held bundle again after the price.
+    assert calls_per_pull == [1, 1 if cadence else 0, 1], calls_per_pull
     for start, res in zip(before, results):
         assert res.observed["health_state"] == "degraded", res.observed
         assert "collector_volume_components_unreadable:1" in res.observed["reasons"], res.observed
