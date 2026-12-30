@@ -52,7 +52,8 @@
     "core.fsmonitor results are trusted as git reports them.",
     "A non-dumpable, non-git process whose cwd is inside the checkout but which holds no file open cannot be seen without privileges; it is treated as a bystander, as in the review index-lock path.",
     "A newly damaged archive is kept when the checkout also changed during the same admission, because it may be the only copy of what changed; the disposal sweep bounds it.",
-    "The fast-forward collision check and --no-overwrite-ignore apply to owner-WIP resume. The ordinary refresh of a tree without real WIP keeps git's default treatment of ignored files, unchanged by this task."
+    "The fast-forward collision check and --no-overwrite-ignore apply to owner-WIP resume. The ordinary refresh of a tree without real WIP keeps git's default treatment of ignored files, unchanged by this task.",
+    "A queue record whose status is not a string still raises in supervisor.py process_queue, before worker_workspace runs; supervisor.py is outside this task's artifacts."
   ],
   "review_round_2": {
     "reviewed_head": "0fb60e14d610",
@@ -140,6 +141,21 @@
     "validation": {
       "with_recovery_group": "test_worker_workspace, test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 224 passed, 246 subtests passed, exit 0",
       "test_supervisor": "516 passed, 2 failed, 218 subtests passed, exit 1; one is the known_failure above, the other (test_ignored_build_artifacts_do_not_dirty_worktree) needs the repo root as cwd and passes when rerun from it",
+      "not_rerun": "shared_quota and dev_plan"
+    }
+  },
+  "review_round_8": {
+    "reviewed_head": "2b408af8fad7",
+    "fixes": [
+      "The live checkout snapshot (branch, processes, git state, WIP) is now the last check before the lease, after the archive comparison.",
+      "A new archive that fails comparison is deleted only while the checkout still equals the snapshot it was made to preserve; otherwise it is kept.",
+      "Owner and generation that any layer of the leased delivery provides must agree; no layer may be newer than the task generation. Earlier generations stay admissible for scope amendments.",
+      "Queue records and lease.wip_resume are shape-checked: unknown evidence refuses, records of other tasks at rest are ignored."
+    ],
+    "new_regressions": "4 tests in RecoveryCurrentbaseDeliveryTests through build_dispatch_plan, reserve_dispatch_plan and process_queue; over the reviewed implementation 19 cases fail and the controls pass",
+    "validation": {
+      "with_recovery_group": "test_worker_workspace, test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 228 passed, 270 subtests passed, exit 0",
+      "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1",
       "not_rerun": "shared_quota and dev_plan"
     }
   }

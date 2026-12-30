@@ -1482,8 +1482,8 @@ def _engineering_resume_refusal(
     record = ((state.get("queue") or {}).get("events") or {}).get(
         str(lease.get("last_queue_event_id") or "")
     )
-    intent = record.get("intent") if isinstance(record, Mapping) else None
-    if not isinstance(intent, Mapping):
+    intent = _delivery_intent(record)
+    if intent is None:
         return "lease.last_queue_event_id"
     generation = task_generation(task)
     leased = intent.get("task_generation")
@@ -1592,6 +1592,8 @@ def _owner_lease_refusal(
         return "conflicting_lease"
     if not isinstance(lease, Mapping):
         return "lease" if required or lease is not None else None
+    if not isinstance(lease.get("wip_resume") or {}, Mapping):
+        return "lease.wip_resume"
 
     def differs(field: str, matches: Callable[[str], bool], optional: bool = False) -> bool:
         value = str(lease.get(field) or "")
@@ -1632,6 +1634,25 @@ _LAUNCH_TRACES = (
 )
 
 
+def _delivery_intent(record: Any) -> Mapping[str, Any] | None:
+    """The intent of a well-formed queue record; None means unknown evidence."""
+    intent = record.get("intent") if isinstance(record, Mapping) else None
+    if not isinstance(intent, Mapping):
+        return None
+    texts = [record.get("status")]
+    texts += [intent.get(key) for key in ("task_id", "reason", "target_agent")]
+    if any(value is not None and not isinstance(value, str) for value in texts):
+        return None
+    return intent
+
+
+def _delivery_task_id(record: Any) -> str | None:
+    """The task a queue record names, however malformed the rest of it is."""
+    intent = record.get("intent") if isinstance(record, Mapping) else None
+    task_id = intent.get("task_id") if isinstance(intent, Mapping) else None
+    return task_id if isinstance(task_id, str) and task_id else None
+
+
 def _exited_owner_resume_refusal(
     config: dict[str, Any],
     state: Mapping[str, Any],
@@ -1665,8 +1686,8 @@ def _exited_owner_resume_refusal(
     lease = state["worker_worktrees"]["leases"][task_id]
     event_id = str(lease.get("last_queue_event_id") or "")
     record = ((state.get("queue") or {}).get("events") or {}).get(event_id)
-    intent = record.get("intent") if isinstance(record, Mapping) else None
-    if not isinstance(intent, Mapping):
+    intent = _delivery_intent(record)
+    if intent is None:
         return "lease.last_queue_event_id"
     if (
         intent.get("task_id") != task_id
@@ -1748,10 +1769,12 @@ def _workers_touching(
 def _delivery_contradicts(
     config: dict[str, Any], lease: Mapping[str, Any], event_id: str,
     intent: Mapping[str, Any], worker: Mapping[str, Any],
+    *, owner: str = "", max_generation: int | None = None,
 ) -> bool:
     """True if any provided identity of a delivery disagrees or is malformed.
 
-    A field a record does not carry proves nothing either way.
+    A field a record does not carry proves nothing either way. An earlier
+    generation is history; only one newer than ``max_generation`` is refused.
     """
     outer = _mappings(intent, worker)
     if outer is None:
@@ -1766,12 +1789,31 @@ def _delivery_contradicts(
         return True
     snapshot_metadata = nested[0]
     layers = (intent, metadata, worker, snapshot, snapshot_metadata)
-    for layer in (metadata, snapshot_metadata):
-        embedded = _mappings(layer.get("task"))
-        if embedded is None or str(embedded[0].get("id") or intent.get("task_id")) != str(
-            intent.get("task_id")
-        ):
-            return True
+    tasks = _mappings(*(layer.get("task") for layer in (intent, metadata, snapshot, snapshot_metadata)))
+    if tasks is None or any(
+        str(task.get("id") or intent.get("task_id")) != str(intent.get("task_id"))
+        for task in tasks
+    ):
+        return True
+    canonical = _supervisor_module().canonical_agent_name
+    # A review delivery targets the reviewer; every other one targets the owner.
+    if not owner and intent.get("reason") != REASON_REVIEW_READY:
+        owner = canonical(config, str(intent.get("target_agent") or ""))
+    owners = {canonical(config, str(task["owner"])) for task in tasks if task.get("owner")}
+    if len(owners | ({owner} if owner else set())) > 1:
+        return True
+    generations = {
+        str(value) for value in (
+            *(layer.get("task_generation") for layer in layers),
+            *(task.get("generation") for task in tasks),
+        ) if value not in (None, "")
+    }
+    if len(generations) > 1 or any(
+        not value.isdecimal()
+        or (max_generation is not None and int(value) > max_generation)
+        for value in generations
+    ):
+        return True
     # agent_id names a dispatch slot unless no logical identity was recorded.
     agents = [layer.get(key) for layer in layers for key in ("logical_agent_id", "target_agent")]
     if not (worker.get("logical_agent_id") or snapshot_metadata.get("logical_agent_id")):
@@ -1821,15 +1863,18 @@ def _run_exit_proven(
 
 def _unreleased_delivery(config: dict[str, Any], state: Mapping[str, Any], task_id: str) -> bool:
     """True if a delivery of this task still leases a run not shown to have exited."""
-    lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id) or {}
+    lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(task_id)
+    lease = lease if isinstance(lease, Mapping) else {}
     for event_id, record in ((state.get("queue") or {}).get("events") or {}).items():
-        intent = record.get("intent")
-        if not isinstance(intent, Mapping):
+        if _delivery_task_id(record) != task_id:
             continue
         named = {str(record[key]) for key in ("lease_owner", "run_id") if record.get(key)}
-        if intent.get("task_id") != task_id or not named or record.get("lease_released_at"):
+        if not named or record.get("lease_released_at"):
             continue
-        if len(named) > 1 or not _run_exit_proven(config, state, event_id, intent, *named, lease):
+        intent = _delivery_intent(record)
+        if intent is None or len(named) > 1 or not _run_exit_proven(
+            config, state, event_id, intent, *named, lease,
+        ):
             return True
     return False
 
@@ -1846,6 +1891,7 @@ def _resume_conflict_refusal(
     source_root: Path,
     base_ref: str,
     queue_event_id: str | None,
+    generation: int,
 ) -> str | None:
     """Conflicts and competing writers that block every owner-WIP resume."""
     refusal = _owner_lease_refusal(
@@ -1856,14 +1902,19 @@ def _resume_conflict_refusal(
     if refusal:
         return refusal
     events = (state.get("queue") or {}).get("events") or {}
-    in_flight = {"started", "waiting_approval", "suspended_approval"}
-    if (events.get(queue_event_id) or {}).get("status") in in_flight or any(
-        key != queue_event_id and isinstance(other, Mapping)
-        and (other.get("intent") or {}).get("task_id") == task_id
-        and other.get("status") in in_flight
-        for key, other in events.items()
-    ):
-        return "queue.in_flight"
+    for key, record in events.items():
+        named_task = _delivery_task_id(record)
+        if named_task not in (None, task_id):
+            continue
+        status = record.get("status") if isinstance(record, Mapping) else None
+        if _delivery_intent(record) is None:
+            # Ours, or possibly ours and not visibly at rest: unknown refuses.
+            if named_task or status not in ("queued", "pending", "completed", "failed"):
+                return "queue.malformed"
+        elif (named_task or key == queue_event_id) and status in (
+            "started", "waiting_approval", "suspended_approval",
+        ):
+            return "queue.in_flight"
     workers = _workers_touching(state, task_id, worktree_path)
     if any(
         str(worker.get("status") or "") not in _EXITED_WORKER_STATUSES
@@ -1878,8 +1929,8 @@ def _resume_conflict_refusal(
     if leased_id not in events:
         return None
     record = events[leased_id]
-    intent = record.get("intent") if isinstance(record, Mapping) else None
-    if not isinstance(intent, Mapping):
+    intent = _delivery_intent(record)
+    if intent is None:
         return "queue.intent"
     target = str(intent.get("target_agent") or "")
     if intent.get("task_id", task_id) != task_id or (
@@ -1892,7 +1943,9 @@ def _resume_conflict_refusal(
         if run in named or worker.get("queue_event_id") == leased_id
     ]
     if any(
-        _delivery_contradicts(config, lease, leased_id, intent, worker)
+        _delivery_contradicts(
+            config, lease, leased_id, intent, worker, owner=actor, max_generation=generation,
+        )
         for worker in leased or [{}]
     ):
         return "writer_identity_conflict"
@@ -2009,7 +2062,7 @@ def _owner_dispatch_safety_refusal(
             return "active_worker"
         if _index_git(worktree_path, *_FULL_STATUS):
             lease = (state.get("worker_worktrees") or {}).get("leases", {}).get(task_id)
-            if lease and lease.get("branch") and lease["branch"] != branch:
+            if isinstance(lease, Mapping) and lease.get("branch") and lease["branch"] != branch:
                 return "lease.branch"
             if _unreleased_delivery(config, state, task_id):
                 return "queue.unreleased_lease"
@@ -2210,7 +2263,8 @@ def _owner_archive_matches(
 
 
 def _preserve_owner_wip(
-    config: dict[str, Any], lease: Mapping[str, Any], worktree_path: Path, digest: str,
+    config: dict[str, Any], lease: Mapping[str, Any], worktree_path: Path,
+    verify: Callable[[], tuple[str, str]], snapshot: tuple[str, str],
 ) -> dict[str, str] | None:
     """Archive WIP before a new writer gets it; an intact equal archive is reused.
 
@@ -2218,6 +2272,7 @@ def _preserve_owner_wip(
     records nothing, and must not add a copy on every retry. ``created`` marks
     an archive made by this call.
     """
+    digest = snapshot[1]
     previous = lease.get("wip_resume") or {}
     root = _worktree_archive_root(config)
     candidates = [path.parent for path in sorted(root.glob("*/manifest.json"), reverse=True)]
@@ -2240,8 +2295,12 @@ def _preserve_owner_wip(
         if archive is None:
             return None
         if not _owner_archive_matches(config, archive, worktree_path):
-            # Never admitted, so keeping it would only pile up one copy per retry.
-            shutil.rmtree(archive, ignore_errors=True)
+            # A mismatch may mean the source moved on, leaving this the only copy.
+            # Delete it only while the source is still what was to be preserved,
+            # so that retries do not pile up damaged copies.
+            with suppress(OSError, RuntimeError, ValueError):
+                if verify() == snapshot:
+                    shutil.rmtree(archive, ignore_errors=True)
             return None
     return {"digest": digest, "archive": str(archive), "created": created}
 
@@ -2317,9 +2376,10 @@ def _same_owner_reopen_wip_may_resume(
     except (TypeError, ValueError):
         return None
     if record is not None:
-        embedded = (request.metadata.get("task") or {}).get(
-            supervisor.REVIEW_REQUEUE_INTENT_KEY
-        )
+        requested = _mappings(request.metadata.get("task"))
+        if requested is None:
+            return None
+        embedded = requested[0].get(supervisor.REVIEW_REQUEUE_INTENT_KEY)
         if isinstance(embedded, Mapping) and str(
             embedded.get("intent_id") or ""
         ) != str(record.get("intent_id") or ""):
@@ -2360,7 +2420,7 @@ def _same_owner_reopen_wip_may_resume(
     conflict = _resume_conflict_refusal(
         config, state, task_id=task_id, actor=actor, repository_id=repository_id,
         branch=branch, worktree_path=worktree_path, source_root=source_root,
-        base_ref=base_ref, queue_event_id=queue_event_id,
+        base_ref=base_ref, queue_event_id=queue_event_id, generation=generation,
     )
     if conflict:
         request.metadata["owner_wip_resume_refusal"] = conflict
@@ -2387,7 +2447,8 @@ def _same_owner_reopen_wip_may_resume(
                 base_ref=base_ref,
             )
             preserved = None if exit_refusal else _preserve_owner_wip(
-                config, state["worker_worktrees"]["leases"][task_id], worktree_path, snapshot[1],
+                config, state["worker_worktrees"]["leases"][task_id], worktree_path,
+                verify, snapshot,
             )
             if preserved is None:
                 request.metadata["owner_wip_resume_refusal"] = refusal
@@ -3158,20 +3219,20 @@ def prepare_worker_workspace(
     new_archive = request.metadata.pop("owner_wip_new_archive", None)
     if wip_verify is not None and wip_expected is not None:
         preserved = request.metadata.get("owner_wip_preserved")
-        damaged = False
+        intact = unchanged = False
         try:
+            intact = not preserved or _owner_archive_matches(
+                config, Path(preserved["archive"]), worktree_path
+            )
+            # Last: branch, processes, git state and WIP must still hold now,
+            # including anything that changed while the archive was compared.
             unchanged = wip_verify() == wip_expected
-            if unchanged and preserved:
-                unchanged = _owner_archive_matches(
-                    config, Path(preserved["archive"]), worktree_path
-                )
-                damaged = not unchanged
         except (OSError, RuntimeError, ValueError):
-            unchanged = False
-        if not unchanged:
+            pass
+        if not (intact and unchanged):
             # Only this call's copy, and only while the checkout still holds
             # everything it was meant to preserve.
-            if damaged and new_archive:
+            if unchanged and new_archive:
                 shutil.rmtree(new_archive, ignore_errors=True)
             request.metadata.pop("owner_wip_resume_admitted", None)
             return False, (

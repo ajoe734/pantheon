@@ -2948,6 +2948,141 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             self._assert_no_launch_untouched(config, task, state)
         self.assertTrue((damaged[-1] / "manifest.json").exists())
 
+    # -- exited writer through planner -> reservation -> process_queue -------
+
+    def _planned_exit_resume(self, corrupt=None, *, requeue=False):
+        """One real plan/reserve/process round in a fresh checkout."""
+        import contextlib
+        self.doCleanups()
+        self.setUp()
+        sup, ts, config, task = self._real_flow_fixture()
+        _, _, state = self._exited_fixture()
+        del state["queue"]["events"]["evt-1"]
+        if not requeue:
+            del task["review_requeue_intent"]
+        self._write_status(config, task)
+        state = ts.with_healthy_delivery_health(config, state)
+        before, launches = self._full_snapshot(), []
+        with contextlib.ExitStack() as stack:
+            for patcher in self._flow_patches(sup, launches):
+                stack.enter_context(patcher)
+            plan = sup.build_dispatch_plan(
+                config, state, {"tasks": [task]}, [], live_total=0, activity_events=[]
+            )
+            self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
+            if corrupt:
+                corrupt(state)
+            lease = dict(state["worker_worktrees"]["leases"][self.task_id])
+            sup.process_queue(config, state)
+        if not launches:
+            self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
+        return launches, before, state
+
+    def _at_archive_compare(self, call, action):
+        real, calls = worker_workspace._owner_archive_matches, []
+
+        def compare(*args):
+            calls.append(1)
+            if len(calls) == call:
+                action()
+            return real(*args)
+
+        return mock.patch.object(worker_workspace, "_owner_archive_matches", compare)
+
+    def test_checkout_changed_during_last_archive_compare_is_not_leased(self) -> None:
+        def hold_writer():
+            holder = subprocess.Popen(
+                [sys.executable, "-c",
+                 "import sys; f = open(sys.argv[1], 'r+b'); print(flush=True); sys.stdin.read()",
+                 "scoped_service.py"],
+                cwd=self.worktree, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            )
+            self.addCleanup(holder.communicate)
+            holder.stdout.readline()
+
+        def start_merge():
+            path = self._git(self.worktree, "rev-parse", "--git-path", "MERGE_HEAD")
+            (self.worktree / path).write_text(self.current_dev_sha + "\n", encoding="utf-8")
+
+        launches, before, _ = self._planned_exit_resume()
+        self.assertEqual(launches, [1])
+        self.assertEqual(self._full_snapshot(), before)
+        for name, action in {
+            "live writer": hold_writer,
+            "wrong branch": lambda: self._git(self.worktree, "switch", "-qc", "wrong"),
+            "merge": start_merge,
+        }.items():
+            with self.subTest(name), self._at_archive_compare(2, action):
+                launches, _, _ = self._planned_exit_resume()
+                self.assertEqual(launches, [])
+
+    def test_source_rewritten_during_compare_keeps_the_only_copy(self) -> None:
+        for call in (1, 2):
+            with self.subTest(call=call), self._at_archive_compare(
+                call, lambda: (self.worktree / "scoped_service.py").write_text("newer\n"),
+            ):
+                launches, _, _ = self._planned_exit_resume()
+                self.assertEqual(launches, [])
+                self.assertEqual(
+                    [p.read_text() for p in self.root.rglob("files/scoped_service.py")],
+                    ["unstaged\n"],
+                )
+
+    def test_prior_delivery_owner_and_generation_must_agree(self) -> None:
+        def embed(**fields):
+            return {"task": {"id": self.task_id, **fields}}
+
+        def intent(**fields):
+            return lambda state: state["queue"]["events"]["evt-0"]["intent"].update(fields)
+
+        def snapshot(**fields):
+            return lambda state: state["workers"].update({"run-0": self._worker(
+                request_snapshot={"metadata": embed(**fields)},
+            )})
+
+        for requeue in (False, True):
+            for name, corrupt in {
+                "intent owner": intent(metadata=embed(owner="Codex")),
+                "intent generation": intent(metadata=embed(generation=2)),
+                "newer delivery": intent(task_generation=2),
+                "worker owner": snapshot(owner="Codex"),
+                "worker generation": snapshot(generation=2),
+            }.items():
+                with self.subTest(name, requeue=requeue):
+                    launches, before, _ = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, [])
+                    self.assertEqual(self._full_snapshot(), before)
+            with self.subTest("agreeing", requeue=requeue):
+                launches, _, _ = self._planned_exit_resume(
+                    intent(metadata=embed(owner="Claude2", generation=1)), requeue=requeue,
+                )
+                self.assertEqual(launches, [1])
+
+    def test_malformed_records_refuse_or_are_ignored_without_raising(self) -> None:
+        def event(**record):
+            return lambda state: state["queue"]["events"].update({"evt-bad": record})
+
+        def leased(**fields):
+            return lambda state: state["queue"]["events"]["evt-0"]["intent"].update(fields)
+
+        def lease(state):
+            state["worker_worktrees"]["leases"][self.task_id]["wip_resume"] = ["broken"]
+
+        for name, corrupt, expected in (
+            ("unrelated completed", event(status="completed", intent=["broken"]), [1]),
+            ("unrelated reason", event(status="started", intent={
+                "task_id": "OTHER", "reason": ["broken"]}), [1]),
+            ("unknown task in flight", event(status="started", intent=["broken"]), []),
+            ("own malformed", event(status="completed", intent={
+                "task_id": self.task_id, "reason": ["broken"]}), []),
+            ("wip_resume", lease, []),
+            ("leased reason", leased(reason=["broken"]), []),
+            ("leased agent", leased(target_agent=["broken"]), []),
+        ):
+            with self.subTest(name):
+                launches, _, _ = self._planned_exit_resume(corrupt)
+                self.assertEqual(launches, expected)
+
     # -- real planner -> reservation -> process_queue reopen regression ------
 
     def _real_flow_fixture(self, *, owner="Claude2", reviewer="Codex"):
