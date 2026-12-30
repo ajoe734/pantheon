@@ -2,7 +2,7 @@
  "task": "PERSONA-MEMORY-LIMIT-PEAK-SIZED-20261230",
  "class": "RC3 WP3.4",
  "owner": "Claude2",
- "reviewer": "Codex2",
+ "reviewer": "Antigravity",
  "hosted_facts": {
   "source": "task packet; this task did not read or write hosted",
   "oom_kill_utc": "2026-12-30T10:05:25Z",
@@ -11,14 +11,8 @@
   "cgroup_file_at_kill_bytes": 32768,
   "start_up_peak_bytes": 466694144,
   "start_up_release": "d0f985227c",
-  "anon_under_normal_requests_mib": [
-   321,
-   345
-  ],
-  "ooda_packet_store": {
-   "bytes": 10800000,
-   "packets": 66
-  }
+  "anon_under_normal_requests_mib": [321, 345],
+  "ooda_packet_store": {"bytes": 10800000, "packets": 66}
  },
  "limit": {
   "service": "persona",
@@ -41,12 +35,7 @@
   "not_the_hosted_image": "same base image family and dependency lock, repository mounted read-only; not the deployed image digest",
   "metric": "RssAnon of the service process, sampled every 5 ms inside instrumented calls",
   "inputs": {
-   "personas": {
-    "paper_owner": 3,
-    "retired": 167,
-    "mandate_bytes_each": 6000,
-    "directory_response_bytes": 1095929
-   },
+   "personas": {"paper_owner": 3, "retired": 167, "mandate_bytes_each": 6000, "directory_response_bytes": 1095929},
    "ooda_packet_store": "66 packets, 10,838,304 B at seed (packet facts)",
    "registry_family_entries": "1800 StrategySpec entries, 11,161,470 B per response (ASSUMED count; entry size from REGISTRY-MEMORY-LIMIT-PEAK-SIZED-20261125)",
    "registry_discovery_pages": "40 pages x 50 specs",
@@ -64,69 +53,21 @@
   "environment": "all owner URLs -> http://127.0.0.1:9900; PERSONA_STORE_BACKEND=postgres; PERSONA_DAILY_CYCLE_ENABLED=true; PANTHEON_PERSONA_CYCLE_POLL_SECONDS=3; fixture tokens (source-ingest token is an unsigned JWT carrying the tenant claim)",
   "runs": {
    "before_fix_1": {
-    "anon_mib_at": {
-     "imported": 88.6,
-     "after_start": 113.7,
-     "after_directory_reads": 157.7,
-     "cycle_1_release": 157.7,
-     "cycle_1_settled": 228.9,
-     "cycle_2_release": 228.9,
-     "cycle_2_settled": 253.6
-    },
+    "anon_mib_at": {"imported": 88.6, "after_start": 113.7, "after_directory_reads": 157.7, "cycle_1_release": 157.7, "cycle_1_settled": 228.9, "cycle_2_release": 228.9, "cycle_2_settled": 253.6},
     "phases": {
      "cycle_1": {
-      "record": {
-       "anon_after_max_mib": 247.5,
-       "peak_max_mib": 255.9,
-       "largest_rise_mib": 27.2
-      },
-      "observe": {
-       "anon_after_max_mib": 232.5,
-       "peak_max_mib": 232.5,
-       "largest_rise_mib": 1.6
-      },
-      "turn": {
-       "anon_after_max_mib": 206.0,
-       "peak_max_mib": 233.5,
-       "largest_rise_mib": 26.7
-      },
-      "act": {
-       "anon_after_max_mib": 226.7,
-       "peak_max_mib": 226.7,
-       "largest_rise_mib": 0
-      },
-      "pool_refill_and_discovery": {
-       "anon_after_max_mib": 226.7,
-       "peak_max_mib": 246.3,
-       "largest_rise_mib": 41.7
-      }
+      "record": {"anon_after_max_mib": 247.5, "peak_max_mib": 255.9, "largest_rise_mib": 27.2},
+      "observe": {"anon_after_max_mib": 232.5, "peak_max_mib": 232.5, "largest_rise_mib": 1.6},
+      "turn": {"anon_after_max_mib": 206.0, "peak_max_mib": 233.5, "largest_rise_mib": 26.7},
+      "act": {"anon_after_max_mib": 226.7, "peak_max_mib": 226.7, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 226.7, "peak_max_mib": 246.3, "largest_rise_mib": 41.7}
      },
      "cycle_2": {
-      "record": {
-       "anon_after_max_mib": 249.9,
-       "peak_max_mib": 257.8,
-       "largest_rise_mib": 48.2
-      },
-      "observe": {
-       "anon_after_max_mib": 236.1,
-       "peak_max_mib": 236.1,
-       "largest_rise_mib": 1.9
-      },
-      "turn": {
-       "anon_after_max_mib": 230.2,
-       "peak_max_mib": 255.4,
-       "largest_rise_mib": 19.3
-      },
-      "act": {
-       "anon_after_max_mib": 212.8,
-       "peak_max_mib": 212.8,
-       "largest_rise_mib": 0
-      },
-      "pool_refill_and_discovery": {
-       "anon_after_max_mib": 211.0,
-       "peak_max_mib": 257.0,
-       "largest_rise_mib": 44.2
-      }
+      "record": {"anon_after_max_mib": 249.9, "peak_max_mib": 257.8, "largest_rise_mib": 48.2},
+      "observe": {"anon_after_max_mib": 236.1, "peak_max_mib": 236.1, "largest_rise_mib": 1.9},
+      "turn": {"anon_after_max_mib": 230.2, "peak_max_mib": 255.4, "largest_rise_mib": 19.3},
+      "act": {"anon_after_max_mib": 212.8, "peak_max_mib": 212.8, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 211.0, "peak_max_mib": 257.0, "largest_rise_mib": 44.2}
      }
     },
     "largest_rise_by_call_mib": {
@@ -144,69 +85,21 @@
     "turns_completed": 6
    },
    "before_fix_2": {
-    "anon_mib_at": {
-     "imported": 88.6,
-     "after_start": 113.9,
-     "after_directory_reads": 158.2,
-     "cycle_1_release": 158.2,
-     "cycle_1_settled": 251.6,
-     "cycle_2_release": 251.6,
-     "cycle_2_settled": 254.1
-    },
+    "anon_mib_at": {"imported": 88.6, "after_start": 113.9, "after_directory_reads": 158.2, "cycle_1_release": 158.2, "cycle_1_settled": 251.6, "cycle_2_release": 251.6, "cycle_2_settled": 254.1},
     "phases": {
      "cycle_1": {
-      "record": {
-       "anon_after_max_mib": 251.5,
-       "peak_max_mib": 251.5,
-       "largest_rise_mib": 31.1
-      },
-      "observe": {
-       "anon_after_max_mib": 239.9,
-       "peak_max_mib": 239.9,
-       "largest_rise_mib": 1.6
-      },
-      "turn": {
-       "anon_after_max_mib": 240.0,
-       "peak_max_mib": 240.0,
-       "largest_rise_mib": 21.0
-      },
-      "act": {
-       "anon_after_max_mib": 251.5,
-       "peak_max_mib": 251.5,
-       "largest_rise_mib": 0
-      },
-      "pool_refill_and_discovery": {
-       "anon_after_max_mib": 251.5,
-       "peak_max_mib": 253.0,
-       "largest_rise_mib": 30.5
-      }
+      "record": {"anon_after_max_mib": 251.5, "peak_max_mib": 251.5, "largest_rise_mib": 31.1},
+      "observe": {"anon_after_max_mib": 239.9, "peak_max_mib": 239.9, "largest_rise_mib": 1.6},
+      "turn": {"anon_after_max_mib": 240.0, "peak_max_mib": 240.0, "largest_rise_mib": 21.0},
+      "act": {"anon_after_max_mib": 251.5, "peak_max_mib": 251.5, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 251.5, "peak_max_mib": 253.0, "largest_rise_mib": 30.5}
      },
      "cycle_2": {
-      "record": {
-       "anon_after_max_mib": 254.0,
-       "peak_max_mib": 264.7,
-       "largest_rise_mib": 10.7
-      },
-      "observe": {
-       "anon_after_max_mib": 252.8,
-       "peak_max_mib": 252.8,
-       "largest_rise_mib": 0
-      },
-      "turn": {
-       "anon_after_max_mib": 252.9,
-       "peak_max_mib": 252.9,
-       "largest_rise_mib": 0.1
-      },
-      "act": {
-       "anon_after_max_mib": 254.0,
-       "peak_max_mib": 254.0,
-       "largest_rise_mib": 0
-      },
-      "pool_refill_and_discovery": {
-       "anon_after_max_mib": 254.0,
-       "peak_max_mib": 254.0,
-       "largest_rise_mib": 2.0
-      }
+      "record": {"anon_after_max_mib": 254.0, "peak_max_mib": 264.7, "largest_rise_mib": 10.7},
+      "observe": {"anon_after_max_mib": 252.8, "peak_max_mib": 252.8, "largest_rise_mib": 0},
+      "turn": {"anon_after_max_mib": 252.9, "peak_max_mib": 252.9, "largest_rise_mib": 0.1},
+      "act": {"anon_after_max_mib": 254.0, "peak_max_mib": 254.0, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 254.0, "peak_max_mib": 254.0, "largest_rise_mib": 2.0}
      }
     },
     "largest_rise_by_call_mib": {
@@ -224,69 +117,21 @@
     "turns_completed": 6
    },
    "after_fix_1": {
-    "anon_mib_at": {
-     "imported": 90.5,
-     "after_start": 115.9,
-     "after_directory_reads": 159.9,
-     "cycle_1_release": 159.9,
-     "cycle_1_settled": 229.4,
-     "cycle_2_release": 229.4,
-     "cycle_2_settled": 261.7
-    },
+    "anon_mib_at": {"imported": 90.5, "after_start": 115.9, "after_directory_reads": 159.9, "cycle_1_release": 159.9, "cycle_1_settled": 229.4, "cycle_2_release": 229.4, "cycle_2_settled": 261.7},
     "phases": {
      "cycle_1": {
-      "record": {
-       "anon_after_max_mib": 257.4,
-       "peak_max_mib": 257.4,
-       "largest_rise_mib": 27.4
-      },
-      "observe": {
-       "anon_after_max_mib": 257.4,
-       "peak_max_mib": 257.4,
-       "largest_rise_mib": 21.3
-      },
-      "turn": {
-       "anon_after_max_mib": 218.0,
-       "peak_max_mib": 257.4,
-       "largest_rise_mib": 15.5
-      },
-      "act": {
-       "anon_after_max_mib": 255.4,
-       "peak_max_mib": 255.4,
-       "largest_rise_mib": 20.8
-      },
-      "pool_refill_and_discovery": {
-       "anon_after_max_mib": 255.4,
-       "peak_max_mib": 260.0,
-       "largest_rise_mib": 42.8
-      }
+      "record": {"anon_after_max_mib": 257.4, "peak_max_mib": 257.4, "largest_rise_mib": 27.4},
+      "observe": {"anon_after_max_mib": 257.4, "peak_max_mib": 257.4, "largest_rise_mib": 21.3},
+      "turn": {"anon_after_max_mib": 218.0, "peak_max_mib": 257.4, "largest_rise_mib": 15.5},
+      "act": {"anon_after_max_mib": 255.4, "peak_max_mib": 255.4, "largest_rise_mib": 20.8},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 255.4, "peak_max_mib": 260.0, "largest_rise_mib": 42.8}
      },
      "cycle_2": {
-      "record": {
-       "anon_after_max_mib": 251.1,
-       "peak_max_mib": 259.3,
-       "largest_rise_mib": 27.6
-      },
-      "observe": {
-       "anon_after_max_mib": 238.0,
-       "peak_max_mib": 238.0,
-       "largest_rise_mib": 21.2
-      },
-      "turn": {
-       "anon_after_max_mib": 232.0,
-       "peak_max_mib": 257.2,
-       "largest_rise_mib": 19.8
-      },
-      "act": {
-       "anon_after_max_mib": 236.7,
-       "peak_max_mib": 236.7,
-       "largest_rise_mib": 0
-      },
-      "pool_refill_and_discovery": {
-       "anon_after_max_mib": 236.7,
-       "peak_max_mib": 258.8,
-       "largest_rise_mib": 28.4
-      }
+      "record": {"anon_after_max_mib": 251.1, "peak_max_mib": 259.3, "largest_rise_mib": 27.6},
+      "observe": {"anon_after_max_mib": 238.0, "peak_max_mib": 238.0, "largest_rise_mib": 21.2},
+      "turn": {"anon_after_max_mib": 232.0, "peak_max_mib": 257.2, "largest_rise_mib": 19.8},
+      "act": {"anon_after_max_mib": 236.7, "peak_max_mib": 236.7, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 236.7, "peak_max_mib": 258.8, "largest_rise_mib": 28.4}
      }
     },
     "largest_rise_by_call_mib": {
@@ -304,69 +149,21 @@
     "turns_completed": 6
    },
    "after_fix_2": {
-    "anon_mib_at": {
-     "imported": 88.5,
-     "after_start": 113.7,
-     "after_directory_reads": 157.7,
-     "cycle_1_release": 157.7,
-     "cycle_1_settled": 249.7,
-     "cycle_2_release": 249.7,
-     "cycle_2_settled": 231.4
-    },
+    "anon_mib_at": {"imported": 88.5, "after_start": 113.7, "after_directory_reads": 157.7, "cycle_1_release": 157.7, "cycle_1_settled": 249.7, "cycle_2_release": 249.7, "cycle_2_settled": 231.4},
     "phases": {
      "cycle_1": {
-      "record": {
-       "anon_after_max_mib": 248.5,
-       "peak_max_mib": 254.8,
-       "largest_rise_mib": 27.3
-      },
-      "observe": {
-       "anon_after_max_mib": 233.4,
-       "peak_max_mib": 233.4,
-       "largest_rise_mib": 11.9
-      },
-      "turn": {
-       "anon_after_max_mib": 215.3,
-       "peak_max_mib": 236.5,
-       "largest_rise_mib": 42.5
-      },
-      "act": {
-       "anon_after_max_mib": 227.6,
-       "peak_max_mib": 227.6,
-       "largest_rise_mib": 0
-      },
-      "pool_refill_and_discovery": {
-       "anon_after_max_mib": 227.6,
-       "peak_max_mib": 257.3,
-       "largest_rise_mib": 50.4
-      }
+      "record": {"anon_after_max_mib": 248.5, "peak_max_mib": 254.8, "largest_rise_mib": 27.3},
+      "observe": {"anon_after_max_mib": 233.4, "peak_max_mib": 233.4, "largest_rise_mib": 11.9},
+      "turn": {"anon_after_max_mib": 215.3, "peak_max_mib": 236.5, "largest_rise_mib": 42.5},
+      "act": {"anon_after_max_mib": 227.6, "peak_max_mib": 227.6, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 227.6, "peak_max_mib": 257.3, "largest_rise_mib": 50.4}
      },
      "cycle_2": {
-      "record": {
-       "anon_after_max_mib": 253.4,
-       "peak_max_mib": 264.1,
-       "largest_rise_mib": 53.0
-      },
-      "observe": {
-       "anon_after_max_mib": 237.3,
-       "peak_max_mib": 237.3,
-       "largest_rise_mib": 0
-      },
-      "turn": {
-       "anon_after_max_mib": 236.1,
-       "peak_max_mib": 256.1,
-       "largest_rise_mib": 23.4
-      },
-      "act": {
-       "anon_after_max_mib": 236.1,
-       "peak_max_mib": 236.1,
-       "largest_rise_mib": 0
-      },
-      "pool_refill_and_discovery": {
-       "anon_after_max_mib": 234.3,
-       "peak_max_mib": 258.4,
-       "largest_rise_mib": 23.2
-      }
+      "record": {"anon_after_max_mib": 253.4, "peak_max_mib": 264.1, "largest_rise_mib": 53.0},
+      "observe": {"anon_after_max_mib": 237.3, "peak_max_mib": 237.3, "largest_rise_mib": 0},
+      "turn": {"anon_after_max_mib": 236.1, "peak_max_mib": 256.1, "largest_rise_mib": 23.4},
+      "act": {"anon_after_max_mib": 236.1, "peak_max_mib": 236.1, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 234.3, "peak_max_mib": 258.4, "largest_rise_mib": 23.2}
      }
     },
     "largest_rise_by_call_mib": {
@@ -384,69 +181,21 @@
     "turns_completed": 6
    },
    "after_fix_malloc_arena_max_2": {
-    "anon_mib_at": {
-     "imported": 88.6,
-     "after_start": 112.7,
-     "after_directory_reads": 116.7,
-     "cycle_1_release": 116.6,
-     "cycle_1_settled": 186.6,
-     "cycle_2_release": 186.6,
-     "cycle_2_settled": 167.4
-    },
+    "anon_mib_at": {"imported": 88.6, "after_start": 112.7, "after_directory_reads": 116.7, "cycle_1_release": 116.6, "cycle_1_settled": 186.6, "cycle_2_release": 186.6, "cycle_2_settled": 167.4},
     "phases": {
      "cycle_1": {
-      "record": {
-       "anon_after_max_mib": 184.3,
-       "peak_max_mib": 193.2,
-       "largest_rise_mib": 27.3
-      },
-      "observe": {
-       "anon_after_max_mib": 169.5,
-       "peak_max_mib": 169.5,
-       "largest_rise_mib": 22.2
-      },
-      "turn": {
-       "anon_after_max_mib": 163.5,
-       "peak_max_mib": 188.7,
-       "largest_rise_mib": 40.2
-      },
-      "act": {
-       "anon_after_max_mib": 165.9,
-       "peak_max_mib": 165.9,
-       "largest_rise_mib": 0
-      },
-      "pool_refill_and_discovery": {
-       "anon_after_max_mib": 165.9,
-       "peak_max_mib": 193.6,
-       "largest_rise_mib": 35.5
-      }
+      "record": {"anon_after_max_mib": 184.3, "peak_max_mib": 193.2, "largest_rise_mib": 27.3},
+      "observe": {"anon_after_max_mib": 169.5, "peak_max_mib": 169.5, "largest_rise_mib": 22.2},
+      "turn": {"anon_after_max_mib": 163.5, "peak_max_mib": 188.7, "largest_rise_mib": 40.2},
+      "act": {"anon_after_max_mib": 165.9, "peak_max_mib": 165.9, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 165.9, "peak_max_mib": 193.6, "largest_rise_mib": 35.5}
      },
      "cycle_2": {
-      "record": {
-       "anon_after_max_mib": 189.6,
-       "peak_max_mib": 200.3,
-       "largest_rise_mib": 31.8
-      },
-      "observe": {
-       "anon_after_max_mib": 173.1,
-       "peak_max_mib": 173.1,
-       "largest_rise_mib": 0.1
-      },
-      "turn": {
-       "anon_after_max_mib": 172.0,
-       "peak_max_mib": 192.3,
-       "largest_rise_mib": 20.2
-      },
-      "act": {
-       "anon_after_max_mib": 172.0,
-       "peak_max_mib": 172.0,
-       "largest_rise_mib": 0
-      },
-      "pool_refill_and_discovery": {
-       "anon_after_max_mib": 168.5,
-       "peak_max_mib": 194.6,
-       "largest_rise_mib": 27.0
-      }
+      "record": {"anon_after_max_mib": 189.6, "peak_max_mib": 200.3, "largest_rise_mib": 31.8},
+      "observe": {"anon_after_max_mib": 173.1, "peak_max_mib": 173.1, "largest_rise_mib": 0.1},
+      "turn": {"anon_after_max_mib": 172.0, "peak_max_mib": 192.3, "largest_rise_mib": 20.2},
+      "act": {"anon_after_max_mib": 172.0, "peak_max_mib": 172.0, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 168.5, "peak_max_mib": 194.6, "largest_rise_mib": 27.0}
      }
     },
     "largest_rise_by_call_mib": {
@@ -465,18 +214,8 @@
    }
   },
   "isolated_probes": {
-   "parsed_ooda_store": {
-    "store_bytes": 11215747,
-    "packets": 72,
-    "held_mib": 11.4,
-    "read_peak_mib": 22.2
-   },
-   "registry_family_response": {
-    "response_bytes": 11161470,
-    "rows": 1800,
-    "held_mib": 15.9,
-    "parse_peak_mib": 26.5
-   },
+   "parsed_ooda_store": {"store_bytes": 11215747, "packets": 72, "held_mib": 11.4, "read_peak_mib": 22.2},
+   "registry_family_response": {"response_bytes": 11161470, "rows": 1800, "held_mib": 15.9, "parse_peak_mib": 26.5},
    "admission_dataset_read": {
     "call_site": "services/persona/pool_dataset_authority.py governed_dataset_loader -> services/research/governed_market_dataset.py resolve_governed_dataset -> build_market_boundary",
     "rise_mib_first_read": 66.3,
@@ -559,10 +298,7 @@
    "proposed_fix": "set MALLOC_ARENA_MAX=2 for persona as the source-ingest image already does (SOURCE-INGEST-MALLOC-ARENA-LIMIT-20261119); not applied here because this task only changes the limit and unneeded data, and one run is weak evidence"
   }
  ],
- "runtime_budget": {
-  "new_writer_job_emitter_or_persistent_bytes": false,
-  "manifest_sync_required": false
- },
+ "runtime_budget": {"new_writer_job_emitter_or_persistent_bytes": false, "manifest_sync_required": false},
  "validation": {
   "code_head_sha": "e092f5b0f7 (measured runs: the same controller and harness before this commit, on base 818c162635; the unit test was added after the runs)",
   "commands_and_counts": [
@@ -578,14 +314,8 @@
     "command": "pytest test_harness_cycle.py test_lesson_cycle.py test_pool_autonomy_cycle.py test_learning_feedback_bridge_postmortem_auth.py test_meeting_action_execution.py services/control-plane/persona/test_main.py",
     "result": "360 passed, 2 skipped"
    },
-   {
-    "command": "negative check: release line replaced by pass",
-    "result": "cycle-memory test fails"
-   },
-   {
-    "command": "negative check: compose default back to 512m",
-    "result": "3 compose tests fail"
-   }
+   {"command": "negative check: release line replaced by pass", "result": "cycle-memory test fails"},
+   {"command": "negative check: compose default back to 512m", "result": "3 compose tests fail"}
   ],
   "test_containers": "created through scripts/disposable_container.py, removed with their network and image"
  }
