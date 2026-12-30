@@ -700,3 +700,17 @@ def test_broker_envelope_is_compared_with_rows_in_every_form(wrap, envelope, con
 
     rows = [{"date": "2026-12-24", "stock_id": "2330", "securities_trader_id": "1", "buy": 1, "sell": 0}]
     assert broker_envelope_conflicts({**envelope, **wrap(rows)}) is conflicting
+
+
+@pytest.mark.parametrize("key", ["date", "mdate", "trade_date", "Date"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_r21_an_iso_datetime_is_one_date_under_every_name(key: str, nested: bool) -> None:
+    from services.source_ingestion.connectors import finmind_taiwan
+
+    adapter = finmind_taiwan.FinMindTaiwanBrokerDailyReportAdapter()
+    base = {"stock_id": "2330", "securities_trader": "A", "securities_trader_id": "1", "price": 1, "buy": 5, "sell": 0}
+    row = {**base, key: "2026-12-24T00:00:00Z", **({"raw_row": {"date": "2026-12-24"}} if nested else {})}
+    got = adapter.top_rows_from_payload({"data": [row]}, symbol="2330", trade_date="2026-12-24")
+    assert {r["date"] for r in got} == {"2026-12-24"}
+    clash = {**row, "raw_row": {"date": "2026-12-23"}}
+    assert adapter.top_rows_from_payload({"data": [clash]}, symbol="2330", trade_date="2026-12-24") == ()

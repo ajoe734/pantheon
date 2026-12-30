@@ -400,6 +400,7 @@ def test_prelease_probe_uses_governed_saturday_session_and_oldest_pending(
     tmp_path, monkeypatch, capsys, case, expected_rc, expected_day, expected_passed
 ):
     from scripts.tw_refresh_outcome_summary import broker_prelease_python
+    from services.source_ingestion.chip_publication_schedule import make_calendar_session_day
     from services.source_ingestion.connectors import taiwan_official
 
     test_cal = {
@@ -419,6 +420,7 @@ def test_prelease_probe_uses_governed_saturday_session_and_oldest_pending(
     if case in ("sat_complete", "older_partial"):
         fbb.run_whole_market_session(
             market_data_root=tmp_path, trade_date="2026-10-03", fetcher=Fetcher(),
+            is_session_day=make_calendar_session_day(test_cal["holidays"], test_cal["trading_days"]),
             expected_symbols=expected, now=lambda: datetime(2026, 10, 3, 12, 0, tzinfo=timezone.utc),
             monotonic=Clock().monotonic, sleep=Clock().sleep, max_requests=2,
         )
@@ -941,3 +943,30 @@ def test_r20_parquet_checks_every_date_column_the_readback_reads(column, value, 
     else:
         with pytest.raises(fbb.FinMindFetchError, match="dates"):
             fbb.aggregate_branch_rows(sink.getvalue(), expected_trade_date="2026-12-24")
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+@pytest.mark.parametrize("day,why", [
+    ("2026-12-25", "not a trading session"),
+    ("2026-12-26", "not a trading session"),
+    ("2026-12-29", "not yet published"),
+    ("2026/12/24", "invalid trade date"),
+])
+def test_r21_a_date_without_a_broker_report_costs_no_request_and_is_never_complete(
+    tmp_path, bulk: bool, day: str, why: str
+) -> None:
+    now = datetime(2026, 12, 28, 13, 0, tzinfo=timezone.utc)  # 21:00 Taipei
+    receipt = fbb.run_whole_market_session(
+        market_data_root=tmp_path, trade_date=day, fetcher=object(), expected_symbols={"2330"},
+        storage_objects_enabled=bulk, now=lambda: now)
+
+    assert (receipt["status"], receipt["requests_made"]) == ("failed", 0) and why in receipt["reason"]
+    assert not list(tmp_path.rglob("*"))
+    if day != "2026/12/24":
+        proof = fbb.verify_whole_market_session(tmp_path, day, expected_symbols={"2330"}, now=now)
+        assert proof["passed"] is False and why in proof["reason"]
+
+
+@pytest.mark.parametrize("day", ["2026-12-24", "2026-12-28"])
+def test_r21_a_published_trading_date_is_accepted(day: str) -> None:
+    assert fbb.broker_trade_date_error(day, datetime(2026, 12, 28, 13, 0, tzinfo=timezone.utc)) is None

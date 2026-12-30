@@ -2288,6 +2288,10 @@ if connector_id == "tw-finmind-broker-daily-report":
  os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE", "").strip()[:10]
  or latest_published_broker_session(session_now, is_session_day=_is_fm_day).isoformat()
  )
+ from services.source_ingestion.finmind_broker_backfill import broker_trade_date_error
+ _bad_session = broker_trade_date_error(_fm_expected_session, session_now, _is_fm_day) if connector_id == "tw-finmind-broker-daily-report" else None
+ if _bad_session:
+  raise SystemExit(_bad_session)
  _batch_errors, _proven = [], []
  def _fm_accept(rec):
   if rec.get("connector_id") != connector_id or finmind_record_run_id(rec) not in run_ids:
@@ -2689,6 +2693,7 @@ def finmind_selected_batch_error(run_id, receipts, records, attribute):
  return None
 def finmind_coverage(records, expected, *, accept, expected_date=None):
  import re as _fre
+ from services.source_ingestion.connectors.finmind_taiwan import broker_stated_date_conflicts
  covd,pm,seen=set(),set(),False
  wanted=[finmind_bare_symbol(x) for x in expected]
  exp_d=""
@@ -2709,22 +2714,23 @@ def finmind_coverage(records, expected, *, accept, expected_date=None):
   ok_s=len(sp)>=4 and sp[0]=="finmind-broker-top"
   ss,sd=(sp[1].strip(),sp[2].strip()) if ok_s else("","")
   holders=[h for x in(m,p,rw) for h in _broker_holders(x)]
-  dr=[(x.get(k),k=="event_time") for x in holders for k in("trade_date","date","mdate","Date","as_of_date","event_time")]+[(sd,0)]
-  if isinstance(cv,dict) and cv.get("trade_date") not in(None,""):dr.append((cv.get("trade_date"),0))
+  dr=[x.get(k) for x in holders for k in("trade_date","date","mdate","Date","as_of_date","event_time")]+[sd]
+  if isinstance(cv,dict) and cv.get("trade_date") not in(None,""):dr.append(cv.get("trade_date"))
   ds,bad=set(),False
-  for v,a in dr:
+  for v in dr:
    if v is None:continue
    if not isinstance(v,str):bad=True;break
    t=v.strip()
    if not t:continue
    try:
     if _fre.fullmatch(r"\d{4}-\d{2}-\d{2}",t):ds.add(_sd.fromisoformat(t).isoformat())
-    elif a and _fre.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?",t):ds.add(_sdt.fromisoformat(t.replace("Z","+00:00")).date().isoformat())
+    elif _fre.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?",t):ds.add(_sdt.fromisoformat(t.replace("Z","+00:00")).date().isoformat())
     else:raise ValueError(t)
    except ValueError:bad=True;break
   if bad or len(ds)!=1:continue
   rd=next(iter(ds))
-  if exp_d and rd!=exp_d:continue
+  # The write's rule over every date layer (price_date, trading_date, payload_raw_dates, ...).
+  if(exp_d and rd!=exp_d) or broker_stated_date_conflicts((m,p,rw),rd):continue
   if len({str(x.get("source_ingest_run_id") or "").strip() for x in(p,m,rw)}-{""})>1:continue
   sy={_broker_symbol(v) for v in[x.get(k) for x in holders for k in("symbol","stock_id","data_id","stock_code")]+[ss] if not _broker_absent(v)}
   if len(sy)!=1 or None in sy:continue
@@ -2969,7 +2975,7 @@ from pathlib import Path
 
 from services.source_ingestion.connectors.finmind_taiwan import latest_published_broker_session
 from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
-from services.source_ingestion.finmind_broker_backfill import run_whole_market_session, oldest_pending_broker_session, verify_whole_market_session
+from services.source_ingestion.finmind_broker_backfill import run_whole_market_session, oldest_pending_broker_session, verify_whole_market_session, broker_trade_date_error
 
 
 from services.source_ingestion.chip_publication_schedule import governed_chip_session_day as session_day
@@ -2990,9 +2996,9 @@ if selected:
 trade_date = latest_published_broker_session(now, is_session_day=session_day).isoformat()
 explicit = os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE", "").strip()
 if explicit:
-    if explicit > trade_date:
-        print(json.dumps({"status": "failed", "reason": f"requested trade date {explicit} not yet published (latest {trade_date})",
-                          "fallback_required": False, "requests_made": 0}))
+    refused = broker_trade_date_error(explicit, now, session_day)
+    if refused:
+        print(json.dumps({"status": "failed", "reason": refused, "fallback_required": False, "requests_made": 0}))
         raise SystemExit(0)
     trade_date = explicit
 data_dir = Path(os.environ.get("SOURCE_INGEST_DATA_DIR") or "/data/source-ingest")
@@ -4276,7 +4282,9 @@ if is_finmind:
  run_date=latest_published_broker_session(_session_now,is_session_day=_twse_session_day).isoformat()
  _ex=os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE","").strip()
  if _ex:
-  if _ex>run_date:raise SystemExit(f"Broker date {_ex} is not yet published (latest {run_date})")
+  from services.source_ingestion.finmind_broker_backfill import broker_trade_date_error
+  _bad=broker_trade_date_error(_ex,_session_now,_twse_session_day)
+  if _bad:raise SystemExit(f"Broker date refused: {_bad}")
   run_date=_ex
 else:run_date=latest_published_chip_session(connector_id,_session_now,is_session_day=_twse_session_day).isoformat()
 members=[{"symbol":s,"tier":"core_universe","market":"TW","mode":"paper","status":"active"} for s in raw_symbols]

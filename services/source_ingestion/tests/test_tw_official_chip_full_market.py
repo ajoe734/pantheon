@@ -1209,3 +1209,27 @@ def test_r20_stored_anchor_identity_and_balances_cannot_be_skipped(tmp_path, tam
     write("2026-12-23", stored)
     with pytest.raises(SourceEvidenceError, match="inconsistent row"):
         fetch(payload)
+
+
+@pytest.mark.parametrize("layer,key,value", [
+    ("normalized_row", "symbol_canonical", "9999.TWSE"),
+    (None, "symbol_canonical", "9999.TWSE"),
+    ("normalized_row", "symbol_canonical", "1000.TPEX"),
+    ("normalized_row", "venue", "TPEx"),
+    (None, "venue", "TPEx"),
+    (None, "ingest_job", {"dataset": "taifex_ssf_contracts"}),
+])
+def test_r21_margin_anchor_refuses_another_stock_venue_or_dataset(tmp_path, layer, key, value) -> None:
+    import json
+
+    from services.source_ingestion.chip_publication_schedule import margin_row_value_error
+
+    records, write, fetch = _stored_1223(tmp_path, _balances(1, unchanged=0))
+    meta = json.loads(json.dumps(records[0].metadata))
+    assert margin_row_value_error(meta, meta["normalized_row"], TWSE_MARGIN) is None
+    (meta[layer] if layer else meta)[key] = value
+    assert margin_row_value_error(meta, meta["normalized_row"], TWSE_MARGIN)
+    write("2026-12-23", [meta])
+    following = [{**row, "融資前日餘額": row["融資今日餘額"], "融資今日餘額": "500"} for row in _balances(1, 0)]
+    with pytest.raises(SourceEvidenceError):
+        fetch(following)

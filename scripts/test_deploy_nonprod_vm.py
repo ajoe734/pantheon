@@ -3727,6 +3727,10 @@ def test_finmind_prepare_explicit_historical_date_preserved_and_future_rejected(
         1, {"_FIXED_NOW": "2026-11-12T01:32:00Z", "SOURCE_INGEST_BOUNDED_TRADE_DATE": "2026-11-12", "_EXPECT_FAIL": "1"}
     )
     assert result["returncode"] != 0 and "not yet published" in result["stderr"]
+    result, _ = _prepare_finmind_dataset(
+        1, {"_FIXED_NOW": "2026-11-12T01:32:00Z", "SOURCE_INGEST_BOUNDED_TRADE_DATE": "2026-11-07", "_EXPECT_FAIL": "1"}
+    )
+    assert result["returncode"] != 0 and "not a trading session" in result["stderr"]
 
 
 def test_finmind_empty_published_session_stays_truthful_failure(monkeypatch: pytest.MonkeyPatch) -> None:

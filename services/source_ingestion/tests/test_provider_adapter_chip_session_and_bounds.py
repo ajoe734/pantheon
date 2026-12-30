@@ -16,6 +16,7 @@ from services.source_ingestion.chip_publication_schedule import (
     chip_ssf_scope_error,
     stored_margin_session_lookup,
 )
+from services.source_ingestion import chip_publication_schedule
 from services.source_ingestion.connectors import SourceEvidenceError, taiwan_official
 from services.source_ingestion.connectors.taiwan_official import TaifexDerivativesChipAdapter
 from services.source_ingestion.daily_bars_store import keyed_dataset_store
@@ -623,3 +624,62 @@ def test_r20_unprofiled_official_chip_shares_the_write_gate(monkeypatch, dataset
     else:
         record, = execute_provider_owned_adapter(**call)
         assert record.metadata["date"] == TARGET
+
+
+@pytest.mark.parametrize("cid", [
+    "tw-official-tpex-margin-balances", "tw-official-tpex-institutional-flow", "tw-official-tpex-securities-lending",
+    "tw-official-tpex-day-trading",
+])
+@pytest.mark.parametrize("extra,refused", [
+    ({}, False), ({"as_of_date": "2026-12-24"}, False), ({"日期": "20261224"}, False),
+    ({"as_of_date": "2026-12-23"}, True), ({"price_date": "2026-12-23"}, True), ({"日期": "20261223"}, True),
+])
+def test_r21_header_dated_rows_judge_every_row_date(cid: str, extra: dict, refused: bool) -> None:
+    dataset = {"margin-balances": "tw_margin_short_balance", "institutional-flow": "tw_institutional_flow",
+               "securities-lending": "tw_securities_lending", "day-trading": "tw_day_trading"}[cid.split("tpex-")[1]]
+    adapter = taiwan_official.TaiwanOfficialMarketDatasetAdapter(connector_id="tw-twse-tpex-official-market")
+    row = {"Code": "2330", "SecuritiesCompanyCode": "2330", "MarginPurchaseBalance": "10", "ShortSaleBalance": "1",
+           **extra}
+    call = lambda: adapter.records_from_payload(
+        dataset, "TPEx", {"Date": "20261224", "data": [row]},
+        fetch_time=datetime.fromisoformat("2026-12-25T08:25:00+08:00"))
+    if refused:
+        with pytest.raises(SourceEvidenceError):
+            call()
+    else:
+        assert {r.metadata["date"] for r in call()} == {"2026-12-24"}
+
+
+def test_r21_tdcc_reads_every_date_spelling_and_keeps_the_sample_limit() -> None:
+    adapter = taiwan_official.TdccShareholdingDistributionAdapter()
+    base = {"證券代號": "2330", "持股分級": "1", "人數": "1", "股數": "1"}
+    rows = [{**base, "Date": "20261223"}, {**base, "TradingDate": "20261223", "持股分級": "2"}]
+    got = adapter.normalized_rows_from_payload(rows, max_records=2)
+    assert [r["date"] for r in got] == ["2026-12-23", "2026-12-23"]
+    assert len(adapter.normalized_rows_from_payload(rows, max_records=1)) == 1
+    with pytest.raises(SourceEvidenceError):
+        adapter.normalized_rows_from_payload([{**base, "Date": "20261224", "as_of_date": "2026-12-23"}])
+
+
+@pytest.mark.parametrize("kind", ["futures", "put_call"])
+def test_r21_taifex_rows_never_borrow_the_header_or_job_date(kind: str) -> None:
+    call, payload = _dated_call(kind, "2026-12-24")
+    undated = {k: v for k, v in payload[0].items() if k not in ("Date", "日期")}
+    call["fetch"]["request"]["payload"] = {"Date": "20261224", "data": [undated]}
+    with pytest.raises(SourceEvidenceError, match="no provider date"):
+        execute_provider_owned_adapter(**call)
+
+
+@pytest.mark.parametrize("source_id,refused", [
+    ("tw-taifex:taifex_ssf_contracts:QQF::abc", True), ("tw-taifex:taifex_ssf_contracts::202701:abc", True),
+    (None, False),
+])
+def test_r21_ssf_partial_source_id_is_a_contradiction(source_id, refused: bool) -> None:
+    call, _ = _dated_call("ssf", "2026-12-24")
+    record = execute_provider_owned_adapter(**call)[0]
+    meta = dict(record.metadata)
+    error = chip_publication_schedule.chip_ssf_scope_error(
+        meta, [meta["normalized_row"]["underlying_code"]],
+        {"ingest_run_id": "r", "normalized_count": meta["normalized_row"]["snapshot_record_count"]},
+        {"source_ingest_run_id": "r"}, "2026-12-24", source_id or record.source_id)
+    assert bool(error) is refused, error

@@ -295,10 +295,17 @@ def _broker_wrapper_clean(value: Any) -> bool:
 
 
 def broker_stated_date_conflicts(holders: Sequence[Any], day: str) -> list[str]:
-    """Dates under any name the storage readback reads (``as_of_date``, ``event_time``, ...) that are not ``day``."""
-    from ..chip_publication_schedule import stated_row_date_conflicts
+    """Dates under any name the storage readback reads (``as_of_date``, ``event_time``, ...) that are not ``day``.
 
-    return stated_row_date_conflicts(holders, date.fromisoformat(day))
+    A FinMind date may be an ISO datetime under any of these names, as in ``parse_strict_finmind_broker_date``."""
+    from ..chip_publication_schedule import stated_row_date_conflicts
+    from .taiwan_official import _parse_strict_tw_date
+
+    def parse(value: Any) -> date | None:
+        iso = parse_strict_finmind_broker_date(value)
+        return date.fromisoformat(iso) if iso else _parse_strict_tw_date(value)
+
+    return stated_row_date_conflicts(holders, date.fromisoformat(day), also_keys=frozenset({"mdate"}), parse=parse)
 
 
 def broker_envelope_conflicts(payload: Any, *, symbol: str | None = None, trade_date: str | None = None) -> bool:

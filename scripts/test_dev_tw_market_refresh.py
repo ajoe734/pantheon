@@ -10421,7 +10421,8 @@ def test_r9_ssf_scope_cannot_claim_an_underlying_without_contracts(tmp_path: Pat
         "latest_source_date", "older_batch_rejected", "older_batch_run_date", "wrong_day_batch_empty",
         "wrong_day_batch_preserved")),
     *(("dual", None, fault) for fault in (
-        "more_stocks_than_rows", "batch_job_mismatch", "stock_code_false", "stock_code_zero", "raw_row_date")),
+        "more_stocks_than_rows", "batch_job_mismatch", "stock_code_false", "stock_code_zero", "raw_row_date",
+        "raw_row_price_date", "raw_row_trading_date", "payload_raw_date")),
 ])
 def test_r9_finmind_broker_every_batch_needs_its_write(
     tmp_path: Path, monkeypatch, mode: str, failing_batch, fault
@@ -10513,6 +10514,10 @@ def test_r9_finmind_broker_every_batch_needs_its_write(
         records[0]["metadata"]["stock_code"] = False if fault == "stock_code_false" else 0
     elif fault == "raw_row_date":
         records[0]["metadata"]["raw_row"] = {"date": "2026-12-23"}
+    elif fault in {"raw_row_price_date", "raw_row_trading_date"}:
+        records[0]["metadata"]["raw_row"] = {fault.removeprefix("raw_row_"): "2026-12-23"}
+    elif fault == "payload_raw_date":
+        records[0]["metadata"]["payload_raw_dates"] = {"Date": "20261223"}
     elif fault == "declared_missing":
         records[0]["metadata"]["refresh_coverage"] = {"covered_symbols": [], "missing_symbols": ["2330"]}
     elif fault == "latest_source_date":
@@ -10995,6 +11000,19 @@ def test_r20_ssf_job_dataset_must_match_the_stored_dataset(tmp_path: Path, monke
         tamper=lambda meta, stored: meta["ingest_job"].update(dataset="tw_broker_top"))
     assert proc.returncode != 0 and "declares dataset" in proc.stderr, (proc.stderr, proc.stdout)
     assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+def test_r21_ssf_record_schema_hash_must_be_the_declared_one(tmp_path: Path, monkeypatch) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import _dated_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call, _ = _dated_call("ssf", "2026-12-24")
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00", symbols="2000.TW,2001.TW",
+        tamper=lambda meta, stored: meta.update(schema_hash="other"))
+    assert proc.returncode != 0 and "schema_hash" in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf
 
 
 @pytest.mark.parametrize("now,snapshot_day,force,expected", [

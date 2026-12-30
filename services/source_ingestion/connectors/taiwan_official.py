@@ -847,6 +847,12 @@ _CHIP_RAW_DATE_SQUASHED_KEYS = frozenset(
 )
 
 
+# The spellings of a row's own date; every chip normalizer reads them all.
+_TW_ROW_DATE_KEYS = (
+    "Date", "資料日期", "日期", "date", "trade_date", "TradingDate", "trading_date", "PublicationDate", "publication_date",
+)
+
+
 def _raw_date_text(value: Any) -> str | None:
     if value is None:
         return None
@@ -2013,6 +2019,9 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
             day = _extract_strict_chip_raw_date(raw, connector_id=self.connector_id, dataset=dataset)
             if day:
                 _refuse_response_date_conflict(label, [raw], day)
+        # A row dated only by the header still states every other date column (as_of_date, price_date, ...).
+        for row in rows:
+            _refuse_response_date_conflict(label, [row.get("raw_row")], str(row.get("date")))
 
     def _stamp_full_market_sessions(
         self,
@@ -2599,7 +2608,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         else:
             symbol = _text(_first(row, "SecuritiesCompanyCode", "證券代號", "Code")).upper()
             available_volume = _int(_first(row, "AvailableVolumesForSBLShortSale"))
-        date = _roc_date_to_iso(_first(row, "Date", "資料日期", "date", "trade_date", "TradingDate", "trading_date", "PublicationDate", "publication_date") or trade_date)
+        date = _roc_date_to_iso(_first(row, *_TW_ROW_DATE_KEYS) or trade_date)
         if not symbol:
             return None
         return {
@@ -2633,7 +2642,7 @@ class TaiwanOfficialMarketDatasetAdapter(SourceConnectorProvider):
         available_time: str | None,
     ) -> dict[str, Any] | None:
         symbol = _text(_first(row, "Code", "證券代號", "SecuritiesCompanyCode")).upper()
-        date = _roc_date_to_iso(_first(row, "Date", "資料日期", "date", "trade_date", "TradingDate", "trading_date", "PublicationDate", "publication_date") or trade_date)
+        date = _roc_date_to_iso(_first(row, *_TW_ROW_DATE_KEYS) or trade_date)
         suspension = _text(_first(row, "Suspension", "暫停現股賣出後現款買進當沖註記", "Note"))
         if not symbol:
             return None
@@ -2891,9 +2900,11 @@ class TdccShareholdingDistributionAdapter(SourceConnectorProvider):
             symbol = _text(_first(raw, "證券代號", "Code", "SecuritiesCompanyCode", "Symbol", "股票代號")).upper()
             if target_symbols and symbol not in target_symbols:
                 continue
-            date = _roc_date_to_iso(_first(raw, "資料日期", "Date", "date", "PublicationDate") or trade_date)
+            date = _roc_date_to_iso(_first(raw, *_TW_ROW_DATE_KEYS) or trade_date)
             if not symbol or not date:
                 continue
+            _refuse_response_date_conflict(
+                f"{self.connector_id} {resolved_ds}", [raw, _header_dates(payload)], date)
 
             level = _int(_first(raw, "持股分級", "HoldLevel", "level", "HolderLevel")) or 0
             holding_range = _text(_first(raw, "持股分級說明", "HoldingRange", "range", "LevelDescription"))
@@ -3379,6 +3390,11 @@ def _refuse_response_date_conflict(dataset: str, holders: Sequence[Any], session
     bad = stated_row_date_conflicts(holders, date.fromisoformat(session))
     if bad:
         raise SourceEvidenceError(f"{dataset}: raw dates {bad} conflict with session {session}")
+
+
+def _header_dates(payload: Any) -> Mapping[str, Any]:
+    """The response header's own date columns, without the rows under it."""
+    return _extract_payload_raw_dates(payload) if isinstance(payload, Mapping) else {}
 
 
 def _refuse_self_dated_row_conflict(dataset: str, row: Mapping[str, Any]) -> None:
@@ -4529,8 +4545,7 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
         for raw in rows:
             if limit is not None and len(results) >= limit:
                 break
-            date = (_extract_strict_chip_raw_date(raw, connector_id=self.connector_id, dataset=resolved_ds)
-                    or _roc_date_to_iso(trade_date))
+            date = _extract_strict_chip_raw_date(raw, connector_id=self.connector_id, dataset=resolved_ds)
             if not date:
                 raise SourceEvidenceError(f"{self.connector_id} {resolved_ds}: row states no provider date")
 
@@ -4623,10 +4638,10 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
         # several dates; the futures report is one day (checked above).
         header = payload if isinstance(payload, Mapping) else None
         for raw in rows:
-            day = (_extract_strict_chip_raw_date(raw, connector_id=self.connector_id, dataset=resolved_ds)
-                   or _roc_date_to_iso(trade_date))
-            if day:
-                _refuse_response_date_conflict(resolved_ds, [header, raw], day)
+            day = _extract_strict_chip_raw_date(raw, connector_id=self.connector_id, dataset=resolved_ds)
+            if not day:
+                raise SourceEvidenceError(f"{self.connector_id} {resolved_ds}: row states no provider date")
+            _refuse_response_date_conflict(resolved_ds, [header, raw], day)
         _refuse_unwritable_taifex_rows(resolved_ds, results)
         return tuple(results)
 

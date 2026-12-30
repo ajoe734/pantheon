@@ -48,6 +48,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .chip_publication_schedule import governed_chip_session_day
 from .connectors.finmind_taiwan import (
+    latest_published_broker_session,
     FINMIND_BROKER_REPORT_DATASET,
     FinMindCredentialError,
     FinMindFetchError,
@@ -1036,6 +1037,24 @@ def broker_completion_due(trade_date: str, is_session_day: Any = None) -> dateti
     raise ValueError("no next trading session within 30 days")
 
 
+def broker_trade_date_error(trade_date: str, now: datetime, is_session_day: Any = None) -> str | None:
+    """Why no broker report can exist for ``trade_date`` at ``now``: a closed day or one not yet published."""
+    try:
+        day = date.fromisoformat(trade_date)
+    except (TypeError, ValueError):
+        day = None
+    if day is None or day.isoformat() != trade_date:
+        return f"invalid trade date {trade_date!r}"
+    session_day = is_session_day or governed_chip_session_day
+    weekend_decided = getattr(session_day, "authoritative_weekends", False)
+    if not ((weekend_decided or day.weekday() < 5) and session_day(day)):
+        return f"requested trade date {trade_date} is not a trading session"
+    latest = latest_published_broker_session(now, is_session_day=session_day)
+    if day > latest:
+        return f"requested trade date {trade_date} not yet published (latest {latest.isoformat()})"
+    return None
+
+
 def broker_collection_window_open(stamp: datetime, lookahead_seconds: float = 0) -> bool:
     """No collection/lease budget may cross the 23:25Z..00:55Z quiet slot or morning market.
 
@@ -1105,6 +1124,13 @@ def run_whole_market_session(
     partition and cursor commits. Empty/one-sided symbols rotate to the next window for publication retry.
     """
     from .daily_bars_store import keyed_dataset_store
+
+    # Before the per-symbol and whole-market routes split: a date with no report costs no request and writes nothing.
+    refused = broker_trade_date_error(trade_date, now(), is_session_day)
+    if refused:
+        return {"schema": WHOLE_MARKET_RECEIPT_SCHEMA, "connector_id": WHOLE_MARKET_CONNECTOR_ID,
+                "dataset": "tw_broker_top", "trade_date": trade_date, "run_id": run_id, "status": "failed",
+                "reason": refused, "requests_made": 0, "fresh": False, "fallback_required": False}
 
     use_bulk = (os.environ.get("FINMIND_BROKER_STORAGE_OBJECTS_ENABLED", "false").lower() == "true"
                 if storage_objects_enabled is None else storage_objects_enabled)
@@ -1303,7 +1329,10 @@ def run_whole_market_session(
                   None if complete else stopped)
 
 
-def verify_whole_market_session(root: str | Path, trade_date: str, *, expected_symbols: set[str] | None = None) -> dict[str, Any]:
+def verify_whole_market_session(
+    root: str | Path, trade_date: str, *, expected_symbols: set[str] | None = None,
+    now: datetime | None = None, is_session_day: Any = None,
+) -> dict[str, Any]:
     """Executable hosted acceptance probe. No provider requests, factory repairs, directories or writes."""
     from .daily_bars_store import KEYED_DATASETS, KeyedDatasetStore
 
@@ -1317,12 +1346,13 @@ def verify_whole_market_session(root: str | Path, trade_date: str, *, expected_s
         cursor = json.loads(_cursor_path(root, trade_date).read_text())
     except (FileNotFoundError, ValueError):
         cursor = {}
-    passed = bool(readback["status"] == "complete" and receipt.get("status") in {"complete", "already_complete"}
+    refused = broker_trade_date_error(trade_date, now or datetime.now(timezone.utc), is_session_day)
+    passed = bool(not refused and readback["status"] == "complete" and receipt.get("status") in {"complete", "already_complete"}
                   and receipt.get("collection_mode") == "per_symbol" and cursor.get("complete")
                   and receipt.get("trade_date") == cursor.get("trade_date") == trade_date
                   and expected and set(cursor.get("attempted_symbols", [])) >= expected
                   and store.read_manifest(trade_date) == before)
-    return {**readback, "status": "pass" if passed else "fail", "passed": passed, "read_only": True,
+    return {**readback, **({"reason": refused} if refused else {}), "status": "pass" if passed else "fail", "passed": passed, "read_only": True,
             "trade_date": trade_date, "requests_made": 0, "collection_mode": "per_symbol",
             "symbols_done": len(expected or ()) - int(readback["coverage"].get("missing_count", len(expected or ()))),
             "symbols_total": len(expected or ()), "receipt": receipt,

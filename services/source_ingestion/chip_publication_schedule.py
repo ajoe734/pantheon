@@ -1133,7 +1133,9 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
     if(tb is True and kd not in("","stock_future_tombstone")) or(tb is False and kd=="stock_future_tombstone"):return e(f"tombstone={tb!r} kind={kd!r}")
     if(obs&emp) or not((obs|emp)<=sc) or not(w<=(obs|emp)):return e(f"incomplete obs={sorted(obs)} emp={sorted(emp)} scope={sorted(sc)}")
     sp=str(source_id or "").strip().split(":")
-    hc=len(sp)>=5 and sp[0]=="tw-taifex" and sp[1]=="taifex_ssf_contracts" and bool(sp[2].strip() or sp[3].strip())
+    # A source id that names any part of a contract must name all of it; a tombstone names none.
+    named_ct=sp[2:4] if len(sp)>=4 and sp[:2]==["tw-taifex","taifex_ssf_contracts"] else []
+    hc=any(x.strip() for x in named_ct)
     if tb is True or kd=="stock_future_tombstone":
         raw=any(_ssf_raw_rows(m,row,f"raw_{side}_row",side) for side in("market","margin")) or any(set(s["raw_row"])-{"market","margin"} for s in(m,row) if isinstance(s.get("raw_row"),dict))
         if hc or raw or any(str(s.get(k) or "").strip() for s in(m,row) for k in("contract","contract_family","contract_month","contract_id")):return e("tombstone has contract evidence")
@@ -1147,7 +1149,7 @@ def chip_ssf_scope_error(metadata, active, latest_receipt=None, provenance=None,
     c_cts={p[1] for p in parts}
     if len(obs)>len(c_cts):return e(f"obs={len(obs)}>ct={len(c_cts)}")
     id_evs={str(s["contract_id"]).strip() for s in(m,row) if str(s.get("contract_id") or "").strip()}|{f"ssf:{str(s['contract']).strip()}:{str(s['contract_month']).strip()}" for s in(m,row) if str(s.get("contract") or "").strip() and str(s.get("contract_month") or "").strip()}
-    if len(sp)>=5 and sp[0]=="tw-taifex" and sp[1]=="taifex_ssf_contracts" and sp[2] and sp[3]:id_evs.add(f"ssf:{sp[2]}:{sp[3]}")
+    if hc:id_evs.add("ssf:"+":".join(named_ct))
     if len(id_evs)!=1 or next(iter(id_evs)) not in cids:return e(f"cid={sorted(id_evs)}")
     tc=next(iter(id_evs)).split(":")[1]
     sct,er=gl("snapshot_contracts",sl)
@@ -1232,8 +1234,8 @@ def _raw_session_error(row, meta, day):
     return None if stated == {day} else f"raw provider dates {sorted(stated)!r} do not prove session {day}"
 
 
-def margin_row_value_error(meta: Mapping[str, Any], nrow: Mapping[str, Any]) -> str | None:
-    """Why the layers of a margin row name another dataset, security or balance than each other.
+def margin_row_value_error(meta: Mapping[str, Any], nrow: Mapping[str, Any], connector_id: str = "") -> str | None:
+    """Why the layers of a margin row name another dataset, venue, security or balance than each other.
 
     Every stated value counts, ``0`` and ``False`` included: a raw balance must be stored in ``nrow``."""
     from .connectors.taiwan_official import _FULL_MARKET_COLUMN_ALIASES, _balance, _is_stated, _squash_key
@@ -1241,10 +1243,23 @@ def margin_row_value_error(meta: Mapping[str, Any], nrow: Mapping[str, Any]) -> 
     fields = ("symbol", "margin_previous_balance", "margin_balance", "short_previous_balance", "short_balance")
     columns = {_squash_key(alias): field for field, aliases in zip(fields, _FULL_MARKET_COLUMN_ALIASES)
                for alias in aliases}
-    declared = [x["dataset"] for x in (meta, nrow) if _is_stated(x.get("dataset"))]
+    job = meta.get("ingest_job")
+    holders = (meta, nrow, job if isinstance(job, Mapping) else {})
+    declared = [x["dataset"] for x in holders if _is_stated(x.get("dataset"))]
     if any(value != MARGIN_DATASET for value in declared):
         return f"row declares dataset {declared!r}, not {MARGIN_DATASET!r}"
+    expected_venues = {v.upper() for v in TW_CHIP_REFRESH_PROFILES.get(connector_id, {}).get("venues") or ()}
+    venues = {str(x["venue"]).strip().upper() for x in (meta, nrow) if _is_stated(x.get("venue"))}
+    # The keyed writer files a row under ``symbol_canonical`` first, so it names the security as much as ``symbol``.
     symbols = [x["symbol"] for x in (meta, nrow) if _is_stated(x.get("symbol"))]
+    for text in (str(x["symbol_canonical"]).strip().upper() for x in (meta, nrow)
+                 if _is_stated(x.get("symbol_canonical"))):
+        code, _, suffix = text.partition(".")
+        symbols.append(code)
+        if suffix:
+            venues.add({"TW": "TWSE", "TWO": "TPEX"}.get(suffix, suffix))
+    if len(venues) > 1 or (expected_venues and venues - expected_venues):
+        return f"row layers name venues {sorted(venues)!r}, not {sorted(expected_venues)!r}"
     balances: list[tuple[str, str, Any]] = []
     for holder in (meta, nrow):
         level = holder.get("raw_row")
@@ -1408,12 +1423,22 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
     declared = [x["dataset"] for x in (meta, row, job) if x.get("dataset") not in (None, "")]
     if any(value != dataset for value in declared):
         return e(f"record declares dataset {declared!r}, not {dataset!r}")
+    schema = "tw_taifex_ssf_contracts.v1" if ssf else TW_CHIP_REFRESH_PROFILES.get(connector_id, {}).get("schema_hash")
+    provenance = record.get("provenance") if isinstance(record, dict) else None
+    stated = [x["schema_hash"] for x in (meta, row, provenance)
+              if isinstance(x, dict) and x.get("schema_hash") not in (None, "")]
+    if schema and any(value != schema for value in stated):
+        return e(f"record declares schema_hash {stated!r}, not {schema!r}")
     if ssf:
         bad = stated_row_date_conflicts((meta, row), date.fromisoformat(day))
         if bad:
             return e(f"raw provider dates {bad} conflict with session {day}")
     if connector_id == "tw-finmind-broker-daily-report":
-        provenance = record.get("provenance") if isinstance(record, dict) else None
+        from .connectors.finmind_taiwan import broker_stated_date_conflicts
+
+        bad = broker_stated_date_conflicts((meta, row), day)
+        if bad:
+            return e(f"record trade dates {bad} are not session {day}")
         stated = {str(x.get(k) or "").strip()[:10] for x in (meta, row, provenance) if isinstance(x, dict)
                   for k in ("date", "trade_date")} - {"", day}
         if stated:
@@ -1461,7 +1486,7 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
         if problem:
             return e(problem)
     if margin:
-        problem = margin_row_value_error(meta, row)
+        problem = margin_row_value_error(meta, row, connector_id)
         if problem:
             return e(problem)
     if not ssf and connector_id != "tw-finmind-broker-daily-report" and schedule is not None:
@@ -1601,12 +1626,15 @@ def _margin_store_root() -> Path:
     return Path(os.environ.get("SOURCE_INGEST_DATA_DIR", "/data/source-ingest")) / "market_data_store"
 
 
-def stated_row_date_conflicts(holders: Sequence[Any], session: date, extra: Sequence[Any] = ()) -> list[str]:
+def stated_row_date_conflicts(holders: Sequence[Any], session: date, extra: Sequence[Any] = (), *,
+                              also_keys: frozenset[str] = frozenset(), parse: Callable[[Any], date | None] | None = None,
+                              ) -> list[str]:
     """Every date a row states, on any layer, that is not ``session``. Write, preflight, readback and the
     next-day chain share this one rule."""
     from .connectors.taiwan_official import _CHIP_RAW_DATE_SQUASHED_KEYS, _parse_strict_tw_date, _squash_key
 
-    keys = _CHIP_RAW_DATE_SQUASHED_KEYS | {"asofdate", "pricedate"}
+    keys = _CHIP_RAW_DATE_SQUASHED_KEYS | {"asofdate", "pricedate"} | also_keys
+    parse = parse or _parse_strict_tw_date
     values, broken = list(extra), []
     pending = list(holders)
     while pending:  # every layer with every raw_row and payload_raw_dates level under it
@@ -1626,7 +1654,7 @@ def stated_row_date_conflicts(holders: Sequence[Any], session: date, extra: Sequ
                     broken.append(f"event_time {day}")
         pending += [source.get("raw_row"), source.get("payload_raw_dates")]
     # Only None and blank text are absent: 0 or False is a broken date, never an undated row.
-    return sorted({str(v) for v in values if v is not None and str(v).strip() and _parse_strict_tw_date(v) != session}
+    return sorted({str(v) for v in values if v is not None and str(v).strip() and parse(v) != session}
                   | {str(v) for v in broken})
 
 
@@ -1645,7 +1673,7 @@ def _stored_row_is_of_session(connector_id: str, meta: Mapping[str, Any], nrow: 
             f"{connector_id}: stored margin partition {session.isoformat()} holds a row dated {bad} (conflict)"
         )
     # Rows stored before PR 7655 carry date ''; any other date they hold was checked above.
-    problem = margin_row_value_error(meta, nrow)
+    problem = margin_row_value_error(meta, nrow, connector_id)
     if problem:
         raise ChipSessionUndecidable(
             f"{connector_id}: stored margin partition {session.isoformat()} holds an inconsistent row: {problem}"
