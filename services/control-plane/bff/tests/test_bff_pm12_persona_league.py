@@ -1945,7 +1945,8 @@ def _close_emitted_valuation(name, pnl):
     return event
 
 
-def _close_summary(name, pnl, *, positions=(), book_initial_cash=1_000_000.0, alive_at="2026-12-29T05:30:00Z"):
+def _close_summary(name, pnl, *, positions=(), book_initial_cash=1_000_000.0, alive_at="2026-12-29T05:30:00Z",
+                   prior_at=None):
     from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
     from services.telemetry.test_runtime_summary_ledger_book import facts, heartbeat
 
@@ -1966,12 +1967,14 @@ def _close_summary(name, pnl, *, positions=(), book_initial_cash=1_000_000.0, al
     projection = RuntimeSummaryProjectionStore(None)
     for fill in _close_fills(name):
         projection.project_event({**beat, "event_id": f"fill-{name}-{fill['metadata']['ledger_fill_count']}", **fill})
+    if prior_at:  # the book's own carrier then arrives after an older one, out of order with the last beat
+        projection.project_event({**beat, "event_id": f"prior-{name}", "created_at": prior_at})
     projection.project_event(beat)
     projection.project_event(valuation)
     projection.project_event({**beat, "event_id": f"alive-{name}", "event_type": "heartbeat",
                               "created_at": alive_at, "metrics": {"heartbeat": 1}, "metadata": {}})
     served = projection.get(f"rt-{name}", now=datetime.fromisoformat("2026-12-29T06:13:00+00:00"))
-    assert (served["state"] == "degraded") is (alive_at == "2026-12-29T05:30:00Z")
+    assert (served["state"] == "degraded") is (alive_at <= "2026-12-29T05:30:00Z")
     return served
 
 
@@ -3541,3 +3544,235 @@ def test_close_pause_carried_sum_excludes_a_degraded_open_book(degrade, reason, 
     total = sum(_CLOSE_PNL.values())
     assert group["value"] == pytest.approx(1316.522438 if degrade else total)
     assert pulse["summary"]["total_pnl"] == (None if degrade else pytest.approx(total))
+
+
+_LATE_BEAT = "2026-12-29T05:29:59Z"  # sent before the book's carrier, delivered after it
+
+
+def _close_reordered_pulse(change=lambda summary: None, alive_at=_LATE_BEAT):
+    store = _ClosePauseStore()
+    store.summaries["rt-close-b"] = summary = _close_summary(
+        "close-b", _CLOSE_PNL["close-b"], alive_at=alive_at, prior_at="2026-12-29T05:29:58Z")
+    change(summary)
+    return _close_pulse(store)["summary"]
+
+
+def _close_assert_uncovered(summary):
+    group, = summary["pnl_groups"]
+    assert summary["total_pnl"] is None and group["covered_runtime_count"] == 2
+    assert group["value"] == pytest.approx(_CLOSE_PNL["close-a"] + _CLOSE_PNL["close-c"])
+
+
+def test_close_pause_sums_a_book_behind_a_heartbeat_delivered_late():
+    def check(summary):
+        assert summary["collected_at"] == summary["last_event_at"] == _LATE_BEAT
+        assert summary["_binding_latest_event_at"] == summary["ledger_book"]["event_time"] == _HEARTBEATS[0]
+
+    assert _close_reordered_pulse(check)["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+def _close_book_dated(at):
+    return lambda summary: summary["ledger_book"].update(event_time=at)
+
+
+def _close_valuation_dated(at):
+    def apply(summary):
+        summary["pnl_at"] = at
+        for sample in summary["quarter_equity_observations"]:
+            sample["as_of"] = at
+    return apply
+
+
+@pytest.mark.parametrize("alive_at", [_LATE_BEAT, _HEARTBEATS[0]], ids=["reordered", "in_order"])
+@pytest.mark.parametrize("dated", [_close_book_dated, _close_valuation_dated], ids=["book", "valuation"])
+@pytest.mark.parametrize("at", ["2026-12-29T05:30:01Z", "2026-12-29T05:35:00Z", _CLOSE_SNAP])
+def test_close_pause_read_clock_cannot_vouch_past_the_source_events(at, dated, alive_at):
+    _close_assert_uncovered(_close_reordered_pulse(dated(at), alive_at))
+
+
+@pytest.mark.parametrize("latest", [None, "not-a-time", "2027-03-01T00:00:00Z"])
+def test_close_pause_late_heartbeat_needs_a_usable_latest_event_time(latest):
+    def apply(summary):
+        summary["_binding_latest_event_at"] = latest
+
+    _close_assert_uncovered(_close_reordered_pulse(apply))
+
+
+def test_close_pause_a_forged_latest_event_cannot_date_a_book_past_the_read_clock():
+    def apply(summary):
+        summary["_binding_latest_event_at"] = summary["ledger_book"]["event_time"] = "2027-03-01T00:00:00Z"
+
+    _close_assert_uncovered(_close_reordered_pulse(apply))
+
+
+def test_close_pause_another_bindings_latest_event_proves_nothing():
+    _close_assert_uncovered(_close_reordered_pulse(
+        lambda summary: summary.update(_OTHER_BINDING)))
+
+
+@pytest.mark.parametrize("kept", [(), ("last_event_at",)], ids=["no_times", "last_event_only"])
+@pytest.mark.parametrize("start", ["activated_at", "created_at"])
+def test_close_pause_latest_event_cannot_stand_in_for_times_before_the_binding_start(start, kept):
+    store = _ClosePauseStore()
+    store.runtime_bindings[1][start] = "2026-12-29T05:30:01Z"
+    summary = store.summaries["rt-close-b"]
+    for key in {"collected_at", "last_event_at"} - set(kept):
+        del summary[key]
+    summary["_binding_latest_event_at"] = summary["staleness"]["last_known_at"] = _HEARTBEATS[0]
+    _close_assert_uncovered(_close_pulse(store)["summary"])
+
+
+@pytest.mark.parametrize("last_event_at", [None, "2026-12-29T05:30:01Z"], ids=["missing", "disagrees"])
+def test_close_pause_latest_event_past_collection_needs_agreeing_times(last_event_at):
+    def apply(summary):
+        _close_valuation_dated("2026-12-29T05:30:01Z")(summary)
+        summary.update(_binding_latest_event_at="2026-12-29T05:30:01Z", last_event_at=last_event_at)
+        assert summary["collected_at"] == summary["ledger_book"]["event_time"] == _HEARTBEATS[0]
+
+    _close_assert_uncovered(_close_reordered_pulse(apply, _HEARTBEATS[0]))
+
+
+@pytest.mark.parametrize("dated", [_close_book_dated, _close_valuation_dated], ids=["book", "valuation"])
+def test_close_pause_last_event_alone_does_not_extend_to_the_latest_event(dated):
+    def apply(summary):
+        dated("2026-12-29T05:30:01Z")(summary)
+        del summary["collected_at"]
+        summary["_binding_latest_event_at"] = "2026-12-29T05:30:01Z"
+        assert summary["last_event_at"] == _HEARTBEATS[0]
+
+    _close_assert_uncovered(_close_reordered_pulse(apply, _HEARTBEATS[0]))
+
+
+def test_close_pause_last_event_alone_proves_its_own_book():
+    def apply(summary):
+        del summary["collected_at"]
+
+    total = _close_reordered_pulse(apply, _HEARTBEATS[0])["total_pnl"]
+    assert total == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+def _close_heartbeat_only(change=lambda summary: None, **binding):
+    """rt-close-b keeps no collected_at, last_event_at or latest event time, only its heartbeat."""
+    store = _ClosePauseStore()
+    store.runtime_bindings[1].update(binding)
+    summary = store.summaries["rt-close-b"]
+    for key in ("collected_at", "last_event_at", "_binding_latest_event_at"):
+        summary.pop(key, None)
+    assert summary["last_heartbeat_at"] == summary["staleness"]["last_known_at"] == _HEARTBEATS[0]
+    change(summary)
+    return _close_pulse(store)["summary"]
+
+
+@pytest.mark.parametrize("at", ["2026-12-29T05:29:59Z", _HEARTBEATS[0]])
+@pytest.mark.parametrize("start", ["activated_at", "created_at"])
+def test_close_pause_sums_a_book_dated_by_its_bindings_heartbeat(start, at):
+    assert _close_heartbeat_only(**{start: at})["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+@pytest.mark.parametrize("change", [
+    _close_book_dated("2026-12-29T05:30:01Z"),
+    _close_valuation_dated("2026-12-29T05:30:01Z"),
+    lambda summary: summary.pop("last_heartbeat_at"),
+    lambda summary: summary.update(last_heartbeat_at="2027-03-01T00:00:00Z"),
+    lambda summary: summary.update(_OTHER_BINDING),
+], ids=["later_book", "later_valuation", "no_heartbeat", "future_heartbeat", "other_binding"])
+def test_close_pause_heartbeat_proves_no_more_than_its_own_time(change):
+    _close_assert_uncovered(_close_heartbeat_only(change))
+
+
+_BEAT_47 = "2026-12-29T05:30:47Z"
+
+
+def _close_beat_and_known(beat, known):
+    def apply(summary):
+        summary["last_heartbeat_at"] = beat
+        summary["staleness"]["last_known_at"] = known
+        if known is None:
+            del summary["staleness"]["last_known_at"]
+    return apply
+
+
+@pytest.mark.parametrize("beat,known", [
+    (_HEARTBEATS[0], None), (_BEAT_47, _HEARTBEATS[0]), (_HEARTBEATS[0], _BEAT_47),
+    (_HEARTBEATS[0], "2026-12-29T06:13:01Z"), (_HEARTBEATS[0], "not-a-time"), ("not-a-time", "not-a-time"),
+    ("2027-03-01T00:00:00Z", "2027-03-01T00:00:00Z"), ("2026-12-29T05:29:59Z", "2026-12-29T05:29:59Z"),
+], ids=["no_known", "later_beat", "later_known", "future_known", "bad_known", "bad_both", "future_both",
+        "before_binding"])
+@pytest.mark.parametrize("start", ["activated_at", "created_at"])
+def test_close_pause_stale_heartbeat_needs_an_agreeing_last_known_time(start, beat, known):
+    _close_assert_uncovered(_close_heartbeat_only(_close_beat_and_known(beat, known), **{start: _HEARTBEATS[0]}))
+
+
+@pytest.mark.parametrize("dated", [_close_book_dated, _close_valuation_dated], ids=["book", "valuation"])
+def test_close_pause_contradicting_heartbeat_cannot_extend_the_source_time(dated):
+    def apply(summary):
+        dated(_BEAT_47)(summary)
+        summary["last_heartbeat_at"] = _BEAT_47
+
+    _close_assert_uncovered(_close_heartbeat_only(apply))
+
+
+def _close_fresh_beat(beat=_HEARTBEATS[0], health={"telemetry": "ok"}):
+    def apply(summary):
+        del summary["staleness"]
+        summary.update(last_heartbeat_at=beat, health_summary=health)
+    return apply
+
+
+@pytest.mark.parametrize("change", [
+    _close_beat_and_known(_HEARTBEATS[0], "2026-12-29T05:30:00+00:00"),
+    _close_beat_and_known("2026-12-29T13:30:00+08:00", _HEARTBEATS[0]),
+    _close_fresh_beat(),
+    _close_fresh_beat("2026-12-29T13:30:00+08:00", None),
+], ids=["same_instant", "other_offset", "fresh_without_staleness", "fresh_without_health"])
+def test_close_pause_sums_a_book_dated_by_an_uncontradicted_heartbeat(change):
+    total = _close_heartbeat_only(change, activated_at=_HEARTBEATS[0])["total_pnl"]
+    assert total == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+@pytest.mark.parametrize("beat", [_HEARTBEATS[0], _CLOSE_SNAP])
+@pytest.mark.parametrize("marked", [
+    {"health_summary": {"telemetry": "degraded"}},
+    {"health_summary": {"telemetry": "ok"}, "is_stale": True},
+], ids=["degraded", "is_stale"])
+def test_close_pause_degraded_beat_without_staleness_proves_nothing(marked, beat):
+    def apply(summary):
+        _close_fresh_beat(beat)(summary)
+        summary.update(marked)
+
+    _close_assert_uncovered(_close_heartbeat_only(apply, activated_at=_HEARTBEATS[0]))
+
+
+_UNZONED = "2026-12-29T05:30:00"
+
+
+@pytest.mark.parametrize("change", [
+    _close_beat_and_known(_UNZONED, _UNZONED),
+    _close_beat_and_known(_HEARTBEATS[0], _UNZONED),
+    _close_fresh_beat(_UNZONED),
+], ids=["unzoned_pair", "unzoned_known", "unzoned_fresh"])
+def test_close_pause_unzoned_heartbeat_time_proves_nothing(change):
+    _close_assert_uncovered(_close_heartbeat_only(change, activated_at=_HEARTBEATS[0]))
+
+
+def test_close_pause_sums_a_valuation_delivered_before_an_older_heartbeat():
+    store = _ClosePauseStore()
+    _close_projected_events(_HEARTBEATS[0], _close_later_valuation("2026-12-29T05:30:01Z"))(store)
+    summary = store.summaries["rt-close-a"]
+    assert summary["collected_at"] == summary["last_event_at"] == _HEARTBEATS[0] < summary["pnl_at"]
+    assert _close_pulse(store)["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+@pytest.mark.parametrize("alive_at", _HEARTBEATS, ids=["stale", "fresh"])
+@pytest.mark.parametrize("metrics", [None, {"pnl_currency": "TWD"}], ids=["unnamed", "twd"])
+def test_close_pause_refuses_a_ledger_whose_earlier_valuation_names_another_currency(
+    metrics, alive_at, tmp_path, monkeypatch
+):
+    store = _ClosePauseStore()
+    _close_projected_events(alive_at, _USD_VALUATION,
+                            _close_later_valuation("2026-12-29T05:29:50Z", metrics=metrics),
+                            read=_close_listed(tmp_path, monkeypatch))(store)
+    pulse = _close_pulse(store)["summary"]
+    group, = pulse["pnl_groups"]
+    assert (group["currency"], group["covered_runtime_count"]) == ("TWD", 2)
+    assert group["value"] == pytest.approx(1316.522438) and pulse["total_pnl"] is None
