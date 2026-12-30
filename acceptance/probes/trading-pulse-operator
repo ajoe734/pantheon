@@ -171,6 +171,23 @@ def carried_entry_failures(entry, book, tenant, binding):
     return failures
 
 
+def claims_current(records, raw, binding_id, binding, degraded_is_stale):
+    """True when a projection calls a stale independent source current or available.
+
+    This follows the source alone, whether or not any subtotal carries it. A
+    failed valuation of a live source may still be served as available.
+    """
+    def stale(source):
+        return source_stale(source, binding_id=binding_id, binding=binding, degraded_is_stale=degraded_is_stale)
+
+    if not stale(raw):
+        return False
+    forbidden = {"valuation_status": "current"}
+    if stale({**raw, "_valuation_failure": None}):
+        forbidden["source_status"] = "available"
+    return any(record.get(field) == value for record in records for field, value in forbidden.items())
+
+
 MAX_READ_ATTEMPTS = 6
 READ_BUDGET_SECONDS = 240  # inside the stage's 300 s check timeout
 
@@ -432,11 +449,9 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
             if ("pnl_definition" in ctx and pnl_definition(raw) is not None
                     and ctx.get("pnl_definition") != pnl_definition(raw)):
                 failures.append("row_pnl_scope_mismatch")
-            if ((stage, currency[key], pnl_definition(raw)) in carried
-                    and source_stale(raw, binding_id=key[1], binding=binding, degraded_is_stale=True)):
-                if (("source_status" in ctx and ctx.get("source_status") != "stale")
-                        or ("valuation_status" in ctx and ctx.get("valuation_status") == "current")):
-                    failures.append("carried_row_provenance_mismatch")
+        if claims_current((row, ctx), raw, key[1], binding,
+                          (stage, currency[key], pnl_definition(raw)) in carried):
+            failures.append("row_stale_claimed_current")
     wanted = pnl_groups(facts, include_members=True, include_runtime_counts=True)
     actual_groups = summary.get("pnl_groups") or []
     failures.extend(pnl_group_failures(actual_groups, wanted, facts))
@@ -449,9 +464,14 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
     named.discard(None)
     records = [summary, rankings_summary]
     records += [c.get("details") or {} for c in pulse.get("cards") or [] if c.get("card_id") == "pnl"]
+    # With every ledger proven in one currency, nothing is mixed or unknown.
+    proven_single = len(named) == 1 and all(
+        code is not None for key, code in currency.items() if key not in carried_books)
     for record in records:
         claimed = record.get("pnl_currency")
         if ((claimed is not None and named != {claimed})
+                or (proven_single and (record.get("pnl_currency_status") not in (None, "single_currency")
+                                       or record.get("pnl_currency_reason")))
                 or (record.get("pnl_currency_status") == "single_currency" and len(named) != 1)):
             failures.append("portfolio_pnl_currency_mismatch")
     # A carried fleet total exists only when one subtotal covers every runtime.
@@ -568,6 +588,10 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                 continue
         inline_keys.add(key)
         book = carried_books.get(key)
+        raw, stage = raw_by_key[key], expected[key].get("deployment_stage") or expected[key].get("deployment_mode")
+        if claims_current((entry, entry.get("performance_context") or {}), raw, key[1], expected[key],
+                          (stage, currency[key], pnl_definition(raw)) in carried):
+            failures.append("inline_stale_claimed_current")
         for record in (entry, entry.get("performance_context") or {}):
             if "last_fill_at" in record and record["last_fill_at"] != last_fill_at(raw_by_key[key]):
                 failures.append("inline_last_fill_mismatch")

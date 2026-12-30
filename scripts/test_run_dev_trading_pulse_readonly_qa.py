@@ -1503,3 +1503,26 @@ def test_browser_witness_excludes_contradictory_paused_book(tmp_path, mutation):
     group, = src["pnl_groups"]
     assert group["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843"]
     assert group["value"] == pytest.approx(16072.833438, abs=1e-6)
+
+
+@pytest.mark.parametrize("field", ["binding_id", "pnl_binding_id"])
+def test_browser_witness_refuses_padded_binding_claim(tmp_path, field):
+    people, bindings, raws = paused_three_row_world()
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    raws[_PAUSED_ROOT_ROWS[1][2]][field] = _PAUSED_ROOT_ROWS[1][3] + " "
+    _run_paused_browser_witness(tmp_path, people, bindings, raws, refused="telemetry_scope")
+
+
+@pytest.mark.parametrize("contradiction", ["book_before_period", "zero_fills_with_last_fill", "zero_fills_with_pnl"])
+def test_browser_witness_drops_self_contradictory_book_from_subtotal(tmp_path, contradiction):
+    from acceptance import test_trading_pulse_operator as formal
+
+    people, bindings, raws = paused_three_row_world()
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    getattr(formal, contradiction)(raws)
+    _, _, src = _run_paused_browser_witness(tmp_path, people, bindings, raws)
+    group, = src["pnl_groups"]
+    assert group["member_runtime_ids"] == ["rt-3252fa75", "rt-3b65a843"]
+    assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL, abs=1e-6)

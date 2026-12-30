@@ -54,7 +54,7 @@ def ledger_currency(raw, binding_id):
         return [c for k in keys if (c := iso(record.get(k)))]
     allowed = _authorized_lineage(raw, binding_id)
     def own(record):
-        bid = str(record.get("binding_id") or "").strip()
+        bid = record.get("binding_id")
         return not (binding_id and bid and bid not in allowed)
     metrics = raw.get("metrics") if isinstance(raw.get("metrics"), dict) else {}
     account = raw.get("account_facts") if isinstance(raw.get("account_facts"), dict) else {}
@@ -127,33 +127,24 @@ def raw_binding_matches(raw, binding_id):
     """True only when raw supplies at least one matching binding claim and no conflicting claim."""
     if not isinstance(raw, dict) or not isinstance(binding_id, str) or not binding_id.strip():
         return False
-    bid = binding_id.strip()
-    primary = [str(raw.get(k)).strip() for k in ("binding_id", "runtime_binding_id")
-               if raw.get(k) not in (None, "")]
-    if not primary or any(v != bid for v in primary):
+    if raw.get("binding_id") in (None, "") and raw.get("runtime_binding_id") in (None, ""):
         return False
-    pnl_bid = raw.get("pnl_binding_id")
-    if pnl_bid not in (None, "") and str(pnl_bid).strip() != bid:
-        return False
-    return True
+    return all(raw.get(k) in (None, "", binding_id)
+               for k in ("binding_id", "runtime_binding_id", "pnl_binding_id"))
 
 
 def _binding_claims_match(binding, binding_id):
     if not isinstance(binding, dict) or not isinstance(binding_id, str) or not binding_id.strip():
         return False
-    bid = binding_id.strip()
-    if _binding_id(binding) != bid:
+    if _binding_id(binding) != binding_id:
         return False
-    return all(str(binding.get(k)).strip() == bid
-               for k in ("runtime_binding_id", "binding_id")
-               if binding.get(k) not in (None, ""))
+    return all(binding.get(k) in (None, "", binding_id) for k in ("runtime_binding_id", "binding_id"))
 
 
 def pnl_definition(raw):
     if raw.get("pnl_definition"):
         return raw["pnl_definition"]
-    b1 = str(raw.get("binding_id")).strip() if raw.get("binding_id") not in (None, "") else ""
-    b2 = str(raw.get("runtime_binding_id")).strip() if raw.get("runtime_binding_id") not in (None, "") else ""
+    b1, b2 = raw.get("binding_id"), raw.get("runtime_binding_id")
     if b1 and b2 and b1 != b2:
         return None
     bid = b1 or b2
@@ -223,8 +214,8 @@ def _binding_stage(binding):
 
 def _binding_id(binding):
     for key in ("runtime_binding_id", "binding_id", "id"):
-        val = str(binding.get(key) or "").strip()
-        if val:
+        val = binding.get(key)
+        if isinstance(val, str) and val.strip():
             return val
     return ""
 
@@ -232,9 +223,9 @@ def _binding_id(binding):
 def _binding_tenant_claims(binding):
     metadata = binding.get("metadata") if isinstance(binding.get("metadata"), dict) else {}
     return {
-        str(value).strip()
+        str(value)
         for value in (binding.get("tenant_id"), metadata.get("tenant_id"))
-        if value not in (None, "") and str(value).strip()
+        if value not in (None, "")
     }
 
 
@@ -259,7 +250,7 @@ def _is_market_input_stale_paper_pause(binding, *, raw=None, binding_id=None, al
         return False
     if isinstance(raw, dict):
         tenant = raw.get("tenant_id")
-        if not tenant or _binding_tenant_claims(binding) != {str(tenant).strip()}:
+        if not tenant or _binding_tenant_claims(binding) != {str(tenant)}:
             return False
         rid = raw.get("runtime_id")
         if not rid or (binding.get("runtime_id") is not None and str(binding["runtime_id"]) != str(rid)):
@@ -310,7 +301,7 @@ def _known_valued_sample_at_pnl_at(raw, binding_id=None):
         return False
     for k in ("binding_id", "runtime_binding_id", "pnl_binding_id"):
         val = raw.get(k)
-        if val not in (None, "") and str(val).strip() != str(bid).strip():
+        if val not in (None, "", bid):
             return False
     rid = raw.get("runtime_id")
     period_start = _time(raw.get("pnl_period_start_at"))
@@ -395,7 +386,7 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     if binding is not None:
         if (not isinstance(binding, dict) or _binding_stage(binding) != "paper"
                 or not _binding_claims_match(binding, binding_id)
-                or _binding_tenant_claims(binding) != {tenant.strip()}
+                or _binding_tenant_claims(binding) != {tenant}
                 or (binding.get("runtime_id") is not None and str(binding["runtime_id"]) != runtime)):
             return None
     raw_stages = _stage_claims(raw)
@@ -406,9 +397,7 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     book = raw.get("ledger_book")
     if not isinstance(book, dict) or book.get("refusal") is not None:
         return None
-    if book.get("tenant_id") not in (None, "") and str(book.get("tenant_id")).strip() != tenant.strip():
-        return None
-    if book.get("runtime_id") not in (None, "") and str(book.get("runtime_id")).strip() != runtime.strip():
+    if book.get("tenant_id") not in (None, "", tenant) or book.get("runtime_id") not in (None, "", runtime):
         return None
     account = book.get("paper_account")
     if account is not None:
@@ -420,9 +409,7 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
     facts = book.get("account_facts")
     if not isinstance(facts, dict) or facts.get("unavailable_reason") is not None:
         return None
-    if facts.get("tenant_id") not in (None, "") and str(facts.get("tenant_id")).strip() != tenant.strip():
-        return None
-    if facts.get("runtime_id") not in (None, "") and str(facts.get("runtime_id")).strip() != runtime.strip():
+    if facts.get("tenant_id") not in (None, "", tenant) or facts.get("runtime_id") not in (None, "", runtime):
         return None
     account_ids = set()
     binding_meta = binding.get("metadata") if isinstance(binding, dict) and isinstance(binding.get("metadata"), dict) else None
@@ -569,8 +556,10 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
         pnl = number(obs.get("pnl"))
         start = _time(obs.get("period_start_at"))
         method = obs.get("valuation_method")
-        # The period starts with the ledger, so no fill of this book precedes it.
-        if start is not None and filled_at is not None and filled_at < start:
+        # The period starts with the ledger: no fill of this book precedes it, and
+        # a book holding fills cannot have been written before it.
+        if start is not None and ((filled_at is not None and filled_at < start)
+                                  or (covered and booked_at < start)):
             return None
         if (obs.get("status") != "known" or obs.get("reason")
                 or obs.get("runtime_id") != runtime
@@ -622,6 +611,11 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
         return None
     if realized is not None and costs is not None and not math.isclose(
             realized - costs, pnl, rel_tol=1e-9, abs_tol=1e-5):
+        return None
+    # A book with no fills has traded nothing: no last fill, gain or cost.
+    if covered == 0 and (filled_at is not None
+                         or any(not math.isclose(v, 0, abs_tol=1e-5) for v in (pnl, realized, costs)
+                                if v is not None)):
         return None
     # Every supplied cash claim, on the summary or on any latest sample, is this flat book's cash.
     if not all(_claims_equal(record, ("cash", "ledger_cash"), book_cash)

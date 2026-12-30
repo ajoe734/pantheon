@@ -1193,8 +1193,12 @@ def test_after_close_heartbeat_staleness_still_excludes_and_fails_if_ranked(stal
         "ranking_observation_coverage_mismatch:drawdown",
     ):
         assert expected_failure in report["failed"], report["failed"]
-    # Once Pulse properly excludes the stale row from groups and rankings, probe passes.
+    # Once Pulse properly excludes the stale row from groups and rankings, and
+    # says it is stale as the product does, probe passes.
     _exclude_row_from_after_close_world(world, "rt-3252fa75")
+    for row in [*world["pulse"]["runtime_rows"], *world["pulse"].get("rankings", [])]:
+        if row.get("runtime_id") == "rt-3252fa75":
+            row.setdefault("performance_context", {}).update(source_status="stale", valuation_status="stale")
     assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
 
 
@@ -2809,3 +2813,119 @@ def test_formal_witness_rejects_unproven_response_declarations(attack, code):
         pulse["cards"][0]["details"]["pnl_currency"] = "USD"
     report = probe.check(after_close_fetcher(world), "tenant-dev")
     assert code in report["failed"], report
+
+
+@pytest.mark.parametrize("projection", ["inline", "runtime_row", "both"])
+@pytest.mark.parametrize("alone", [False, True])
+@pytest.mark.parametrize("claim", [{"source_status": "available"}, {"valuation_status": "current"}])
+def test_formal_witness_rejects_current_claim_on_stale_source_without_a_subtotal(projection, alone, claim):
+    people, bindings, raws = paused_three_row_world()
+    if alone:
+        rid = bindings[0]["runtime_id"]
+        people, bindings, raws = people[:1], bindings[:1], {rid: raws[rid]}
+    raws[bindings[0]["runtime_id"]]["ledger_book"]["refusal"] = {"code": "book_unsaved"}
+    world = _build_bff_pulse_world(people, bindings, raws)
+    assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+
+    codes = set()
+    for name, key, code in (("inline", "rankings", "inline_stale_claimed_current"),
+                            ("runtime_row", "runtime_rows", "row_stale_claimed_current")):
+        if projection in (name, "both"):
+            entry = world["pulse"][key][0]
+            entry["performance_context"] = {**entry["performance_context"], **claim}
+            codes.add(code)
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"] and codes <= set(report["failed"]), report
+
+
+@pytest.mark.parametrize("claim", [
+    {"pnl_currency": None, "pnl_currency_status": "mixed", "pnl_currency_reason": "mixed_currency_without_fx"},
+    {"pnl_currency_status": "mixed"},
+    {"pnl_currency_status": "unknown"},
+    {"pnl_currency_reason": "mixed_currency_without_fx"},
+])
+@pytest.mark.parametrize("served", ["pulse", "rankings", "card"])
+def test_formal_witness_rejects_mixed_or_unknown_currency_over_proven_single_currency(served, claim):
+    world = _build_bff_pulse_world(*paused_three_row_world())
+    if served == "card":
+        world["pulse"]["cards"] = [{"card_id": "pnl", "value": world["pulse"]["summary"]["pnl_groups"][0]["value"],
+                                    "details": dict(claim)}]
+    else:
+        world[served]["summary"].update(claim)
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert "portfolio_pnl_currency_mismatch" in report["failed"], report
+
+
+@pytest.mark.parametrize("field", ["binding_id", "runtime_binding_id", "pnl_binding_id"])
+@pytest.mark.parametrize("pad", ["{} ", " {}"])
+def test_formal_witness_refuses_padded_binding_claim(field, pad):
+    world = _build_bff_pulse_world(*paused_three_row_world())
+    binding, raw, _ = _qinghe(world["bindings"], world["raw"])
+    raw[field] = pad.format(binding["binding_id"])
+    assert ledger_pnl_facts(raw, binding["binding_id"], binding=binding).get("pnl") is None
+    with pytest.raises(probe.Unverifiable, match="independent_telemetry_scope_changed"):
+        probe.check(after_close_fetcher(world), "tenant-dev")
+
+
+@pytest.mark.parametrize("target", ["book_tenant", "book_runtime", "facts_tenant", "facts_runtime"])
+def test_padded_book_identity_is_not_proof(target):
+    _, bindings, raws = paused_three_row_world()
+    binding, raw, _ = _qinghe(bindings, raws)
+    owner, field = target.split("_")
+    record = raw["ledger_book"] if owner == "book" else raw["ledger_book"]["account_facts"]
+    record[field + "_id"] = raw[field + "_id"] + " "
+    assert ledger_pnl_facts(raw, binding["binding_id"], binding=binding) is raw
+
+
+def book_before_period(raws):
+    raw = raws[_PAUSED_ROOT_ROWS[1][2]]
+    raw.pop("last_fill")
+    raw["ledger_book"]["event_time"] = "2026-11-09T07:01:48Z"
+
+
+def zero_fills_with_last_fill(raws):
+    publish_qinghe_scalar(raws)
+    raw = raws[_PAUSED_ROOT_ROWS[1][2]]
+    for field in ("ledger_fill_count", "executed_trade_count", "_counted_fill_through", "ledger_cash_fill_count"):
+        raw[field] = 0
+    raw["ledger_book"]["account_facts"]["fill_count"] = 0
+    raw["quarter_equity_observations"][0]["fill_count"] = 0
+
+
+def zero_fills_with_pnl(raws):
+    zero_fills_with_last_fill(raws)
+    raws[_PAUSED_ROOT_ROWS[1][2]].pop("last_fill")
+
+
+@pytest.mark.parametrize("contradiction", [book_before_period, zero_fills_with_last_fill, zero_fills_with_pnl])
+def test_formal_witness_drops_self_contradictory_book_from_subtotal(contradiction):
+    people, bindings, raws = paused_three_row_world()
+    contradiction(raws)
+    facts = [{"persona_id": b["persona_id"], "runtime_id": b["runtime_id"], "stage": "paper",
+              "binding_id": b["binding_id"], "binding": b,
+              "raw": ledger_pnl_facts(raws[b["runtime_id"]], b["binding_id"], binding=b)} for b in bindings]
+    group, = pnl_groups(facts)
+    assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL, abs=1e-6)
+    # The in-repo product still sums all three; the witness refuses that response.
+    world = _build_bff_pulse_world(people, bindings, raws)
+    served, = world["pulse"]["summary"]["pnl_groups"]
+    assert served["covered_persona_count"] == 3
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert "pnl_group_value_mismatch" in report["failed"], report
+
+
+def test_flat_book_with_no_fills_and_no_pnl_stays_proven():
+    from acceptance.trading_pulse_facts import carried_stale_book
+
+    _, bindings, raws = paused_three_row_world()
+    zero_fills_with_pnl(raws)
+    binding, raw, obs = _qinghe(bindings, raws)
+    for field in ("pnl_at", "pnl"):
+        raw.pop(field)
+    raw.update(ledger_cash=100000.0, portfolio_value=100000.0)
+    obs.update(pnl=0.0, equity=100000.0)
+    raw["ledger_book"]["account_facts"].update(cash=100000.0, realized_pnl=0.0, total_costs=0.0)
+    facts = ledger_pnl_facts(raw, binding["binding_id"], binding=binding)
+    assert facts["pnl"] == 0.0
+    assert carried_stale_book({"stage": "paper", "binding": binding, "binding_id": binding["binding_id"],
+                               "raw": facts})["pnl"] == 0.0
