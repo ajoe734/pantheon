@@ -25,6 +25,13 @@ AT = "2026-11-22T12:00:00Z"
 START = "2026-11-01T00:00:00Z"
 
 
+def served_rankings(world):
+    """The product copies the pulse subtotals into rankings; a world may override them."""
+    rankings = world["rankings"]
+    groups = world["pulse"]["summary"].get("pnl_groups")
+    return {**rankings, "summary": {"pnl_groups": groups, **rankings["summary"]}}
+
+
 def lineage_ledger_fixture():
     """Narrow raw-owner shape from 07:36 amounts + 08:02 v2 identity receipt.
 
@@ -252,7 +259,7 @@ def fetcher(world):
         if parsed.path == "/bff/management/trading-pulse":
             return {"data": world["pulse"]}
         if parsed.path.endswith("/rankings"):
-            return {"data": world["rankings"]}
+            return {"data": served_rankings(world)}
         if parsed.path.startswith("/api/v1/telemetry/"):
             return {"data": world["raw"][parsed.path.split("/")[-2]]}
         if parsed.path == "/bff/management/trade-journeys":
@@ -1088,7 +1095,7 @@ def after_close_fetcher(world):
         if parsed.path == "/bff/management/trading-pulse":
             return {"data": world["pulse"]}
         if parsed.path.endswith("/rankings"):
-            return {"data": world["rankings"]}
+            return {"data": served_rankings(world)}
         if parsed.path.startswith("/api/v1/telemetry/"):
             return {"data": world["raw"][parsed.path.split("/")[-2]]}
         if parsed.path == "/bff/management/trade-journeys":
@@ -1700,7 +1707,8 @@ def _build_bff_pulse_world(people, bindings, raws):
         "pulse": {"summary": {"operator_scope": scope, "runtime_count": len(bindings),
                               "pnl_groups": pnl_groups_out},
                   "rankings": inline, "runtime_rows": bff_rows},
-        "rankings": {"summary": {"operator_scope": copy.deepcopy(scope)}, "items": ranking_blocks_out},
+        "rankings": {"summary": {"operator_scope": copy.deepcopy(scope),
+                                 "pnl_groups": copy.deepcopy(pnl_groups_out)}, "items": ranking_blocks_out},
     }
 
 
@@ -2659,3 +2667,81 @@ def test_degraded_paused_book_without_heartbeat_block_needs_full_proof(status):
     world["pulse"]["runtime_rows"][1]["telemetry_summary"]["metrics"]["pnl"] = _PAUSED_ROOT_ROWS[1][6]
     report = probe.check(after_close_fetcher(world), "tenant-dev")
     assert not report["passed"] and "metric_mismatch:pnl" in report["failed"], report
+
+
+@pytest.mark.parametrize("served", ["pulse", "rankings"])
+@pytest.mark.parametrize("attack", ["extra_usd", "value", "available", "stale_count", "empty", "future"])
+def test_probe_checks_carried_subtotals_on_both_served_responses(served, attack):
+    world = _build_bff_pulse_world(*paused_three_row_world())
+    groups = world[served]["summary"]["pnl_groups"]
+    if attack == "extra_usd":
+        groups.append({**groups[0], "currency": "USD", "value": 999})
+    elif attack == "value":
+        groups[0]["value"] = 1
+    elif attack == "available":
+        groups[0]["source_status"] = "available"
+        groups[0]["stale_runtime_count"] = 0
+    elif attack == "stale_count":
+        groups[0]["stale_runtime_count"] = 0
+    elif attack == "empty":
+        groups.clear()
+    else:
+        for field in ("period_end_at", "as_of"):
+            groups[0][field] = "2099-01-01T00:00:00Z"
+    calls = []
+    base = after_close_fetcher(world)
+    report = probe.check(lambda path: calls.append(path) or base(path), "tenant-dev")
+    prefix = "rankings_" if served == "rankings" else ""
+    assert not report["passed"]
+    assert any(code.startswith(prefix + "pnl_group_") for code in report["failed"]), report
+    assert sum("/rankings" in path for path in calls) == 1
+
+
+@pytest.mark.parametrize("claim,code", [
+    ("total", "carried_total_pnl_mismatch"), ("card", "carried_total_pnl_mismatch"),
+    ("row_fills", "ledger_fill_count_mismatch"), ("inline_fills", "carried_row_book_mismatch"),
+])
+def test_probe_checks_carried_total_and_context_fill_count(claim, code):
+    world = _build_bff_pulse_world(*paused_three_row_world())
+    pulse = world["pulse"]
+    total = pulse["summary"]["pnl_groups"][0]["value"]
+    pulse["summary"]["total_pnl"] = total
+    pulse["cards"] = [{"card_id": "pnl", "value": total}]
+    assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+    if claim == "total":
+        pulse["summary"]["total_pnl"] = 999
+    elif claim == "card":
+        pulse["cards"][0]["value"] = 999
+    else:
+        entry = pulse["runtime_rows" if claim == "row_fills" else "rankings"][1]
+        entry["performance_context"] = {**entry["performance_context"], "ledger_fill_count": 999}
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert code in report["failed"], report
+
+
+def ambiguate_registry(kind, people, bindings):
+    if kind == "repeated_binding":
+        bindings.append(copy.deepcopy(bindings[1]))
+    elif kind == "repeated_runtime":
+        bindings.append({**copy.deepcopy(bindings[1]), "runtime_binding_id": "rb-other", "binding_id": "rb-other"})
+    elif kind == "repeated_binding_id":
+        bindings.append({**copy.deepcopy(bindings[1]), "runtime_id": "rt-other"})
+    elif kind == "conflicting_binding_claims":
+        bindings[1]["binding_id"] = "rb-other"
+    else:
+        people.append(copy.deepcopy(people[1]))
+
+
+AMBIGUOUS_REGISTRY = ["repeated_binding", "repeated_runtime", "repeated_binding_id",
+                      "conflicting_binding_claims", "repeated_persona"]
+
+
+@pytest.mark.parametrize("kind", AMBIGUOUS_REGISTRY)
+def test_probe_refuses_ambiguous_registry_identity_before_telemetry(kind):
+    world = _build_bff_pulse_world(*paused_three_row_world())
+    ambiguate_registry(kind, world["people"], world["bindings"])
+    calls = []
+    base = after_close_fetcher(world)
+    with pytest.raises(probe.Unverifiable, match="independent_identity_ambiguous"):
+        probe.check(lambda path: calls.append(path) or base(path), "tenant-dev")
+    assert not any("telemetry" in path for path in calls)

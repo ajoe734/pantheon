@@ -47,7 +47,7 @@ from urllib.parse import quote, urlencode
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from acceptance.trading_pulse_facts import (  # noqa: E402
     capital_return, carried_stale_cohorts, fill_rate_facts, ledger_currency, ledger_pnl_facts,
-    pnl_definition, pnl_groups, raw_binding_matches, source_stale,
+    pnl_definition, pnl_groups, raw_binding_matches, source_stale, ambiguous_registry_identity,
 )
 
 CLI_RELATIVE = "scripts/accept-persona-strategy-hosted-readonly.mjs"
@@ -318,6 +318,9 @@ class Caller:
             scoped.append((b, pid, stage))
         if len(scoped) > MAX_RUNTIMES:
             raise Unproven("runtime_count_cap_exceeded", "too many runtimes for the bounded witness")
+        if ambiguous_registry_identity(list(filter(lambda p: isinstance(p, dict) and p.get("tenant_id") == tenant, people)),
+                                       [b for b, _, _ in scoped]):
+            raise Unproven("identity_ambiguous", "registry repeats or conflicts on a persona, runtime or binding")
         rows: list[dict] = []
         excluded: list[dict] = []
         ledger: dict[str, Any] = {}

@@ -29,6 +29,7 @@ from acceptance.trading_pulse_facts import (
     number, ledger_currency, pnl_scope, source_stale, pnl_groups, capital_return,
     ledger_pnl_facts, carried_stale_cohorts, carried_stale_book,
     pnl_definition, raw_binding_matches, market_input_pause_withholds_rank,
+    ambiguous_registry_identity,
 )
 
 # The same stdlib-only owner rule used by persona_day under isolated Python.
@@ -59,6 +60,56 @@ def source(fetch, path):
             raise Unverifiable("independent_source_unavailable")
     return body.get("data")
 
+
+
+def pnl_group_failures(actual_groups, wanted, facts):
+    """Check one served subtotal list against the independently derived groups."""
+    failures = []
+    fields = ("stage", "currency", "period_start_at", "period_end_at", "as_of", "pnl_definition")
+    signature = lambda g: (*tuple(g.get(f) for f in fields), g.get("source_status") == "stale")
+    expected_groups = {signature(g): g for g in wanted}
+    if (len(actual_groups) != len(expected_groups)
+            or {signature(g) for g in actual_groups} != set(expected_groups)):
+        failures.append("pnl_group_scope_mismatch")
+    for group in actual_groups:
+        wanted_group = expected_groups.get(signature(group))
+        if wanted_group is None:
+            continue
+        if not same(group.get("value"), wanted_group["value"]):
+            failures.append("pnl_group_value_mismatch")
+        is_stale_group = wanted_group.get("source_status") == "stale"
+        if any(type(group.get(f)) is not int or group.get(f) != wanted_group[f]
+               for f in ("covered_persona_count", "eligible_persona_count")):
+            failures.append("pnl_group_denominator_mismatch")
+        if any((f in group or is_stale_group)
+               and (type(group.get(f)) is not int or group.get(f) != wanted_group[f])
+               for f in ("covered_runtime_count", "eligible_runtime_count")):
+            failures.append("pnl_group_denominator_mismatch")
+        if is_stale_group:
+            if (type(group.get("stale_runtime_count")) is not int
+                    or group.get("stale_runtime_count") != wanted_group["stale_runtime_count"]):
+                failures.append("pnl_group_denominator_mismatch")
+        elif (type(group.get("stale_runtime_count")) is bool
+              or group.get("stale_runtime_count") not in (None, 0)):
+            failures.append("pnl_group_denominator_mismatch")
+        if "member_runtime_ids" in group:
+            expected_members = wanted_group.get("member_runtime_ids")
+            if expected_members is None:
+                expected_members = sorted({
+                    f["runtime_id"] for f in facts
+                    if pnl_scope(f["raw"], f["stage"], f["binding_id"], binding=f["binding"]) == (
+                        wanted_group["stage"], wanted_group["currency"],
+                        wanted_group["period_start_at"], wanted_group["period_end_at"],
+                        wanted_group["pnl_definition"],
+                    )
+                })
+            supplied = group.get("member_runtime_ids")
+            if (not isinstance(supplied, list)
+                    or not all(isinstance(x, str) and x.strip() for x in supplied)
+                    or len(supplied) != len(set(supplied))
+                    or sorted(supplied) != expected_members):
+                failures.append("pnl_group_member_mismatch")
+    return failures
 
 
 RANK_CLAIMS = ("ranking_eligible", "rank", "ranking_metric_value", "ranking_unit", "comparison_scope")
@@ -109,6 +160,8 @@ def carried_entry_failures(entry, book, tenant, binding):
     if "fill_count" in entry and (type(entry.get("fill_count")) is not int
                                   or entry.get("fill_count") != book["fill_count"]):
         failures.append("carried_row_book_mismatch")
+    if "ledger_fill_count" in ctx and not same(ctx["ledger_fill_count"], book["fill_count"]):
+        failures.append("carried_row_book_mismatch")
     return failures
 
 
@@ -125,6 +178,7 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
         raise Unverifiable("independent_roster_shape")
     directory = {str(p.get("persona_id") or p.get("id")): p for p in people if p.get("tenant_id") == tenant}
     expected = {}
+    admitted = []
     excluded_non_trading = 0
     for b in bindings:
         if str(b.get("status") or "").strip().lower() in {"retired", "failed"} or b.get("retired_at"):
@@ -141,6 +195,7 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
         pid = str(b.get("persona_id") or "")
         if pid not in directory:
             raise Unverifiable("independent_identity_missing")
+        admitted.append(b)
         if non_trading_identity_source(directory[pid]):
             excluded_non_trading += 1
             continue
@@ -148,6 +203,8 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
             continue
         bid = b.get("runtime_binding_id") or b.get("binding_id") or b.get("id")
         expected[(b.get("runtime_id"), bid)] = b
+    if ambiguous_registry_identity([p for p in people if p.get("tenant_id") == tenant], admitted):
+        raise Unverifiable("independent_identity_ambiguous")
     if len(expected) > 200:
         raise Unverifiable("runtime_count_cap_exceeded")
     # Consistent read: the pulse, then every raw telemetry summary, back to back.
@@ -251,6 +308,8 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
             failures.append("row_status_mismatch")
         if row.get("persona_name") != directory[binding["persona_id"]].get("name"):
             failures.append("persona_name_mismatch")
+        if "ledger_fill_count" in ctx and not same(ctx["ledger_fill_count"], raw.get("ledger_fill_count")):
+            failures.append("ledger_fill_count_mismatch")
         expected_trades = raw.get("ledger_fill_count", raw.get("total_trades"))
         if not same(metrics.get("total_trades"), expected_trades):
             failures.append("ledger_fill_count_mismatch")
@@ -363,51 +422,19 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                         or ("valuation_status" in ctx and ctx.get("valuation_status") == "current")):
                     failures.append("carried_row_provenance_mismatch")
     wanted = pnl_groups(facts, include_members=True, include_runtime_counts=True)
-    fields = ("stage", "currency", "period_start_at", "period_end_at", "as_of", "pnl_definition")
-    signature = lambda g: (*tuple(g.get(f) for f in fields), g.get("source_status") == "stale")
-    expected_groups = {signature(g): g for g in wanted}
     actual_groups = summary.get("pnl_groups") or []
-    if (len(actual_groups) != len(expected_groups)
-            or {signature(g) for g in actual_groups} != set(expected_groups)):
-        failures.append("pnl_group_scope_mismatch")
-    for group in actual_groups:
-        wanted_group = expected_groups.get(signature(group))
-        if wanted_group is None:
-            continue
-        if not same(group.get("value"), wanted_group["value"]):
-            failures.append("pnl_group_value_mismatch")
-        is_stale_group = wanted_group.get("source_status") == "stale"
-        if any(type(group.get(f)) is not int or group.get(f) != wanted_group[f]
-               for f in ("covered_persona_count", "eligible_persona_count")):
-            failures.append("pnl_group_denominator_mismatch")
-        if any((f in group or is_stale_group)
-               and (type(group.get(f)) is not int or group.get(f) != wanted_group[f])
-               for f in ("covered_runtime_count", "eligible_runtime_count")):
-            failures.append("pnl_group_denominator_mismatch")
-        if is_stale_group:
-            if (type(group.get("stale_runtime_count")) is not int
-                    or group.get("stale_runtime_count") != wanted_group["stale_runtime_count"]):
-                failures.append("pnl_group_denominator_mismatch")
-        elif (type(group.get("stale_runtime_count")) is bool
-              or group.get("stale_runtime_count") not in (None, 0)):
-            failures.append("pnl_group_denominator_mismatch")
-        if "member_runtime_ids" in group:
-            expected_members = wanted_group.get("member_runtime_ids")
-            if expected_members is None:
-                expected_members = sorted({
-                    f["runtime_id"] for f in facts
-                    if pnl_scope(f["raw"], f["stage"], f["binding_id"], binding=f["binding"]) == (
-                        wanted_group["stage"], wanted_group["currency"],
-                        wanted_group["period_start_at"], wanted_group["period_end_at"],
-                        wanted_group["pnl_definition"],
-                    )
-                })
-            supplied = group.get("member_runtime_ids")
-            if (not isinstance(supplied, list)
-                    or not all(isinstance(x, str) and x.strip() for x in supplied)
-                    or len(supplied) != len(set(supplied))
-                    or sorted(supplied) != expected_members):
-                failures.append("pnl_group_member_mismatch")
+    failures.extend(pnl_group_failures(actual_groups, wanted, facts))
+    # The rankings response repeats the subtotals, so it gets the same check.
+    failures.extend("rankings_" + code for code in pnl_group_failures(
+        (rankings.get("summary") or {}).get("pnl_groups") or [], wanted, facts))
+    # A carried fleet total exists only when one subtotal covers every runtime.
+    if any(g.get("source_status") == "stale" for g in wanted):
+        total = (wanted[0]["value"] if len(wanted) == 1
+                 and wanted[0]["covered_runtime_count"] == len(expected) else None)
+        claims = [summary["total_pnl"]] if "total_pnl" in summary else []
+        claims += [c.get("value") for c in pulse.get("cards") or [] if c.get("card_id") == "pnl"]
+        if not all(same(claim, total) for claim in claims):
+            failures.append("carried_total_pnl_mismatch")
     # Coverage is a metric-specific count over the same independently read fleet.
     for metric, coverage in (summary.get("metric_coverage") or {}).items():
         missing = []

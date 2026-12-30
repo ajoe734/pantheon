@@ -267,6 +267,23 @@ def _is_market_input_stale_paper_pause(binding, *, raw=None, binding_id=None, al
     return True
 
 
+def ambiguous_registry_identity(people, bindings):
+    """True when tenant personas or in-scope bindings do not name each runtime once.
+
+    Telemetry is read and summed per runtime, so a repeated persona, runtime or
+    binding, or one record naming two bindings, cannot be attributed. Callers
+    refuse before reading telemetry.
+    """
+    def repeated(values):
+        named = [str(v).strip() for v in values if v not in (None, "")]
+        return len(named) != len(set(named))
+
+    return (repeated(p.get("persona_id") or p.get("id") for p in people)
+            or repeated(b.get("runtime_id") for b in bindings)
+            or repeated(_binding_id(b) for b in bindings)
+            or any(not _binding_claims_match(b, _binding_id(b)) for b in bindings if _binding_id(b)))
+
+
 def market_input_pause_withholds_rank(binding):
     """Unresumed market-input pause, other than the after-close one, per the registry.
 

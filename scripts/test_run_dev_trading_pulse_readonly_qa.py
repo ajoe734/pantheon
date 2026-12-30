@@ -1231,7 +1231,7 @@ from acceptance.test_trading_pulse_operator import (  # noqa: E402
 )
 
 # --- TRADING-PULSE-WITNESS-PAUSED-PAPER-PNL-20261230 -------------------------
-def _run_paused_browser_witness(tmp_path, people, bindings, raws):
+def _run_paused_browser_witness(tmp_path, people, bindings, raws, *, refused=None):
     class PausedDevNet(Net):
         def __call__(self, url, method, headers, body, timeout):
             path = url.split("mvl-cap.tw", 1)[1]
@@ -1258,6 +1258,9 @@ def _run_paused_browser_witness(tmp_path, people, bindings, raws):
 
     net, cli = PausedDevNet(), Cli()
     ev = qa.Caller(make(tmp_path, tenant_id="tenant-dev"), ENV, http=net, cli_runner=cli).run()
+    if refused:
+        assert (ev["outcome"], ev["reason_code"]) == ("unproven", refused), ev
+        return ev, net, None
     assert ev["outcome"] == "pass", ev
     assert not any("trading-pulse" in url for _, url in net.calls)
     return ev, net, json.loads(cli.calls[-1][1])["sources"]
@@ -1467,3 +1470,16 @@ def test_browser_witness_excludes_unproven_cash_time_and_degraded_book(tmp_path,
     group, = src["pnl_groups"]
     assert group["covered_persona_count"] == 2
     assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL, abs=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["repeated_binding", "repeated_runtime", "repeated_binding_id",
+                                  "conflicting_binding_claims", "repeated_persona"])
+def test_browser_witness_refuses_ambiguous_registry_identity_before_telemetry(tmp_path, kind):
+    from acceptance.test_trading_pulse_operator import ambiguate_registry, paused_three_row_world
+
+    people, bindings, raws = paused_three_row_world()
+    for b in bindings:
+        b["strategy_id"] = "s1"
+    ambiguate_registry(kind, people, bindings)
+    _, net, _ = _run_paused_browser_witness(tmp_path, people, bindings, raws, refused="identity_ambiguous")
+    assert not any("/api/v1/telemetry/" in url for _, url in net.calls)
