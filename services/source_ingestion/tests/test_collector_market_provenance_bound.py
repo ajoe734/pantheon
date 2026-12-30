@@ -27,7 +27,7 @@ from services.source_ingestion.pg_store import PostgresSourceEvidenceRepository
 from services.source_ingestion.pipeline import persist_source_evidence_refs
 from services.source_ingestion.scheduler import ScheduledIngestResult
 from services.source_ingestion.tests.test_collector_bundle_connector import FakeTransport, _intake_bundle
-from services.source_ingestion.tests.test_scheduled_connector import client, admission_stack  # noqa: F401
+from services.source_ingestion.tests.test_scheduled_connector import client, admission_stack, steady_stack  # noqa: F401
 
 SPECS = [("collector-tw-twse-price-history", 1375, "tw_price_daily", "TWSE"),
          ("collector-tw-tpex-price-history", 6000, "tw_price_daily", "TPEX"),
@@ -541,3 +541,353 @@ def test_real_pg_30_day_controller_backfill(admission_stack, monkeypatch, pg_rep
         "new_embedding_calls": 0, "distillation_jobs": 0,
         "snapshot_harness": "valid two-close projection window; lossless latest-envelope journal compaction between ticks; all normalized history retained"}
     print("PROVENANCE_SCALE " + json.dumps(report, sort_keys=True))
+
+
+@pytest.mark.parametrize("first_tick_repeats", [False, True])
+def test_scheduled_taiex_overlapping_bundles(steady_stack, monkeypatch, first_tick_repeats):
+    from services.source_ingestion import controller_worker as cw
+    from services.source_ingestion.connectors import collector_bundle as cb
+    from services.source_ingestion.tests.test_collector_index_row_event_time import SOURCE, make
+    from services.source_ingestion.tests.test_scheduled_connector import _intake_config, _read_headers
+
+    http, module, _ = steady_stack
+    runtime = module.runtime
+    dataset = "tw_index_daily"
+    fetched = "2026-12-30T07:00:00Z"
+    rows = [(f"index-{d}", f"2026-12-{d}", fetched) for d in (28, 29)]
+    files = {"status.json": json.dumps({"sources": {SOURCE: {
+        "status": "ok", "last_run_at": fetched, "cadence_seconds": 86400}}}).encode()}
+    entries = []
+    monkeypatch.setattr(cb.CollectorBundleAdapter, "_transport", lambda self: FakeTransport(files))
+    assert http.post("/api/source-ingest/connectors", json=_intake_config(SOURCE)).status_code == 201
+    assert http.put(f"/api/source-ingest/connectors/{SOURCE}/schedule",
+                    json={"enabled": True, "interval_seconds": 86400}).status_code == 200
+
+    def tick():
+        return cw.run_schedule_tick(api_url="http://source-ingest.test:8097", max_concurrency=1,
+                                    exclusive_connector_ids=[SOURCE], force_connector_ids=[SOURCE],
+                                    controller_token=runtime.controller_token)
+
+    def offer(batch, **kwargs):
+        run = f"run-{len(entries) + 1}"
+        added, entry = make(dataset, batch, run=run, **kwargs)
+        files.update(added)
+        entries.append(entry)
+        files["bundles/index.json"] = json.dumps({"bundles": entries}).encode()
+        return run
+
+    def consume(run, new, reused, finished=fetched):
+        outcome = tick()
+        assert outcome["summary"]["total_failed"] == 0, outcome["failed"]
+        receipt = outcome["ran"][0]["receipt"]
+        summary = receipt["storage_refs"]["summary"]
+        assert (summary["new_normalized_row_count"], summary["reused_record_count"]) == (new, reused)
+        assert runtime.store.get_watermark(SOURCE).value == f"{finished}#{run}"
+        saved = runtime.store.get_receipt(receipt["ingest_run_id"])
+        print("TAIEX_RECEIPT", run, new, reused, len(json.dumps(saved.to_dict(), separators=(",", ":"))))
+        return receipt
+
+    if first_tick_repeats:
+        offer(rows)
+        for minute in range(1, 4):
+            finished = f"2026-12-30T07:0{minute}:00Z"
+            run = offer(rows[:1], finished=finished)
+        receipt = consume(run, 3, 2, finished)
+        assert len(receipt["evidence_refs"]["evidence_bundle_ids"]) == 3
+        root = runtime.market_data_storage_writer.root
+
+        def stored():
+            return [json.loads(line) for path in (root / "normalized").rglob("*.jsonl")
+                    for line in path.read_bytes().splitlines()]
+
+        initial = stored()
+        raw = [line for path in (root / "raw").rglob("*.jsonl") for line in path.read_bytes().splitlines()]
+        assert len(raw) == len(initial) == 3
+        assert len(runtime.evidence_repository.list_source_records()) == 3
+        assert sorted(r["metadata"]["collector"]["run_id"] for r in initial) == ["run-1", "run-1", "run-2"]
+        assert all(r.metadata["collector_market_bundle"]["row_count"] == 1
+                   for r in runtime.evidence_repository.list_source_records())
+        finished = "2026-12-30T07:04:00Z"
+        consume(offer(rows[:1], finished=finished), 0, 1, finished)
+        assert stored() == initial
+        finished = "2026-12-30T07:05:00Z"
+        consume(offer(rows[:1], finished=finished, close_by_item={"index-28": 42712.25}), 1, 0, finished)
+        versions = stored()
+        assert len(versions) == 4
+        assert len({row["source_id"] for row in versions}) == 3
+        for row in versions:
+            read = http.get(f"/api/source-ingest/source-records/{row['source_id']}", headers=_read_headers("tenant-a"))
+            assert read.status_code == 200
+            assert read.json()["source_record"]["metadata"]["content_hash"] == row["metadata"]["content_hash"]
+        return
+
+    first = consume(offer(rows[:1]), 1, 0)
+    same = consume(offer(rows[:1]), 0, 1)
+    mixed = consume(offer(rows), 1, 1)
+    assert first["evidence_refs"]["evidence_bundle_ids"] == same["evidence_refs"]["evidence_bundle_ids"]
+    assert len(mixed["evidence_refs"]["evidence_bundle_ids"]) == 2
+    root = runtime.market_data_storage_writer.root
+
+    def partitions():
+        return {p: p.read_bytes() for kind in ("raw", "normalized")
+                for p in (root / kind).rglob("*.jsonl") if p.parent.name.startswith("date=")}
+
+    before = partitions()
+    for _ in range(3):
+        assert consume(offer(rows), 0, 2)["evidence_refs"]["evidence_bundle_ids"] == mixed["evidence_refs"]["evidence_bundle_ids"]
+        assert partitions() == before
+    assert len(before) == 4
+    print("TAIEX_PARTITIONS", sorted((p.parent.name, len(data.splitlines()), len(data))
+                                     for p, data in before.items()))
+    assert len(runtime.evidence_repository.list_source_records()) == 2
+    summaries = {r.metadata["trade_date"]: r.metadata for r in runtime.evidence_repository.list_source_records()}
+    assert len(summaries) == 2
+    for path in (root / "normalized").rglob("*.jsonl"):
+        row = json.loads(path.read_bytes())
+        meta = row["metadata"]
+        day = meta["trade_date"]
+        assert meta["available_time"] == meta["event_time"] == day + "T06:30:00Z"
+        assert meta["collector_capture_time"] == fetched
+        assert meta["collector"]["run_id"] == ("run-1" if day == rows[0][1] else "run-3")
+        summary = summaries[day]
+        assert summary["collector"]["bundle_sha256"] == meta["collector"]["bundle_sha256"]
+        assert summary["collector_market_bundle"]["row_count"] == 1
+        assert summary["collector_market_bundle"]["rows_sha256"] == hashlib.sha256(
+            f"{row['source_id']}:{meta['content_hash']}".encode()).hexdigest()
+        read = http.get(f"/api/source-ingest/source-records/{row['source_id']}", headers=_read_headers("tenant-a"))
+        assert read.status_code == 200
+        assert read.json()["source_record"]["metadata"]["collector"] == meta["collector"]
+
+    # Reject damage before writing the correction. A failed attempt cannot
+    # acknowledge the bundle, advance the watermark or create a second copy.
+    revision = {"index-29": 42712.25}
+    run = offer(rows, close_by_item=revision)
+    cursor = runtime.store.get_watermark(SOURCE)
+    original = next(p for p in before if "normalized" in p.parts and p.parent.name == "date=2026-12-28")
+    damaged = json.loads(before[original])
+    digest = damaged["metadata"]["content_hash"]
+    damaged["metadata"]["content_hash"] = digest[:-1] + ("1" if digest[-1] == "0" else "0")
+    original.write_text(json.dumps(damaged))
+    failure = tick()
+    assert failure["summary"]["total_failed"] == 1
+    assert "normalized partition is missing or invalid" in failure["failed"][0]["error"]
+    assert runtime.store.get_watermark(SOURCE) == cursor
+    assert runtime.store.list_receipts()[-1].status == "failed"
+    original.write_bytes(before[original])
+    assert partitions() == before
+    from services.source_ingestion import pipeline, scheduler
+
+    retry_at = datetime.fromisoformat(failure["failed"][0]["frontier"]["available_at"])
+
+    class RetryClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return retry_at.astimezone(tz) if tz is not None else retry_at.replace(tzinfo=None)
+
+    monkeypatch.setattr(scheduler, "datetime", RetryClock)
+    monkeypatch.setattr(pipeline, "datetime", RetryClock)
+    corrected = consume(run, 1, 1)
+    assert corrected["evidence_refs"]["evidence_bundle_ids"] != mixed["evidence_refs"]["evidence_bundle_ids"]
+    after = partitions()
+    assert len(after) == 6 and before.items() <= after.items()
+    assert len(runtime.evidence_repository.list_source_records()) == 3
+    versions = [json.loads(data) for p, data in after.items()
+                if "normalized" in p.parts and p.parent.name == "date=2026-12-29"]
+    assert {v["metadata"]["normalized_row"]["close"] for v in versions} == {42711.92, 42712.25}
+    assert len({v["source_id"] for v in versions}) == 2
+    for version in versions:
+        read = http.get(f"/api/source-ingest/source-records/{version['source_id']}", headers=_read_headers("tenant-a"))
+        assert read.json()["source_record"]["metadata"]["content_hash"] == version["metadata"]["content_hash"]
+    runtime.store.reload()
+    consume(offer(rows, close_by_item=revision), 0, 2)
+    assert partitions() == after
+    print("TAIEX_CORRECTION", sorted((len(data.splitlines()), len(data)) for p, data in after.items() if p not in before))
+
+
+@pytest.mark.parametrize("field", [
+    "missing", "source_id", "connector_id", "tenant_id", "dataset", "trade_date", "content_hash",
+    "event_time", "available_time", "collector.source_id", "collector.bundle_sha256",
+])
+def test_partition_sibling_cannot_supply_missing_or_mismatched_proof(tmp_path, field):
+    from services.source_ingestion.pipeline import SourceEvidenceError, collector_market_bundle_records
+
+    adapter, _, _ = bundle(tmp_path, SPECS[0], count=1)
+    records = adapter.pull().records
+    manager = IngestManager()
+    manager.register_connector(adapter.connector())
+    run = manager.start_ingest_run(connector_id=adapter.connector_id, trace_id="tamper", trigger_type="manual")
+    result = ScheduledIngestResult(run=run, records=records, watermark=None,
+                                   collector_delivery=CollectorDelivery(records, lambda: None))
+    refs = MarketDataStorageWriter(tmp_path).write_run(result=result, connector=adapter.connector()).to_dict()
+    path = Path(refs["normalized_refs"][0]["uri"])
+    path.with_name("unreceipted.jsonl").write_bytes(path.read_bytes())
+    row = json.loads(path.read_bytes())
+    if field == "missing":
+        path.write_bytes(b"")
+    else:
+        target = row if field in ("source_id", "connector_id") else row["metadata"]
+        if field.startswith("collector."):
+            target = target["collector"]
+            field = field.split(".")[1]
+        value = target.get(field) or ""
+        target[field] = value[:-1] + ("0" if value.endswith("1") else "1")
+        path.write_text(json.dumps(row))
+    with pytest.raises(SourceEvidenceError, match="missing normalized rows|normalized partition is missing or invalid"):
+        collector_market_bundle_records(result, refs)
+
+
+def _receipt_stack(tmp_path, first):
+    from services.source_ingestion.pipeline import (
+        IngestPipelineService, persist_ingest_receipt,
+    )
+    from services.foundation import DeadLetterQueue
+    from services.source_ingestion.scheduler import IngestBatch, IngestionScheduler, JsonlIngestScheduleStore
+
+    manager = IngestManager()
+    store = JsonlIngestScheduleStore(tmp_path / "schedule.jsonl")
+    scheduler = IngestionScheduler(manager=manager, store=store, dead_letter_queue=DeadLetterQueue(tmp_path / "dlq"))
+    repo = InMemoryEvidenceRepository()
+    queue = DistillationJobQueue(tmp_path / "queue.jsonl")
+    pipeline = IngestPipelineService(types.SimpleNamespace(
+        manager=manager, store=store, market_data_storage_writer=MarketDataStorageWriter(tmp_path / "store")))
+    manager.register_connector(first.connector())
+
+    def save(records):
+        result = scheduler.run_once(connector_id=first.connector_id, trace_id="pages", defer_commit=True,
+                                    fetch_batch=lambda _: IngestBatch(
+                                        records=records, collector_delivery=CollectorDelivery(records, lambda: None)))
+        assert result.run.status.value == "completed"
+        storage = pipeline._persist_collector_market_storage(result)
+        evidence = persist_source_evidence_refs(manager, repo, EvidenceBundleBuilder(repo), queue, result, storage)
+        return persist_ingest_receipt(store, result, {**evidence, "storage_refs": storage})
+
+    return save, store, repo, queue
+
+
+def test_same_session_overlap_keeps_completed_pages_and_rejects_wrong_receipt(tmp_path):
+    from services.source_ingestion.pipeline import SourceEvidenceError
+
+    first, _, _ = bundle(tmp_path / "first", SPECS[0], count=2)
+    second, _, _ = bundle(tmp_path / "second", SPECS[0], count=4)
+    save, store, repo, queue = _receipt_stack(tmp_path, first)
+    initial_rows = first.pull().records
+    original = save(initial_rows)
+    next_rows = second.pull().records
+    overlap = save(next_rows[1:3])
+    assert overlap.storage_refs["summary"]["reused_record_count"] == 1
+    assert overlap.storage_refs["summary"]["new_normalized_row_count"] == 1
+    save(next_rows[3:])
+    store.reload()
+    replay = save(next_rows)
+    assert replay.storage_refs["summary"]["reused_record_count"] == 4
+    assert replay.storage_refs["summary"]["new_normalized_row_count"] == 0
+    summaries = repo.list_source_records()
+    assert len(summaries) == 2
+    assert [r.metadata["collector_market_bundle"]["row_count"] for r in summaries] == [2, 2]
+    assert len(replay.evidence_refs["evidence_bundle_ids"]) == 2
+    assert len(replay.storage_refs["normalized_refs"]) == 3
+    assert queue.count() == 0
+    store.upsert_receipt(replace(original, evidence_refs={"evidence_bundle_ids": ["wrong-bundle"]}))
+    with pytest.raises(SourceEvidenceError, match="completed bundle receipt"):
+        save(next_rows)
+    # Restoring the receipt cannot authorize an absent normalized partition.
+    store.upsert_receipt(original)
+    Path(original.storage_refs["normalized_refs"][0]["uri"]).unlink()
+    store.reload()
+    with pytest.raises(SourceEvidenceError, match="missing the normalized partition|missing or invalid"):
+        save(initial_rows)
+
+
+@pytest.mark.parametrize("days", [200, 450])
+def test_taiex_digest_receipt_replay(tmp_path, days):
+    from services.source_ingestion.pipeline import SourceEvidenceError
+    from services.source_ingestion.scheduler import RECEIPT_LINE_BUDGET_BYTES
+    from services.source_ingestion.tests.test_collector_index_row_event_time import adapter, make
+
+    dataset = "tw_index_daily"
+    rows = [(f"index-{i}", (date(2026, 12, 29) - timedelta(days=i)).isoformat(), "2026-12-30T07:00:00Z")
+            for i in range(days)]
+    source = replace(adapter(tmp_path / "raw", dataset, [make(dataset, rows)]), max_records=500)
+    save, store, repo, _ = _receipt_stack(tmp_path, source)
+    records = source.pull().records
+    assert len(records) == days
+    original = save(records)
+    if days == 450:
+        # Pre-change journal rows used delivery order, here descending.
+        from services.source_ingestion.pipeline import _collector_evidence_id, _collector_market_group
+        ids = [_collector_evidence_id(_collector_market_group(r)) for r in records]
+        assert set(ids) == {bundle.evidence_bundle_id for bundle in repo.list_bundles()}
+        original = store.upsert_receipt(replace(original, evidence_refs={
+            "evidence_bundle_ids": ids, "evidence_bundle_id": ids[-1]}))
+    store.reload()
+    receipt = store.get_receipt(original.ingest_run_id)
+    proof = receipt.evidence_refs
+    assert "evidence_bundle_ids" not in proof and proof["evidence_bundle_id_count"] == days
+    assert len(proof["evidence_bundle_ids_sha256"]) == 64
+    before = {p: p.stat().st_size for p in (tmp_path / "store").rglob("*.jsonl")}
+    for batch in (records, records[7:9]):
+        summary = save(batch).storage_refs["summary"]
+        assert (summary["new_normalized_row_count"], summary["reused_record_count"]) == (0, len(batch))
+        store.reload()
+    assert len(repo.list_source_records()) == days
+    assert before == {p: p.stat().st_size for p in (tmp_path / "store").rglob("*.jsonl")}
+    if days == 200:
+        # One extra date. The scheduler can omit all reused file refs as
+        # well as the list of IDs. The new date must remain verifiable.
+        extended = rows + [("index-new", "2026-12-30", "2026-12-30T07:00:00Z")]
+        mixed = replace(adapter(tmp_path / "mixed", dataset, [make(dataset, extended)]), max_records=500)
+        batch = mixed.pull().records
+        added = save(batch)
+        assert added.storage_refs["summary"]["new_normalized_row_count"] == 1
+        assert added.storage_refs["unlisted_ref_count"] > 0
+        assert added.evidence_refs["evidence_bundle_id_count"] == days + 1
+        store.reload()
+        for page in (batch, batch[-1:]):
+            summary = save(page).storage_refs["summary"]
+            assert (summary["new_normalized_row_count"], summary["reused_record_count"]) == (0, len(page))
+        assert len(repo.list_source_records()) == days + 1
+        for key in ("evidence_bundle_ids_sha256", "collector_written_ids_sha256"):
+            store.upsert_receipt(replace(added, evidence_refs={**added.evidence_refs, key: "0" * 64}))
+            with pytest.raises(SourceEvidenceError, match="completed bundle receipt"):
+                save(batch[-1:])
+        store.upsert_receipt(added)
+    largest = max(len(line) for line in store.path.read_bytes().splitlines(keepends=True)
+                  if json.loads(line)["record_type"] == "ingest_receipt")
+    assert largest <= RECEIPT_LINE_BUDGET_BYTES
+    assert len(before) == 2 * days
+    print("TAIEX_DIGEST", days, len(before), sum(before.values()), largest)
+    for bad in ({"evidence_bundle_id_count": days - 1}, {"evidence_bundle_ids_sha256": "0" * 64},
+                {"evidence_bundle_id": "wrong-bundle"}):
+        store.upsert_receipt(replace(receipt, evidence_refs={**proof, **bad}))
+        store.reload()
+        with pytest.raises(SourceEvidenceError, match="completed bundle receipt"):
+            save(records[7:9])
+
+
+@pytest.mark.parametrize("both_survive", [False, True])
+def test_partial_replay_after_producing_receipt_expires(tmp_path, both_survive):
+    from services.source_ingestion.pipeline import SourceEvidenceError
+
+    first, _, _ = bundle(tmp_path / "first", SPECS[0], count=1)
+    second, _, _ = bundle(tmp_path / "second", SPECS[0], count=2)
+    save, store, _, _ = _receipt_stack(tmp_path, first)
+    a, b = first.pull().records, second.pull().records[1:]
+    original = save(a + b)
+    assert len(original.storage_refs["normalized_refs"]) == 1
+    replay = save(a)
+    assert len(replay.evidence_refs["evidence_bundle_ids"]) == 1
+    if both_survive:
+        save(b)
+    # Make only the original older than the retention window and unpin it.
+    old = datetime.now(timezone.utc) - timedelta(days=32)
+    store.upsert_run(replace(store.get_run(original.ingest_run_id), started_at=old))
+    store.upsert_receipt(replace(original, created_at=old.isoformat()))
+    assert store.enforce_retention()["expired_rows"] > 0
+    store.reload()
+    assert store.get_receipt(original.ingest_run_id) is None
+    assert save(a).storage_refs["summary"]["reused_record_count"] == 1
+    if both_survive:
+        assert save(a + b).storage_refs["summary"]["reused_record_count"] == 2
+    else:
+        with pytest.raises(SourceEvidenceError, match="completed bundle receipt"):
+            save(b)
