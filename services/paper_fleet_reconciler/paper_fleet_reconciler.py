@@ -3686,11 +3686,21 @@ def _validate_outbox_payload_binding_identities(
     return mismatches
 
 
+_PAPER_SCOPE_SCALAR_KEYS = (
+    "deployment_mode",
+    "deployment_stage",
+    "execution_mode",
+    "stage",
+    "environment",
+)
+
+
 def _validate_paper_scope_fields(
     obj: Mapping[str, Any],
     *,
     label: str,
     check_reconciler: bool = False,
+    _check_metadata: bool = True,
 ) -> Optional[str]:
     """Reject explicit non-paper scope fields on desired/fleet/proof/outbox objects."""
     if "fleet_stages" in obj:
@@ -3701,12 +3711,30 @@ def _validate_paper_scope_fields(
             or any(not isinstance(s, str) or s != "paper" for s in stages)
         ):
             return f"{label}.fleet_stages must be a non-empty list containing only 'paper': {stages!r}"
-    for key in ("deployment_mode", "stage", "environment"):
+    for key in _PAPER_SCOPE_SCALAR_KEYS:
         if key in obj and obj[key] != "paper":
             return f"{label}.{key} must be 'paper', got {obj[key]!r}"
     policy_env = obj.get("policy_envelope")
-    if isinstance(policy_env, Mapping) and "stage" in policy_env and policy_env["stage"] != "paper":
-        return f"{label}.policy_envelope.stage must be 'paper', got {policy_env['stage']!r}"
+    if isinstance(policy_env, Mapping):
+        pe_err = _validate_paper_scope_fields(
+            policy_env,
+            label=f"{label}.policy_envelope",
+            check_reconciler=False,
+            _check_metadata=False,
+        )
+        if pe_err is not None:
+            return pe_err
+    if _check_metadata:
+        meta = obj.get("metadata")
+        if isinstance(meta, Mapping):
+            meta_err = _validate_paper_scope_fields(
+                meta,
+                label=f"{label}.metadata",
+                check_reconciler=False,
+                _check_metadata=False,
+            )
+            if meta_err is not None:
+                return meta_err
     if check_reconciler and "reconciler" in obj and obj["reconciler"] != "paper_fleet_reconciler":
         return f"{label}.reconciler must be 'paper_fleet_reconciler', got {obj['reconciler']!r}"
     return None
@@ -3727,30 +3755,37 @@ def _validate_paper_outbox_payload_scope(
         for jid, cp in chains.items():
             if not isinstance(cp, Mapping):
                 continue
+            cp_label = f"{source_label}.chains[{jid!r}]"
+            cp_err = _validate_paper_scope_fields(cp, label=cp_label)
+            if cp_err is not None:
+                mismatches.append(cp_err)
             env = cp.get("correlation_envelope")
             if isinstance(env, Mapping):
                 env_val = env.get("environment")
                 if env_val != "paper":
                     mismatches.append(
-                        f"{source_label}.chains[{jid!r}].correlation_envelope.environment must be 'paper', got {env_val!r}"
+                        f"{cp_label}.correlation_envelope.environment must be 'paper', got {env_val!r}"
                     )
+                else:
+                    env_err = _validate_paper_scope_fields(env, label=f"{cp_label}.correlation_envelope")
+                    if env_err is not None:
+                        mismatches.append(env_err)
     pending = outbox_payload.get("pending")
     if isinstance(pending, list):
         for idx, rec in enumerate(pending):
             if not isinstance(rec, Mapping):
                 continue
+            r_label = f"{source_label}.pending[{idx}]"
+            r_err = _validate_paper_scope_fields(rec, label=r_label)
+            if r_err is not None:
+                mismatches.append(r_err)
             payload = rec.get("payload")
             if not isinstance(payload, Mapping):
                 continue
-            p_label = f"{source_label}.pending[{idx}].payload"
+            p_label = f"{r_label}.payload"
             p_err = _validate_paper_scope_fields(payload, label=p_label)
             if p_err is not None:
                 mismatches.append(p_err)
-            meta = payload.get("metadata")
-            if isinstance(meta, Mapping):
-                m_err = _validate_paper_scope_fields(meta, label=f"{p_label}.metadata")
-                if m_err is not None:
-                    mismatches.append(m_err)
             env = payload.get("correlation_envelope")
             if isinstance(env, Mapping):
                 env_val = env.get("environment")
@@ -3758,6 +3793,10 @@ def _validate_paper_outbox_payload_scope(
                     mismatches.append(
                         f"{p_label}.correlation_envelope.environment must be 'paper', got {env_val!r}"
                     )
+                else:
+                    env_err = _validate_paper_scope_fields(env, label=f"{p_label}.correlation_envelope")
+                    if env_err is not None:
+                        mismatches.append(env_err)
     return mismatches
 
 
@@ -4644,6 +4683,9 @@ def validate_positive_applied_event_proof(
     for neg_key in ("failed", "partial", "truncated", "incomplete"):
         if neg_key not in pk and neg_key in entry and entry[neg_key] is not False:
             return (False, f"proof entry has non-false {neg_key!r} flag: {entry[neg_key]!r}")
+    scope_err = _validate_paper_scope_fields(entry, label="proof entry")
+    if scope_err is not None:
+        return (False, scope_err)
     if "event" not in pk and "event" in entry:
         return (False, "unsupported nested 'event' field in applied event proof")
     for flag in _POSITIVE_APPLIED_BOOL_KEYS:
@@ -4776,6 +4818,9 @@ def _verify_applied_event_result(
     if status == "not_found":
         if "error" in result or any(result.get(flag) is True for flag in _POSITIVE_APPLIED_BOOL_KEYS):
             return ("error", "contradictory not_found applied_event_checker result", None)
+        nf_scope_err = _validate_paper_scope_fields(result, label="not_found result")
+        if nf_scope_err is not None:
+            return ("error", nf_scope_err, None)
         if "event" in result and result["event"] is not None:
             return ("error", "contradictory not_found applied_event_checker result contains event", None)
         nf_tid, nf_tid_err = _extract_optional_tenant_ids(result, label="not_found result")
@@ -6350,6 +6395,9 @@ def _validate_reconciliation_receipt(
         return (False, "receipt binding_protection.binding_id does not match target filename")
     if "state_filename" in bp and bp["state_filename"] != expected_state_filename:
         return (False, "receipt binding_protection.state_filename does not match target filename")
+    rec_scope_err = _validate_paper_scope_fields(receipt, label="receipt")
+    if rec_scope_err is not None:
+        return (False, rec_scope_err)
     bp_scope_err = _validate_paper_scope_fields(bp, label="receipt.binding_protection")
     if bp_scope_err is not None:
         return (False, bp_scope_err)
@@ -6608,6 +6656,12 @@ def apply_paper_outbox_temp_reconciliation(
                     "idempotent_target_mismatch",
                     "current target pending event_ids or admitted_batches do not match receipt accounting",
                 )
+            target_scope_errs = _validate_paper_outbox_payload_scope(
+                parsed_target["payload"],
+                source_label="target",
+            )
+            if target_scope_errs:
+                return _blocked("non_paper_scope", "; ".join(target_scope_errs))
             target_tenants_after, target_t_errs_after = _validate_outbox_payload_tenants(
                 parsed_target["payload"],
                 source_label="target",

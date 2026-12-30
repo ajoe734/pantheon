@@ -9892,6 +9892,321 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
                     self.assertEqual(res_ok["status"], "reconciled")
                     self.assertFalse(temp.exists())
 
+    def test_pr9532_r10_telemetry_scope_fields_deployment_stage_and_execution_mode(self) -> None:
+        from copy import deepcopy
+
+        import paper_fleet_reconciler as pfr
+        from services.execution.lean_runtime.paper_runtime import LifecycleTelemetryOutbox
+
+        bid = "rb-pr9532-r10-scope"
+        target_name = f"{pfr._binding_state_filename(bid)}.lifecycle-outbox.json"
+        empty_desired = {"bindings": [], "excluded": []}
+        good_excluded = {
+            "binding_id": bid,
+            "status": "retired",
+            "deployment_stage": "paper",
+            "execution_mode": "paper",
+            "metadata": {"deployment_stage": "paper", "execution_mode": "paper"},
+            "policy_envelope": {"stage": "paper", "deployment_stage": "paper", "execution_mode": "paper"},
+        }
+        retired_desired = {
+            "bindings": [],
+            "excluded": [good_excluded],
+            "deployment_stage": "paper",
+            "execution_mode": "paper",
+            "metadata": {"deployment_stage": "paper", "execution_mode": "paper"},
+        }
+        good_worker = {
+            "binding_id": bid,
+            "status": "stopped",
+            "deployment_stage": "paper",
+            "execution_mode": "paper",
+            "metadata": {"deployment_stage": "paper", "execution_mode": "paper"},
+        }
+        good_fleet = {
+            "deployment_stage": "paper",
+            "execution_mode": "paper",
+            "metadata": {"deployment_stage": "paper", "execution_mode": "paper"},
+            "workers": [good_worker],
+        }
+        good_proof = {
+            "binding_id": bid,
+            "status": "retired",
+            "source": "runtime-manager",
+            "verified_at": "2026-12-30T12:00:00Z",
+            "deployment_stage": "paper",
+            "execution_mode": "paper",
+            "metadata": {"deployment_stage": "paper", "execution_mode": "paper"},
+        }
+
+        # Positive control with paper deployment_stage & execution_mode everywhere.
+        ok = pfr.classify_outbox_binding_protection(
+            target_name,
+            desired_state=retired_desired,
+            fleet_state=good_fleet,
+            retirement_proof=good_proof,
+        )
+        self.assertTrue(ok["eligible"])
+        self.assertEqual(ok["status"], "verified_retired")
+
+        bad_cases = (
+            ("des_root_ds_canary", {**retired_desired, "deployment_stage": "canary"}, good_fleet, good_proof),
+            ("des_root_em_live", {**retired_desired, "execution_mode": "live"}, good_fleet, good_proof),
+            ("des_meta_em_live", {**retired_desired, "metadata": {"execution_mode": "live"}}, good_fleet, good_proof),
+            (
+                "excl_root_ds_live",
+                {**retired_desired, "excluded": [{**good_excluded, "deployment_stage": "live"}]},
+                good_fleet,
+                good_proof,
+            ),
+            (
+                "excl_root_em_live",
+                {**retired_desired, "excluded": [{**good_excluded, "execution_mode": "live"}]},
+                good_fleet,
+                good_proof,
+            ),
+            (
+                "excl_meta_ds_canary",
+                {**retired_desired, "excluded": [{**good_excluded, "metadata": {"deployment_stage": "canary"}}]},
+                good_fleet,
+                good_proof,
+            ),
+            (
+                "excl_pe_em_live",
+                {**retired_desired, "excluded": [{**good_excluded, "policy_envelope": {"stage": "paper", "execution_mode": "live"}}]},
+                good_fleet,
+                good_proof,
+            ),
+            ("flt_root_ds_canary", retired_desired, {**good_fleet, "deployment_stage": "canary"}, good_proof),
+            ("flt_meta_em_live", retired_desired, {**good_fleet, "metadata": {"execution_mode": "live"}}, good_proof),
+            (
+                "worker_root_em_live",
+                retired_desired,
+                {**good_fleet, "workers": [{**good_worker, "execution_mode": "live"}]},
+                good_proof,
+            ),
+            (
+                "worker_meta_ds_canary",
+                retired_desired,
+                {**good_fleet, "workers": [{**good_worker, "metadata": {"deployment_stage": "canary"}}]},
+                good_proof,
+            ),
+            ("proof_empty_ds_canary", empty_desired, good_fleet, {**good_proof, "deployment_stage": "canary"}),
+            ("proof_empty_meta_em_live", empty_desired, good_fleet, {**good_proof, "metadata": {"execution_mode": "live"}}),
+            ("proof_ret_em_live", retired_desired, good_fleet, {**good_proof, "execution_mode": "live"}),
+            ("proof_ret_meta_ds_canary", retired_desired, good_fleet, {**good_proof, "metadata": {"deployment_stage": "canary"}}),
+        )
+        for label, des, flt, prf in bad_cases:
+            res = pfr.classify_outbox_binding_protection(
+                target_name,
+                desired_state=des,
+                fleet_state=flt,
+                retirement_proof=prf,
+            )
+            self.assertFalse(res["eligible"], label)
+            self.assertEqual(res["status"], "non_paper_scope", label)
+
+        with tempfile.TemporaryDirectory() as sd, tempfile.TemporaryDirectory() as rd:
+            root = Path(sd)
+            meta = Path(rd)
+            now_ns = 1_800_000_000 * 10**9
+            old_ns = now_ns - 90_000 * 10**9
+            target = root / target_name
+            temp = root / f"{target_name}.deadbeef.tmp"
+
+            ev1 = self._make_event_record(note="base")
+            LifecycleTelemetryOutbox(target).admit(payload=ev1[0], journey_id=ev1[1], checkpoint=ev1[2])
+            t_state = json.loads(target.read_text(encoding="utf-8"))
+            ev2 = self._make_event_record(note="ev2", prior=t_state["pending"][0])
+            clean_tmp_state = deepcopy(t_state)
+            clean_tmp_state["pending"].append(
+                {
+                    "admission_no": clean_tmp_state["next_admission_no"],
+                    "journey_id": ev2[1],
+                    "event_id": ev2[0]["event_id"],
+                    "sequence_no": ev2[2]["sequence_no"],
+                    "payload": ev2[0],
+                }
+            )
+            clean_tmp_state["next_admission_no"] += 1
+            clean_tmp_state["chains"][ev2[1]] = ev2[2]
+            orig_target = target.read_bytes()
+            orig_temp = json.dumps(clean_tmp_state, sort_keys=True, allow_nan=False).encode("utf-8")
+
+            # Temp-only payload with non-paper telemetry fields (retaining paper envelope) rejected.
+            for label, patch in (
+                ("ds_live", {"deployment_stage": "live"}),
+                ("em_live", {"execution_mode": "live"}),
+                ("both_live", {"deployment_stage": "live", "execution_mode": "live"}),
+                ("meta_canary", {"metadata": {"deployment_stage": "canary", "execution_mode": "canary"}}),
+            ):
+                bad_tmp_state = deepcopy(clean_tmp_state)
+                bad_tmp_state["pending"][1]["payload"].update(patch)
+                bad_raw = json.dumps(bad_tmp_state, sort_keys=True, allow_nan=False).encode("utf-8")
+                target.write_bytes(orig_target)
+                temp.write_bytes(bad_raw)
+                os.utime(temp, ns=(old_ns, old_ns))
+                rp = meta / f"r10-payload-{label}.receipt.json"
+                plan = pfr.plan_paper_outbox_temp_reconciliation(
+                    temp, target, now_ns=now_ns, desired_state=retired_desired, fleet_state=good_fleet
+                )
+                self.assertFalse(plan["eligible_for_apply"], label)
+                self.assertIn("non_paper_scope", plan["blocking_reasons"], label)
+                res = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=rp,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=retired_desired,
+                    fleet_state=good_fleet,
+                )
+                self.assertEqual(res["status"], "blocked", label)
+                self.assertIn("non_paper_scope", res["blocking_reasons"], label)
+                self.assertEqual(target.read_bytes(), orig_target, label)
+                self.assertEqual(temp.read_bytes(), bad_raw, label)
+                self.assertFalse(rp.exists(), label)
+
+            # Applied-event checker returning non-paper scope on outer/event/metadata or not_found blocked.
+            target.write_bytes(orig_target)
+            temp.write_bytes(orig_temp)
+            os.utime(temp, ns=(old_ns, old_ns))
+            ev2_id = ev2[0]["event_id"]
+            for label, checker_result, expected_reason in (
+                (
+                    "outer_em_live",
+                    {"status": "applied", "source": "applied_events_file", "execution_mode": "live", "event": {"event_id": ev2_id, "applied": True}},
+                    "telemetry_event_identity_mismatch",
+                ),
+                (
+                    "event_ds_canary",
+                    {"status": "applied", "source": "applied_events_file", "event": {"event_id": ev2_id, "applied": True, "deployment_stage": "canary"}},
+                    "telemetry_verification_error",
+                ),
+                (
+                    "event_meta_em_live",
+                    {"status": "applied", "source": "applied_events_file", "event": {"event_id": ev2_id, "applied": True, "metadata": {"execution_mode": "live"}}},
+                    "telemetry_verification_error",
+                ),
+                (
+                    "not_found_ds_live",
+                    {"status": "not_found", "deployment_stage": "live"},
+                    "telemetry_verification_error",
+                ),
+            ):
+                rp = meta / f"r10-chk-{label}.receipt.json"
+                res = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=rp,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=retired_desired,
+                    fleet_state=good_fleet,
+                    applied_event_checker=lambda _r, _res=checker_result: _res,
+                )
+                self.assertEqual(res["status"], "blocked", label)
+                self.assertIn(expected_reason, res["blocking_reasons"], label)
+                self.assertEqual(target.read_bytes(), orig_target, label)
+                self.assertEqual(temp.read_bytes(), orig_temp, label)
+                self.assertFalse(rp.exists(), label)
+
+            # Refresh calls 1, 2, 3 flipping to non-paper deployment_stage / execution_mode.
+            bad_des_live = {**retired_desired, "excluded": [{**good_excluded, "execution_mode": "live"}]}
+            bad_flt_canary = {**good_fleet, "workers": [{**good_worker, "deployment_stage": "canary"}]}
+            bad_prf_live = {**good_proof, "execution_mode": "live"}
+            for fail_call, f_des, f_flt, f_prf in (
+                (1, bad_des_live, good_fleet, good_proof),
+                (2, retired_desired, bad_flt_canary, good_proof),
+                (3, retired_desired, good_fleet, bad_prf_live),
+            ):
+                target.write_bytes(orig_target)
+                temp.write_bytes(orig_temp)
+                os.utime(temp, ns=(old_ns, old_ns))
+                rp = meta / f"r10-ref-{fail_call}.receipt.json"
+                calls = {"n": 0}
+
+                def _prov(_fc: int = fail_call, _c: Dict[str, int] = calls, _d=f_des, _f=f_flt, _p=f_prf):
+                    _c["n"] += 1
+                    if _c["n"] == _fc:
+                        return {"desired_state": _d, "fleet_state": _f, "retirement_proof": _p}
+                    return {"desired_state": retired_desired, "fleet_state": good_fleet, "retirement_proof": good_proof}
+
+                res = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp,
+                    target,
+                    receipt_path=rp,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=retired_desired,
+                    fleet_state=good_fleet,
+                    retirement_proof=good_proof,
+                    protection_state_provider=_prov,
+                )
+                self.assertEqual(res["status"], "blocked", f"fail_call={fail_call}")
+                self.assertIn("non_paper_scope", res["blocking_reasons"], f"fail_call={fail_call}")
+                self.assertEqual(temp.read_bytes(), orig_temp, f"fail_call={fail_call}")
+                if fail_call in (1, 2):
+                    self.assertEqual(target.read_bytes(), orig_target, f"fail_call={fail_call}")
+                    self.assertFalse(rp.exists(), f"fail_call={fail_call}")
+                else:
+                    self.assertEqual(res.get("unlink_status"), "pending_unlink")
+                    # Resume initial + refresh calls 1 and 2 blocked, preserving pending_unlink receipt & temp.
+                    res_ri = pfr.apply_paper_outbox_temp_reconciliation(
+                        temp,
+                        target,
+                        receipt_path=rp,
+                        operator_authorization="op-auth",
+                        now_ns=now_ns,
+                        desired_state=bad_des_live,
+                        fleet_state=good_fleet,
+                        retirement_proof=good_proof,
+                    )
+                    self.assertEqual(res_ri["status"], "blocked")
+                    self.assertIn("non_paper_scope", res_ri["blocking_reasons"])
+                    self.assertTrue(temp.exists())
+                    for r_call, r_des, r_flt, r_prf in (
+                        (1, retired_desired, bad_flt_canary, good_proof),
+                        (2, retired_desired, good_fleet, bad_prf_live),
+                    ):
+                        rcalls = {"n": 0}
+
+                        def _rprov(_rc: int = r_call, _cnt: Dict[str, int] = rcalls, _d=r_des, _f=r_flt, _p=r_prf):
+                            _cnt["n"] += 1
+                            if _cnt["n"] == _rc:
+                                return {"desired_state": _d, "fleet_state": _f, "retirement_proof": _p}
+                            return {"desired_state": retired_desired, "fleet_state": good_fleet, "retirement_proof": good_proof}
+
+                        res_rr = pfr.apply_paper_outbox_temp_reconciliation(
+                            temp,
+                            target,
+                            receipt_path=rp,
+                            operator_authorization="op-auth",
+                            now_ns=now_ns,
+                            desired_state=retired_desired,
+                            fleet_state=good_fleet,
+                            retirement_proof=good_proof,
+                            protection_state_provider=_rprov,
+                        )
+                        self.assertEqual(res_rr["status"], "blocked", f"resume call={r_call}")
+                        self.assertIn("non_paper_scope", res_rr["blocking_reasons"], f"resume call={r_call}")
+                        self.assertTrue(temp.exists(), f"resume call={r_call}")
+                        self.assertEqual(json.loads(rp.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+                    # Clean paper resume succeeds.
+                    res_ok = pfr.apply_paper_outbox_temp_reconciliation(
+                        temp,
+                        target,
+                        receipt_path=rp,
+                        operator_authorization="op-auth",
+                        now_ns=now_ns,
+                        desired_state=retired_desired,
+                        fleet_state=good_fleet,
+                        retirement_proof=good_proof,
+                    )
+                    self.assertEqual(res_ok["status"], "reconciled")
+                    self.assertFalse(temp.exists())
+
 
 if __name__ == "__main__":
     import sys

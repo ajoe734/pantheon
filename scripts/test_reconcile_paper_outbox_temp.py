@@ -5016,6 +5016,611 @@ class TestReconcilePaperOutboxTempCLI(unittest.TestCase):
             self.assertEqual(out_ok["results"][0]["action"], "merge_and_unlink")
             self.assertFalse(temp.exists())
 
+    def test_pr9532_r10_finding1_telemetry_scope_fields_17mb(self) -> None:
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r10-f1"
+            temp, target, _target_state, temp_state = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+            ev2_id = temp_state["pending"][1]["event_id"]
+
+            good_retired_obj = {
+                "bindings": [],
+                "excluded": [
+                    {
+                        "binding_id": bid,
+                        "status": "retired",
+                        "deployment_stage": "paper",
+                        "execution_mode": "paper",
+                    }
+                ],
+            }
+            good_retired = self._write_json(meta / "good_retired.json", good_retired_obj)
+            good_fleet = self._write_json(meta / "good_fleet.json", {"workers": []})
+
+            # Proof files with non-paper deployment_stage / execution_mode at root, metadata, event, event.metadata.
+            bad_proofs = (
+                (
+                    "root_execution_mode_live",
+                    {"tenant_id": "default", "complete": True, "execution_mode": "live", "events": [{"event_id": ev2_id, "applied": True}]},
+                ),
+                (
+                    "root_deployment_stage_canary",
+                    {"tenant_id": "default", "complete": True, "deployment_stage": "canary", "events": [{"event_id": ev2_id, "applied": True}]},
+                ),
+                (
+                    "metadata_both_live",
+                    {
+                        "tenant_id": "default",
+                        "complete": True,
+                        "metadata": {"execution_mode": "live", "deployment_stage": "live"},
+                        "events": [{"event_id": ev2_id, "applied": True}],
+                    },
+                ),
+                (
+                    "metadata_deployment_stage_canary",
+                    {
+                        "tenant_id": "default",
+                        "complete": True,
+                        "metadata": {"deployment_stage": "canary"},
+                        "events": [{"event_id": ev2_id, "applied": True}],
+                    },
+                ),
+                (
+                    "event_execution_mode_live",
+                    {"tenant_id": "default", "complete": True, "events": [{"event_id": ev2_id, "applied": True, "execution_mode": "live"}]},
+                ),
+                (
+                    "event_deployment_stage_canary",
+                    {"tenant_id": "default", "complete": True, "events": [{"event_id": ev2_id, "applied": True, "deployment_stage": "canary"}]},
+                ),
+                (
+                    "event_metadata_execution_mode_live",
+                    {
+                        "tenant_id": "default",
+                        "complete": True,
+                        "events": [{"event_id": ev2_id, "applied": True, "metadata": {"execution_mode": "live"}}],
+                    },
+                ),
+            )
+            for label, bad_proof in bad_proofs:
+                pf = self._write_json(meta / f"r10-f1-{label}.json", bad_proof)
+                rp = meta / f"r10-f1-{label}.receipt.json"
+                rc_d, out_d = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(good_retired),
+                        "--fleet-state-file", str(good_fleet),
+                        "--applied-events-file", str(pf),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                rc_a, out_a = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp),
+                        "--desired-state-file", str(good_retired),
+                        "--fleet-state-file", str(good_fleet),
+                        "--applied-events-file", str(pf),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_d, 0, label)
+                self.assertEqual(out_d["status"], "blocked", label)
+                self.assertIn("input_load_error", out_d["blocking_reasons"], label)
+                self.assertEqual(rc_a, 1, label)
+                self.assertEqual(out_a["status"], "blocked", label)
+                self.assertIn("input_load_error", out_a["blocking_reasons"], label)
+                self.assertEqual(target.read_bytes(), raw_target, label)
+                self.assertEqual(temp.read_bytes(), raw_temp, label)
+                self.assertFalse(rp.exists(), label)
+
+            # Without proof: live fields on temp-only payload re-padded to exact 17,416,364 B.
+            for label, fields in (
+                ("payload_both_live", {"deployment_stage": "live", "execution_mode": "live"}),
+                ("payload_ds_live", {"deployment_stage": "live"}),
+                ("payload_em_live", {"execution_mode": "live"}),
+            ):
+                bad_state = deepcopy(temp_state)
+                bad_state["pending"][1]["payload"].update(fields)
+                bad_raw = _pad_state_to_exact_bytes(bad_state, HOSTED_TEMP_BYTES, record_index=1)
+                temp.write_bytes(bad_raw)
+                os.utime(temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+                rp = meta / f"r10-f1-{label}.receipt.json"
+                rc_d, out_d = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(good_retired),
+                        "--fleet-state-file", str(good_fleet),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                rc_a, out_a = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp),
+                        "--desired-state-file", str(good_retired),
+                        "--fleet-state-file", str(good_fleet),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_d, 0, label)
+                self.assertEqual(out_d["status"], "dry_run_blocked", label)
+                self.assertIn("non_paper_scope", out_d["results"][0]["blocking_reasons"], label)
+                self.assertEqual(rc_a, 1, label)
+                self.assertIn("non_paper_scope", out_a["results"][0]["blocking_reasons"], label)
+                self.assertEqual(target.read_bytes(), raw_target, label)
+                self.assertEqual(temp.read_bytes(), bad_raw, label)
+                self.assertFalse(rp.exists(), label)
+
+            # Restore clean 17 MB temp; verify live fields on retired binding & retirement_proof block.
+            temp.write_bytes(raw_temp)
+            os.utime(temp, ns=(STALE_MTIME_NS, STALE_MTIME_NS))
+            retired_live = self._write_json(
+                meta / "retired_live.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired", "deployment_stage": "live", "execution_mode": "live"}]},
+            )
+            retired_em_live = self._write_json(
+                meta / "retired_em_live.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired", "execution_mode": "live"}]},
+            )
+            proof_em_live = self._write_json(
+                meta / "proof_em_live.json",
+                {"binding_id": bid, "status": "retired", "execution_mode": "live", "source": "runtime-manager", "verified_at": "2026-12-30T12:00:00Z"},
+            )
+            for label, des_f, prf_f in (
+                ("retired_both_live", retired_live, None),
+                ("retired_em_live", retired_em_live, None),
+                ("ret_proof_em_live", good_retired, proof_em_live),
+            ):
+                rp = meta / f"r10-f1-{label}.receipt.json"
+                extra = ["--retirement-proof-file", str(prf_f)] if prf_f else []
+                rc_d, out_d = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(des_f),
+                        "--fleet-state-file", str(good_fleet),
+                        *extra,
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                rc_a, out_a = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp),
+                        "--desired-state-file", str(des_f),
+                        "--fleet-state-file", str(good_fleet),
+                        *extra,
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_d, 0, label)
+                self.assertEqual(out_d["status"], "dry_run_blocked", label)
+                self.assertIn("non_paper_scope", out_d["results"][0]["blocking_reasons"], label)
+                self.assertEqual(rc_a, 1, label)
+                self.assertIn("non_paper_scope", out_a["results"][0]["blocking_reasons"], label)
+                self.assertEqual(target.read_bytes(), raw_target, label)
+                self.assertEqual(temp.read_bytes(), raw_temp, label)
+                self.assertFalse(rp.exists(), label)
+
+            # HTTP protection refresh flipping retired binding to execution_mode=live leaves pending_unlink receipt.
+            des_calls = [0]
+
+            class _FlipDesiredHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    des_calls[0] += 1
+                    payload = (
+                        {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired", "execution_mode": "live"}]}
+                        if des_calls[0] >= 3
+                        else good_retired_obj
+                    )
+                    body = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv = HTTPServer(("127.0.0.1", 0), _FlipDesiredHandler)
+            srv_url = f"http://127.0.0.1:{srv.server_port}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            rp_ok = meta / "r10-f1-refresh.receipt.json"
+            pos_proof = self._write_json(
+                meta / "r10-f1-pos-proof.json",
+                {
+                    "tenant_id": "default",
+                    "complete": True,
+                    "deployment_stage": "paper",
+                    "execution_mode": "paper",
+                    "metadata": {"deployment_stage": "paper", "execution_mode": "paper"},
+                    "events": [{"event_id": ev2_id, "applied": True}],
+                },
+            )
+            try:
+                rc_pu, out_pu = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp_ok),
+                        "--runtime-manager-url", srv_url,
+                        "--fleet-state-file", str(good_fleet),
+                        "--applied-events-file", str(pos_proof),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_pu, 1)
+                self.assertIn("non_paper_scope", out_pu["results"][0]["blocking_reasons"])
+                self.assertEqual(out_pu["results"][0].get("unlink_status"), "pending_unlink")
+                self.assertTrue(temp.exists())
+                self.assertEqual(json.loads(rp_ok.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # Resume blocked on non-paper proof metadata and non-paper retired binding; preserves pending_unlink & temp.
+            bad_resume_proof = self._write_json(
+                meta / "r10-f1-bad-resume-proof.json",
+                {
+                    "tenant_id": "default",
+                    "complete": True,
+                    "metadata": {"execution_mode": "live"},
+                    "events": [{"event_id": ev2_id, "applied": True}],
+                },
+            )
+            retired_ds_canary = self._write_json(
+                meta / "retired_ds_canary.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired", "deployment_stage": "canary"}]},
+            )
+            rc_rp1, out_rp1 = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp_ok),
+                    "--desired-state-file", str(good_retired),
+                    "--fleet-state-file", str(good_fleet),
+                    "--applied-events-file", str(bad_resume_proof),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_rp1, 1)
+            self.assertIn("input_load_error", out_rp1["blocking_reasons"])
+            self.assertTrue(temp.exists())
+            self.assertEqual(json.loads(rp_ok.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+            rc_rp2, out_rp2 = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp_ok),
+                    "--desired-state-file", str(retired_ds_canary),
+                    "--fleet-state-file", str(good_fleet),
+                    "--applied-events-file", str(pos_proof),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_rp2, 1)
+            self.assertIn("non_paper_scope", out_rp2["results"][0]["blocking_reasons"])
+            self.assertTrue(temp.exists())
+            self.assertEqual(json.loads(rp_ok.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+            # Positive paper control resumes and reconciles cleanly.
+            rc_ok, out_ok = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp_ok),
+                    "--desired-state-file", str(good_retired),
+                    "--fleet-state-file", str(good_fleet),
+                    "--applied-events-file", str(pos_proof),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(out_ok["status"], "reconciled")
+            self.assertEqual(out_ok["results"][0]["action"], "unlink_only_all_accounted")
+            self.assertFalse(temp.exists())
+            self.assertEqual(target.read_bytes(), raw_target)
+
+    def test_pr9532_r10_finding2_metadata_count_fields_17mb(self) -> None:
+        # Direct unit checks on validate_applied_events_file_root.
+        for label, bad_doc in (
+            ("meta_total_count_0", {"tenant_id": "default", "complete": True, "metadata": {"total_count": 0}, "events": [{"event_id": "e1", "applied": True}]}),
+            ("meta_total_count_2", {"tenant_id": "default", "complete": True, "metadata": {"total_count": 2}, "events": [{"event_id": "e1", "applied": True}]}),
+            ("meta_count_0", {"tenant_id": "default", "complete": True, "metadata": {"count": 0}, "events": [{"event_id": "e1", "applied": True}]}),
+            ("meta_event_count_2", {"tenant_id": "default", "complete": True, "metadata": {"event_count": 2}, "events": [{"event_id": "e1", "applied": True}]}),
+            ("meta_events_count_0", {"tenant_id": "default", "complete": True, "metadata": {"events_count": 0}, "events": [{"event_id": "e1", "applied": True}]}),
+            ("meta_total_2", {"tenant_id": "default", "complete": True, "metadata": {"total": 2}, "events": [{"event_id": "e1", "applied": True}]}),
+            ("meta_total_count_bool", {"tenant_id": "default", "complete": True, "metadata": {"total_count": True}, "events": [{"event_id": "e1", "applied": True}]}),
+            ("meta_total_count_neg", {"tenant_id": "default", "complete": True, "metadata": {"total_count": -1}, "events": [{"event_id": "e1", "applied": True}]}),
+            ("root_vs_meta_conflict", {"tenant_id": "default", "complete": True, "total_count": 1, "metadata": {"count": 2}, "events": [{"event_id": "e1", "applied": True}]}),
+        ):
+            ok, err = cli.validate_applied_events_file_root(bad_doc)
+            self.assertFalse(ok, label)
+            self.assertIsNotNone(err, label)
+
+        with tempfile.TemporaryDirectory() as state_d, tempfile.TemporaryDirectory() as meta_d:
+            root = Path(state_d)
+            meta = Path(meta_d)
+            bid = "rb-pr9532-r10-f2"
+            temp, target, _target_state, temp_state = self._build_binding_files(
+                root,
+                bid,
+                target_bytes=HOSTED_TARGET_BYTES,
+                temp_bytes=HOSTED_TEMP_BYTES,
+            )
+            raw_target = target.read_bytes()
+            raw_temp = temp.read_bytes()
+            ev2_id = temp_state["pending"][1]["event_id"]
+            desired_file = self._write_json(
+                meta / "desired.json",
+                {"bindings": [], "excluded": [{"binding_id": bid, "status": "retired"}]},
+            )
+            fleet_file = self._write_json(meta / "fleet.json", {"workers": []})
+
+            # 17 MB fixture: reject inconsistent counts at root and root.metadata on positive and absence proofs.
+            bad_proofs = (
+                ("meta_total_count_0", {"tenant_id": "default", "complete": True, "metadata": {"total_count": 0}, "events": [{"event_id": ev2_id, "applied": True}]}),
+                ("meta_total_count_2", {"tenant_id": "default", "complete": True, "metadata": {"total_count": 2}, "events": [{"event_id": ev2_id, "applied": True}]}),
+                ("meta_count_0", {"tenant_id": "default", "complete": True, "metadata": {"count": 0}, "events": [{"event_id": ev2_id, "applied": True}]}),
+                ("meta_event_count_2", {"tenant_id": "default", "complete": True, "metadata": {"event_count": 2}, "events": [{"event_id": ev2_id, "applied": True}]}),
+                ("meta_events_count_0", {"tenant_id": "default", "complete": True, "metadata": {"events_count": 0}, "events": [{"event_id": ev2_id, "applied": True}]}),
+                ("meta_total_2", {"tenant_id": "default", "complete": True, "metadata": {"total": 2}, "events": [{"event_id": ev2_id, "applied": True}]}),
+                ("root_total_count_0", {"tenant_id": "default", "complete": True, "total_count": 0, "events": [{"event_id": ev2_id, "applied": True}]}),
+                ("root_total_count_2", {"tenant_id": "default", "complete": True, "total_count": 2, "events": [{"event_id": ev2_id, "applied": True}]}),
+                ("absence_meta_total_count_1", {"tenant_id": "default", "complete": True, "metadata": {"total_count": 1}, "events": []}),
+                ("absence_root_total_count_1", {"tenant_id": "default", "complete": True, "total_count": 1, "events": []}),
+            )
+            for label, bad_doc in bad_proofs:
+                pf = self._write_json(meta / f"r10-f2-{label}.json", bad_doc)
+                rp = meta / f"r10-f2-{label}.receipt.json"
+                rc_d, out_d = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--applied-events-file", str(pf),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                rc_a, out_a = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rp),
+                        "--desired-state-file", str(desired_file),
+                        "--fleet-state-file", str(fleet_file),
+                        "--applied-events-file", str(pf),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_d, 0, label)
+                self.assertEqual(out_d["status"], "blocked", label)
+                self.assertIn("input_load_error", out_d["blocking_reasons"], label)
+                self.assertEqual(rc_a, 1, label)
+                self.assertEqual(out_a["status"], "blocked", label)
+                self.assertIn("input_load_error", out_a["blocking_reasons"], label)
+                self.assertEqual(target.read_bytes(), raw_target, label)
+                self.assertEqual(temp.read_bytes(), raw_temp, label)
+                self.assertFalse(rp.exists(), label)
+
+            # Positive 17 MB control with consistent root & metadata counts and paper scope fields.
+            pos_17mb = self._write_json(
+                meta / "r10-f2-17mb-pos.json",
+                {
+                    "tenant_id": "default",
+                    "complete": True,
+                    "total_count": 1,
+                    "metadata": {"total_count": 1, "count": 1, "deployment_stage": "paper", "execution_mode": "paper"},
+                    "events": [{"event_id": ev2_id, "applied": True}],
+                },
+            )
+            rp_17mb = meta / "r10-f2-17mb-pos.receipt.json"
+            rc_d, out_d = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--applied-events-file", str(pos_17mb),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_d, 0)
+            self.assertEqual(out_d["status"], "dry_run_eligible")
+            rc_a, out_a = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rp_17mb),
+                    "--desired-state-file", str(desired_file),
+                    "--fleet-state-file", str(fleet_file),
+                    "--applied-events-file", str(pos_17mb),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_a, 0)
+            self.assertEqual(out_a["status"], "reconciled")
+            self.assertEqual(out_a["results"][0]["action"], "unlink_only_all_accounted")
+            self.assertFalse(temp.exists())
+            self.assertEqual(target.read_bytes(), raw_target)
+
+            # Small fixture: positive absence-proof control + pending_unlink recovery with bad metadata counts.
+            sm_bid = "rb-pr9532-r10-f2-sm"
+            sm_temp, sm_target, _sm_tgt, _sm_tmp = self._build_binding_files(root, sm_bid)
+            sm_des_obj = {"bindings": [], "excluded": [{"binding_id": sm_bid, "status": "retired"}]}
+            sm_des = self._write_json(meta / "sm_desired.json", sm_des_obj)
+
+            sm_abs_ok = self._write_json(
+                meta / "sm_abs_ok.json",
+                {"tenant_id": "default", "complete": True, "total_count": 0, "metadata": {"total_count": 0}, "events": []},
+            )
+            sm_rp_abs = meta / "sm_abs_ok.receipt.json"
+            rc_ad, out_ad = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(sm_temp),
+                    "--desired-state-file", str(sm_des),
+                    "--fleet-state-file", str(fleet_file),
+                    "--applied-events-file", str(sm_abs_ok),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_ad, 0)
+            self.assertEqual(out_ad["status"], "dry_run_eligible")
+            rc_aa, out_aa = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(sm_temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(sm_rp_abs),
+                    "--desired-state-file", str(sm_des),
+                    "--fleet-state-file", str(fleet_file),
+                    "--applied-events-file", str(sm_abs_ok),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_aa, 0)
+            self.assertEqual(out_aa["status"], "reconciled")
+            self.assertEqual(out_aa["results"][0]["action"], "merge_and_unlink")
+            self.assertEqual(len(json.loads(sm_target.read_text(encoding="utf-8"))["pending"]), 2)
+            self.assertFalse(sm_temp.exists())
+
+            # Recovery fixture: force pending_unlink via HTTP desired-state flip, then test bad metadata counts on resume.
+            rec_bid = "rb-pr9532-r10-f2-rec"
+            rec_temp, _rec_target, _rec_tgt, rec_tmp = self._build_binding_files(root, rec_bid)
+            rec_ev2_id = rec_tmp["pending"][1]["event_id"]
+            rec_des_obj = {"bindings": [], "excluded": [{"binding_id": rec_bid, "status": "retired"}]}
+            rec_des = self._write_json(meta / "rec_desired.json", rec_des_obj)
+            rec_pos = self._write_json(
+                meta / "rec_pos.json",
+                {"tenant_id": "default", "complete": True, "metadata": {"total_count": 1}, "events": [{"event_id": rec_ev2_id, "applied": True}]},
+            )
+            calls = [0]
+
+            class _FlipPauseHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    calls[0] += 1
+                    payload = (
+                        {"bindings": [], "excluded": [{"binding_id": rec_bid, "status": "paused"}]}
+                        if calls[0] >= 3
+                        else rec_des_obj
+                    )
+                    body = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv = HTTPServer(("127.0.0.1", 0), _FlipPauseHandler)
+            srv_url = f"http://127.0.0.1:{srv.server_port}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            rec_rp = meta / "rec_pending.receipt.json"
+            try:
+                rc_pu, out_pu = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(rec_temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rec_rp),
+                        "--runtime-manager-url", srv_url,
+                        "--fleet-state-file", str(fleet_file),
+                        "--applied-events-file", str(rec_pos),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_pu, 1)
+                self.assertEqual(out_pu["results"][0].get("unlink_status"), "pending_unlink")
+                self.assertTrue(rec_temp.exists())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            orig_rec_bytes = rec_rp.read_bytes()
+            for bad_cnt in (0, 2):
+                bad_rf = self._write_json(
+                    meta / f"rec_bad_{bad_cnt}.json",
+                    {"tenant_id": "default", "complete": True, "metadata": {"total_count": bad_cnt}, "events": [{"event_id": rec_ev2_id, "applied": True}]},
+                )
+                rc_rb, out_rb = _run_cli(
+                    [
+                        "--state-root", str(root),
+                        "--temp-path", str(rec_temp),
+                        "--apply",
+                        "--operator-authorization", OP_AUTH,
+                        "--receipt-path", str(rec_rp),
+                        "--desired-state-file", str(rec_des),
+                        "--fleet-state-file", str(fleet_file),
+                        "--applied-events-file", str(bad_rf),
+                        "--now-epoch", str(FIXED_NOW_EPOCH),
+                    ]
+                )
+                self.assertEqual(rc_rb, 1)
+                self.assertIn("input_load_error", out_rb["blocking_reasons"])
+                self.assertTrue(rec_temp.exists())
+                self.assertEqual(rec_rp.read_bytes(), orig_rec_bytes)
+
+            # Clean resume with consistent metadata.total_count=1 succeeds.
+            rc_rok, out_rok = _run_cli(
+                [
+                    "--state-root", str(root),
+                    "--temp-path", str(rec_temp),
+                    "--apply",
+                    "--operator-authorization", OP_AUTH,
+                    "--receipt-path", str(rec_rp),
+                    "--desired-state-file", str(rec_des),
+                    "--fleet-state-file", str(fleet_file),
+                    "--applied-events-file", str(rec_pos),
+                    "--now-epoch", str(FIXED_NOW_EPOCH),
+                ]
+            )
+            self.assertEqual(rc_rok, 0)
+            self.assertEqual(out_rok["status"], "reconciled")
+            self.assertEqual(out_rok["results"][0]["action"], "unlink_only_all_accounted")
+            self.assertFalse(rec_temp.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -259,6 +259,35 @@ def _validate_applied_events_health_mapping(
     return None
 
 
+def _validate_applied_events_file_counts(
+    raw: Mapping[str, Any],
+    *,
+    expected_count: Optional[int] = None,
+) -> Optional[str]:
+    """Validate all supplied count fields at root and root.metadata."""
+    sources: List[tuple[Mapping[str, Any], str]] = [(raw, "--applied-events-file root")]
+    meta_obj = raw.get("metadata")
+    if isinstance(meta_obj, Mapping):
+        sources.append((meta_obj, "--applied-events-file root.metadata"))
+    seen_counts: List[tuple[str, int]] = []
+    for mapping_obj, src_label in sources:
+        for count_key in _APPLIED_FILE_COUNT_KEYS:
+            if count_key in mapping_obj:
+                count_val = mapping_obj[count_key]
+                if type(count_val) is not int or count_val < 0:
+                    return (
+                        f"{src_label} {count_key}={count_val!r} must be a non-negative integer"
+                    )
+                if expected_count is not None and count_val != expected_count:
+                    return (
+                        f"{src_label} {count_key}={count_val!r} does not match len(events)={expected_count}"
+                    )
+                seen_counts.append((f"{src_label}.{count_key}", count_val))
+    if len({val for _path, val in seen_counts}) > 1:
+        return f"--applied-events-file has conflicting count fields: {seen_counts!r}"
+    return None
+
+
 def _extract_applied_events_file_root_tenants(
     raw: Mapping[str, Any],
 ) -> tuple[Optional[str], Optional[frozenset[str]], Optional[str]]:
@@ -389,6 +418,11 @@ def validate_applied_events_file_root(raw: Mapping[str, Any]) -> tuple[bool, Opt
     _root_tid, _root_allowed, t_err = _extract_applied_events_file_root_tenants(raw)
     if t_err is not None:
         return (False, t_err)
+    events_field = raw.get("events")
+    expected_count = len(events_field) if isinstance(events_field, (list, Mapping)) else None
+    count_err = _validate_applied_events_file_counts(raw, expected_count=expected_count)
+    if count_err is not None:
+        return (False, count_err)
     return (True, None)
 
 
@@ -510,14 +544,9 @@ def _build_file_applied_checker(
                     return (None, err)
         else:
             return (None, "--applied-events-file must contain 'events' object or list")
-        for count_key in _APPLIED_FILE_COUNT_KEYS:
-            if count_key in raw:
-                count_val = raw[count_key]
-                if type(count_val) is not int or count_val != len(events_map):
-                    return (
-                        None,
-                        f"--applied-events-file root {count_key}={count_val!r} does not match len(events)={len(events_map)}",
-                    )
+        count_err = _validate_applied_events_file_counts(raw, expected_count=len(events_map))
+        if count_err is not None:
+            return (None, count_err)
     else:
         return (None, "--applied-events-file root must be a JSON object or list")
 
