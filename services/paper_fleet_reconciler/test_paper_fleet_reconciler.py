@@ -11330,6 +11330,216 @@ class TestPaperOutboxTempReconciliation(unittest.TestCase):
             finally:
                 os.chdir(old_cwd)
 
+    def test_pr9532_r15_direct_service_post_archive_paths_and_missing_temp_finalize(self) -> None:
+        from copy import deepcopy
+        from unittest.mock import patch
+        import fcntl
+        from services.foundation.reliable_delivery import atomic_write_guard
+        import paper_fleet_reconciler as pfr
+
+        now_ns = 1_800_000_000 * 10**9
+        old_ns = now_ns - 6_523_020 * 10**9
+
+        def _append_ev(base_state: Dict[str, Any], note: str) -> Dict[str, Any]:
+            ev = self._make_event_record(note=note, prior=base_state["pending"][-1])
+            st = deepcopy(base_state)
+            st["pending"].append(
+                {
+                    "admission_no": st["next_admission_no"],
+                    "journey_id": ev[1],
+                    "event_id": ev[0]["event_id"],
+                    "sequence_no": ev[2]["sequence_no"],
+                    "payload": ev[0],
+                }
+            )
+            st["next_admission_no"] += 1
+            st["chains"][ev[1]] = ev[2]
+            return st
+
+        with tempfile.TemporaryDirectory() as base_d, tempfile.TemporaryDirectory() as meta_d:
+            base = Path(base_d)
+            meta = Path(meta_d)
+            a_state = base / "a" / "state"
+            b_state = base / "b" / "state"
+            a_arch = base / "a" / "archive"
+            b_arch = base / "b" / "archive"
+            b_nested = base / "b" / "nested"
+            for d in (a_state, b_state, a_arch, b_arch, b_nested):
+                d.mkdir(parents=True, exist_ok=True)
+            link = base / "a" / "link"
+            os.symlink(str(b_nested), str(link))
+
+            bid = "retired-r15-direct"
+            target_a = a_state / f"{pfr._binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp_a = a_state / f"{target_a.name}.11111111.tmp"
+            target_b = b_state / f"{pfr._binding_state_filename(bid)}.lifecycle-outbox.json"
+            temp_b = b_state / f"{target_b.name}.11111111.tmp"
+            ev1 = self._make_event_record(note="r15-d1")
+            st1 = self._seed_outbox(target_a, [ev1])
+            ev2 = self._make_event_record(note="r15-d2", prior=st1["pending"][0])
+            st2 = self._seed_outbox(temp_a, [ev1, ev2])
+            self._seed_outbox(target_b, [ev1])
+            self._seed_outbox(temp_b, [ev1, ev2])
+            os.utime(temp_a, ns=(old_ns, old_ns))
+            os.utime(temp_b, ns=(old_ns, old_ns))
+            raw_temp_a = temp_a.read_bytes()
+            raw_target_a = target_a.read_bytes()
+            desired = {"bindings": [], "excluded": [_make_binding(bid, status="retired")]}
+            fleet = {"workers": []}
+
+            # 1. Raw trailing dot rejected directly before I/O.
+            res_dot = pfr.apply_paper_outbox_temp_reconciliation(
+                f"{temp_b}/.",
+                target_b,
+                receipt_path=b_arch / "dot.json",
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+            )
+            self.assertEqual(res_dot["status"], "blocked")
+            self.assertIn("invalid_temp_path", res_dot["blocking_reasons"])
+            self.assertTrue(temp_b.exists())
+            self.assertFalse((b_arch / "dot.json").exists())
+
+            # 2. Post-archive lock change during final pre-unlink scan blocks unlink and preserves temp.
+            z_b = b_arch / "z.json"
+            z_b.write_text("{}", encoding="utf-8")
+            manual_b = b_arch / "manual.json"
+            lock_b = target_b.with_name(f"{target_b.name}.lock")
+            lock_injected = {"done": False}
+            real_inspect = pfr._inspect_receipt
+
+            def _inject_lock_on_z(path: Path) -> Dict[str, Any]:
+                res = real_inspect(path)
+                if not lock_injected["done"] and Path(path).name == "z.json" and manual_b.exists():
+                    lock_injected["done"] = True
+                    lock_b.write_text("", encoding="utf-8")
+                return res
+
+            with patch.object(pfr, "_inspect_receipt", side_effect=_inject_lock_on_z):
+                res_lock = pfr.apply_paper_outbox_temp_reconciliation(
+                    f"{link}/../state/{temp_b.name}",
+                    f"{link}/../state/{target_b.name}",
+                    receipt_path=f"{link}/../archive/manual.json",
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                )
+            self.assertTrue(lock_injected["done"])
+            self.assertEqual(res_lock["status"], "blocked")
+            self.assertIn("target_lock_changed", res_lock["blocking_reasons"])
+            self.assertTrue(temp_b.exists())
+            self.assertTrue(manual_b.exists())
+            self.assertTrue(temp_a.exists())
+            self.assertEqual(temp_a.read_bytes(), raw_temp_a)
+            self.assertEqual(target_a.read_bytes(), raw_target_a)
+            self.assertFalse((a_arch / "manual.json").exists())
+            lock_b.unlink()
+
+            # 3. Complete resumed unlink with failing _finalize_receipt_conditional -> missing temp + pending_unlink.
+            with patch.object(
+                pfr,
+                "_finalize_receipt_conditional",
+                return_value=(False, "receipt_finalize_failed", "simulated crash"),
+            ):
+                res_fin_fail = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_b,
+                    target_b,
+                    receipt_path=manual_b,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                )
+            self.assertEqual(res_fin_fail["status"], "blocked")
+            self.assertFalse(temp_b.exists())
+            self.assertEqual(json.loads(manual_b.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+            two_ev_target_raw = target_b.read_bytes()
+
+            # 4. Missing-temp pending finalize blocked by target guard, target .lock, and pre_replace_check target drift.
+            with atomic_write_guard(target_b, blocking=True) as held:
+                self.assertTrue(held)
+                res_guard = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_b,
+                    target_b,
+                    receipt_path=manual_b,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                )
+            self.assertEqual(res_guard["status"], "blocked")
+            self.assertIn("directory_lock_contended", res_guard["blocking_reasons"])
+
+            lfd = os.open(lock_b, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                res_tlock = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_b,
+                    target_b,
+                    receipt_path=manual_b,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                )
+            finally:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+                os.close(lfd)
+            lock_b.unlink()
+            self.assertEqual(res_tlock["status"], "blocked")
+            self.assertIn("target_lock_contended", res_tlock["blocking_reasons"])
+
+            st3 = _append_ev(st2, "r15-d3")
+            st3_raw = json.dumps(st3, sort_keys=True, allow_nan=False).encode("utf-8")
+            real_finalize = pfr._finalize_receipt_conditional
+
+            def _mutate_before_pre_replace(rp, upd, sig, sha, *, pre_replace_check=None):
+                def _wrapped_check():
+                    swap = target_b.parent / f".swap.{target_b.name}"
+                    swap.write_bytes(st3_raw)
+                    os.replace(swap, target_b)
+                    return pre_replace_check() if pre_replace_check is not None else (True, None, None)
+
+                return real_finalize(rp, upd, sig, sha, pre_replace_check=_wrapped_check)
+
+            with patch.object(pfr, "_finalize_receipt_conditional", side_effect=_mutate_before_pre_replace):
+                res_drift = pfr.apply_paper_outbox_temp_reconciliation(
+                    temp_b,
+                    target_b,
+                    receipt_path=manual_b,
+                    operator_authorization="op-auth",
+                    now_ns=now_ns,
+                    desired_state=desired,
+                    fleet_state=fleet,
+                )
+            self.assertEqual(res_drift["status"], "blocked")
+            self.assertIn("idempotent_target_mismatch", res_drift["blocking_reasons"])
+            self.assertEqual(target_b.read_bytes(), st3_raw)
+            self.assertEqual(json.loads(manual_b.read_text(encoding="utf-8"))["unlink_status"], "pending_unlink")
+
+            # Restore target_b and confirm missing-temp pending finalize succeeds cleanly.
+            swap = target_b.parent / f".swap.{target_b.name}"
+            swap.write_bytes(two_ev_target_raw)
+            os.replace(swap, target_b)
+            res_ok = pfr.apply_paper_outbox_temp_reconciliation(
+                temp_b,
+                target_b,
+                receipt_path=manual_b,
+                operator_authorization="op-auth",
+                now_ns=now_ns,
+                desired_state=desired,
+                fleet_state=fleet,
+            )
+            self.assertEqual(res_ok["status"], "already_reconciled")
+            self.assertEqual(json.loads(manual_b.read_text(encoding="utf-8"))["unlink_status"], "unlinked")
+            # Confirm a/state stayed untouched throughout.
+            self.assertTrue(temp_a.exists())
+            self.assertEqual(temp_a.read_bytes(), raw_temp_a)
+            self.assertEqual(target_a.read_bytes(), raw_target_a)
+
 
 if __name__ == "__main__":
     import sys

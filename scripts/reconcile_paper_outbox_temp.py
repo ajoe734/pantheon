@@ -32,6 +32,7 @@ from services.paper_fleet_reconciler.paper_fleet_reconciler import (  # noqa: E4
     _RECEIPT_SIGNATURE_KEYS,
     _RETIRED_BINDING_STORE_RE,
     _canonicalize_leaf_path,
+    _canonicalize_leaf_path_strict,
     _deterministic_receipt_path,
     _discover_pending_receipt_candidates,
     _extract_optional_tenant_ids,
@@ -39,6 +40,9 @@ from services.paper_fleet_reconciler.paper_fleet_reconciler import (  # noqa: E4
     _is_accepted_receipt_filename,
     _is_path_within,
     _path_parent_matches_root,
+    _raw_dir_has_final_dot_component,
+    _raw_path_has_final_dot_or_sep,
+    _resolve_dir_path_filesystem_order,
     _strict_json_loads,
     _validate_paper_scope_fields,
     _validate_reconciliation_receipt,
@@ -809,6 +813,7 @@ _SAME_TARGET_DEFER_REASONS = frozenset(
         "post_merge_verification_failed",
         "target_merge_write_failed",
         "target_changed_before_unlink",
+        "temp_recreated_before_finalize",
         "idempotent_target_mismatch",
         "resume_target_mismatch",
         "resume_temp_mismatch",
@@ -936,28 +941,38 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     is_single_temp = args.temp_path is not None
 
-    if not isinstance(args.state_root, str) or not args.state_root.strip():
+    if (
+        not isinstance(args.state_root, str)
+        or not args.state_root.strip()
+        or _raw_dir_has_final_dot_component(args.state_root)
+    ):
         print(
             json.dumps(
                 {
                     "mode": "apply" if args.apply else "dry_run",
                     "status": "error",
                     "blocking_reasons": ["invalid_state_root"],
-                    "error": "--state-root must be non-empty",
+                    "error": f"--state-root must be a non-empty directory path without trailing dot component: {args.state_root!r}",
+                }
+            )
+        )
+        return 2
+    state_root, state_root_err = _resolve_dir_path_filesystem_order(args.state_root)
+    if state_root_err is not None or state_root is None:
+        print(
+            json.dumps(
+                {
+                    "mode": "apply" if args.apply else "dry_run",
+                    "status": "error",
+                    "blocking_reasons": ["invalid_state_root"],
+                    "error": state_root_err or f"invalid --state-root: {args.state_root!r}",
                 }
             )
         )
         return 2
     if is_single_temp:
         raw_temp_arg = args.temp_path
-        if (
-            not isinstance(raw_temp_arg, str)
-            or not raw_temp_arg.strip()
-            or raw_temp_arg.endswith(os.sep)
-            or (os.altsep and raw_temp_arg.endswith(os.altsep))
-            or not Path(raw_temp_arg).parts
-            or Path(raw_temp_arg).name in ("", ".", "..")
-        ):
+        if _raw_path_has_final_dot_or_sep(raw_temp_arg):
             print(
                 json.dumps(
                     {
@@ -970,6 +985,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             return 2
 
+    excluded_input_paths: Set[Path] = set()
     for flag_name, flag_val in (
         ("--desired-state-file", args.desired_state_file),
         ("--fleet-state-file", args.fleet_state_file),
@@ -978,18 +994,33 @@ def main(argv: Optional[List[str]] = None) -> int:
         ("--runtime-manager-token-file", args.runtime_manager_token_file),
         ("--telemetry-token-file", args.telemetry_token_file),
     ):
-        if flag_val is not None and (not isinstance(flag_val, str) or not flag_val.strip()):
-            print(
-                json.dumps(
-                    {
-                        "mode": "apply" if args.apply else "dry_run",
-                        "status": "error",
-                        "blocking_reasons": ["invalid_input_path"],
-                        "error": f"{flag_name} must be non-empty",
-                    }
+        if flag_val is not None:
+            if _raw_path_has_final_dot_or_sep(flag_val):
+                print(
+                    json.dumps(
+                        {
+                            "mode": "apply" if args.apply else "dry_run",
+                            "status": "error",
+                            "blocking_reasons": ["invalid_input_path"],
+                            "error": f"{flag_name} must be a non-empty leaf file path: {flag_val!r}",
+                        }
+                    )
                 )
-            )
-            return 2
+                return 2
+            canon_input, input_err = _canonicalize_leaf_path_strict(flag_val)
+            if input_err is not None or canon_input is None:
+                print(
+                    json.dumps(
+                        {
+                            "mode": "apply" if args.apply else "dry_run",
+                            "status": "error",
+                            "blocking_reasons": ["invalid_input_path"],
+                            "error": f"{flag_name} is invalid: {input_err or flag_val!r}",
+                        }
+                    )
+                )
+                return 2
+            excluded_input_paths.add(canon_input)
 
     if args.receipt_path is not None and args.receipt_dir is not None:
         print(
@@ -1003,12 +1034,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
         )
         return 2
+    explicit_receipt_path: Optional[Path] = None
     if args.receipt_path is not None:
-        if (
-            not args.receipt_path.strip()
-            or args.receipt_path.endswith(os.sep)
-            or (os.altsep and args.receipt_path.endswith(os.altsep))
-            or not _is_accepted_receipt_filename(Path(args.receipt_path).name)
+        raw_receipt_arg = args.receipt_path
+        norm_receipt_arg = (
+            raw_receipt_arg.replace(os.altsep, os.sep)
+            if isinstance(raw_receipt_arg, str) and os.altsep
+            else raw_receipt_arg
+        )
+        raw_receipt_leaf = (
+            norm_receipt_arg.rsplit(os.sep, 1)[-1]
+            if isinstance(norm_receipt_arg, str)
+            else ""
+        )
+        if _raw_path_has_final_dot_or_sep(raw_receipt_arg) or not _is_accepted_receipt_filename(
+            raw_receipt_leaf
         ):
             print(
                 json.dumps(
@@ -1018,24 +1058,90 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "blocking_reasons": ["invalid_receipt_filename"],
                         "error": (
                             "--receipt-path must use an accepted receipt filename ending in "
-                            f".json: {args.receipt_path!r}"
+                            f".json: {raw_receipt_arg!r}"
                         ),
                     }
                 )
             )
             return 2
-    if args.receipt_dir is not None and not args.receipt_dir.strip():
-        print(
-            json.dumps(
-                {
-                    "mode": "apply" if args.apply else "dry_run",
-                    "status": "error",
-                    "blocking_reasons": ["invalid_receipt_dir"],
-                    "error": "--receipt-dir must be non-empty",
-                }
+        explicit_receipt_path, receipt_path_err = _canonicalize_leaf_path_strict(raw_receipt_arg)
+        if receipt_path_err is not None or explicit_receipt_path is None:
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply" if args.apply else "dry_run",
+                        "status": "error",
+                        "blocking_reasons": ["invalid_receipt_filename"],
+                        "error": receipt_path_err or f"invalid --receipt-path: {raw_receipt_arg!r}",
+                    }
+                )
             )
-        )
-        return 2
+            return 2
+    resolved_receipt_dir: Optional[Path] = None
+    if args.receipt_dir is not None:
+        if (
+            not isinstance(args.receipt_dir, str)
+            or not args.receipt_dir.strip()
+            or _raw_dir_has_final_dot_component(args.receipt_dir)
+        ):
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply" if args.apply else "dry_run",
+                        "status": "error",
+                        "blocking_reasons": ["invalid_receipt_dir"],
+                        "error": f"--receipt-dir must be a non-empty directory path without trailing dot component: {args.receipt_dir!r}",
+                    }
+                )
+            )
+            return 2
+        raw_receipt_dir_for_lstat = args.receipt_dir.rstrip(os.sep) or os.sep
+        if os.altsep:
+            raw_receipt_dir_for_lstat = raw_receipt_dir_for_lstat.rstrip(os.altsep) or os.sep
+        try:
+            rd_linfo = os.lstat(raw_receipt_dir_for_lstat)
+        except FileNotFoundError:
+            rd_linfo = None
+        except OSError as exc:
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply" if args.apply else "dry_run",
+                        "status": "error",
+                        "blocking_reasons": ["invalid_receipt_dir"],
+                        "error": f"cannot stat --receipt-dir {args.receipt_dir}: {exc}",
+                    }
+                )
+            )
+            return 2
+        if rd_linfo is not None and stat.S_ISLNK(rd_linfo.st_mode):
+            try:
+                os.stat(raw_receipt_dir_for_lstat)
+            except OSError as exc:
+                print(
+                    json.dumps(
+                        {
+                            "mode": "apply" if args.apply else "dry_run",
+                            "status": "error",
+                            "blocking_reasons": ["invalid_receipt_dir"],
+                            "error": f"dangling symlink --receipt-dir {args.receipt_dir}: {exc}",
+                        }
+                    )
+                )
+                return 2
+        resolved_receipt_dir, receipt_dir_err = _resolve_dir_path_filesystem_order(args.receipt_dir)
+        if receipt_dir_err is not None or resolved_receipt_dir is None:
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply" if args.apply else "dry_run",
+                        "status": "error",
+                        "blocking_reasons": ["invalid_receipt_dir"],
+                        "error": receipt_dir_err or f"invalid --receipt-dir: {args.receipt_dir!r}",
+                    }
+                )
+            )
+            return 2
 
     if args.apply:
         if not args.operator_authorization or not args.operator_authorization.strip():
@@ -1072,14 +1178,86 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             return 2
 
-    raw_state_root = Path(args.state_root)
+    raw_state_root_for_lstat = args.state_root.rstrip(os.sep) or os.sep
+    if os.altsep:
+        raw_state_root_for_lstat = raw_state_root_for_lstat.rstrip(os.altsep) or os.sep
     if is_single_temp:
-        state_root = Path(os.path.abspath(str(raw_state_root))).resolve(strict=False)
-        raw_temp = Path(args.temp_path)
-        if not raw_temp.is_absolute() and len(raw_temp.parts) == 1:
-            temp_path = state_root / raw_temp.name
+        try:
+            root_info = os.lstat(raw_state_root_for_lstat)
+        except FileNotFoundError:
+            root_info = None
+        except OSError as exc:
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply" if args.apply else "dry_run",
+                        "status": "error",
+                        "blocking_reasons": ["invalid_state_root"],
+                        "error": f"cannot stat --state-root {args.state_root}: {exc}",
+                    }
+                )
+            )
+            return 2
+        if root_info is not None:
+            if not stat.S_ISDIR(root_info.st_mode):
+                print(
+                    json.dumps(
+                        {
+                            "mode": "apply" if args.apply else "dry_run",
+                            "status": "error",
+                            "blocking_reasons": ["invalid_state_root"],
+                            "error": f"--state-root is not a directory: {args.state_root}",
+                        }
+                    )
+                )
+                return 2
+            try:
+                resolved_root_info = os.lstat(state_root)
+            except OSError as exc:
+                print(
+                    json.dumps(
+                        {
+                            "mode": "apply" if args.apply else "dry_run",
+                            "status": "error",
+                            "blocking_reasons": ["invalid_state_root"],
+                            "error": f"cannot verify resolved --state-root {state_root}: {exc}",
+                        }
+                    )
+                )
+                return 2
+            if (root_info.st_dev, root_info.st_ino) != (
+                resolved_root_info.st_dev,
+                resolved_root_info.st_ino,
+            ):
+                print(
+                    json.dumps(
+                        {
+                            "mode": "apply" if args.apply else "dry_run",
+                            "status": "error",
+                            "blocking_reasons": ["invalid_state_root"],
+                            "error": f"--state-root resolution mismatch: {args.state_root}",
+                        }
+                    )
+                )
+                return 2
+        raw_temp_arg = args.temp_path
+        has_sep = os.sep in raw_temp_arg or (bool(os.altsep) and os.altsep in raw_temp_arg)
+        if not has_sep:
+            temp_path = state_root / raw_temp_arg
         else:
-            temp_path = _canonicalize_leaf_path(raw_temp)
+            temp_path, temp_path_err = _canonicalize_leaf_path_strict(raw_temp_arg)
+            if temp_path_err is not None or temp_path is None:
+                print(
+                    json.dumps(
+                        {
+                            "mode": "apply" if args.apply else "dry_run",
+                            "status": "error",
+                            "blocking_reasons": ["invalid_temp_path"],
+                            "error": temp_path_err or f"invalid --temp-path: {raw_temp_arg!r}",
+                        }
+                    )
+                )
+                return 2
         target_name = extract_stale_temp_target(temp_path.name, _RETIRED_BINDING_STORE_RE)
         if target_name is None or not target_name.endswith(".lifecycle-outbox.json"):
             print(
@@ -1113,14 +1291,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         candidates = [(temp_path, state_root / target_name)]
     else:
         try:
-            root_info = os.lstat(raw_state_root)
+            root_info = os.lstat(raw_state_root_for_lstat)
         except OSError as exc:
             print(
                 json.dumps(
                     {
                         "mode": "apply" if args.apply else "dry_run",
                         "status": "error",
-                        "error": f"cannot stat --state-root {raw_state_root}: {exc}",
+                        "blocking_reasons": ["invalid_state_root"],
+                        "error": f"cannot stat --state-root {args.state_root}: {exc}",
                     }
                 )
             )
@@ -1131,12 +1310,41 @@ def main(argv: Optional[List[str]] = None) -> int:
                     {
                         "mode": "apply" if args.apply else "dry_run",
                         "status": "error",
-                        "error": f"--state-root is not a directory: {raw_state_root}",
+                        "blocking_reasons": ["invalid_state_root"],
+                        "error": f"--state-root is not a directory: {args.state_root}",
                     }
                 )
             )
             return 2
-        state_root = Path(os.path.abspath(str(raw_state_root))).resolve(strict=False)
+        try:
+            resolved_root_info = os.lstat(state_root)
+        except OSError as exc:
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply" if args.apply else "dry_run",
+                        "status": "error",
+                        "blocking_reasons": ["invalid_state_root"],
+                        "error": f"cannot verify resolved --state-root {state_root}: {exc}",
+                    }
+                )
+            )
+            return 2
+        if (root_info.st_dev, root_info.st_ino) != (
+            resolved_root_info.st_dev,
+            resolved_root_info.st_ino,
+        ):
+            print(
+                json.dumps(
+                    {
+                        "mode": "apply" if args.apply else "dry_run",
+                        "status": "error",
+                        "blocking_reasons": ["invalid_state_root"],
+                        "error": f"--state-root resolution mismatch: {args.state_root}",
+                    }
+                )
+            )
+            return 2
         candidates = _discover_outbox_temp_candidates(state_root)
 
     pending_receipt_candidates: List[tuple[Path, Path, Path, bool]] = []
@@ -1148,28 +1356,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     block_all_reason: Optional[str] = None
     block_all_code: Optional[str] = None
     explicit_receipt_info: Optional[Dict[str, Any]] = None
-    explicit_receipt_path = (
-        _canonicalize_leaf_path(Path(args.receipt_path))
-        if args.receipt_path is not None
-        else None
-    )
     archive_dir = (
-        Path(os.path.abspath(str(args.receipt_dir)))
-        if args.receipt_dir is not None
+        resolved_receipt_dir
+        if resolved_receipt_dir is not None
         else (explicit_receipt_path.parent if explicit_receipt_path is not None else None)
     )
-    excluded_input_paths: Set[Path] = {
-        _canonicalize_leaf_path(Path(p))
-        for p in (
-            args.desired_state_file,
-            args.fleet_state_file,
-            args.retirement_proof_file,
-            args.applied_events_file,
-            args.runtime_manager_token_file,
-            args.telemetry_token_file,
-        )
-        if isinstance(p, str) and p.strip()
-    }
     if explicit_receipt_path is not None and _is_path_within(explicit_receipt_path, state_root):
         block_all_code = "receipt_path_inside_state_root"
         block_all_reason = (
