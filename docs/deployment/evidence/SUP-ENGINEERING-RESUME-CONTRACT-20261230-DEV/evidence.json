@@ -1,0 +1,65 @@
+{
+  "task_id": "SUP-ENGINEERING-RESUME-CONTRACT-20261230-DEV",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "source_card": "SUP-ENGINEERING-RESUME-CONTRACT-20261230",
+  "return_point": "原卡在本卡合併後同步 dev，接續 #9519 後的正式釋租、WIP 與唯一接單驗證。原卡保留整體與外部驗收。",
+  "scope": "只改測試與本證據。未改正式入口、工作樹程式、adapter 或現役資料。無新增或變更持久寫入者。",
+  "baseline": "98d6cfe6bd (分支起點 78b1f579d5 的該測試檔同版)",
+  "tested_file_blob": "dec2a5beccedc7c22a2cc495559b6f89d82f8f21",
+  "adapter": {
+    "active": "f952400021b8",
+    "board_py_sha256": "562dc567f2123cfe8be103855deccc2403c44bcf059e2263052ecb2973ff7d21",
+    "plan_py_sha256": "7d88c78fad9d54eb95656bf8ac5d66625f4803840b212f3feb8d1c8c634ad005",
+    "isolation": "以 $TMPDIR 內的副本執行。設定與 TaskStore 由測試 sandbox 建立。"
+  },
+  "reproduction": {
+    "before_change": "test_external_board_commit_with_signed_source: 1 passed, 3 failed",
+    "cause": "三個復工案例共用帶 brief 的請求。adapter 先以 'a resume keeps owner, reviewer and brief' 或 writer 協調拒絕，原定檢查沒有被獨立驗到。"
+  },
+  "cases": {
+    "False-None": "非復工修訂對照。保留原 brief 並附加補充。",
+    "True-None": "合法復工。下列每個負例都只比此例改一項。",
+    "True-proof": "移除 cleared。adapter: identify the verified engineering change for each current blocker",
+    "True-brief": "加入 brief。adapter: a resume keeps owner, reviewer and brief. ...",
+    "True-receipt": "移除前置卡 integration_receipt。原生 dev_plan: missing or stale landed receipt",
+    "True-queue": "加入前置卡排隊事件。adapter: coordinate writer {'tests/test_filter.py': ['prior']}. ..."
+  },
+  "assertions": {
+    "denial": "完整比對拒絕訊息。journal、head、狀態、activity log、runtime/queue 逐位元不變。",
+    "commit": "journal 只追加一次狀態轉移與一次清空 audit outbox 的確認。任務 generation 1 到 2。dev_bridge、owner、reviewer、acceptance、brief、依賴、前置卡與其阻塞保留。兩份 audit。同一 revision 重送得到 stale plan source 且零寫入。"
+  },
+  "validation": [
+    {
+      "command": "DEV_PLAN_BOARD_DIR=$adapter timeout 590 $py -m pytest -q -p no:cacheprovider -rfs --tb=line .orchestrator/rewrite/test_dev_plan.py",
+      "exit": 0,
+      "passed": 797,
+      "skipped": 8,
+      "failed": 0,
+      "skips": "3 缺 rewrite.pre_9057、3 需 DEV_PLAN_LEGACY_BOARD_DIR、2 因 adapter plan.py 版本不符"
+    },
+    {
+      "command": "在 git archive HEAD 隔離樹加入 efb6269901^ 的 dev_plan.py 為 pre_9057.py，adapter f952400021b8，-k external_board_resumes_after_scope_revision",
+      "exit": 0,
+      "passed": 4,
+      "note": "含全量略過的 3 項"
+    },
+    {
+      "command": "DEV_PLAN_LEGACY_BOARD_DIR=$a2841d8cb1ce -m pytest .orchestrator/rewrite/test_dev_plan.py -k legacy_board",
+      "exit": 0,
+      "passed": 3
+    },
+    {
+      "command": "DEV_PLAN_BOARD_DIR=$1ae22de7558e -m pytest .orchestrator/rewrite/test_dev_plan.py -k 'returned_review or returned_scope or delivered_return or external_board_refuses_unsafe_resume or anchor_pr'",
+      "exit": 1,
+      "passed": 110,
+      "failed": 1,
+      "note": "含全量略過的 2 項，均通過。失敗的是 test_external_board_anchor_pr_scope_request: 舊 adapter 對現行 _artifacts() 少傳 value (TypeError)。同案例在現役 adapter 全量中通過。"
+    }
+  ],
+  "limitations": [
+    "簽署來源六例需 DEV_PLAN_BOARD_DIR。未設定時會略過，因此 CI 綠燈不代表這六例已執行。",
+    "proof、brief、queue 由 adapter 層先拒絕，沒有到達原生 dev_plan 的對應檢查。測試鎖定的是現役入口的實際順序。"
+  ],
+  "production_defects": "本範圍未發現。"
+}
