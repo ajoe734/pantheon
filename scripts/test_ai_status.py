@@ -5542,6 +5542,51 @@ class ReviewApprovedWorkflowTests(unittest.TestCase):
                 archive.unlink()
                 refuse("sources changed")
 
+    def test_archive_handoff_never_uses_a_substituted_archive_or_stale_hop(self):
+        args = ["ai_status.py", "handoff", "REG-002", "Claude", "Review"]
+        with self._archive_handoff() as (archive, journal, _, _):
+            substitute = archive.with_suffix(".other")
+            substitute.write_bytes(archive.read_bytes())
+            old = audited_reassignment_event(new_owner="Codex", timestamp="2026-11-18T04:59:59Z")
+            archive.write_bytes(gzip.compress((json.dumps(old) + "\n").encode()))
+            real_open = gzip.open
+            opened = []
+
+            def substitute_once(path, mode):
+                opened.append(path)
+                return real_open(substitute if len(opened) == 1 else path, mode)
+
+            with (
+                mock.patch.object(gzip, "open", substitute_once),
+                self.assertRaisesRegex(SystemExit, "no audited"),
+            ):
+                ai_status.main(args)
+            self.assertEqual(opened, [archive, archive])
+            archive.write_bytes(b"bad gzip")
+            with self.assertRaises(gzip.BadGzipFile):
+                ai_status.main(args)
+            self.assertEqual(len(load_events(journal)), 1)
+
+    def test_archive_handoff_orders_backdated_hops_after_rotation(self):
+        with self._archive_handoff(reviewer="Antigravity") as (archive, _, _, admit):
+            # The first hop arrives last. Neither segment alone proves ownership.
+            first = audited_reassignment_event(new_owner="Claude2", timestamp="2026-11-18T05:30:00Z")
+            last = audited_reassignment_event(old_owner="Claude2", new_owner="Codex",
+                                              timestamp="2026-11-18T06:00:00Z")
+            archive.write_bytes(gzip.compress((json.dumps(last) + "\n").encode()))
+
+            def rotate(*args):
+                if admit.call_count == 2:
+                    self._test_log_file.write_text(json.dumps(first) + "\n")
+                    with (mock.patch.object(ai_status, "LOG_ROTATE_MAX_BYTES", 1),
+                          mock.patch.object(ai_status, "LOG_ROTATE_KEEP_LINES", 0)):
+                        self.assertIsNotNone(_rotate_activity_log_for_test(self._test_log_file))
+                return admit.return_value
+
+            admit.side_effect = rotate
+            self.assertEqual(ai_status.main(["ai_status.py", "handoff", "REG-002", "Claude", "Review"]), 0)
+            self.assertEqual(ai_status.load_state()["tasks"][0]["status"], "review")
+
     def test_archive_handoff_skips_clean_trailers_and_checks_reviewer_only_drift(self):
         args = ["ai_status.py", "handoff", "REG-002", "Claude", "Review"]
         with self._archive_handoff(author="Codex") as (archive, journal, _, admit):

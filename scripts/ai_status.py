@@ -6972,6 +6972,7 @@ def command_resume_integration(state: dict[str, Any], args: list[str]) -> None:
 
 
 _ReassignmentAuditCache = dict[str, list[tuple[datetime, dict[str, Any]]]]
+_HandoffSources = list[tuple[Path, tuple[Any, ...] | None]]
 
 
 def _handoff_reviewer_drift(
@@ -7282,7 +7283,7 @@ class _HandoffArchiveAudit:
                 try:
                     suffix = _audited_reassignment_events(
                         task_id, source="handoff audit tail", unavailable_message="",
-                        validated_paths=paths[count:],
+                        validated_sources=[(path, None) for path in paths[count:]],
                     )
                 except SystemExit:
                     return {}
@@ -7314,7 +7315,7 @@ def _prepare_handoff_archive_audit(
         # decoding historical rows. No partial scan can seed the owner walk.
         events = _audited_reassignment_events(
             task_id, source="handoff archive audit", unavailable_message="",
-            validated_paths=archives,
+            validated_sources=list(zip(archives, signatures, strict=True)),
         )
     except (FileNotFoundError, RuntimeError, SystemExit):
         return None
@@ -7606,7 +7607,7 @@ def _activity_events_across_sources(
     log_path: Path,
     *,
     source: str,
-    validated_paths: list[Path] | None = None,
+    validated_sources: _HandoffSources | None = None,
 ) -> Generator[dict[str, Any], None, None]:
     """Yield activity-log event dicts across live + archived sources, oldest first.
 
@@ -7625,11 +7626,20 @@ def _activity_events_across_sources(
     line drop a reassignment hop out of the chain.
     """
 
-    if validated_paths is None:
-        validated_paths = activity_audit_source_paths_unlocked(log_path)
-    for audit_source in validated_paths:
+    if validated_sources is None:
+        validated_sources = [(path, None) for path in activity_audit_source_paths_unlocked(log_path)]
+    for audit_source, expected in validated_sources:
         if audit_source.suffix == ".gz":
             with gzip.open(audit_source, "rb") as handle:
+                if expected is not None:
+                    # Bind the opened file itself to the locked enumeration.
+                    # A swapped directory may be back in place by commit time.
+                    st = os.fstat(handle.fileno())
+                    if not stat.S_ISREG(st.st_mode) or expected != (
+                        str(audit_source), st.st_mode, st.st_dev, st.st_ino,
+                        st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+                    ):
+                        raise RuntimeError("Activity archive changed before decode")
                 payload = handle.read()
         else:
             payload = read_regular_file_bytes(audit_source, source=source)
@@ -7647,12 +7657,12 @@ def _activity_events_across_sources(
 
 def _assignment_audit_events(
     *, source: str, unavailable_message: str,
-    validated_paths: list[Path] | None = None,
+    validated_sources: _HandoffSources | None = None,
 ) -> Generator[dict[str, Any], None, None]:
     """Translate source failures during iteration without retaining past events."""
     try:
         yield from _activity_events_across_sources(
-            LOG_FILE, source=source, validated_paths=validated_paths
+            LOG_FILE, source=source, validated_sources=validated_sources
         )
     except (FileNotFoundError, RuntimeError) as exc:
         raise SystemExit(unavailable_message) from exc
@@ -7663,7 +7673,7 @@ def _audited_reassignment_events(
     *,
     source: str,
     unavailable_message: str,
-    validated_paths: list[Path] | None = None,
+    validated_sources: _HandoffSources | None = None,
 ) -> list[tuple[datetime, dict[str, Any]]]:
     """Return canonical audited `task_reassigned` events for a task, oldest first.
 
@@ -7683,7 +7693,7 @@ def _audited_reassignment_events(
 
     audited: list[tuple[datetime, dict[str, Any]]] = []
     for event in _assignment_audit_events(
-        source=source, unavailable_message=unavailable_message, validated_paths=validated_paths,
+        source=source, unavailable_message=unavailable_message, validated_sources=validated_sources,
     ):
         validated = task_machine.validate_assignment_activity_event(event)
         if validated is None or validated.task_id != task_id or not validated.old_owner:
