@@ -4,7 +4,7 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "problem_register_class": "RC1",
-  "base_sha": "772958aba0f65d7ab4776c84102c3c86d8fcf7fe",
+  "base_sha": "588dac6d6f73547f615fd31012d2ac1a59ead0e5",
   "incident_reproduction": {
     "pr": 9522,
     "head_sha": "718410ebe7569129f5f6429e42c3d48f9ecaf54c",
@@ -23,15 +23,17 @@
       "Added fail-closed GraphQL checkSuites and checkRuns/steps fallback (_fetch_branch_ci_runs_graphql, _fetch_check_suite_jobs_graphql) on REST HTTP 403 / rate-limit exhaustion for workflow lookup, runs lookup, and run-attempt jobs lookup (live-verified at 1+1=2 GraphQL points). Enforces repo, commit SHA, active workflow name + path (.github/workflows/branch-ci.yml), unique workflow ID, workflow_dispatch event, exact PR binding and non-fork headRepository, latest runAttempt (and fails closed if createdAt vs updatedAt disagree across multi-run rerun attempts), detailsUrl, and non-truncated pageInfo/totalCount across suites/PRs/checkRuns/steps.",
       "Round-2 P1 fix #1: extracted _select_latest_bound_full_ci_run and updated _fetch_check_suite_jobs_graphql (plus both call sites in _select_latest_bound_full_ci_run_and_jobs) so REST-jobs-403 fallback re-evaluates the complete GraphQL checkSuites snapshot and requires strict agreement with the selected REST run (id, run_attempt, head_sha, status, conclusion, and workflow_id when present), failing closed if a newer queued, failed, or disagreeing run appears before final revalidation. Also evicts task waiting cache on GraphQL wait reasons.",
       "Round-2 P1 fix #2: switched _BRANCH_CI_CHECK_SUITE_JOBS_GRAPHQL_QUERY from checkType: LATEST to checkType: ALL and failed closed whenever attempt != 1 (tightening wfr.get('runAttempt') != 1 check) because GitHub GraphQL CheckRun/CheckRunFilter/CheckSuite expose no per-job runAttempt field; rerun attempts (attempt > 1) wait until REST attempt-specific jobs are readable.",
+      "Round-3 P1 fixes: updated _BranchCiWorkflowCachingRunner.run_json to evict stale Branch CI IDs when live inventory lacks exactly one active match; added bypass_workflow_cache=True to inspect_full_ci_dispatch_state and judge_published_full_ci_failure and enabled it at both revalidate_before_merge call sites so final merge revalidation always requires fresh authoritative active workflow identity; rejected conflicting live REST vs GraphQL workflow IDs before caching or accepting proof across both REST-runs-403 (authoritative_live_workflow_id) and REST-jobs-403 (expected_workflow_id propagated end-to-end).",
       "GraphQL fallback never returns not_dispatched under REST 403, preventing duplicate CI dispatches; pending/missing/ambiguous/mismatched/truncated suites remain waiting (unknown), while proven failed required jobs still report blocked (ci-red) or final-ci-red.",
-      "Propagated observation_cache through judge_published_full_ci_failure, outstanding_full_ci_dispatch_wait, _integrate_candidate_body, and revalidate_before_merge (workflow_id lookup only; PR/rollup fetching in revalidate_before_merge remains strictly bypass_cache=True)."
+      "Propagated observation_cache through judge_published_full_ci_failure, outstanding_full_ci_dispatch_wait, _integrate_candidate_body, and revalidate_before_merge (PR/rollup fetching remains strictly bypass_cache=True and final workflow identity lookup uses bypass_workflow_cache=True)."
     ],
     "scripts/git/test_auto_integrator.py": [
       "Added BranchCiWorkflowQuotaResilienceTests covering cross-process warm cache hit under HTTP 403 merging PR #9522, 6h TTL expiry and idle save() cleanup, repo/workflow isolation and canonical-alias rejection (including tampered JSON and non-digit IDs), wrong-workflow/404/empty-cache eviction and live revalidation, cold-cache REST 403 GraphQL fallback end-to-end merge, REST runs OK + REST jobs 403 GraphQL jobs fallback, and 22 fail-closed negative counterexamples (pending, incomplete job, failed required job ci-red, missing pin, missing merge-tree step, wrong head/PR/base/fork, wrong/mismatched/inactive workflow, truncated suites/runs/steps, attempt mismatch, ambiguous rerun-attempt order, newer active run, no matching run, GraphQL failure/errors) confirming 0 merges and 0 duplicate CI dispatches.",
-      "Round-2 regressions: extended _make_runner with backward-compatible branch_ci_runs and gql_suites_payloads parameters; added test_rest_jobs_403_final_revalidation_newer_run_fails_closed (subtests for newer QUEUED and COMPLETED/FAILURE run 52683358929 created 2026-12-30T06:05:00Z on final revalidation) and test_graphql_rerun_attempt_without_per_job_attempt_proof_waits (subtests for all-REST-403 and REST-runs-OK/jobs-403 at attempt 2 reusing attempt-1 green job IDs), verifying action=waiting, 0 merges, 0 dispatches, and 0 unblock tasks."
+      "Round-2 regressions: extended _make_runner with backward-compatible branch_ci_runs and gql_suites_payloads parameters; added test_rest_jobs_403_final_revalidation_newer_run_fails_closed (subtests for newer QUEUED and COMPLETED/FAILURE run 52683358929 created 2026-12-30T06:05:00Z on final revalidation) and test_graphql_rerun_attempt_without_per_job_attempt_proof_waits (subtests for all-REST-403 and REST-runs-OK/jobs-403 at attempt 2 reusing attempt-1 green job IDs), verifying action=waiting, 0 merges, 0 dispatches, and 0 unblock tasks.",
+      "Round-3 regressions: extended _rest_branch_ci_run with workflow_id/run_id; updated test_cross_process_workflow_cache_hit_recovers_rest_403_and_merges to confirm 0 inventory reads on warm pre-check and 1 live inventory read at final revalidation with verified GraphQL recovery; added test_final_revalidation_rejects_workflow_disabled_after_first_pass, test_warm_cache_historical_success_does_not_merge_when_replacement_workflow_is_active_and_queued, and test_conflicting_live_rest_and_graphql_workflow_ids_fail_closed_without_overwriting_cache (all verifying waiting, 0 merges/dispatches/unblocks, plus valid 403 recovery control merging)."
     ],
     "scripts/git/auto_integrator_contract.md": [
-      "Documented per-workflow ID caching, collision guards, wrong-workflow/404 eviction, fail-closed GraphQL checkSuites fallback, full-snapshot re-evaluation on REST-jobs-403 fallback, checkType: ALL + attempt-1-only GraphQL job verification, and the single-file cache runtime budget."
+      "Documented per-workflow ID caching, collision guards, wrong-workflow/404/inactive eviction, bypass_workflow_cache=True at final merge revalidation, fail-closed GraphQL checkSuites fallback, live REST vs GraphQL workflow ID conflict rejection (expected_workflow_id), full-snapshot re-evaluation on REST-jobs-403 fallback, checkType: ALL + attempt-1-only GraphQL job verification, and the single-file cache runtime budget."
     ]
   },
   "manifest_sync_required": true,
@@ -59,16 +61,16 @@
   "verification": {
     "status": "passed",
     "commands": [
-      ".venv-pantheon/bin/python3 -m pytest -q scripts/git/test_auto_integrator.py scripts/git/test_github_review_bridge.py scripts/test_run_auto_integrator.py scripts/test_auto_integrator_install.py -> 371 passed, 1075 subtests passed in 70.20s (exit 0)",
+      ".venv-pantheon/bin/python3 -m pytest -q scripts/git/test_auto_integrator.py scripts/git/test_github_review_bridge.py scripts/test_run_auto_integrator.py scripts/test_auto_integrator_install.py -> 374 passed, 1085 subtests passed in 144.16s (exit 0)",
       "python3 scripts/check_test_wall_clock.py check -> test wall-clock check: ok (exit 0)",
       "python3 -m py_compile scripts/git/auto_integrator.py scripts/git/test_auto_integrator.py -> exit 0",
-      "python3 scripts/git/diff_budget.py --base origin/dev -> production +897/-41 (net +856), test +1207/-0 (net +1207), docs/evidence +132/-0 (net +132) (exit 0)",
+      "python3 scripts/git/diff_budget.py --base origin/dev -> production +972/-42 (net +930), test +1550/-0 (net +1550), docs/evidence +146/-0 (net +146) (exit 0)",
       "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0",
       "git diff --check origin/dev -> exit 0",
       "Live GitHub GraphQL introspection & PR #9522 checkSuite verification -> confirmed CheckRun/CheckRunFilter/CheckSuite expose no per-job runAttempt field; checkRuns(first: 50, filterBy: {checkType: ALL}) on suite CS_kwDOR5tTNs8AAAAhLHMdvQ returned cost=1 pt, nodeCount=4050, checkRuns=18, hasNextPage=False"
     ]
   },
   "residual_findings_outside_scope": [
-    "docs/operations/storage-manifest.json still lacks a registered runtime_budgets entry for .orchestrator/worker-runtime/auto-integrator-pr-cache.json on origin/dev 772958aba0f6 (already flagged manifest_sync_required=true)."
+    "docs/operations/storage-manifest.json still lacks a registered runtime_budgets entry for .orchestrator/worker-runtime/auto-integrator-pr-cache.json on origin/dev 588dac6d6f73 (already flagged manifest_sync_required=true)."
   ]
 }
