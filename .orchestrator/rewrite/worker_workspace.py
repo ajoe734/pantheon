@@ -32,7 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, suppress, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Sequence
@@ -1415,6 +1415,37 @@ def _archive_review_index(
     return archive
 
 
+@contextmanager
+def _held_git_locks(*locks: Path):
+    """Take Git's own lock files, so no Git command can move what they guard.
+
+    Yields a probe that is true while every lock is still the one made here.
+    """
+    made: list[tuple[Path, tuple[Any, ...]]] = []
+    try:
+        for lock in locks:
+            try:
+                os.close(os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            except FileExistsError as exc:
+                raise RuntimeError("index_lock") from exc
+            made.append((lock, _path_stamp(lock)))
+        yield lambda: all(_path_stamp(lock) == stamp for lock, stamp in made)
+    finally:
+        for lock, stamp in made:
+            # Never release a replacement: only the inode made here.
+            with suppress(OSError):
+                if _path_stamp(lock)[1:3] == stamp[1:3]:
+                    lock.unlink()
+
+
+def _content_stamp(root: Path) -> tuple[Any, ...]:
+    """Identity of everything under root by relative name; moving root keeps it."""
+    return tuple(
+        (os.path.relpath(row[0], root), *row[1:])
+        for row in _tree_stamp(root) if row[0] != str(root)
+    )
+
+
 def _check_index_operation(gitdir: Path) -> None:
     for marker in (
         "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply",
@@ -1435,10 +1466,42 @@ def _restore_reused_index_split(
 ) -> str:
     """Build a candidate privately. Keep the existing Git lock through publication."""
     lock = index.with_name("index.lock")
+
+    def position() -> tuple[str, str]:
+        return (
+            _index_git(worktree_path, "rev-parse", "--symbolic-full-name", "HEAD"),
+            _index_git(worktree_path, "rev-parse", "HEAD").strip(),
+        )
+
+    # What was judged, read before the slow looks that follow.
+    approved = position()
+    content = _content_stamp(worktree_path)
+
+    def check_unmoved() -> None:
+        if position() != approved or approved[1] != head:
+            raise RuntimeError("index_lock_candidate_changed")
+        if _content_stamp(worktree_path) != content:
+            raise RuntimeError("index_lock_worktree_changed")
+
     if not lock_id:
         if check_unlocked_split is not None:
             check_unlocked_split()
-        _index_git(worktree_path, "restore", "--staged", "--source=" + head, "--", *paths)
+        # Staging is excluded from here, so what is compared is what is replaced.
+        with _held_git_locks(lock, index.with_name("HEAD.lock")) as held, \
+                tempfile.TemporaryDirectory(prefix="review-", dir=index.parent) as directory:
+            if _index_identity(index) != index_id:
+                raise RuntimeError("index_lock_identity_changed")
+            private = Path(directory) / "index"
+            durable_write_bytes(
+                private, read_regular_file_bytes(index, source="review index"),
+                mode=stat.S_IMODE(index_id[-1]),
+            )
+            _index_git(worktree_path, "restore", "--staged", "--source=" + head, "--", *paths, index=private)
+            check_unmoved()
+            if _index_identity(index) != index_id or not held():
+                raise RuntimeError("index_lock_identity_changed")
+            os.replace(private, index)
+            _fsync_directory(index.parent)
         return "index_restored"
     if not authorize or not archive_root:
         raise RuntimeError("index_lock_missing_authority")
@@ -1475,6 +1538,8 @@ def _restore_reused_index_split(
                 # Our own lock is held here, so only processes are asked again.
                 _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
             _check_index_operation(index.parent)
+            # After the slow looks: branch, HEAD and files as first judged.
+            check_unmoved()
             if (
                 _index_identity(index) != index_id or _index_identity(lock) != lock_id
                 or _index_identity(private) != private_id
@@ -1487,7 +1552,7 @@ def _restore_reused_index_split(
         archive = _archive_review_index(archive_root, worktree_path, head, original, lock_id)
         if authorize(head) != authority:
             raise RuntimeError("index_lock_authority_changed")
-        with ExitStack() as guards:
+        with _held_git_locks(index.with_name("HEAD.lock")), ExitStack() as guards:
             check_candidate(guards)
             os.replace(private, index)
             _fsync_directory(index.parent)
@@ -4323,12 +4388,16 @@ def _reclaim_recovery_holds(worktree_path: Path, archive_dir: Path | None) -> bo
     return clear
 
 
-def _remove_archived_source(source: Path, holding: Path, checksum: str, mode: int) -> bool:
+def _remove_archived_source(
+    source: Path, holding: Path, checksum: str, mode: int,
+    still_allowed: Callable[[], bool] = lambda: True,
+) -> bool:
     """Delete source only if it is still the archived file and nobody has it.
 
     The write lease excludes other openers. The path is emptied by moving
     whatever it names into the hold, and only the moved file is judged, so a
-    replacement is put back instead of being deleted.
+    replacement is put back instead of being deleted. ``still_allowed`` is
+    asked after the move, so nothing slow runs between its answer and the delete.
     """
     held, moved = holding / "source", holding / "moved"
     os.link(source, held, follow_symlinks=False)
@@ -4350,6 +4419,7 @@ def _remove_archived_source(source: Path, holding: Path, checksum: str, mode: in
             removed = (
                 os.path.samestat(os.fstat(fd), moved.lstat())
                 and fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_WRLCK
+                and still_allowed()
                 and archived()
             )
             if not removed and not os.path.samestat(os.fstat(fd), moved.lstat()) and archived():
@@ -4386,6 +4456,79 @@ def _restore_would_overwrite_untracked(worktree_path: Path) -> bool:
     return bool(
         tracked & (others | parents(others)) or others & parents(tracked)
     )
+
+
+def _restore_archived_tracked(
+    worktree_path: Path, tracked: list[str], *, source_head: str, holding: Path,
+    archive_dir: Path, manifest: Mapping[str, Any], staged_patch: bytes,
+    position: Callable[[], tuple[str, str]], still_allowed: Callable[[], bool],
+) -> str | None:
+    """Put tracked paths back to source_head, replacing only archived versions.
+
+    ``git restore`` overwrites whatever it finds. Here the index is rebuilt
+    privately under Git's locks, each file is moved aside and compared before
+    it goes, and checkout-index never writes over a file that reappeared.
+    """
+    gitdir = Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip())
+    index = gitdir / "index"
+    checksums, modes = manifest["file_checksums"], manifest["file_modes"]
+    removed: list[str] = []
+
+    def put_back() -> None:
+        # Never over a new file; the archive keeps the version either way.
+        for name in removed:
+            with suppress(OSError):
+                fd = os.open(worktree_path / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, modes[name])
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write((archive_dir / "files" / name).read_bytes())
+                    os.fchmod(handle.fileno(), modes[name])
+
+    with _held_git_locks(gitdir / "index.lock", gitdir / "HEAD.lock") as held, \
+            tempfile.TemporaryDirectory(prefix="recovery-", dir=gitdir) as directory:
+        approved = position()
+        index_id = _index_identity(index)
+        if _bounded_git_bytes(worktree_path, [*dict(_PATCH_COMMANDS)["diff-staged.patch"]], None) != staged_patch:
+            return "recovery_wip_changed_after_publication"
+        private = Path(directory) / "index"
+        durable_write_bytes(
+            private, read_regular_file_bytes(index, source="recovery index"),
+            mode=stat.S_IMODE(index_id[-1]),
+        )
+        _index_git(
+            worktree_path, "--literal-pathspecs", "restore", "--staged",
+            f"--source={source_head}", "--", *tracked, index=private,
+        )
+
+        def unchanged() -> bool:
+            _check_index_operation(gitdir)
+            return (
+                position() == approved and held() and _index_identity(index) == index_id
+                and still_allowed()
+            )
+
+        for name in tracked:
+            source = worktree_path / name
+            if not os.path.lexists(source):
+                continue
+            if name not in checksums or not _remove_archived_source(
+                source, holding, checksums[name], modes[name], unchanged,
+            ):
+                put_back()
+                return "recovery_wip_changed_after_publication"
+            removed.append(name)
+        if not unchanged():
+            put_back()
+            return "recovery_wip_changed_after_publication"
+        restored = _index_git(
+            worktree_path, "--literal-pathspecs", "ls-files", "-z", "--", *tracked, index=private,
+        ).split("\0")[:-1]
+        if restored:
+            _index_git(worktree_path, "checkout-index", "--", *restored, index=private)
+        if position() != approved or not held() or _index_identity(index) != index_id:
+            return "recovery_wip_restore_failed"
+        os.replace(private, index)
+        _fsync_directory(gitdir)
+    return None
 
 
 def _quarantine_recovery_worktree(
@@ -4614,6 +4757,15 @@ def _quarantine_recovery_worktree(
             return False, "recovery_checkout_in_use", binding
         if _seal(worktree_path, archive_dir) != sealed:
             return False, "recovery_changed_during_verification", binding
+        def position() -> tuple[str, str]:
+            return (
+                _index_git(worktree_path, "rev-parse", "--symbolic-full-name", "HEAD").strip(),
+                _index_git(worktree_path, "rev-parse", "HEAD").strip(),
+            )
+
+        def archive_intact() -> bool:
+            return _tree_stamp(archive_dir) == sealed[1]
+
         if same_snapshot and tracked:
             # Publication may have created ignored files, which neither the
             # comparisons nor the seal above cover.
@@ -4623,15 +4775,25 @@ def _quarantine_recovery_worktree(
                 _check_no_git_activity(worktree_path)
             except (OSError, RuntimeError):
                 return False, "recovery_checkout_in_use", binding
-            restored = subprocess.run(
-                ["git", "-C", str(worktree_path), "--literal-pathspecs", "restore",
-                 f"--source={source_head}", "--staged", "--worktree",
-                 "--pathspec-from-file=-", "--pathspec-file-nul"],
-                input="\0".join(tracked).encode("utf-8", "surrogateescape"),
-                capture_output=True, check=False,
-            )
-            if restored.returncode:
-                return False, "recovery_wip_restore_failed", binding
+            if position() != (f"refs/heads/{branch}", current_head):
+                return False, "recovery_branch_changed_after_publication", binding
+            holding = Path(tempfile.mkdtemp(
+                prefix=_recovery_hold_prefix(worktree_path), dir=worktree_path.parent,
+            ))
+            try:
+                failed = _restore_archived_tracked(
+                    worktree_path, tracked, source_head=source_head, holding=holding,
+                    archive_dir=archive_dir, manifest=manifest,
+                    staged_patch=archived_bytes["diff-staged.patch"],
+                    position=position, still_allowed=archive_intact,
+                )
+            except RuntimeError:
+                return False, "recovery_checkout_in_use", binding
+            finally:
+                with suppress(OSError):
+                    holding.rmdir()
+            if failed:
+                return False, failed, binding
         if remaining_untracked:
             # Checked once: rereading the whole archive between comparing and
             # deleting a source would leave that source unguarded meanwhile.
@@ -4665,25 +4827,33 @@ def _quarantine_recovery_worktree(
                 prefix=_recovery_hold_prefix(worktree_path), dir=worktree_path.parent,
             ))
             try:
-                for position, rel_path in enumerate(remaining_untracked):
-                    # Each removal is its own write: ask again, and keep what is
-                    # left if authority moved or anyone is in the checkout.
-                    if authority_refusal is not None and authority_refusal():
-                        return False, "recovery_authority_changed_after_publication", binding
-                    if not as_restored(remaining_untracked[position:]):
-                        return False, "recovery_checkout_changed_before_removal", binding
-                    if _tree_stamp(archive_dir) != sealed[1]:
-                        return False, "recovery_archive_changed_after_publication", binding
-                    # Last: git operations, locks and processes, per removal.
-                    try:
-                        _check_checkout_clean_state(worktree_path, include_leases=False)
-                    except (OSError, RuntimeError):
-                        return False, "recovery_checkout_in_use", binding
+                for number, rel_path in enumerate(remaining_untracked):
+                    refused: list[str] = []
+
+                    def still_allowed(rest: list[str] = remaining_untracked[number + 1:]) -> bool:
+                        # Each removal is its own write, judged with the file
+                        # already moved aside: the slow look first, then authority,
+                        # checkout and archive as they are after it.
+                        try:
+                            _check_checkout_clean_state(worktree_path, include_leases=False)
+                        except (OSError, RuntimeError):
+                            refused.append("recovery_checkout_in_use")
+                            return False
+                        if authority_refusal is not None and authority_refusal():
+                            refused.append("recovery_authority_changed_after_publication")
+                        elif not as_restored(rest):
+                            refused.append("recovery_checkout_changed_before_removal")
+                        elif not archive_intact():
+                            refused.append("recovery_archive_changed_after_publication")
+                        return not refused
+
                     if not _remove_archived_source(
                         worktree_path / rel_path, holding,
-                        checksums[rel_path], file_modes[rel_path],
+                        checksums[rel_path], file_modes[rel_path], still_allowed,
                     ):
-                        return False, "recovery_untracked_changed_after_archive", binding
+                        return False, (
+                            refused[0] if refused else "recovery_untracked_changed_after_archive"
+                        ), binding
             finally:
                 # Fails, keeping the content, if a source could not be put back.
                 with suppress(OSError):
@@ -5103,7 +5273,15 @@ def prepare_worker_workspace(
             return refusal
         try:
             _check_no_git_activity(worktree_path)
-        except (OSError, RuntimeError) as exc:
+            # A write that finished during any look above left no process
+            # behind: the checkout and archive are compared again after them.
+            if approved_archive is not None and archive_stamp() != approved_archive:
+                return "owner_wip_archive_changed_before_handover"
+            if _checkout_stamp(worktree_path) != (approved_stamp or before):
+                return "worktree_changed_before_handover"
+            # Comparing takes time too; processes and Git state once more.
+            _check_no_git_activity(worktree_path)
+        except (OSError, RuntimeError, ValueError) as exc:
             return str(exc)
         return None
 
@@ -6247,12 +6425,80 @@ def _remove_worker_worktree(
     worktree_path: Path,
     *,
     force: bool,
+    verified: tuple[Any, ...],
+    content: tuple[Any, ...],
+    archive_dir: Path | None,
 ) -> subprocess.CompletedProcess[str]:
-    command = ["git", "-C", str(repo_root), "worktree", "remove"]
-    if force:
-        command.append("--force")
-    command.append(str(worktree_path))
-    return subprocess.run(command, capture_output=True, text=True, check=False)
+    """Remove exactly the checkout that was verified, or leave it where it was.
+
+    Removing by path after a check loses whatever was written in between. The
+    tree is first moved where its path no longer reaches it, then compared with
+    what was verified (``verified`` and ``content``), and moved back otherwise.
+    """
+    def outcome(error: str = "") -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(["worktree-remove"], 1 if error else 0, "", error)
+
+    try:
+        gitdir, common = (
+            Path(_index_git(worktree_path, "rev-parse", "--path-format=absolute", name).strip()).resolve()
+            for name in ("--git-dir", "--git-common-dir")
+        )
+        if gitdir.parent != common / "worktrees" or os.path.lexists(gitdir / "locked"):
+            return outcome("worktree_not_removable")
+        if not force and (
+            _git_porcelain_z_entries(worktree_path)
+            or any(
+                (worktree_path / row.split("\t", 1)[1] / ".git").exists()
+                for row in _index_git(worktree_path, "ls-files", "--stage", "-z").split("\0")[:-1]
+                if row.startswith("160000 ")
+            )
+        ):
+            return outcome("worktree_not_removable")
+        with _held_git_locks(gitdir / "index.lock", gitdir / "HEAD.lock") as held:
+            if _checkout_stamp(worktree_path) != verified[0]:
+                return outcome("worktree_changed_before_remove")
+
+            def git_state() -> tuple[Any, ...]:
+                return (
+                    (gitdir / "HEAD").read_bytes(), _path_stamp(gitdir / "index"),
+                    _index_git(repo_root, f"--git-dir={gitdir}", "rev-parse", "HEAD"),
+                )
+
+            before = git_state()
+            holding = Path(tempfile.mkdtemp(
+                prefix=f".{worktree_path.name}.removing-", dir=worktree_path.parent,
+            ))
+            moved = holding / "checkout"
+            refusal = "worktree_changed_before_remove"
+            try:
+                os.rename(worktree_path, moved)
+                _scan_process_users((str(moved), str(worktree_path), str(gitdir)), prefix="checkout")
+                _lease_every_file(moved, prefix="checkout")
+                _check_index_operation(gitdir)
+                if (
+                    held() and git_state() == before
+                    and not os.path.lexists(worktree_path)
+                    and (archive_dir is None or _tree_stamp(archive_dir) == verified[1])
+                    # Last: every file, after everything slow above.
+                    and _content_stamp(moved) == content
+                ):
+                    refusal = ""
+            except (OSError, RuntimeError) as exc:
+                refusal = str(exc)
+            if refusal:
+                if os.path.lexists(moved):
+                    # A non-empty replacement refuses the rename: both are kept.
+                    try:
+                        os.rename(moved, worktree_path)
+                    except OSError:
+                        return outcome(f"{refusal}; checkout kept at {moved}")
+                holding.rmdir()
+                return outcome(refusal)
+            shutil.rmtree(holding)
+            shutil.rmtree(gitdir)
+    except (OSError, RuntimeError) as exc:
+        return outcome(str(exc))
+    return outcome()
 
 
 _TERMINAL_TASK_STATUSES = frozenset({"done", "superseded", "cancelled"})
@@ -7006,6 +7252,7 @@ def _cleanup_registered_worker_worktrees(
             continue
         try:
             sealed = _seal(wt_path, archive_dir)
+            content = _content_stamp(wt_path)
         except (OSError, RuntimeError) as exc:
             summary["failed"] += 1
             summary["details"].append({"path": str(wt_path), "error": str(exc)})
@@ -7116,7 +7363,8 @@ def _cleanup_registered_worker_worktrees(
             summary["details"].append({"path": str(wt_path), "error": refusal})
             continue
         remove_proc = _remove_worker_worktree(
-            repository_root, wt_path, force=force_remove
+            repository_root, wt_path, force=force_remove,
+            verified=sealed, content=content, archive_dir=archive_dir,
         )
         if remove_proc.returncode != 0:
             summary["failed"] += 1

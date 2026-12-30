@@ -215,6 +215,9 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
 
                 def remove(source, *args, change=change):
                     result = real(source, *args)
+                    # Tracked restores use the helper too; a refused file is kept.
+                    if not result or source.name not in ("draft notes.txt", "z-draft"):
+                        return result
                     removed.append(source.name)
                     if len(removed) == 1 and change == "writer":
                         holder = subprocess.Popen(
@@ -355,6 +358,62 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
                 self.assertEqual(status, "recovery_tracked_untracked_overlap")
                 self.assertEqual(created[0].read_text(), "only copy\n")
 
+    def test_write_finished_inside_the_overwrite_check_is_not_restored_over(self) -> None:
+        real = worker_workspace._restore_would_overwrite_untracked
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.doCleanups()
+                self.setUp()
+                self._dirty_worktree()
+                calls = []
+
+                def overwrite(path, late=late):
+                    result = real(path)
+                    calls.append(1)
+                    if late and len(calls) == 2:
+                        (self.worktree / "source.txt").write_text("newest\n", encoding="utf-8")
+                    return result
+
+                with mock.patch.object(worker_workspace, "_restore_would_overwrite_untracked", overwrite):
+                    ok, status, _ = self._quarantine(lambda _binding: True)
+                self.assertEqual(ok, not late, status)
+                if late:
+                    self.assertEqual((self.worktree / "source.txt").read_text(), "newest\n")
+                    self.assertEqual(list(self.root.glob(".recovery-hold-*")), [])
+
+    def test_change_finished_inside_a_removal_check_keeps_the_source(self) -> None:
+        real = worker_workspace._check_checkout_clean_state
+        for change in ("archive", "branch", "head", None):
+            with self.subTest(change):
+                self.doCleanups()
+                self.setUp()
+                self._dirty_worktree()
+                archive, planted = [], []
+
+                def publish(binding):
+                    archive.append(Path(binding["archive_path"]))
+                    return True
+
+                def check(path, *, include_leases=True, change=change):
+                    real(path, include_leases=include_leases)
+                    if include_leases or not change or planted:
+                        return
+                    planted.append(1)
+                    if change == "archive":
+                        (archive[0] / "files" / "draft notes.txt").write_bytes(b"damaged")
+                    elif change == "branch":
+                        self._git(self.worktree, "checkout", "-q", "-b", "task/OTHER")
+                    else:
+                        self._git(self.worktree, "commit", "-q", "--allow-empty", "-m", "late")
+
+                with mock.patch.object(worker_workspace, "_check_checkout_clean_state", check):
+                    ok, status, _ = self._quarantine(publish)
+                draft = self.worktree / "draft notes.txt"
+                self.assertEqual(ok, change is None, status)
+                self.assertEqual(draft.exists(), change is not None)
+                if change:
+                    self.assertEqual(draft.read_bytes(), b"untracked WIP\x00\n")
+
     def test_source_replaced_after_the_hold_link_leaves_no_hold(self) -> None:
         self._dirty_worktree()
         draft = self.worktree / "draft notes.txt"
@@ -362,7 +421,7 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
 
         def link(source, held, **kwargs):
             real(source, held, **kwargs)
-            if Path(held).parent.name.startswith(".recovery-hold-"):
+            if Path(source) == draft and Path(held).parent.name.startswith(".recovery-hold-"):
                 replacement = self.root / "replacement"
                 replacement.write_text("newer\n")
                 replacement.replace(source)
@@ -1383,6 +1442,51 @@ class ReviewIndexLockTests(unittest.TestCase):
         self.assertTrue(ok, error)
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+
+    def test_staging_finished_inside_the_unlocked_check_is_kept(self):
+        self.lock.unlink()
+        lease, restore = self.module._lease_every_file, self.module._restore_reused_index_split
+        repairing, planted = [], []
+
+        def repair(*args, **kwargs):
+            repairing.append(1)
+            return restore(*args, **kwargs)
+
+        def leased(top, **kwargs):
+            lease(top, **kwargs)
+            # Only inside the repair's own look, after the index was judged.
+            if repairing and not planted and Path(top).resolve() == self.workspace.resolve():
+                planted.append(1)
+                self.source.write_bytes(b"staged late\n")
+                self.git("add", self.source.name)
+                self.source.write_bytes(b"candidate\n")
+
+        with mock.patch.object(self.module, "_restore_reused_index_split", repair), \
+                mock.patch.object(self.module, "_lease_every_file", leased):
+            ok, error, _ = self.prepare()
+        self.assertTrue(planted)
+        self.assertFalse(ok, error)
+        self.assertEqual(self.git("show", f":{self.source.name}"), "staged late")
+        self.assertFalse(self.lock.exists())
+        self.assertFalse(self.index.with_name("HEAD.lock").exists())
+
+    def test_head_moved_inside_the_last_user_check_keeps_index_and_lock(self):
+        self.git("branch", "task/OTHER", "HEAD")
+        real, calls = self.module._check_index_users, []
+
+        def users(*args):
+            result = real(*args)
+            calls.append(1)
+            if len(calls) == 2:
+                # Git itself is refused by HEAD.lock here; a raw write is not.
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.git("symbolic-ref", "HEAD", "refs/heads/task/OTHER")
+                (self.index.parent / "HEAD").write_text("ref: refs/heads/task/OTHER\n")
+            return result
+
+        with mock.patch.object(self.module, "_check_index_users", users):
+            self.refused("index_lock_candidate_changed")
+        self.assertEqual(len(calls), 2)
 
     def test_unlocked_review_split_refuses_live_process(self):
         self.lock.unlink()
@@ -2440,6 +2544,38 @@ class CleanupFinalJudgmentTests(unittest.TestCase):
                     self.assertEqual(removed, 0)
                     self.assertTrue((workspace / "draft.txt").exists())
                     self.assertEqual(state["worker_worktrees"]["leases"], leases)
+
+    def test_write_finished_inside_the_last_activity_look_keeps_the_checkout(self) -> None:
+        for leased, name in itertools.product((True, False), (None, "draft.txt", "late.txt")):
+            with self.subTest(name, leased=leased):
+                if leased:
+                    fixture, _, state, workspace = self._cleanup_fixture()
+                    (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+                else:
+                    fixture, _, state, workspace = self._unleased(status="done")
+                leases = copy.deepcopy(state["worker_worktrees"]["leases"])
+
+                def apply(name=name, workspace=workspace):
+                    if name:
+                        (workspace / name).write_text("newer draft\n", encoding="utf-8")
+
+                patcher, seen = self._after("_cleanup_activity_protection", 4, apply)
+                with patcher:
+                    worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state) \
+                        if leased else self._prune(fixture, state)
+                self.assertGreaterEqual(len(seen), 4)
+                removed = state["worker_worktree_cleanup"]["last_run"]["removed"]
+                if name is None:
+                    self.assertEqual(removed, 1)
+                    self.assertFalse(workspace.exists())
+                    continue
+                self.assertEqual(removed, 0)
+                self.assertEqual((workspace / name).read_text(), "newer draft\n")
+                self.assertEqual(state["worker_worktrees"]["leases"], leases)
+                self.assertEqual(list(workspace.parent.glob(".*.removing-*")), [])
+                gitdir = Path(fixture._git(workspace, "rev-parse", "--absolute-git-dir").strip())
+                self.assertFalse((gitdir / "index.lock").exists())
+                self.assertFalse((gitdir / "HEAD.lock").exists())
 
     def test_cleanup_refuses_null_delivery_without_raising(self) -> None:
         fixture, _, state, workspace = self._cleanup_fixture()
@@ -4271,6 +4407,40 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                         leased["state"]["worker_worktrees"]["leases"][self.task_id],
                         leased["lease"],
                     )
+
+    def test_write_finished_inside_any_writer_check_is_not_leased(self) -> None:
+        real = worker_workspace._checkout_writer_refusal
+        for requeue, advance in itertools.product((False, True), (False, True)):
+            total = None
+            # Round 0 is the control: it launches, and counts the checks.
+            call = 0
+            while total is None or call <= total:
+                calls = []
+
+                def checked(*args, call=call, **kwargs):
+                    result = real(*args, **kwargs)
+                    calls.append(1)
+                    if len(calls) == call:
+                        (self.worktree / "unrelated.py").write_text("late\n", encoding="utf-8")
+                    return result
+
+                def advance_base(state, advance=advance):
+                    if advance:
+                        self._advance_base("advance.txt")
+
+                with self.subTest(call=call, requeue=requeue, advance=advance), mock.patch.object(
+                    worker_workspace, "_checkout_writer_refusal", checked
+                ):
+                    launches, _, _ = self._planned_exit_resume(
+                        advance_base, requeue=requeue, lease_kept=False,
+                    )
+                    if call == 0:
+                        total = len(calls)
+                        self.assertEqual(launches, [1])
+                    else:
+                        self.assertEqual(launches, [])
+                        self.assertEqual((self.worktree / "unrelated.py").read_text(), "late\n")
+                call += 1
 
     def test_authority_or_writer_changed_after_context_is_not_leased(self) -> None:
         real = worker_workspace.materialize_worker_context_files
