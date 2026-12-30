@@ -179,6 +179,23 @@ def _cached_port_records(
 # Persona Fleet Port (ACG-02-011)
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class PersonaListRead:
+    """A persona list together with the state of the source it was read from.
+
+    ``personas`` is empty when the source is not available, so check
+    ``available`` before reading an empty list as "there are no personas".
+    """
+
+    source: str  # "store", "service", "missing" or "unavailable"
+    personas: List[Dict[str, Any]]
+    error: Optional[Exception] = None
+
+    @property
+    def available(self) -> bool:
+        return self.source not in ("missing", "unavailable")
+
+
 class PersonaFleetPort:
     """Narrow read port over the Persona registry's fleet/intent surface.
 
@@ -196,8 +213,21 @@ class PersonaFleetPort:
         self._store = store
         self._records_provider = records_provider
 
+    def _get_raw_records_with_error(self) -> Tuple[str, List[Dict[str, Any]], Optional[Exception]]:
+        try:
+            return _cached_port_records_with_error(
+                "pcr_personas", self, self._store, "list_personas", self._records_provider
+            )
+        except Exception as exc:
+            # cached_owner_call raises when the request's read budget runs out.
+            if _is_unconfigured(exc):
+                return "missing", [], None
+            note_narrow_port_unavailable("pcr_personas", exc)
+            return "unavailable", [], exc
+
     def _get_raw_records(self) -> Tuple[str, List[Dict[str, Any]]]:
-        return _cached_port_records("pcr_personas", self, self._store, "list_personas", self._records_provider)
+        source, records, _error = self._get_raw_records_with_error()
+        return source, records
 
     def get_surface_status(self) -> Dict[str, Any]:
         source, records = self._get_raw_records()
@@ -228,10 +258,36 @@ class PersonaFleetPort:
     ) -> List[Dict[str, Any]]:
         """List personas with optional filtering.
 
+        A failed or unwired source reads as an empty list here. A caller that
+        must tell that apart from an empty directory uses ``read_personas``.
+
         ``include_market_persona_defaults`` is accepted for compatibility with
         composite caller interfaces that layer market defaults separately.
         """
-        _, raw_records = self._get_raw_records()
+        return self.read_personas(
+            lifecycle_state=lifecycle_state,
+            mandate=mandate,
+            strategy_family=strategy_family,
+            operational_only=operational_only,
+            include_market_persona_defaults=include_market_persona_defaults,
+        ).personas
+
+    def read_personas(
+        self,
+        *,
+        lifecycle_state: Optional[str] = None,
+        mandate: Optional[str] = None,
+        strategy_family: Optional[str] = None,
+        operational_only: bool = False,
+        include_market_persona_defaults: bool = False,
+    ) -> PersonaListRead:
+        """``list_personas`` plus the source state of the same read.
+
+        Unlike calling ``get_surface_status`` next to ``list_personas``, the
+        state and the rows come from one owner read, with or without a
+        request cache.
+        """
+        source, raw_records, error = self._get_raw_records_with_error()
         copy_fn = (
             dict
             if getattr(getattr(self._store, "__class__", None), "__name__", "")
@@ -255,7 +311,7 @@ class PersonaFleetPort:
             ):
                 continue
             items.append(copy_fn(record))
-        return items
+        return PersonaListRead(source=source, personas=items, error=error)
 
     def get_persona(self, persona_id: Optional[str]) -> Optional[Dict[str, Any]]:
         clean_id = str(persona_id or "").strip()
@@ -1402,6 +1458,9 @@ class PersonaCapitalRuntimeDomainPort:
     # Persona delegates
     def list_personas(self, **kwargs: Any) -> List[Dict[str, Any]]:
         return self.persona.list_personas(**kwargs)
+
+    def read_personas(self, **kwargs: Any) -> PersonaListRead:
+        return self.persona.read_personas(**kwargs)
 
     def get_persona(self, persona_id: Optional[str]) -> Optional[Dict[str, Any]]:
         return self.persona.get_persona(persona_id)
