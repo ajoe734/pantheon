@@ -3702,8 +3702,10 @@ class OfficialDaily:
         """Optional ``normalized/tw_price_daily_volume_components`` jsonl: one line per official
         category {symbol,date,market,category,volume,unit(shares|lots),available_time}.
 
-        A line carrying collector evidence (normalized row, raw URI or content hashes) counts only
-        while its body, normalized row and cached raw item agree; otherwise its amount is unusable."""
+        A line identified as collector output (collector source or connector id, collector metadata,
+        normalized row, raw URI or content hashes) counts only while its body, normalized row and
+        cached raw item agree and its availability equals its validated PIT availability; otherwise
+        its amount is unusable."""
         from .connectors.collector_bundle import _validated_component_meta
 
         manifest_memo: dict = {}
@@ -3726,11 +3728,20 @@ class OfficialDaily:
                     component = _component_from_body(body, ref, meta.get("available_time"))
                     if selection is not None and not selection.includes(component.symbol, component.date):
                         continue  # evidence files are only read for the selected symbol-days
-                    collected = ("normalized_row" in meta or "raw_uri" in meta
-                                 or "item_content_sha256" in body or "response_sha256" in body)
-                    if collected and _validated_component_meta(
-                            meta, root=root, manifest_memo=manifest_memo, raw_file_memo=raw_file_memo) is None:
-                        component = replace(component, shares=None, unit="source_evidence_mismatch")
+                    collected = (
+                        any(str(rec.get(k) or "").startswith("collector") for k in ("source_id", "connector_id"))
+                        or any(k in meta for k in ("collector", "normalized_row", "raw_uri"))
+                        or any(k in body for k in ("item_content_sha256", "response_sha256")))
+                    if collected:
+                        pit = meta.get("pit")
+                        pit = pit if isinstance(pit, Mapping) and pit.get("validated") is True else {}
+                        # The time the basis uses must be the validated one, never an earlier restatement.
+                        if (component.available_at is None
+                                or component.available_at != _parse_ts(meta.get("available_time"))
+                                or component.available_at != _parse_ts(pit.get("available_time"))
+                                or _validated_component_meta(meta, root=root, manifest_memo=manifest_memo,
+                                                             raw_file_memo=raw_file_memo) is None):
+                            component = replace(component, shares=None, unit="source_evidence_mismatch")
                     out.append(component)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     # Unparseable line: keep an unusable marker so the basis is unavailable, never zero.

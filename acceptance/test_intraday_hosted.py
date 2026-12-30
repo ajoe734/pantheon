@@ -2435,3 +2435,10 @@ def test_odd_lot_refetch_recovers_a_mixed_basis_quarantine(tmp_path, monkeypatch
     sessions = probe.check_sessions(tmp_path / "s", later + timedelta(hours=1))
     assert not sessions["rejected_symbol_days"], sessions["rejected_symbol_days"]
     assert sessions["sessions"] == [ODD_DAY]
+
+
+@pytest.mark.parametrize("name", ["c.jsonl", "c.jsonl.gz"])
+def test_component_ref_accepts_both_run_file_formats(name):
+    ref = {"path": f"date=2026-12-22/{name}", "line": 1, "line_sha256": "a" * 64}
+    for native in (True, False):
+        assert probe._check_component_ref({"ref": ref}, 0, "t", require_native_ref=native) == ("a" * 64, None)

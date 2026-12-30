@@ -1533,3 +1533,64 @@ def test_collected_component_contradicting_its_source_evidence_never_passes(tmp_
 
     assert (res.outcome, res.reason) == ("pending_official", "component_unit_or_amount_unsupported")
     assert read_reconciled_rows(store, "2330", DEC22) == []
+
+
+def _rewrite_stored_components(root: Path, change) -> Path:
+    path = next(iter((root / "normalized" / "tw_price_daily_volume_components").rglob("*.jsonl")))
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    for record in records:
+        change(record)
+    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    return path
+
+
+def test_collector_identified_row_without_its_evidence_fields_stays_pending(tmp_path):
+    """Dropping the normalized row, raw URI and body hashes does not turn a collector row into a flat one."""
+    root, host = tmp_path / "root", tmp_path / "host"
+    store = _odd_lot_case(root, "2330", minute=20_825_000)
+    _publish_components(host, _collector_modules()[2].collect())
+    _ingest(_adapter(host, root), root)
+
+    def strip(record):
+        meta = record["metadata"]
+        body = json.loads(meta["body"])
+        if (body["symbol"], body["category"]) != ("2330", "intraday_odd"):
+            return
+        del meta["normalized_row"], meta["raw_uri"], body["item_content_sha256"], body["response_sha256"]
+        meta["body"] = json.dumps({**body, "volume": 2_208_251})
+
+    _rewrite_stored_components(root, strip)
+    res = _judge(root, store, "2330")
+
+    assert (res.outcome, res.reason) == ("pending_official", "component_unit_or_amount_unsupported")
+    assert read_reconciled_rows(store, "2330", DEC22) == []
+
+
+@pytest.mark.parametrize("tamper", ["metadata_time", "body_time", "pit_missing", "pit_not_validated"])
+def test_collected_component_availability_contradicting_pit_is_never_used(tmp_path, tamper):
+    root, host = tmp_path / "root", tmp_path / "host"
+    store = _odd_lot_case(root, "2330")
+    _publish_components(host, _collector_modules()[2].collect())
+    _ingest(_adapter(host, root), root)
+    early = DEC22_NOW.replace(hour=9)  # the components are available from 10:00Z
+    assert _judge(root, store, "2330", now=early).reason == "official_volume_component_not_yet_available"
+
+    def restate(record):
+        meta = record["metadata"]
+        if tamper == "metadata_time":
+            meta["available_time"] = f"{DEC22}T08:00:00Z"
+        elif tamper == "body_time":
+            for key in ("body", "normalized_row"):
+                body = json.loads(meta[key]) if key == "body" else meta[key]
+                body["available_time"] = f"{DEC22}T08:00:00Z"
+                meta[key] = json.dumps(body) if key == "body" else body
+        elif tamper == "pit_missing":
+            del meta["pit"]
+        else:
+            meta["pit"]["validated"] = False
+
+    _rewrite_stored_components(root, restate)
+    res = _judge(root, store, "2330", now=early)
+
+    assert (res.outcome, res.reason) == ("pending_official", "component_unit_or_amount_unsupported")
+    assert read_reconciled_rows(store, "2330", DEC22) == []

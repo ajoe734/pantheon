@@ -267,5 +267,22 @@
    "not_counted": "one combined run of batches 1 and 2 hit the 590 s timeout (exit 124)",
    "hosted": "not run"
   }
+ },
+ "review_fixes_2026_12_30_round_2": {
+  "reviewed_head": "a5092fc6c0daea26168a3375fcfba2c13826907f",
+  "collector_identity": "a selected line with a collector source_id or connector_id, collector/normalized_row/raw_uri metadata or body hashes must pass the source evidence check; missing evidence leaves the day pending_official. Flat lines with none of these keep the old format",
+  "availability_vs_pit": "for those lines the component available_at must equal metadata.available_time and metadata.pit.available_time with pit.validated true; otherwise the amount is unusable",
+  "gzip_residual": "acceptance/intraday_hosted.py accepts component refs ending .jsonl.gz as well as .jsonl",
+  "limits": [
+   "a rewrite that removes every collector identifier and evidence field is read as a flat line",
+   "a rewrite that moves metadata.available_time and pit.available_time together is not detected: the cached raw item carries no time",
+   "supersedes review_fixes_2026_12_30.component_source_evidence_limit"
+  ],
+  "verification": {
+   "intraday_and_hosted": "pytest in bounded batches over services/source_ingestion/tests/test_intraday_*.py, deploy/collector/tests/test_intraday_volume_components*.py, acceptance/test_intraday_hosted.py and test_intraday_hosted_market_identity.py: 434 + 406 + 249 + 129 + 150 + 1440 = 2808 passed, 6 skipped",
+   "native_records": "pytest -n 8 acceptance/test_intraday_hosted_native_records.py: 102 passed",
+   "not_counted": "batches that hit the 590 s timeout (exit 124) were split and rerun; pytest-xdist was installed into the run's temporary directory for the last batches",
+   "hosted": "not run"
+  }
  }
 }

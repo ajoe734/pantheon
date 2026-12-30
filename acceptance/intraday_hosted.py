@@ -1749,14 +1749,14 @@ def _check_component_ref(comp, idx, label, *, require_native_ref=False, err_code
              and not Path(path).is_absolute() and "\\" not in path and "\x00" not in path
              and ".." not in Path(path).parts
              and not path.startswith("daily_bars/") and "daily_bars/_manifest/" not in path
-             and path.endswith(".jsonl"),
+             and path.endswith((".jsonl", ".jsonl.gz")),
              err_code or "volume_basis_invalid")
     elif path is not None:
         need(isinstance(path, str) and bool(path.strip()) and path == path.strip()
              and not Path(path).is_absolute() and "\\" not in path and "\x00" not in path
              and ".." not in Path(path).parts
              and not path.startswith("daily_bars/") and "daily_bars/_manifest/" not in path
-             and path.endswith(".jsonl"),
+             and path.endswith((".jsonl", ".jsonl.gz")),
              err_code or "volume_basis_invalid")
     if "line" in ref:
         need(type(ref["line"]) is int and ref["line"] >= 1, err_code or "volume_basis_invalid")
