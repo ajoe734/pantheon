@@ -72,7 +72,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, Union
 
 import fcntl
 
@@ -4038,22 +4038,93 @@ def parse_strict_paper_outbox_file(path: Path) -> Dict[str, Any]:
     }
 
 
+def _validate_strict_binding_id_value(
+    value: Any,
+    *,
+    label: str,
+) -> tuple[Optional[str], Optional[str]]:
+    """Validate that a binding identifier is a non-empty, already-trimmed string."""
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        return (None, f"{label} must be a non-empty trimmed string without surrounding whitespace")
+    return (value, None)
+
+
+def _validate_optional_binding_aliases(
+    entry: Mapping[str, Any],
+    *,
+    expected_binding_id: str,
+    field_label: str,
+) -> Optional[str]:
+    """Require exact agreement for optional state_filename and nested binding aliases."""
+    expected_sf = _binding_state_filename(expected_binding_id)
+    if "state_filename" in entry and entry["state_filename"] is not None:
+        raw_sf = entry["state_filename"]
+        if (
+            not isinstance(raw_sf, str)
+            or not raw_sf.strip()
+            or raw_sf != raw_sf.strip()
+            or raw_sf != expected_sf
+        ):
+            return (
+                f"{field_label} entry has invalid or conflicting state_filename: {raw_sf!r}"
+            )
+    for container_name in ("metadata", "policy_envelope"):
+        sub = entry.get(container_name)
+        if not isinstance(sub, Mapping):
+            continue
+        for key in ("binding_id", "runtime_binding_id"):
+            if key in sub and sub[key] is not None:
+                val, err = _validate_strict_binding_id_value(
+                    sub[key],
+                    label=f"{field_label}.{container_name}.{key}",
+                )
+                if err is not None or val != expected_binding_id:
+                    return (
+                        err
+                        or f"{field_label}.{container_name}.{key} {val!r} conflicts with {expected_binding_id!r}"
+                    )
+        if "state_filename" in sub and sub["state_filename"] is not None:
+            raw_sf = sub["state_filename"]
+            if (
+                not isinstance(raw_sf, str)
+                or not raw_sf.strip()
+                or raw_sf != raw_sf.strip()
+                or raw_sf != expected_sf
+            ):
+                return (
+                    f"{field_label}.{container_name}.state_filename has invalid or conflicting value: {raw_sf!r}"
+                )
+    return None
+
+
 def _extract_snapshot_binding_id(
     entry: Mapping[str, Any],
     *,
     field_label: str,
 ) -> tuple[Optional[str], Optional[str]]:
-    raw_bid = entry.get("binding_id")
-    if not isinstance(raw_bid, str) or not raw_bid.strip():
-        return (None, f"{field_label} entry missing valid string binding_id")
-    bid = raw_bid.strip()
+    bid, bid_err = _validate_strict_binding_id_value(
+        entry.get("binding_id"),
+        label=f"{field_label} entry binding_id",
+    )
+    if bid_err is not None or bid is None:
+        return (None, bid_err or f"{field_label} entry missing valid string binding_id")
     if "runtime_binding_id" in entry and entry["runtime_binding_id"] is not None:
-        raw_rbid = entry["runtime_binding_id"]
-        if not isinstance(raw_rbid, str) or not raw_rbid.strip() or raw_rbid.strip() != bid:
+        raw_rbid, rbid_err = _validate_strict_binding_id_value(
+            entry["runtime_binding_id"],
+            label=f"{field_label} entry runtime_binding_id",
+        )
+        if rbid_err is not None or raw_rbid != bid:
             return (
                 None,
-                f"{field_label} entry has invalid or conflicting runtime_binding_id",
+                rbid_err or f"{field_label} entry has invalid or conflicting runtime_binding_id",
             )
+    alias_err = _validate_optional_binding_aliases(
+        entry,
+        expected_binding_id=bid,
+        field_label=field_label,
+    )
+    if alias_err is not None:
+        return (None, alias_err)
     return (bid, None)
 
 
@@ -4065,21 +4136,32 @@ def _extract_monitoring_session_binding_id(
     """Extract and validate binding identity from a monitoring session entry."""
     bid: Optional[str] = None
     if "binding_id" in entry and entry["binding_id"] is not None:
-        raw_bid = entry["binding_id"]
-        if not isinstance(raw_bid, str) or not raw_bid.strip():
-            return (None, f"{field_label} entry has invalid binding_id")
-        bid = raw_bid.strip()
+        bid, bid_err = _validate_strict_binding_id_value(
+            entry["binding_id"],
+            label=f"{field_label} entry binding_id",
+        )
+        if bid_err is not None or bid is None:
+            return (None, bid_err or f"{field_label} entry has invalid binding_id")
     rbid: Optional[str] = None
     if "runtime_binding_id" in entry and entry["runtime_binding_id"] is not None:
-        raw_rbid = entry["runtime_binding_id"]
-        if not isinstance(raw_rbid, str) or not raw_rbid.strip():
-            return (None, f"{field_label} entry has invalid runtime_binding_id")
-        rbid = raw_rbid.strip()
+        rbid, rbid_err = _validate_strict_binding_id_value(
+            entry["runtime_binding_id"],
+            label=f"{field_label} entry runtime_binding_id",
+        )
+        if rbid_err is not None or rbid is None:
+            return (None, rbid_err or f"{field_label} entry has invalid runtime_binding_id")
     if bid is not None and rbid is not None and bid != rbid:
         return (None, f"{field_label} entry has conflicting binding_id and runtime_binding_id")
     resolved = bid if bid is not None else rbid
     if resolved is None:
         return (None, f"{field_label} entry missing valid string binding_id or runtime_binding_id")
+    alias_err = _validate_optional_binding_aliases(
+        entry,
+        expected_binding_id=resolved,
+        field_label=field_label,
+    )
+    if alias_err is not None:
+        return (None, alias_err)
     return (resolved, None)
 
 
@@ -4736,9 +4818,25 @@ def _validate_retirement_proof(
     raw_bid = retirement_proof.get("binding_id")
     if not isinstance(raw_bid, str) or not raw_bid.strip():
         return (False, None, "retirement_proof missing binding_id")
-    binding_id = raw_bid.strip()
-    if raw_bid != binding_id:
-        return (False, binding_id, "retirement_proof binding_id must not contain surrounding whitespace")
+    if raw_bid != raw_bid.strip():
+        return (False, None, "retirement_proof binding_id must not contain surrounding whitespace")
+    binding_id = raw_bid
+    if "runtime_binding_id" in retirement_proof and retirement_proof["runtime_binding_id"] is not None:
+        raw_rbid = retirement_proof["runtime_binding_id"]
+        if (
+            not isinstance(raw_rbid, str)
+            or not raw_rbid.strip()
+            or raw_rbid != raw_rbid.strip()
+            or raw_rbid != binding_id
+        ):
+            return (False, None, "retirement_proof has invalid or conflicting runtime_binding_id")
+    alias_err = _validate_optional_binding_aliases(
+        retirement_proof,
+        expected_binding_id=binding_id,
+        field_label="retirement_proof",
+    )
+    if alias_err is not None:
+        return (False, None, alias_err)
     health_err = _validate_protection_evidence_health(
         retirement_proof,
         label="retirement_proof",
@@ -4751,10 +4849,6 @@ def _validate_retirement_proof(
     scope_err = _validate_paper_scope_fields(retirement_proof, label="retirement_proof")
     if scope_err is not None:
         return (False, binding_id, scope_err)
-    if "runtime_binding_id" in retirement_proof and retirement_proof["runtime_binding_id"] is not None:
-        raw_rbid = retirement_proof["runtime_binding_id"]
-        if not isinstance(raw_rbid, str) or not raw_rbid.strip() or raw_rbid.strip() != binding_id:
-            return (False, binding_id, "retirement_proof has invalid or conflicting runtime_binding_id")
     if _binding_state_filename(binding_id) != state_filename:
         return (False, binding_id, "retirement_proof binding_id does not match target filename")
     if retirement_proof.get("status") != "retired":
