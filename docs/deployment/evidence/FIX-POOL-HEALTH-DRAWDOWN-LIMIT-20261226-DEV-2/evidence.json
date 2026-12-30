@@ -4,14 +4,7 @@
     "fixes": "(1) An event the older writer did not name shows an end only if reading it could have left the file as it is: heartbeat and lifecycle kinds need one kept for that binding, a valuation must be older than its quarter series, and heartbeats and kinds that leave nothing must be ingested by its last arrival. A state snapshot ingested later counts, but at the first instant it must state a drawdown limit. (2) The history keeps the first event of any type carrying each binding boundary or rollback parent; one predicate, is_unlisted_witness, lets an inventory omit it. Rollback and lineage checks are unchanged.",
     "residual": "A state snapshot ingested after the older writer's last arrival still shows the latest instant (and the first, if it states a limit): the older file cannot tell it from a late ingest of a real read (test_r51). Fail closed: an unnamed heartbeat or traceless event ingested after that arrival shows no end even if it is a real reordering.",
     "verification": "test_r64: 27 late-event and 8 binding-move cases. pytest -n 4 services/telemetry services/control-plane/persona/test_pool_policy.py acceptance/test_pool_risk_snapshot_day.py: 2538 passed, 11 skipped, 320 subtests passed, exit 0; scripts/test_ci_runtime_suite_bounds.py: 14 passed, exit 0. Offline and local only; hosted was not operated.",
-    "runtime_budget": {
-      "writers": "No new writer, table, stored key or schedule.",
-      "trigger": "Unchanged startup backfill; the reader stays read-only, now looking at every event type for binding boundaries.",
-      "hosted_count_and_bytes": "A fourth element, the older last arrival id (<=64 B of text), in _pool_risk_older_writer_binding_bounds: under 80 B per paper summary, under 240 B for three pools. Returned rows stay inside the 5000-row and 32 MiB caps.",
-      "growth_per_day": "0 B.",
-      "cap": "64 B id cap, once per summary.",
-      "retention_cleanup": "Leaves with the summary on retirement; stripped from the served view."
-    },
+    "runtime_budget": {"writers": "No new writer, table, stored key or schedule.", "trigger": "Unchanged startup backfill; the reader stays read-only, now looking at every event type for binding boundaries.", "hosted_count_and_bytes": "A fourth element, the older last arrival id (<=64 B of text), in _pool_risk_older_writer_binding_bounds: under 80 B per paper summary, under 240 B for three pools. Returned rows stay inside the 5000-row and 32 MiB caps.", "growth_per_day": "0 B.", "cap": "64 B id cap, once per summary.", "retention_cleanup": "Leaves with the summary on retirement; stripped from the served view."},
     "manifest_sync_required": true
   },
   "r63": {
