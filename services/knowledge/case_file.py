@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -215,6 +216,30 @@ def search_timeout_seconds(env: Optional[Mapping[str, str]] = None) -> float:
     if value != value:  # NaN
         value = SEARCH_TIMEOUT_DEFAULT
     return min(max(value, SEARCH_TIMEOUT_BOUNDS[0]), SEARCH_TIMEOUT_BOUNDS[1])
+
+
+# One retry, and only for a transient timeout of the evidence query.  Search writes a query-log row for
+# every query it serves, so an attempt whose response was lost may leave its own row under the same request_id.
+SEARCH_QUERY_MAX_ATTEMPTS = 2
+SEARCH_RETRY_BACKOFF_SECONDS = 0.25
+
+
+def _is_search_timeout(reason: str) -> bool:
+    return reason.startswith("owner_timeout:") or reason == "http_504:search_timeout"
+
+
+def _search_query(endpoint: Optional[OwnerEndpoint], *, tenant_id: str, body: dict,
+                  sleep: Callable[[float], None]) -> Any:
+    """POST the identical evidence query, at most twice; the last failure is the one reported."""
+    timeout = search_timeout_seconds()
+    for attempt in range(1, SEARCH_QUERY_MAX_ATTEMPTS + 1):
+        try:
+            return http_json(endpoint, "/api/search/v2/query", tenant_id=tenant_id,
+                             method="POST", body=body, timeout=timeout)
+        except OwnerUnavailable as exc:
+            if attempt == SEARCH_QUERY_MAX_ATTEMPTS or not _is_search_timeout(exc.reason):
+                raise
+            sleep(SEARCH_RETRY_BACKOFF_SECONDS)
 
 
 def _clip(text: Any, limit: int) -> str:
@@ -2306,7 +2331,7 @@ def _select_evidence_items(candidates: Sequence[dict], terms: Sequence[str]) -> 
 
 
 def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets, g: _Group,
-              facts: Optional[_Group] = None) -> None:
+              facts: Optional[_Group] = None, *, sleep: Callable[[float], None] = time.sleep) -> None:
     question = build_evidence_question(
         subject,
         registry_underlyings=facts.known_underlyings if facts else (),
@@ -2345,8 +2370,7 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
     # Keep the request that was actually sent even when Search returns nothing or is unavailable.
     g.search = {"search_query": query, "search_request_id": body["request_id"]}
     try:
-        resp = http_json(owners.search, "/api/search/v2/query", tenant_id=subject.tenant_id,
-                         method="POST", body=body, timeout=search_timeout_seconds()) or {}
+        resp = _search_query(owners.search, tenant_id=subject.tenant_id, body=body, sleep=sleep) or {}
     except OwnerUnavailable as exc:
         # Keep only exact refusal codes and the timeout signal the probe already rejects.
         # Other HTTP detail can contain arbitrary owner text.
@@ -2457,17 +2481,19 @@ def _digest(body: dict) -> str:
 def compose_case_file(subject: Subject, caller: Caller, owners: Owners, *,
                       budgets: Budgets = Budgets(),
                       now: Optional[Callable[[], datetime]] = None,
-                      record_search_request: bool = False) -> dict:
+                      record_search_request: bool = False,
+                      sleep: Callable[[float], None] = time.sleep) -> dict:
     """Compose a schema-valid case file; raises CaseFileError when the subject is unusable.
 
     ``record_search_request`` (meeting composer only) adds the bounded Search request actually sent to the
-    evidence group even when it returned nothing; the default output stays exactly schema-conformant."""
+    evidence group even when it returned nothing; the default output stays exactly schema-conformant.
+    ``sleep`` waits out the backoff before the single Search timeout retry."""
     _validate(subject, caller)
     groups = {n: _Group(n) for n in GROUPS}
     subject = _facts(subject, owners, budgets, groups["facts"]) or subject
     _history(subject, caller, owners, budgets, groups["similar_history"])
     _lessons(subject, caller, owners, budgets, groups["lessons"])
-    _evidence(subject, caller, owners, budgets, groups["evidence"], groups["facts"])
+    _evidence(subject, caller, owners, budgets, groups["evidence"], groups["facts"], sleep=sleep)
     rendered = {n: g.render(budgets, record_search_request) for n, g in groups.items()}
     # total character budget: trim tail items from the largest group until it fits
     def size() -> int:
