@@ -112,7 +112,12 @@ def _ledger_currency_facts(raw, binding_id):
             facts.update(codes(ledger, "pnl_currency", "currency", "quote_currency"))
     refs = list(raw.get("mark_refs") or [])
     for observation in raw.get("quarter_equity_observations") or []:
-        if not isinstance(observation, dict) or observation.get("status") != "known" or not own(observation):
+        if not isinstance(observation, dict) or observation.get("status") != "known":
+            continue
+        # A sample proves a currency only for its own tenant, runtime and authorized binding.
+        if (observation.get("runtime_id") != raw.get("runtime_id")
+                or observation.get("tenant_id") not in (None, raw.get("tenant_id"))
+                or (binding_id and observation.get("binding_id") not in allowed)):
             continue
         if raw.get("pnl_at") and observation.get("as_of") and observation.get("as_of") != raw.get("pnl_at"):
             continue
@@ -454,7 +459,12 @@ def _proven_flat_paper_book(raw, binding_id, *, binding=None):
         obs_allowed = allowed & set(book_lineage)
     book_positions = facts.get("positions", book.get("positions"))
     if (not isinstance(book_positions, list) or len(book_positions) != 0
+            or book.get("positions") not in (None, [])
             or raw.get("positions") not in (None, [])
+            # The owner drops all three when its book is current and flat.
+            or raw.get("positions_by_underlying") not in (None, {})
+            or raw.get("positions_status") not in (None, "")
+            or raw.get("positions_unavailable_reason") not in (None, "")
             or type(raw.get("position_count")) is not int or raw.get("position_count") != 0):
         return None
 

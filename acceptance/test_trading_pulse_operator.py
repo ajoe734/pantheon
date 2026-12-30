@@ -2443,6 +2443,19 @@ def _tie_without_equity(raw, obs):
     _drop_equity(raw["quarter_equity_observations"][-1], substitute=True)
 
 
+def _currency_only_from_earlier_sample(raw, obs, *, drop=(), **patch):
+    """Qinghe's own facts name no currency; only an added earlier sample does."""
+    raw.pop("_currency_by_symbol")
+    raw["last_fill"].pop("currency")
+    _tie(raw, obs, as_of="2026-12-07T23:34:59Z", currency="TWD", **patch)
+    for key in drop:
+        raw["quarter_equity_observations"][-1].pop(key)
+
+
+_HELD = {"2330.TWSE": {"net_delta_units": 10, "instruments": [
+    {"kind": "cash_share", "quantity": 10, "multiplier": 1, "currency": "TWD"}]}}
+
+
 # One Qinghe-only source mutation each, shared by the formal and browser witnesses.
 PAUSED_SOURCE_MUTATIONS = {
     "obs_cash_one": lambda b, r, o: o.update(cash=1),
@@ -2475,6 +2488,20 @@ PAUSED_SOURCE_MUTATIONS = {
     "obs_as_of_2099_without_collected_at": lambda b, r, o: (r.pop("collected_at"),
                                                            o.update(as_of="2099-01-01T00:00:00Z")),
     "last_fill_after_valuation_before_book": lambda b, r, o: r["last_fill"].update(at="2026-12-07T23:36:00Z"),
+    "currency_from_foreign_tenant_obs": lambda b, r, o: _currency_only_from_earlier_sample(
+        r, o, tenant_id="foreign"),
+    "currency_from_foreign_runtime_obs": lambda b, r, o: _currency_only_from_earlier_sample(
+        r, o, runtime_id="foreign"),
+    "currency_from_unattributed_runtime_obs": lambda b, r, o: _currency_only_from_earlier_sample(
+        r, o, drop=("runtime_id",)),
+    "currency_from_unbound_obs": lambda b, r, o: _currency_only_from_earlier_sample(
+        r, o, drop=("binding_id",)),
+    "held_underlying_beside_flat_book": lambda b, r, o: r.update(positions_by_underlying=copy.deepcopy(_HELD)),
+    "positions_status_unavailable": lambda b, r, o: r.update(
+        positions_status="unavailable", positions_unavailable_reason="ledger_book_superseded"),
+    "positions_unavailable_reason_only": lambda b, r, o: r.update(
+        positions_unavailable_reason="ledger_book_superseded"),
+    "book_holds_positions": lambda b, r, o: r["ledger_book"].update(positions=[{"symbol": "2330.TWSE"}]),
     "valuation_failure": lambda b, r, o: r.update(
         _valuation_failure={"code": "marks_unavailable", "at": "2026-12-08T00:00:00Z"}),
 }
@@ -2522,6 +2549,16 @@ def test_formal_witness_accepts_product_two_member_subtotal(mutation, scalar):
     world = _build_bff_pulse_world(people, bindings, raws)
     group, = world["pulse"]["summary"]["pnl_groups"]
     assert group["value"] == pytest.approx(TWO_MEMBER_SUBTOTAL, abs=1e-6)
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert report["passed"], report
+
+
+def test_formal_witness_takes_currency_from_an_authorized_earlier_sample():
+    people, bindings, raws = paused_three_row_world()
+    _currency_only_from_earlier_sample(*_qinghe(bindings, raws)[1:])
+    world = _build_bff_pulse_world(people, bindings, raws)
+    group, = world["pulse"]["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == 3
     report = probe.check(after_close_fetcher(world), "tenant-dev")
     assert report["passed"], report
 
