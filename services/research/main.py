@@ -2356,14 +2356,19 @@ def _retrain_call(
     """One authenticated owner call.
 
     The service credential is read at call time from its mounted file, so a
-    rotated token is picked up without a restart.  Idempotent GET calls retry
-    transient transport errors (URLError, TimeoutError, OSError) and HTTP
-    502/503/504 up to 3 total attempts with total backoff capped at <= 2.0s.
-    Non-GET methods, 4xx responses, non-transient 5xx responses, ValueError,
-    and missing credentials fail closed immediately without retry.  A missing
-    credential, a transport error, a 401/403 or a 5xx fails the run at
-    ``step``; any other 4xx is the owner's rejection and is returned to the
-    caller as such.
+    rotated token is picked up without a restart.  All calls default to a
+    single attempt (``max_attempts=1``) so existing caller deadlines, per-read
+    timeout caps (such as ``_alpha_registry_reader``), and outer polling or
+    allocation loops are preserved without stacking retries.  Idempotent GET
+    callers that explicitly opt in via ``max_attempts`` (capped at
+    ``_RETRAIN_GET_MAX_ATTEMPTS=3``) retry transient transport errors
+    (URLError, TimeoutError, OSError) and HTTP 502/503/504 with total backoff
+    capped at <= 2.0s and injectable ``sleep``.  Non-GET methods, 4xx
+    responses, non-transient 5xx responses, ValueError, and missing
+    credentials always fail closed on a single attempt without retry, even if
+    ``max_attempts > 1`` is passed.  A missing credential, a transport error,
+    a 401/403 or a 5xx fails the run at ``step``; any other 4xx is the
+    owner's rejection and is returned to the caller as such.
     """
     from services.service_token_file import configured_service_token
 
@@ -2387,7 +2392,7 @@ def _retrain_call(
 
     is_idempotent_get = str(method or "").strip().upper() == "GET"
     if is_idempotent_get:
-        raw_attempts = _RETRAIN_GET_MAX_ATTEMPTS if max_attempts is None else int(max_attempts)
+        raw_attempts = 1 if max_attempts is None else int(max_attempts)
         total_attempts = max(1, min(raw_attempts, _RETRAIN_GET_MAX_ATTEMPTS))
         backoffs = tuple(retry_backoffs) if retry_backoffs is not None else _RETRAIN_GET_RETRY_BACKOFFS
         sleep_fn = sleep if sleep is not None else (_RETRAIN_GET_RETRY_SLEEP or time.sleep)
@@ -4048,6 +4053,7 @@ def _template_search_context(
     persona = _retrain_call(
         step="template_mandate", service="persona", method="GET", tenant_id=tenant_id,
         token_variable="RESEARCH_PERSONA_SERVICE_TOKEN",
+        max_attempts=_RETRAIN_GET_MAX_ATTEMPTS,
         url=f"{persona_url}/api/personas/{urllib.parse.quote(demand['persona_id'], safe='')}")
     if persona.get("tenant_id") != tenant_id or persona.get("persona_id") != demand["persona_id"]:
         raise ValueError("template_mandate_owner_mismatch")
@@ -4060,7 +4066,9 @@ def _template_search_context(
     registry_url = os.getenv("PANTHEON_REGISTRY_URL", "http://registry:8087").rstrip("/")
     templates = _retrain_call(
         step="template_registry", service="registry", method="GET", tenant_id=tenant_id,
-        token_variable="RESEARCH_REGISTRY_SERVICE_TOKEN", url=f"{registry_url}/api/registry/alpha-templates?scope=time_series")
+        token_variable="RESEARCH_REGISTRY_SERVICE_TOKEN",
+        max_attempts=_RETRAIN_GET_MAX_ATTEMPTS,
+        url=f"{registry_url}/api/registry/alpha-templates?scope=time_series")
     return {"universe": universe, "dataset": dataset, "templates": templates}
 
 

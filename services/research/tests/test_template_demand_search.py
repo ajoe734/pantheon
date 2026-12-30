@@ -3382,6 +3382,7 @@ def test_retrain_call_get_retries_transient_errors_then_succeeds(
         url=url,
         tenant_id='tenant-a',
         token_variable='RESEARCH_PERSONA_SERVICE_TOKEN',
+        max_attempts=module._RETRAIN_GET_MAX_ATTEMPTS,
         sleep=sleeps.append,
     )
     assert result == HOSTED_PERSONA
@@ -3414,6 +3415,7 @@ def test_retrain_call_get_exhausted_raises_exact_retrain_failure(
             url=url,
             tenant_id='tenant-a',
             token_variable='RESEARCH_PERSONA_SERVICE_TOKEN',
+            max_attempts=module._RETRAIN_GET_MAX_ATTEMPTS,
             sleep=sleeps.append,
         )
     assert exc_info.value.step == 'template_mandate'
@@ -3482,6 +3484,7 @@ def test_retrain_call_non_get_never_retries(tmp_path, monkeypatch, configured_ow
             tenant_id='tenant-a',
             token_variable='RESEARCH_REGISTRY_SERVICE_TOKEN',
             body={'ok': True} if method != 'DELETE' else None,
+            max_attempts=module._RETRAIN_GET_MAX_ATTEMPTS,
             sleep=sleeps.append,
         )
     assert exc_info.value.step == 'register_candidate'
@@ -3527,6 +3530,7 @@ def test_retrain_call_4xx_and_non_transient_500_never_retry(
             url=url,
             tenant_id='tenant-a',
             token_variable='RESEARCH_PERSONA_SERVICE_TOKEN',
+            max_attempts=module._RETRAIN_GET_MAX_ATTEMPTS,
             sleep=sleeps.append,
         )
     if expected_exc_name == '_OwnerRejection':
@@ -3559,6 +3563,7 @@ def test_retrain_call_value_error_and_missing_token_fail_closed_without_retry(
             url='http://persona:8002/api/personas/p-1',
             tenant_id='tenant-a',
             token_variable='RESEARCH_PERSONA_SERVICE_TOKEN',
+            max_attempts=module._RETRAIN_GET_MAX_ATTEMPTS,
             sleep=sleeps.append,
         )
     assert exc_info.value.step == 'template_mandate'
@@ -3576,6 +3581,7 @@ def test_retrain_call_value_error_and_missing_token_fail_closed_without_retry(
             url='http://persona:8002/api/personas/p-1',
             tenant_id='tenant-a',
             token_variable='RESEARCH_PERSONA_SERVICE_TOKEN',
+            max_attempts=module._RETRAIN_GET_MAX_ATTEMPTS,
             sleep=sleeps.append,
         )
     assert exc_info.value.step == 'template_mandate'
@@ -3637,3 +3643,127 @@ def test_template_search_context_recovers_from_transient_template_mandate_urlerr
     assert len(registry_calls) == 0
     assert sleeps == [0.5, 1.0]
     assert sum(sleeps) <= 2.0
+
+    # Case C: single URLError on template_registry recovers cleanly; exhausted fails with step="template_registry".
+    persona_calls.clear()
+    registry_calls.clear()
+    sleeps.clear()
+
+    def registry_recover_urlopen(request, timeout):
+        if '/api/personas/' in request.full_url:
+            persona_calls.append(request.full_url)
+            return _fake_json_response(HOSTED_PERSONA)
+        assert '/api/registry/alpha-templates' in request.full_url
+        registry_calls.append(request.full_url)
+        if len(registry_calls) == 1:
+            raise urllib.error.URLError('registry reload')
+        return _fake_json_response(entries('qlib_alpha158:KMID'))
+
+    monkeypatch.setattr(urllib.request, 'urlopen', registry_recover_urlopen)
+    ctx = module._template_search_context(demand)
+    assert len(persona_calls) == 1
+    assert len(registry_calls) == 2
+    assert sleeps == [0.5]
+    assert len(ctx['templates']) == 1
+
+    persona_calls.clear()
+    registry_calls.clear()
+    sleeps.clear()
+
+    def registry_exhausted_urlopen(request, timeout):
+        if '/api/personas/' in request.full_url:
+            persona_calls.append(request.full_url)
+            return _fake_json_response(HOSTED_PERSONA)
+        assert '/api/registry/alpha-templates' in request.full_url
+        registry_calls.append(request.full_url)
+        raise urllib.error.URLError('registry still down')
+
+    monkeypatch.setattr(urllib.request, 'urlopen', registry_exhausted_urlopen)
+    with pytest.raises(module._RetrainFailure) as exc_info:
+        module._template_search_context(demand)
+    assert exc_info.value.step == 'template_registry'
+    assert len(persona_calls) == 1
+    assert len(registry_calls) == 3
+    assert sleeps == [0.5, 1.0]
+    assert sum(sleeps) <= 2.0
+
+
+@pytest.mark.parametrize('error_kind', ['URLError', 'TimeoutError', 'OSError', 502, 503, 504])
+def test_retrain_call_get_defaults_to_single_attempt_without_retry(
+    tmp_path, monkeypatch, configured_owners, error_kind
+):
+    import urllib.request
+
+    module = _load_service_module(data_dir=str(tmp_path))
+    url = 'http://registry:8087/api/registry/strategy-artifacts/art-1'
+    attempts = []
+    sleeps = []
+
+    def fake_urlopen(request, timeout):
+        attempts.append(request.get_method())
+        raise _make_transient_error(error_kind, url)
+
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    with pytest.raises(module._RetrainFailure) as exc_info:
+        module._retrain_call(
+            step='read_alpha_gate',
+            service='registry',
+            method='GET',
+            url=url,
+            tenant_id='tenant-a',
+            token_variable='RESEARCH_REGISTRY_SERVICE_TOKEN',
+            sleep=sleeps.append,
+        )
+    assert exc_info.value.step == 'read_alpha_gate'
+    assert attempts == ['GET']
+    assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    'start_at,expected_timeout,expected_end',
+    [
+        (0.0, 1.0, 1.0),
+        (1.9, 0.1, 2.0),
+    ],
+)
+def test_alpha_registry_reader_preserves_board_deadline_and_single_read_cap(
+    tmp_path, monkeypatch, configured_owners, start_at, expected_timeout, expected_end
+):
+    import urllib.request
+
+    module = _load_service_module(data_dir=str(tmp_path))
+    now = [0.0]
+    sleeps = []
+    calls = []
+
+    def fake_sleep(dt):
+        sleeps.append(dt)
+        now[0] += dt
+
+    monkeypatch.setattr(module.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(module.time, 'sleep', fake_sleep)
+    monkeypatch.setattr(module, '_RETRAIN_GET_RETRY_SLEEP', fake_sleep)
+
+    reader = module._alpha_registry_reader('tenant-a')
+    now[0] = start_at
+
+    def fake_urlopen(request, timeout):
+        calls.append((now[0], timeout, request.get_method()))
+        now[0] += timeout
+        raise TimeoutError('registry read timed out')
+
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    result = reader('strategy-artifacts', 'art-1')
+    assert result == {}
+    assert len(calls) == 1
+    assert calls[0][0] == pytest.approx(start_at)
+    assert calls[0][1] == pytest.approx(expected_timeout)
+    assert calls[0][2] == 'GET'
+    assert sleeps == []
+    assert now[0] == pytest.approx(expected_end)
+    assert now[0] <= 2.0 + 1e-9
+
+    if start_at == 1.9:
+        second = reader('strategy-artifacts', 'art-2')
+        assert second == {}
+        assert len(calls) == 1

@@ -5,6 +5,7 @@
   "target_repo": "pantheon",
   "base_branch": "dev",
   "base_sha": "1eb3693506c3c48041080ba8e3e372c8bb7cee54",
+  "pr_number": 9548,
   "problem_register_refs": [
     "docs/operations/problem-register.md:1391",
     "docs/operations/problem-register.md:1476"
@@ -19,7 +20,22 @@
     "step": "template_mandate",
     "failure": "template_search_unavailable:_RetrainFailure caused by single URLError during container reload"
   },
+  "review_remediation": {
+    "reopened_head_sha": "fb0d470be52e3b602e79a18ed54a0068d2e27158",
+    "finding": "_retrain_call defaulted all GET calls to 3 attempts reusing the full timeout, exceeding _alpha_registry_reader's 2.0s board deadline and 1.0s per-read cap at both t=0.0 and t=1.9.",
+    "fix": [
+      "Changed _retrain_call default for GET requests from _RETRAIN_GET_MAX_ATTEMPTS to 1 so all non-opted-in callers keep their existing single-attempt deadlines and per-read caps without stacking retries.",
+      "Explicitly opted in only _template_search_context GET calls (step=template_mandate and step=template_registry) with max_attempts=_RETRAIN_GET_MAX_ATTEMPTS.",
+      "Left _alpha_registry_reader and all other _retrain_call call sites unchanged.",
+      "Added default single-attempt GET test, template_registry recovery/exhaustion test, and _alpha_registry_reader board-deadline regression tests for t=0.0 (1 call, timeout=1.0, ends t=1.0) and t=1.9 (1 call, timeout=0.1, ends t=2.0, subsequent call at deadline skipped)."
+    ]
+  },
   "retry_policy": {
+    "default_max_attempts": 1,
+    "opted_in_callers": [
+      "_template_search_context:template_mandate",
+      "_template_search_context:template_registry"
+    ],
     "max_attempts": 3,
     "retry_backoffs_seconds": [
       0.5,
@@ -67,34 +83,39 @@
   "manifest_sync_required": false,
   "hosted_writes": 0,
   "runtime_budget": {
-    "cadence": "On existing idempotent GET calls in _retrain_call only (no new schedule or background job)",
+    "cadence": "On explicitly opted-in idempotent GET calls in _template_search_context only (no new schedule or background job)",
     "new_schedules": 0,
     "new_persistent_writers": 0,
     "additional_hosted_bytes_per_day": 0,
-    "cap": "At most 3 total attempts and <= 2.0s cumulative backoff per GET call",
+    "cap": "At most 3 total attempts and <= 2.0s cumulative backoff per opted-in GET call; all other GET calls default to 1 attempt",
     "cleanup": "None required; no persistent state added"
   },
   "validation": [
     {
-      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/tests/test_template_demand_search.py -k \"retrain_call or recovers_from_transient_template_mandate\"",
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/tests/test_template_demand_search.py -k \"retrain_call or recovers_from_transient_template_mandate or alpha_registry_reader\"",
       "exit_code": 0,
-      "summary": "54 passed, 148 deselected, 653 warnings in 35.23s"
+      "summary": "62 passed, 148 deselected, 749 warnings in 70.42s (0:01:10)"
     },
     {
-      "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/tests/test_alpha_owner_gate_readback.py services/research/tests/test_template_search_process.py services/research/tests/test_retrain_oos_gate.py services/research/tests/test_family_state_frequency.py",
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/tests/test_alpha_owner_gate_readback.py services/research/tests/test_family_state_frequency.py services/research/tests/test_template_search_process.py",
       "exit_code": 0,
-      "summary": "34 passed, 366 warnings in 249.45s (0:04:09)"
+      "summary": "33 passed, 339 warnings in 105.88s (0:01:45)"
     },
     {
-      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/tests/test_template_demand_search.py -k \"test_real_persona_reconcile_entry or test_template_runs_use_existing or test_real_worker_records_owner_failure or test_unconfigured_search_keeps_collector\"",
+      "command": "git diff --check",
       "exit_code": 0,
-      "summary": "5 passed, 197 deselected, 65 warnings in 58.13s"
+      "summary": "clean (no whitespace or conflict-marker issues)"
+    },
+    {
+      "command": "python3 -m py_compile services/research/main.py services/research/tests/test_template_demand_search.py",
+      "exit_code": 0,
+      "summary": "syntax OK"
     }
   ],
   "notes": [
-    "All verification executed offline with injected sleep and local fixtures; zero hosted writes performed.",
-    "Earlier concurrent pytest runs (task-58 and task-59) timed out with exit 124 under host load (21.25 load avg on 12 vCPUs) and are excluded from passed counts; sequential runs above all exited 0.",
-    "Full test_template_demand_search.py (202 tests) will execute in CI Service suites."
+    "All verification executed offline with injected sleep, fake monotonic clock, and local fixtures; zero hosted writes performed.",
+    "Non-opted-in GET callers (including _alpha_registry_reader) stay at 1 attempt and preserve original deadlines and per-read timeout caps.",
+    "Full test_template_demand_search.py (210 tests) will execute in CI Service suites."
   ],
   "files_changed": [
     "services/research/main.py",
