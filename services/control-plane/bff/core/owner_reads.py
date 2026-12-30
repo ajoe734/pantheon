@@ -167,6 +167,7 @@ class ReadSnapshots:
         self.entries = OrderedDict()
         self._entry_deadlines: dict[Any, Optional[float]] = {}
         self.inflight = {}
+        self.retired = OrderedDict()
         self.bytes = 0
         with _snapshot_pools_lock:
             _snapshot_pools.add(self)
@@ -175,6 +176,7 @@ class ReadSnapshots:
         with self.lock:
             self.entries.clear()
             self._entry_deadlines.clear()
+            self.retired.clear()
             self.bytes = 0
 
     def _prune(self, now):
@@ -184,6 +186,28 @@ class ReadSnapshots:
                 del self.entries[key]
                 self._entry_deadlines.pop(key, None)
                 self.bytes -= size
+        for mark, (expires, _, _) in list(self.retired.items()):
+            if now >= expires:
+                del self.retired[mark]
+
+    def retire(self, mark, version, strip):
+        """Apply a confirmed write: ``strip(key, value)`` drops what it superseded.
+
+        Retained entries are rewritten in place (same TTL, order and charge,
+        which can only overcount). The bounded mark applies the same strip to
+        reads that started before the write and are remembered after it.
+        """
+        with self.lock:
+            now = self.clock()
+            self._prune(now)
+            old = self.retired.pop(mark, None)
+            if old is not None and old[1] > version:
+                _, version, strip = old
+            self.retired[mark] = (now + self.ttl, version, strip)
+            while len(self.retired) > self.limit:
+                self.retired.popitem(last=False)
+            for key, (expires, value, size) in list(self.entries.items()):
+                self.entries[key] = (expires, strip(key, value), size)
 
     def lookup(self, key):
         """Last-good lookup without joining in-flight reads or extending TTL/FIFO."""
@@ -219,6 +243,8 @@ class ReadSnapshots:
                 self.bytes -= old[2]
             if size > self.bytes_limit or self.clock() >= now + self.ttl:
                 return
+            for _, _, strip in self.retired.values():
+                value = strip(key, value)
             while self.entries and (len(self.entries) >= self.limit or self.bytes + size > self.bytes_limit):
                 old_key, (_, _, old_size) = self.entries.popitem(last=False)
                 self._entry_deadlines.pop(old_key, None)

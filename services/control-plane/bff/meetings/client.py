@@ -98,6 +98,23 @@ def _inbox_owner_last_good(owner, tenant_id, identity, items, surface):
     return items, surface
 
 
+def retire_human_inbox_ticket(receipt: Mapping[str, Any]) -> None:
+    """After a successful meeting-action PATCH, stop failure fallbacks from
+    offering older revisions of that one ticket to any caller in its tenant."""
+    tenant, ticket_id, revision = (receipt.get(k) for k in ("tenant_id", "ticket_id", "revision"))
+    if not (tenant and ticket_id and isinstance(revision, int)):
+        return
+
+    def strip(key, value):
+        if key[:2] != (tenant, "research"):
+            return value
+        items = [row for row in value["items"]
+                 if row["ticket_id"] != ticket_id or (row.get("revision") or 0) >= revision]
+        return value if len(items) == len(value["items"]) else dict(value, items=items)
+
+    _INBOX_MEETING_SNAPSHOTS.retire((tenant, ticket_id), revision, strip)
+
+
 def _inbox_meetings_surface(snapshot_at, surfaces, **extra):
     states = [s["status"] for s in surfaces.values()]
     surface = {"status": "ok" if all(s == "ok" for s in states) else "degraded" if any(
