@@ -1,6 +1,6 @@
 {
   "task_id": "DEV-FIX-51F0EDBD8F8E03ED",
-  "owner": "Claude",
+  "owner": "Antigravity",
   "reviewer": "Codex2",
   "problem_class": "same-task-wip-blocks-native-worktree-lease",
   "baseline": "75bd04a87d (origin/dev merged)",
@@ -15,12 +15,14 @@
     "The lease binding check is shared with the scope-amendment proof instead of duplicated."
   ],
   "validation": {
-    "focused": "pytest -q -p no:cacheprovider .orchestrator/rewrite/test_worker_workspace.py .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_supervisor.py::{LostLeaseWorkspaceRecoveryTests,LostLeaseWorktreeRecoveryEligibilityTests,CrossRepositoryWorkerWorkspaceTests}: 193 passed, 181 subtests passed, exit 0 (index lock and lost-lease recovery regressions included)",
-    "supervisor": ".orchestrator/test_supervisor.py: 518 passed, 0 failed, two batches (289 + 229), exit 0 (round 15)",
+    "workspace_non_recovery": "test_worker_workspace.py -k 'not RecoveryCurrentbaseDeliveryTests': 84 passed, 42 subtests passed in 56.06s, exit 0 (includes ReviewIndexLockTests, RecoveryWorktreeQuarantineTests, RecoveryWorktreeCleanRetryTests, OwnerWipResumeAutostashTests, CodexWorkerCatalogCleanupTests, WorkerTempDirTests, WorkerWorkspaceModuleTests)",
+    "recovery_currentbase": "test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests: 101 passed, 305 subtests passed in 378.48s, exit 0 (round 16)",
+    "recovery_and_storage": "test_host_storage.py, test_worker_recovery.py, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 67 passed, 139 subtests passed in 63.01s, exit 0 (round 16)",
+    "supervisor": ".orchestrator/test_supervisor.py: Batch 1 (20 classes): 289 passed, 112 subtests passed in 156.96s, exit 0; Batch 2 (23 classes): 228 passed, 106 subtests passed, 1 failed (EROFS under read-only /tmp/pantheon-worker-temp). Same single queue-consumer test with mktemp -d /var/tmp TMPDIR: 1 passed in 14.00s, exit 0.",
     "shared_quota": "31 passed (first round, not rerun)",
     "dev_plan": "765 passed, 38 skipped (first round, not rerun)",
-    "known_failure": "None open. The earlier failure of the real queue consumer test is resolved in review_round_15.",
-    "diff_budget": "see handoff; computed on the final head"
+    "known_failure": "None in product/tooling code. Under dispatched TMPDIR (/tmp/pantheon-worker-temp), RealProcessReviewHandoffRecoveryFlowTests::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart fails with OSError EROFS writing fake_worker_evidence.json; same test passes under /var/tmp TMPDIR. Same-head CI remains required.",
+    "diff_budget": "see handoff; computed on the final committed head"
   },
   "manifest_sync_required": true,
   "runtime_budget": {
@@ -273,5 +275,28 @@
       "supervisor": "518 passed (289 passed, 112 subtests; 229 passed, 106 subtests), exit 0",
       "environment": "TMPDIR was a mktemp -d directory under /var/tmp. With the dispatched TMPDIR under /tmp/pantheon-worker-temp the successor sandbox mounts that root read-only (worker_runner.bind_worker_sandbox), so the fake worker cannot write its evidence file and the single test fails with EROFS. Same-head CI remains required."
     }
+  },
+  "review_round_16": {
+    "base_head": "da1cd327f9107e2757f50674537547918bb7553e",
+    "merged_origin_dev": "d976ce43428d756c8a463c89cf5392a631f2c48c",
+    "commits": [
+      "86b9f5aea3",
+      "2e5debf357",
+      "d0a60833db"
+    ],
+    "fixes": [
+      "Finding 1: Added _record_layers and _extract_layer_task_ids; updated worker_workspace_task_id to fail closed on any contradicting/malformed task_id, workspace_task_id, or task.id (removing metadata override precedence); added active queue-event identity check at start of prepare_worker_workspace before worktree creation, context writes, or lease mutation.",
+      "Finding 2: Added _lease_is_occupied and _conflicting_lease_refusal across _owner_lease_refusal, _checkout_writer_refusal, _original_checkout_refusal, and _review_index_authority. Extended _delivery_intent, _named_task_ids, _delivery_task_ids, _activity_touching, active_worker_workspace_roots, _delivery_contradicts, _run_exit_proven, _prior_run_state, and _resume_conflict_refusal to inspect outer record, metadata, intent, intent.metadata, request_snapshot, request_snapshot.metadata, and lease consistently (including released-only prior events and foreign workspace_task_id leases regardless of path).",
+      "Finding 3: Added _branch_version and _branch_continues_lease; enforced version monotonicity and commit ancestry across same and different paths in _original_checkout_refusal while keeping clean forward -vN continuation. Checked real uncommitted work on a present leased checkout before branch inheritance so the expected uncommitted-work refusal message is preserved."
+    ],
+    "new_regressions": "3 tests (60 subtests) in RecoveryCurrentbaseDeliveryTests via _planned_exit_resume (normal and review-requeue): test_request_workspace_task_id_contradiction_with_held_writer, test_cross_layer_identity_and_lease_occupancy_refuse, test_different_path_lease_requires_version_and_commit_inheritance. Refusals assert zero launches, unchanged leases and trees, zero archives/briefs; legitimate control asserts single launch preserving staged, unstaged, and untracked files.",
+    "validation": {
+      "workspace_non_recovery": "84 passed, 42 subtests passed in 56.06s, exit 0",
+      "recovery_currentbase": "101 passed, 305 subtests passed in 378.48s, exit 0",
+      "recovery_and_storage": "67 passed, 139 subtests passed in 63.01s, exit 0",
+      "supervisor": "Batch 1 (20 classes): 289 passed, 112 subtests passed in 156.96s, exit 0; Batch 2 (23 classes): 228 passed, 106 subtests passed, 1 failed (EROFS); queue-consumer test under /var/tmp TMPDIR: 1 passed in 14.00s, exit 0",
+      "environment": "Under dispatched TMPDIR (/tmp/pantheon-worker-temp), RealProcessReviewHandoffRecoveryFlowTests::test_real_runner_queue_consumer_launches_exactly_one_owner_across_restart fails with OSError [Errno 30] Read-only file system writing fake_worker_evidence.json; same test passes under mktemp -d /var/tmp TMPDIR. Same-head CI remains required."
+    },
+    "retained_obligations": "OPS-HEALTH-REFRESH-AFTER-PRUNE-20261227 retains its delivery and external acceptance. manifest_sync_required=true and runtime_budget/proposed_manifest_entry retained untouched; docs/operations/storage-manifest.json not modified."
   }
 }
