@@ -2288,7 +2288,7 @@ if connector_id == "tw-finmind-broker-daily-report":
  os.environ.get("SOURCE_INGEST_BOUNDED_TRADE_DATE", "").strip()[:10]
  or latest_published_broker_session(session_now, is_session_day=_is_fm_day).isoformat()
  )
- _batch_errors = [e for e in (finmind_selected_batch_error(x, receipts, all_records, bool(_sel_fids or _sel_rd)) for x in sorted(_sched_rids or run_ids)) if e]
+ _batch_errors = []
  def _fm_accept(rec):
   if rec.get("connector_id") != connector_id or finmind_record_run_id(rec) not in run_ids:
    return False
@@ -2310,6 +2310,10 @@ if connector_id == "tw-finmind-broker-daily-report":
   "FinMind bounded refresh status=partial: "
   f"covered={covered_syms} missing={missing_syms}; not accepted as fresh"
   )
+ for _rid in sorted(_sched_rids or run_ids):
+  _error = finmind_selected_batch_error(_rid, receipts, all_records, bool(_sel_fids or _sel_rd))
+  if _error:
+   raise SystemExit(_error)
 def canonical_taiwan_symbol(value):
  symbol, suffix = value.upper().rsplit(".", 1)
  if suffix in {"TW", "TWSE"}:
@@ -2649,14 +2653,14 @@ def finmind_batch_storage_error(record, receipts, session, freshness=None, lates
  latest, run = (state.get(k) if isinstance(state.get(k), dict) else {} for k in ("latest_receipt", "latest_run"))
  check = lambda rec, run_id, last_run, fresh: chip_receipt_storage_error(
  "tw-finmind-broker-daily-report", "tw_broker_top", receipts, run_id, session, count(run_id), rec.get("metadata"), last_run, fresh, rec)
- # The newest state is judged first, whichever batch the record is of: the latest record, run and receipt must name
- # one batch that has a stored receipt, and only then do older batches rest on their own receipts.
- if not lid or latest.get("ingest_run_id") != lid or run.get("ingest_run_id") != lid or count(lid) is None:
-  return f"latest_source_record/latest_run/latest_receipt are not one receipted batch: {lid!r}/{run.get('ingest_run_id')!r}/{latest.get('ingest_run_id')!r}"
- if not rid or not finmind_coverage([latest_record], (), accept=lambda _: True, expected_date=session)[0]:
-  return f"latest_source_record or record does not state batch, stock and session {session!r} consistently"
+ # An older batch rests on its own receipts. The latest one (every caller also passes latest_record itself) is judged by
+ # the real readback: latest record, run and receipt must name one batch that has a stored receipt.
  if rid != lid:
   return check(record, rid, {"ingest_run_id": rid, "normalized_count": count(rid), "status": "completed"}, None)
+ if not lid or latest.get("ingest_run_id") != lid or run.get("ingest_run_id") != lid or count(lid) is None:
+  return f"latest_source_record/latest_run/latest_receipt are not one receipted batch: {lid!r}/{run.get('ingest_run_id')!r}/{latest.get('ingest_run_id')!r}"
+ if not finmind_coverage([latest_record], (), accept=lambda _: True, expected_date=session)[0]:
+  return f"latest_source_record does not state its batch, stock and session {session!r} consistently"
  job = lambda rec: ((rec.get("metadata") or {}).get("ingest_job") or {}).get("symbols")
  if job(record) != job(latest_record):
   return f"records of batch {rid!r} disagree on its job symbols: {job(record)!r} != {job(latest_record)!r}"

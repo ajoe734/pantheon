@@ -958,7 +958,10 @@ def test_undated_previous_partition_is_compared_with_stored_history(tmp_path) ->
     stored = [r.metadata for r in records]
     write("2026-12-22", [{**m, "date": "2026-12-22", "event_time": "2026-12-22", "normalized_row": {
         **m["normalized_row"], "date": "2026-12-22", "event_time": "2026-12-22", "session_chain": {}}} for m in stored])
-    write("2026-12-23", [{**m, "date": "", "normalized_row": {**m["normalized_row"], "date": ""}} for m in stored])
+    # The legacy format has neither a date nor a chain.
+    legacy = [{k: v for k, v in m["normalized_row"].items() if k != "session_chain"} for m in stored]
+    write("2026-12-23", [{**{k: v for k, v in m.items() if k != "session_chain"}, "date": "",
+                          "normalized_row": {**row, "date": ""}} for m, row in zip(stored, legacy)])
     with pytest.raises(SourceEvidenceError, match="holds only undated rows"):
         fetch(payload)
 

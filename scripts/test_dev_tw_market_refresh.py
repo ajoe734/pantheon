@@ -1472,6 +1472,11 @@ def _ssf_readback_evidence(readback: dict) -> tuple[dict, list[dict]]:
                     "connector_id": item["connector_id"], "session": day, "status": "chain_verified",
                     "matched_count": 1, "mismatched_count": 0}}
             freshness.setdefault("latest_run", {"ingest_run_id": run_id, "normalized_count": count, "status": "completed"})
+            stored = meta.get("normalized_row") or {}
+            if (stored.get("session_chain") or meta.get("session_chain")) and not (stored.get("raw_row") or meta.get("raw_row")):
+                # A stored row without a provider date states when it was acquired: the morning after its session.
+                after = datetime.fromisoformat(f"{day}T00:00:00+00:00") + timedelta(days=1)
+                meta.setdefault("ingest_time", after.strftime("%Y-%m-%dT%H:%M:%SZ"))
         stamp = latest.get("finished_at") or freshness.get("last_success_at") or latest.get("source_timestamp")
         if stamp:
             receipt.setdefault("finished_at", stamp)
@@ -1665,7 +1670,8 @@ def _preflight_readback(profile, session="2026-11-12", *, observed_at=None):
     return {"connectors": [{
         "connector_id": connector,
         "latest_source_record": {
-            "source_id": f"tw-taifex:{dataset}:test" if profile == CHIP_PROFILES[0] else "finmind:test",
+            "source_id": (f"tw-taifex:{dataset}:test" if profile == CHIP_PROFILES[0]
+                          else f"finmind-broker-top:2330:{session}:buy:pf"),
             "status": "normalized",
             "provenance": {"source_ingest_run_id": "run-pf-1", "dataset": dataset, "trade_date": session,
                            **({"schema_hash": "tw_taifex_ssf_contracts.v1"} if profile == CHIP_PROFILES[0] else {})},
@@ -7699,6 +7705,7 @@ def _chip_readback_record(
     sid = (
         f"{prefix}:{ds}:::{session}" if cid == "tw-taifex-futures-options-chip" and (meta_extra or {}).get("tombstone")
         else f"{prefix}:{ds}:CDF:202611:{session}" if cid == "tw-taifex-futures-options-chip"
+        else f"finmind-broker-top:2330:{session}:buy:rb" if cid == "tw-finmind-broker-daily-report"
         else f"{prefix}:{ds}:{venue}:2330:{session}"
     )
     return {
