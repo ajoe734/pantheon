@@ -1,60 +1,38 @@
-"""
-Dev gates and gap closeout tests for OCLAW-PMEM-005.
+"""Offline OpenClaw dev gates for OCLAW-PMEM-005.
 
-This test file proves:
-1. BFF persona create/update triggers OpenClaw agent reconciliation;
-2. Model routing changes update OpenClaw agent model / sync handles drift;
-3. openclaw/{persona_id} live response identity;
-4. BFF persona memory retrieval from Memory Plane fails when Memory Plane is unconfigured or returns invalid memory;
-5. OpenClaw workspace memory materialization has source memory IDs and generation details;
-6. Private memory scope isolation: memory from other personas is rejected/not materialized;
-7. Provider readiness probe fails when mount is ready but live smoke fails.
+Exercise provider readiness, the Persona memory route, workspace provenance
+and isolation, agent reconciliation, and OODA response identity.
 """
 from __future__ import annotations
 
 import json
 import os
-import sys
-import tempfile
 import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
-import pytest
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
+import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-# Ensure root paths are in sys.path
-REPO_ROOT = Path(__file__).resolve().parents[2]
-
-# Load BFF main using sys.path manipulation to avoid conflict on 'main'
-BFF_DIR = REPO_ROOT / "services" / "control-plane" / "bff"
-sys.path.insert(0, str(BFF_DIR))
-try:
-    import main as bff_main
-    from ports import create_in_memory_read_surface_ports
-finally:
-    sys.path.remove(str(BFF_DIR))
-
-# Load AssistantCodexProvider using sys.path manipulation
-ADAPTER_DIR = REPO_ROOT / "services" / "openclaw-gateway-adapter"
-sys.path.insert(0, str(ADAPTER_DIR))
-try:
-    from assistant_codex_provider import AssistantCodexProvider, _CommandContext
-finally:
-    sys.path.remove(str(ADAPTER_DIR))
-
+from integrations.openclaw.persona_agent_sync import (
+    GOVERNANCE_METADATA_PATH_ENV,
+    build_persona_soul,
+    sync_persona_agents,
+)
 from integrations.openclaw.persona_memory_bridge import (
     materialize_openclaw_memory_context,
     normalize_retrieval_hits,
 )
-from integrations.openclaw.persona_agent_sync import (
-    sync_persona_agents,
-    desired_agent_spec,
-    build_persona_soul,
-)
 from integrations.openclaw.persona_ooda_runtime import run_persona_ooda_turn
+from services.control_plane.bff.personas import PersonaService, create_personas_router
+from services.control_plane.bff.ports import create_in_memory_read_surface_ports
+from services.runtime_auth_inbound import encode_jwt_hs256
 
-# Add helper for mock command context/mount validation
+
 class MockMount:
     def __init__(self, ready: bool, status: str = "ready") -> None:
         self.ready = ready
@@ -71,122 +49,105 @@ class MockMounts:
         return {"codex": self.codex_mount}
 
 
-# ---------------------------------------------------------------------------
-# Seed helpers for BFF
-# ---------------------------------------------------------------------------
-OPERATOR_HEADERS = {"Authorization": "Bearer op-b2:operator"}
+def test_provider_readiness_gate_fails_on_live_smoke_failure(tmp_path, monkeypatch) -> None:
+    # The adapter uses bare sibling imports and adds the BFF path itself.
+    # Keep both the search path and those module aliases local to this import.
+    services = Path(__file__).resolve().parents[2] / "services"
+    with monkeypatch.context() as imports, mock.patch.dict(sys.modules):
+        imports.syspath_prepend(str(services / "openclaw-gateway-adapter"))
+        from assistant_codex_provider import AssistantCodexProvider
 
-import pytest as _pytest_chain
-
-
-@_pytest_chain.fixture(autouse=True)
-def _fixture_model_chain(monkeypatch):
-    # The chain is a deployment variable; these are only its fixture values.
-    monkeypatch.setenv("OPENCLAW_MODEL_CHAIN", "fx-a/model-1,fx-b/model-2,fx-b/model-3")
-
-
-def _fresh_client(td: str) -> TestClient:
-    os.environ["PANTHEON_BFF_AUTH_STUB"] = "true"
-    os.environ["PANTHEON_BFF_AUTH_MODE"] = "permissive"
-    bff_main.read_store = create_in_memory_read_surface_ports()
-    return TestClient(bff_main.app)
-
-def _seed_persona(client: TestClient, name: str) -> str:
-    import uuid
-    pid = f"persona-{uuid.uuid4().hex[:8]}"
-    persona_record = {
-        "id": pid,
-        "persona_id": pid,
-        "name": name,
-        "lifecycle_state": "active",
-        "mandate": "test",
-    }
-    existing_personas = list(bff_main.read_store.persona_capital_runtime.persona.list_personas())
-    existing_personas.append(persona_record)
-    bff_main.read_store.persona_capital_runtime.persona._records_provider = lambda: list(existing_personas)
-    return pid
+    run = mock.Mock(side_effect=[
+        subprocess.CompletedProcess(["codex", "--version"], 0, "1.0.0", ""),
+        subprocess.CompletedProcess(["codex", "exec"], 1, "Auth expired or token rejected", ""),
+    ])
+    provider = AssistantCodexProvider(
+        mounts=MockMounts(MockMount(ready=True)),
+        environ={"PANTHEON_ASSISTANT_CODEX_WORKSPACE": str(tmp_path)},
+        which_func=lambda name: "/usr/local/bin/codex",
+        run_func=run,
+    )
+    res = provider.readiness(auth_probe=True)
+    assert run.call_count == 2
+    assert run.call_args.args[0][1] == "exec"
+    assert res["ready"] is False
+    assert res["status"] == "degraded"
+    assert res["degraded_reason"] == "codex_auth_unavailable"
 
 
-# ---------------------------------------------------------------------------
-# Test Cases / Gates
-# ---------------------------------------------------------------------------
-
-def test_provider_readiness_gate_fails_on_live_smoke_failure() -> None:
-    # Simulates: Mount is ready, but the actual CLI invocation / auth probe fails
-    mock_mount = MockMount(ready=True)
-    mock_mounts = MockMounts(codex_mount=mock_mount)
-
-    environ = {
-        "PANTHEON_ASSISTANT_REPAIR_WORKTREE_ROOT": "/tmp/repair-root",
-        "PANTHEON_ASSISTANT_CODEX_WORKSPACE": "/tmp/codex-ws",
-        "PANTHEON_ASSISTANT_CODEX_BINARY": "/usr/local/bin/codex",
-    }
-
-    provider = AssistantCodexProvider(mounts=mock_mounts, environ=environ)
-
-    # Mock resolve_binary to return a fake binary path
-    provider._resolve_binary = lambda: "/usr/local/bin/codex"
-    # Mock version probe to succeed
-    provider._probe_version = lambda binary: {"ready": True, "version": "1.0.0"}
-
-    # Mock directory check for workspace to pass
-    with mock.patch("pathlib.Path.is_dir", return_value=True):
-        # Mock _run to return returncode=1 (auth probe fails)
-        fake_process = subprocess.CompletedProcess(
-            args=["codex"],
-            returncode=1,
-            stdout="Auth expired or token rejected",
-            stderr="",
-        )
-        with mock.patch.object(provider, "_run", return_value=fake_process):
-            # Probe auth explicitly with auth_probe=True
-            res = provider.readiness(auth_probe=True)
-
-            # The gate MUST fail because the live smoke (auth probe) failed
-            assert res["ready"] is False
-            assert res["status"] == "degraded"
-            assert res["degraded_reason"] in {"codex_auth_probe_failed", "codex_auth_unavailable"}
+def _memory_client(persona_id: str) -> TestClient:
+    # Mount the production router without starting unrelated BFF stores.
+    store = create_in_memory_read_surface_ports(
+        persona_capital_runtime_kwargs={"personas": [
+            {"id": persona_id, "persona_id": persona_id, "name": "Memory Persona", "lifecycle_state": "active"},
+        ]},
+    )
+    service = PersonaService(
+        read_store=store, command_store=object(), write_owner=object(), ranking_write_owner=object(),
+    )
+    app = FastAPI()
+    app.include_router(create_personas_router(service=service))
+    return TestClient(app)
 
 
 def test_bff_persona_memory_gate_fails_when_not_returning_canonical_memory(monkeypatch) -> None:
-    # 1. Unconfigured Memory Plane
-    with tempfile.TemporaryDirectory() as td:
-        original = bff_main.read_store
-        try:
-            monkeypatch.setenv("PANTHEON_MEMORY_API_URL", "")
-            client = _fresh_client(td)
-            pid = _seed_persona(client, "Memory Persona")
-            resp = client.get(f"/bff/personas/{pid}/memory", headers=OPERATOR_HEADERS)
+    secret = "memory-auth-test-secret-0123456789abcdef"
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_BFF_AUTH_STUB", "false")
+    monkeypatch.setenv("PANTHEON_BFF_JWT_SECRET", secret)
+    monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", secret)
+    monkeypatch.delenv("PANTHEON_MEMORY_API_URL", raising=False)
+    monkeypatch.delenv("PANTHEON_MEMORY_SERVICE_URL", raising=False)
+    token = encode_jwt_hs256(
+        {"sub": "op-mem", "operator_id": "op-mem", "roles": ["operator"],
+         "tenant_id": "tenant-alpha", "exp": 4102444800},
+        secret=secret,
+    )
+    auth = f"Bearer {token}"
+    pid = "persona-alpha"
+    urlopen = mock.Mock(side_effect=HTTPError("http://memory-service", 500, "Internal Server Error", {}, None))
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
 
-            assert resp.status_code == 200
+    with _memory_client(pid) as client:
+        def degraded_source(tenant: str) -> dict:
+            resp = client.get(
+                f"/bff/personas/{pid}/memory",
+                headers={"Authorization": auth, "X-Tenant-Id": tenant},
+            )
+            assert resp.status_code == 200, resp.text
             body = resp.json()
+            assert body["data"] == []
             assert body["meta"]["status"] == "degraded"
-            assert body["meta"]["memory_source"]["reason"] == "memory_plane_unconfigured"
-        finally:
-            bff_main.read_store = original
+            source = body["meta"]["memory_source"]
+            assert source["available"] is False
+            assert source["fallback_used"] is False
+            return source
 
-    # 2. Memory Plane http error (e.g. 500)
-    with tempfile.TemporaryDirectory() as td:
-        original = bff_main.read_store
-        try:
-            monkeypatch.setenv("PANTHEON_MEMORY_API_URL", "http://memory-service")
-            client = _fresh_client(td)
-            pid = _seed_persona(client, "Canonical Memory Persona")
+        assert degraded_source("tenant-alpha")["reason"] == "memory_plane_unconfigured"
+        urlopen.assert_not_called()
 
-            def mock_urlopen_error(*args, **kwargs):
-                from urllib.error import HTTPError
-                from io import BytesIO
-                raise HTTPError("http://memory-service", 500, "Internal Server Error", {}, BytesIO(b""))
+        monkeypatch.setenv("PANTHEON_MEMORY_API_URL", "http://memory-service")
+        unbound = degraded_source("tenant-beta")
+        assert unbound["reason"] == "memory_plane_tenant_unbound"
+        assert unbound["http_status"] == 403
+        urlopen.assert_not_called()
 
-            monkeypatch.setattr(bff_main.urllib_request, "urlopen", mock_urlopen_error)
-            resp = client.get(f"/bff/personas/{pid}/memory", headers=OPERATOR_HEADERS)
-
-            assert resp.status_code == 200
-            body = resp.json()
-            assert body["meta"]["status"] == "degraded"
-            assert body["meta"]["memory_source"]["reason"] == "memory_plane_http_error"
-        finally:
-            bff_main.read_store = original
+        failed = degraded_source("tenant-alpha")
+        assert failed["reason"] == "memory_plane_http_error"
+        assert failed["http_status"] == 500
+        urlopen.assert_called_once()
+        request = urlopen.call_args.args[0]
+        assert request.get_method() == "GET"
+        url = urlsplit(request.full_url)
+        assert (url.netloc, url.path) == ("memory-service", "/api/memory/retrieve")
+        query = parse_qs(url.query, keep_blank_values=True)
+        assert query["persona_id"] == query["session_persona_id"] == [pid]
+        assert query["scope"] == ["persona"]
+        assert query["actor_id"] == ["op-mem"]
+        assert query["actor_roles"] == [""]
+        headers = {k.lower(): v for k, v in request.header_items()}
+        assert headers["authorization"] == auth
+        assert headers["x-tenant-id"] == "tenant-alpha"
 
 
 def test_materialization_fails_when_lacking_canonical_source_ids(tmp_path) -> None:
