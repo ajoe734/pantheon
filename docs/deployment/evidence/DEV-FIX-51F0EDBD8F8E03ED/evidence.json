@@ -55,7 +55,9 @@
     "The fast-forward collision check and --no-overwrite-ignore apply to owner-WIP resume. The ordinary refresh of a tree without real WIP keeps git's default treatment of ignored files, unchanged by this task.",
     "A queue record whose status is not a string still raises in supervisor.py process_queue, before worker_workspace runs; supervisor.py is outside this task's artifacts.",
     "A writer starting between the pre-refresh recheck and the fast-forward itself is not detectable here.",
-    "An in-flight queue record that names no task blocks owner-WIP resume of every card until it ends."
+    "An in-flight queue record that names no task blocks owner-WIP resume of every card until it ends.",
+    "A leased directory that still has files but lost its worktree registration now refuses instead of being quarantined and recreated.",
+    "The brief destination check is path based; bind mounts and a link made between the check and the write are not detected."
   ],
   "review_round_2": {
     "reviewed_head": "0fb60e14d610",
@@ -187,6 +189,20 @@
     "validation": {
       "with_recovery_group": "test_worker_workspace, test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 235 passed, 326 subtests passed, exit 0",
       "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1",
+      "not_rerun": "shared_quota and dev_plan"
+    }
+  },
+  "review_round_11": {
+    "reviewed_head": "2b8117c5f24c",
+    "fixes": [
+      "A leased checkout that still exists is verified before any other tree is found or created: wrong branch or an unverifiable path refuses with the lease unchanged, a numbered replacement branch resumes in place, and a vanished or empty directory is rebuilt as before. A request bound to another path may not replace a lease whose tree has uncommitted work.",
+      "A generated task brief destination that is a symlink, hard link, non-file, tracked path or sits under a symlinked parent refuses every reused checkout before any write.",
+      "Deliveries and workers are judged as one set, found by task or recorded path and linked by queue event or run. Only listed at-rest delivery statuses and quiescent worker statuses pass, on clean trees too."
+    ],
+    "new_regressions": "5 tests in RecoveryCurrentbaseDeliveryTests (all but the bound-path one through build_dispatch_plan, reserve_dispatch_plan and process_queue, with worker_worktrees.root inside the fixture); all fail on the reviewed implementation",
+    "validation": {
+      "with_recovery_group": "after merging origin/dev 95402742e8: test_worker_workspace, test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 240 passed, 350 subtests passed, exit 0",
+      "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1; run before the merge, which changed no .orchestrator file",
       "not_rerun": "shared_quota and dev_plan"
     }
   }
