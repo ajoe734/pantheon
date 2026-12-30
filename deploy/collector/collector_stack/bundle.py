@@ -34,6 +34,7 @@ _RAW_ARCHIVE_PARTIAL = ".raw.zip.partial"
 _PRUNING_PREFIX = ".pruning-"
 _COMPONENT_RUN_PREFIX = "volume-components-"
 _COMPONENT_SOURCE_ID = "collector-tw-twse-price-history"
+_COMPONENT_RETENTION_DAYS = 730  # floor: a shorter archive_retention_days never applies to components
 _COMPONENT_RUN_ID_RE = re.compile(r"\Avolume-components-[A-Za-z0-9._-]+\Z")
 _COMPONENT_DAILY_RUN_ID_RE = re.compile(r"\Avolume-components-(\d{4}-\d{2}-\d{2})\Z")
 _COMPONENT_SYMBOL_RE = re.compile(r"\A[0-9A-Z]{4,6}\Z")
@@ -983,11 +984,14 @@ def prune_bundles(
 
     Sources outside ``archive_sources`` lose whole date directories after ``max_age_days``. For a listed
     source each bundle is judged alone: packed ones go after ``archive_retention_days``, unpacked ones stay.
+    Volume-components bundles are kept at least 730 days, whether or not their source is listed.
     """
 
     today = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff_date = (today - timedelta(days=max_age_days)).date()
     archive_cutoff = (today - timedelta(days=archive_retention_days)).date().isoformat()
+    component_cutoff = (today - timedelta(
+        days=max(archive_retention_days, _COMPONENT_RETENTION_DAYS))).date().isoformat()
     bundles_dir = Path(root_dir) / "bundles"
     result = PruneResult()
     if not bundles_dir.is_dir():
@@ -1013,12 +1017,12 @@ def prune_bundles(
                 elif is_packed(bdir) and not (bdir / "manifest.json").is_file():
                     logger.error("packed bundle has no manifest, kept as evidence: %s", bdir)
                     result.damaged.append(bdir)
-                elif component and is_packed(bdir) and day < archive_cutoff and not _verifies(bdir):
+                elif component and is_packed(bdir) and day < component_cutoff and not _verifies(bdir):
                     logger.error("expired components bundle does not verify, kept as evidence: %s", bdir)
                     result.damaged.append(bdir)
                 elif not is_packed(bdir):
                     result.unpacked_retained.append(bdir)
-                elif day < archive_cutoff:
+                elif day < (component_cutoff if component else archive_cutoff):
                     # Rename first: a half-removed bundle must not look like an unpacked one.
                     doomed = date_dir / f"{_PRUNING_PREFIX}{bdir.name}"
                     bdir.rename(doomed)

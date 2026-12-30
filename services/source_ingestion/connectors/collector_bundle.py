@@ -4303,22 +4303,20 @@ class CollectorBundleAdapter:
             return any(b.cursor in price_keys and b.status in {"paused", "partial"} and not b.resolution
                        for b in verified)
 
-        def moves_cursor(b: VerifiedBundle) -> bool:
-            # Only progress the schedule can save counts. Behind an unresolved price run the pull is
-            # saved for the rows it delivers, never for a bundle passed without any.
+        def delivers(b: VerifiedBundle) -> bool:
+            # Only new rows are progress the schedule is sure to save. Whether a bundle passed without
+            # any is kept is settled after this loop, so it never ends the turn of the held ones.
             skipped = partial_skip if b.cursor == base_cursor else 0
-            if b.status in {"complete", "partial"} and len(b.items) > skipped:
-                return True
-            return (bool(b.resolution) or b.status == "complete") and not price_unresolved()
+            return b.status in {"complete", "partial"} and len(b.items) > skipped
 
         def price_stalled() -> bool:
             # An unresolved price run holds the cursor, and nothing else in this pull moves it.
-            return price_unresolved() and not any(map(moves_cursor, verified))
+            return price_unresolved() and not any(map(delivers, verified))
 
         while True:
             if position == len(queue):
-                # Nothing moved the cursor: the held ones are read again, oldest failure first.
-                if any(map(moves_cursor, verified)):
+                # No new row was read: the held ones are read again, oldest failure first.
+                if any(map(delivers, verified)):
                     break
                 extra = list(deferred_failed)
                 held_keys.update(k for _, k, _ in extra)

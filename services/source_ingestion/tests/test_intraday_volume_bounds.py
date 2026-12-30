@@ -4686,3 +4686,35 @@ def test_every_failed_waiting_bundle_gets_its_turn_among_the_replays(
     assert repaired_reads, seen
     assert _stored(root) == _expected("2330"), seen
     assert len(_lines(root, "normalized")) == 4, seen
+
+
+@pytest.mark.parametrize("fault", ["manifest.json", "items.jsonl", "raw"])
+@pytest.mark.parametrize("prefix", ["unlisted", "stored"])
+@pytest.mark.parametrize("cadence,max_records", [(0, 500), (1800, 500), (1800, 1)])
+def test_a_rowless_last_bundle_never_passes_off_the_held_one_as_progress(
+        tmp_path, monkeypatch, cadence, max_records, prefix, fault):
+    """No price lies ahead, so the schedule cannot save a cursor on a rowless last bundle."""
+    host, root, tick = _runtime_world(tmp_path, monkeypatch, cadence=cadence, max_records=max_records)
+    by_symbol = {s: [i for i in _items() if i.extra_fields["symbol"] == s] for s in ("2330", "0050")}
+    _publish_price(host)
+    tick()
+    tick()
+    if prefix == "stored":  # the last bundle republishes rows this store already holds
+        monkeypatch.setenv(ENV, "0050.TWSE")
+        _publish_components(host, by_symbol["0050"], run_id="volume-components-20261222T100000Z")
+        for _ in range(6):
+            tick()
+        assert _stored(root) == _expected("0050")
+        monkeypatch.setenv(ENV, "2330.TWSE,0050.TWSE")
+    before = _stored(root)
+    first = _publish_components_at(host, by_symbol["2330"], "01")
+    repair = _break_bundle(host, first, fault)
+    _publish_components_at(host, by_symbol["0050"], "02")
+    seen = [tick() for _ in range(3)]
+    assert _stored(root) == before, seen
+    assert seen[-1][0] != "completed", seen  # nothing unproven is signed off as empty
+
+    repair()  # no restart and no new price
+    seen = [tick() for _ in range(12)]
+    assert _stored(root) == sorted([*before, *_expected("2330")]), seen
+    assert len(_lines(root, "normalized")) == len(_stored(root)), seen

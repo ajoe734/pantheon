@@ -2725,3 +2725,27 @@ def test_a_late_price_refusal_is_dated_when_it_arrived(tmp_path, test_hasher, mo
     assert capture(restarted, "18:00", "2026-12-23") == "failed:SourcePausedError"
     assert len(transport.calls) == 1 and status(host)["attempt_count"] == 0
     assert restarted.state_store.peek_source_state(SOURCE).to_dict() == before
+
+
+@pytest.mark.parametrize("still_listed", [True, False])
+def test_a_short_archive_retention_never_shortens_the_components_retention(tmp_path, test_hasher, still_listed):
+    host, _, runner = setup(tmp_path, test_hasher)
+    assert capture(runner, "18:00") == "captured"
+    (bundle,) = bundle_dirs(host)
+    other = bundle.parent / "close-run"
+    other.mkdir()
+    (other / "manifest.json").write_text("{}", encoding="utf-8")
+    (other / "raw.zip").touch()
+    pack_bundles(host, sources=(SOURCE,), min_age_days=30, max_bundles=5, max_seconds=60,
+                 now=at("18:00") + timedelta(days=31))
+    sources = (SOURCE,) if still_listed else ()
+
+    def prune(days: int):
+        return prune_bundles(host, archive_sources=sources, archive_retention_days=90,
+                             now=at("18:00") + timedelta(days=days))
+
+    for days in (91, 729):
+        prune(days)
+        assert bundle.is_dir() and index(host) == [RUN_ID]
+    assert not other.exists()  # the other runs keep the configured, shorter rule
+    assert bundle in prune(731).removed and index(host) == []
