@@ -73,10 +73,13 @@ def audit(day, runs, demands):
         did = params["demand_id"]
         ran_on_day.add(did)
         by_demand[did]["runs"].append(run_id)
-        if run.get("status") == "completed" and result.get("reason") not in (None, "demand_closed"):
-            completed.add(did)
         # A failed executor can have a rejection even without a final snapshot.
         reason = result.get("reason") or (run.get("rejection") or {}).get("detail") or ""
+        if run.get("status") == "completed" and reason and reason != "demand_closed" and not reason.startswith(
+                "template_search_unavailable:"):
+            completed.add(did)
+        if run.get("status") in ("failed", "timeout") and not reason.startswith("template_search_unavailable:"):
+            errors.append({"failed_run": run_id, "reason": reason})
         snapshots.append((did, {**result, "reason": reason,
                                 "run_at": result.get("run_at") or run.get("created_at")}))
     due_demands = set(ran_on_day)
@@ -134,6 +137,8 @@ def audit(day, runs, demands):
         by_demand[did]["refused"].append(refusal)
         if reason.startswith("template_search_unavailable:child_"):
             errors.append({"child_failure": did, **refusal})
+        elif reason.startswith("template_search_unavailable:") and "market_evaluation_over_memory:" not in reason:
+            errors.append({"search_unavailable": did, **refusal})
         if "market_evaluation_over_memory:" not in reason:
             continue
         match = re.search(r"market_evaluation_over_memory:(\d+)\+(\d+):(\d+)", reason)
@@ -143,6 +148,9 @@ def audit(day, runs, demands):
                 errors.append({"memory_refusal_within_limit": did, **refusal})
                 continue
         errors.append({"memory_refusal": did, **refusal})
+    for did, summary in by_demand.items():
+        if len(summary["evaluated"]) > 10:
+            errors.append({"daily_budget_exceeded": did, "count": len(summary["evaluated"])})
     for (dataset, tid), count in counts.items():
         if count > 1:
             errors.append({"duplicate": tid, "dataset_id": dataset, "count": count})

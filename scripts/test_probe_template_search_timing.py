@@ -104,3 +104,31 @@ def test_main_exit_codes(tmp_path, capsys):
     assert probe.main(["2026-12-23"], root=tmp_path) == 0
     assert json.loads(capsys.readouterr().out)["median_gate_seconds"] == 30.0
     assert probe.main(["2026-12-24"], root=tmp_path) == 1
+
+
+def test_retry_keeps_failure_and_counts_each_gate_once():
+    parent = fresh()
+    parent["parameters"]["demand_id"] = "d"
+    parent["status"] = "failed"
+    parent["template_search"]["reason"] = "template_search_unavailable:persona_startup:gaierror"
+    child = run("2026-12-23T01:01:10Z", "2026-12-23T01:00:10Z",
+                ["2026-12-23T01:00:50Z", "2026-12-23T01:01:40Z"], "2026-12-23T01:01:45Z")
+    child["parameters"]["demand_id"] = "d"
+    for runs in ({"a": parent, "b": child}, {"b": parent, "a": child}):
+        report = probe.audit(DAY, runs)
+        assert report["gate_count"] == 2 and report["median_gate_seconds"] == 45
+        assert report["errors"] == [{"failed_run": "a" if runs["a"] is parent else "b",
+                                     "reason": parent["template_search"]["reason"]}]
+
+
+def test_reports_legacy_unlinked_receipt_without_inventing_gate_seconds(tmp_path, capsys):
+    (tmp_path / "research_runs.json").write_text(json.dumps({"ok": fresh()}))
+    row = {"demand_id": "legacy", "discovery": {"template_search": {"attempts": {
+        "held": {"attempt_day": DAY.isoformat(), "gate": {"gate_run_id": "g"}},
+        "reuse": {"attempt_day": DAY.isoformat(), "reused_from": {}},
+        "prior": {"attempt_day": "2026-12-22"}}}}}
+    (tmp_path / "research_demands.json").write_text(json.dumps([row]))
+    assert probe.main([DAY.isoformat()], root=tmp_path) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["gate_count"] == 1
+    assert report["errors"] == [{"unlinked_fresh": "legacy", "count": 1}]
