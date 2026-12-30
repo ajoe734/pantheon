@@ -1304,6 +1304,34 @@ def test_odd_lot_close_volume_real_minute_gap_still_fails_and_refetch_recovers(t
     assert read_reconciled_rows(store, "2330", DEC22)
 
 
+@pytest.mark.parametrize("symbol", sorted(ODD_LOT_CASES))
+def test_odd_lot_close_volume_missing_bars_holding_five_percent_still_fail(tmp_path, symbol):
+    case = ODD_LOT_CASES[symbol]
+    _write_jsonl(tmp_path, DEC22, [
+        _official_line(symbol, DEC22, volume=case["total"]),
+        _closing_report_line(symbol, DEC22, volume_shares=case["close"]),
+    ])
+    _write_components(tmp_path, symbol, DEC22, case["components"])
+    bars = _bars_total_shares(symbol, DEC22, case["minute"])
+    # Three mid-session bars carry 5% of the day. Coverage and gap length stay within limits
+    # once they are removed, so only the volume comparison can catch the loss.
+    gap_lots = case["minute"] // 1000 // 20
+    dropped = (60, 120, 180)
+    moved = gap_lots - sum(bars[i]["volume"] for i in dropped)
+    bars[dropped[0]]["volume"] += moved
+    bars[1]["volume"] -= moved
+    assert sum(bars[i]["volume"] for i in dropped) == gap_lots
+    store = _store(tmp_path, DEC22_NOW)
+    store.put_symbol_day(symbol, DEC22, [bar for i, bar in enumerate(bars) if i not in dropped])
+
+    res = _judge(tmp_path, store, symbol)
+
+    assert res.outcome == "fail"
+    assert [v["reason"] for v in res.violations] == ["volume_outside_tolerance"]
+    assert res.violations[0]["basis"] == "official_total_minus_non_regular_categories"
+    assert read_reconciled_rows(store, symbol, DEC22) == []
+
+
 def test_whole_lot_close_volume_keeps_closing_report_basis_with_components_present(tmp_path):
     case = ODD_LOT_CASES["2330"]
     store = _odd_lot_case(tmp_path, "2330", close=case["minute"])

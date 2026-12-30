@@ -1,7 +1,7 @@
 {
  "task_id": "INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225",
  "retrieved_at": "2026-12-25",
- "status": "blocked_on_artifact_scope",
+ "status": "source_complete_hosted_readback_pending",
  "official_statement": "MI_INDEX and STOCK_DAY notes: totals include regular, odd-lot, after-hours fixed-price and block trades; auctions and tender offers excluded.",
  "provenance": {
   "close_capture_1440": "task brief (coordinator read-only from collector host); not re-read by owner",
@@ -223,5 +223,34 @@
   "2026-12-21 official_minus_components equals the 14:40 value for 2330, 0050, 2317 (regular board lots only).",
   "2026-12-22 to 12-24 the 14:40 value includes odd-lot and after-hours fixed-price volume and leaves out single-security block volume, except 2317 on 2026-12-23: 15000 shares left out with no single-security block row (stock-basket report has trades that day; per-symbol detail not verified).",
   "2026-12-22 official_minus_components 2330=21921000 and 0050=93101000 equal the observed 1-minute sums in the brief."
+ ],
+ "owner": "Claude2",
+ "reviewer": "Codex2",
+ "evidence_limits": "Report URLs and response SHA-256 are recorded, not raw response bytes. close_capture_1440 and the 12-22 minute sums are the coordinator's collector-host/hosted reads quoted in the task brief. Nothing was re-fetched after 2026-12-25.",
+ "delivered_on_dev": {
+  "base": "53e3dbcf37",
+  "records": "docs/deployment/evidence/INTRADAY-CLOSE-CAPTURE-ODD-LOT-BASIS-20261225-{DEV,DEV-2..DEV-6}/evidence.json",
+  "comparison": "non-whole-lot close capture compares official total minus intraday_odd, afterhours_odd, afterhours_fixed, block; missing components stay pending_official; tolerance 0.02 and one-time re-judgement unchanged"
+ },
+ "parent_gap_filled": "test_odd_lot_close_volume_missing_bars_holding_five_percent_still_fail: removes 1-minute bars holding 5% of the 12-22 volume (2330, 0050), not just lowers totals",
+ "verification": {
+  "before_fix": "tree 08c689a146^ with this branch's test file, -k 'uses_official_total_minus or real_minute_gap or whole_lot': 3 failed (2330 and 0050 volume_outside_tolerance; gap case on old basis), 1 passed",
+  "after": "pytest -n 8 services/source_ingestion/tests/test_intraday_*.py acceptance/test_intraday_hosted.py acceptance/test_intraday_hosted_market_identity.py deploy/collector/tests/test_intraday_volume_components*.py: 2796 passed, 6 skipped",
+  "native_records": "pytest -n 10 acceptance/test_intraday_hosted_native_records.py: 102 passed",
+  "storage_manifest_check": "scripts/check_storage_manifest.py exit 0 (it does not cover the collector host directory)",
+  "hosted": "not run"
+ },
+ "runtime_budget_ref": "DEV-6 evidence: runtime_budget, component_read_budget (4 requests per successful day, <=24 per Taipei day, 1,654,292 B per trading day at 200 symbols, collector cap 600 bundles / 1 GiB, Pantheon cap 4 GiB)",
+ "manifest_sync_required": true,
+ "proposed_manifest_entries_ref": "DEV-6 evidence: proposed_manifest_entries; not registered in docs/operations/storage-manifest.json at this base",
+ "open_for_coordinator": [
+  "operator-approved collector install; no install, fetch, deploy or hosted write was done",
+  "before install: DEV-6 deployment_risk_403_then_429_state",
+  "before install: DEV-5 terms_ref https://www.twse.com.tw/zh/usage.html ends at page-not-found; fetch conditions still to be confirmed",
+  "symbol-days already quarantined under the closing-report basis are not re-judged; they need a minute re-fetch",
+  "a stored pass on a non-whole-lot close capture (possibly 2317 12-22) is rejected by hosted acceptance until components exist and the day is reconciled again",
+  "2317 12-23: 15,000 stock-basket shares are not subtracted (inferred, not verified per symbol)",
+  "DEV-6 residual_findings remain (Pantheon growth stopped by the write cap, not expiry)",
+  "hosted read-back of 2026-12-22 to 2026-12-24 for 2330, 0050, 2317"
  ]
 }
