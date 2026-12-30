@@ -32,7 +32,7 @@
     "witness_matrix": "Re-run with #9530 8dc4df35e1 acceptance/ and this service.py, -k 'mutated_source or contradictory_paused_book or two_member_subtotal': 64 passed, 4 failed (same four as below).",
     "test_bff_pm12_persona_league.py": "588 passed (236 s)",
     "related_suites": "Bounded batches, exit 0: trading pulse, pnl-today reasons, account lineage, ledger book, monitoring session, snapshot freshness, strategy metrics: 244 passed; telemetry ledger book, acceptance/test_trading_pulse_operator.py, paused paper readback: 214 passed; cockpit trading overview and tenant read model, management read-model router: 126 passed (524 s); real read models: 4 passed. Two earlier runs of the cockpit batch hit their 190 s and 280 s limits and are not counted.",
-    "guards": "diff_budget exit 0 against origin/dev 5084c45818 (production net +46, test +228, docs/evidence +56); git diff --check exit 0; no tracked execute-plans mirror",
+    "guards": "diff_budget exit 0 against origin/dev 5084c45818 (production net +47, test +245, docs/evidence +67); git diff --check exit 0; no tracked execute-plans mirror",
     "served_count_round": {
       "before_fix": "64b727774f service.py with the new cases: 10 failed (ledger_fill_count 1 and 0; stand-in total_trades 3, 1 and metrics 3; expired and fresh), 66 passed.",
       "after_fix": "All 10 report 2 books, subtotal 16072.837509, total_pnl null, close-b not ranked. Matching stand-in total_trades, no served count, and fewer counted events still sum 3."
