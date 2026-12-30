@@ -373,3 +373,30 @@ def test_retention_disabled_or_unresolved_drops_nothing(tmp_path, case):
     if case != "zero":
         assert stats["pin_source"]["retention_dropped_nothing"]
     assert stats["expired_rows"] == 0 and path.read_bytes() == before
+
+
+@pytest.mark.parametrize("days", [0, 30])
+def test_irreducible_oversize_sweep_never_stages_a_rewrite(tmp_path, monkeypatch, days):
+    from services.source_ingestion.tests.test_ingest_receipt_snapshot_refs_bounded import _receipt_row
+
+    path = tmp_path / "schedule.jsonl"
+    receipt = sched.IngestReceipt.from_dict({
+        **_legacy_receipt(1).to_dict(), "created_at": OLD,
+        "evidence_refs": {"operator_note": "x" * 20000},
+        "storage_refs": {"compact_schema": sched.STORAGE_REFS_COMPACT_SCHEMA},
+    })
+    original = _receipt_row(receipt)
+    path.write_bytes(original)
+    before = path.stat()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("no-op sweep entered the backup or rewrite path")
+
+    monkeypatch.setattr(sched, "keep_journal_backup", unexpected)
+    monkeypatch.setattr(sched.os, "replace", unexpected)
+    store = JsonlIngestScheduleStore(path, retention_days=days, pinned_run_ids=lambda: [receipt.ingest_run_id])
+    stats = store.enforce_retention(now=RETENTION_NOW)
+    assert not stats["rewritten"] and stats["slimmed_rows"] == stats["expired_rows"] == 0
+    assert store.journal_stats()["receipt_lines_over_budget"] == 1
+    assert path.read_bytes() == original and _files(path) == {path.name}
+    assert (path.stat().st_ino, path.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
