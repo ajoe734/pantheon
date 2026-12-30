@@ -1,0 +1,121 @@
+{
+  "task_id": "TEMPLATE-SEARCH-RESTART-CONTINUITY-20261230",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "implementation_commit": "753f6d001b98d64432031166252d92e31588d348",
+  "class": "RC2 WP2.1, docs/operations/problem-register.md, TEMPLATE-SEARCH-RUN-BUDGET-20261224",
+  "upstream": "#9548 at 446c4f4028c5d5ec0bb9efeef0f9ac782f17d558",
+  "incident": {
+    "source": "Dispatch brief for deploy 52724449627 job 163184282132 and follow-up 52793258191. No hosted requests or journal edits.",
+    "utc": "2026-12-30",
+    "timeline": [
+      "49ec queued 10:08:33. Seven fresh rejections between 10:27:16.894182 and 10:33:19.124634 plus six reuse receipts. Research recreated at 10:33:20.",
+      "Research started 10:35:14, healthy 10:35:24. Persona unavailable at 10:35:27 and 10:35:36. Persona started 10:35:41 and healthy 10:35:57.",
+      "49ec parent -131 ended 10:35:33 after run_at was overwritten with 10:35:27.023613. Earliest gate plus 600 seconds places an upper bound at 10:37:16.894182. The reported 80d6 child -133 of -132 has 10 fresh and 16 reused. Neither job was triggered here."
+    ]
+  },
+  "replay": {
+    "method": "Offline. Reopened ResearchDemandStore, actual worker selection, fake clock and owner transport, fixture bars and registered templates, rejecting gate double with distinct gate ids. The six-reuse seed, 10:26:16 search start and intermediate gate intervals are test inputs. No live job, gate verdict or admission claimed.",
+    "before": "Three failing regressions on the original implementation. Both startup paths failed at template_mandate. The late operator retry evaluated 10 additional candidates.",
+    "after": [
+      "At 10:35:27 and 10:35:36 the bounded readiness loop covered the gap through 10:35:57. With instantaneous remaining evaluations, the partial row adds 3 and the zero row adds 10. Each has 10 fresh and 6 reused, with distinct artifacts.",
+      "With a 60-second gate starting at 10:35:59, the partial run finishes that gate and stops at 8 fresh plus 6 reused. No new gate starts after second 600.",
+      "Legacy empty run_attempt_ids recover 7 fresh and 6 reused from scoped daily receipts. If only the first gate upper bound survives, report original_start_unknown until even that bound expires. Then report run_time_budget_exhausted. Neither case spends a trial.",
+      "Concurrent reselection and cancellation launch no second child. Same-day idempotent operator retry uses remaining capacity. Next-day retry uses its own market as-of and day. A stale interrupted execution cannot backfill after midnight.",
+      "Registration remains limited to the existing admitted path. Approved receipts, original rejections, family counters and cold memory checks survive recovery."
+    ],
+    "probe_cross_check": "Read both audit functions over replayed target rows. Timing reports 10 gates and max_over 159.875 seconds across the outage, or 8 gates and max_over 219.875 seconds for the 60-second gate. Reuse reports 10+6 or 8+6. Persistent DNS failure retains 7+6, failed_run and no_completed_search. Legacy unknown-start replay reports 6 measurable intervals for 7 fresh, original_start_unknown and the earlier failure. The original thresholds remain enforced."
+  },
+  "hosted_verification": {
+    "executed": false,
+    "mode": "Read-only. In the authorized dev compose directory set DAY to the UTC date to inspect on the verified release. Use 2026-12-30 to inspect the incident, which should retain negative results.",
+    "commands": [
+      "docker compose exec -T research-orchestrator-svc python -B - \"${DAY:?UTC day required}\" < scripts/probe_template_search_timing.py",
+      "docker compose exec -T research-orchestrator-svc python -B - \"${DAY:?UTC day required}\" < scripts/probe_template_search_same_day_reuse.py"
+    ],
+    "interpretation": "Inspect exit status and errors from each command. Failed searches, missing completions, unlinked receipts, over-budget or duplicate evaluations and timing breaches remain errors. Do not trigger jobs or infer acceptance from offline replay."
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "scale": "Existing storage manifest assumptions of 4 open demands and a 12-demand sensitivity case. No new worker, queue, periodic job, service or file. One daily cycle at 10:00 UTC on weekdays. No change to registration, gate or family budgets.",
+    "readiness": "Startup selection of persisted queued/running template work only. At most 13 credential-free Persona /readyz reads per recovery, timeout at most 2 s per read, 65536 response bytes read per call, 4 s between transient failures, 50 s polling window inside the remaining 600 s. Check cancellation on each poll and before launch. Normal days add zero reads. One restart with 4 selected demands adds at most 52 requests, 3407872 response bytes and 56 run lookups in the readiness path. 12 demands would mean 156 requests before applying active-run limits. No retry storage. Existing mandate and registry GET limits remain 3 and writes gain no retries.",
+    "proposed_entries": [
+      {
+        "owner": "research",
+        "kind": "owner_json_store",
+        "pattern": "/data/research-orchestrator/research_demands.json",
+        "writer": "ResearchDemandStore.record_template_search",
+        "cadence": "Existing atomic whole-file writes after terminal gate receipts, registration and search end. Readiness exhaustion uses one failure write instead of a child failure. No writes per poll.",
+        "count_at_hosted_scale": "One file and transient replacement. Four open demands, at most 40 new gates per day at this scale.",
+        "size": "Local rejection double, 2 demands with 6 seed and 16 target receipts, 27832 B. Of this 863 B are logical identifiers for the zero-to-ten case. Real gate payloads follow the manifest estimate of 29092 B per full rejection.",
+        "growth_per_day": "Existing estimate 291502 B per demand, 1166008 B/day at 4 or 3498024 B/day at 12, plus reuse and registration. Identifier overhead about 51 B per new receipt plus one replaced field per search, roughly 2.1 KB/day for 40 fresh receipts plus reuse.",
+        "cap": "10 fresh per demand UTC day. One receipt per template per demand, 171 at manifest scale. Count bounds, no whole-file byte cap.",
+        "cleanup": "30-day demand TTL. Gate and artifact bodies compact 60 days after expiry on closed demands. Compact receipts and demand rows remain. No new history array.",
+        "bound_proof": {
+          "file": "services/research/template_demand_search.py",
+          "contains": "spent + new_attempts >= self.run_budget"
+        }
+      },
+      {
+        "owner": "research",
+        "kind": "owner_json_store",
+        "pattern": "/data/research-orchestrator/research_runs.json",
+        "writer": "ResearchOrchestratorStore.put_run",
+        "cadence": "Same running and terminal updates, one row per existing run or explicit retry. Startup resumes in place.",
+        "count_at_hosted_scale": "One file and transient replacement, 4 daily rows at assumed scale plus explicit retries.",
+        "size": "Local rejection double, 17062 B for one 10+6 run, including 954 B of checkpoint metadata measured by removing template_search_id, template_search_started_at and logical_run_id from indent=2 JSON. Full gate bodies cost more.",
+        "growth_per_day": "About 1.2 MB/day at 4 open demands, 3.5 MB/day at 12, plus reused references and operator retry snapshots. The fixture adds about 3.8 KB/day of metadata at 4. Each retry can hold the same logical evidence, up to the demand catalogue, with no added run on restart.",
+        "cap": "5000 run records by default. Logical receipt list bounded by demand catalogue. No byte cap. The 600 s search limit includes readiness, child timeout remains 1200 s.",
+        "cleanup": "Existing prune_record_map removes oldest terminal records above RESEARCH_STORE_MAX_RUNS. Active runs retained. Temporary replacement removed by atomic rename.",
+        "bound_proof": {
+          "file": "services/research/store.py",
+          "contains": "RESEARCH_STORE_MAX_RUNS"
+        }
+      }
+    ]
+  },
+  "residuals": [
+    "Serialized manifest sync required for the two existing writers. Shared manifest is outside this artifact contract.",
+    "Legacy missing starts cannot be reconstructed exactly. First gate times bound expiry only. Historical timing thresholds can still fail across deployment downtime. No old row was repaired or retried on hosted dev."
+  ],
+  "validation": [
+    {
+      "command": "timeout 450 \"$PANTHEON_PY\" -m pytest -q --tb=short --disable-warnings services/research/tests/test_template_search_restart_continuity.py services/research/tests/test_template_search_process.py services/research/tests/test_template_search_same_day_reuse.py scripts/test_probe_template_search_timing.py",
+      "exit_code": 0,
+      "summary": "78 passed, 737 warnings in 251.35s"
+    },
+    {
+      "command": "timeout 450 \"$PANTHEON_PY\" -m pytest -q --tb=short --disable-warnings services/research/tests/test_research_demand.py services/research/tests/test_research_orchestrator_http_service.py services/research/tests/test_template_match_receipts.py services/research/tests/test_template_pass_governance_wiring.py",
+      "exit_code": 0,
+      "summary": "79 passed, 701 warnings in 233.02s"
+    },
+    {
+      "command": "timeout 600 \"$PANTHEON_PY\" -m pytest -q --tb=short --disable-warnings services/research/tests/test_template_demand_search.py -k 'guard_after_an_attempt or search_evaluates_ten or no_evaluation_starts or time_spent_loading or killed_after or memory_guard_is_read or later_evaluations or run_record_holds or both_budget or weekend_search or template_runs_use or stub_parameters or real_worker or retrain_call or recovers_from_transient or alpha_registry_reader or same_run_restart or cycle_searches or cycle_match'",
+      "exit_code": 0,
+      "summary": "95 passed, 115 deselected, 1277 warnings in 205.46s"
+    },
+    {
+      "command": "git diff --check origin/dev",
+      "exit_code": 0
+    },
+    {
+      "command": "python3 -m py_compile $(git diff --name-only origin/dev -- '*.py')",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 \"$PANTHEON_PY\" -m pytest -q --tb=short --disable-warnings \"${cases[@]}\"",
+      "summary": "Equivalent selector for the 20 explicit node ids rerun. 20 passed, 257 warnings in 25.37s. 14 overlap the focused batches, for 258 distinct passing cases across all four batches.",
+      "exit_code": 0,
+      "equivalent_selector": "timeout 180 \"$PANTHEON_PY\" -m pytest -q --tb=short --disable-warnings services/research/tests/test_template_demand_search.py -k 'guard_after_an_attempt or cycle_match_is_recorded or cycle_searches_each_open or reconcile_without_the_search_flag or a_failed_first_read_searches or a_research_that_ignores_the_flag or a_new_demand_is_searched'",
+      "cases": "Explicit node ids from 1-based --collect-only -q of services/research/tests/test_template_demand_search.py at 753f6d001b, rows 64-65, 130-146, 148."
+    }
+  ],
+  "environment": "PANTHEON_PY is the temporary checkout-specific interpreter from python3 scripts/dev/provision_python_distribution.py --venv-dir \"$(mktemp -d)\" --quiet --print-python. The three passing batches cover 252 tests on the frozen implementation.",
+  "intermediate_runs": [
+    "The red reproduction failed three cases before the fix as expected.",
+    "An in-progress regression run loaded an earlier search_checkpoint signature alongside the updated service. It exited 1 with seven failures, all rerun in a fresh interpreter in the 78-test batch.",
+    "The earlier mixed-version run of test_template_demand_search.py plus the 79 owner cases timed out at 720 seconds (exit 124). Never counted as passing. The 20 failure markers map to collected cases 64-65, 130-146 and 148 in test_template_demand_search.py. All 20 passed on a fresh interpreter with the final source, including six outside the 95-case selection."
+  ]
+}
