@@ -18,6 +18,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -375,8 +376,35 @@ def serve() -> None:
             else:
                 print("MEM " + json.dumps({"call": name, "error": "not instrumented"}), flush=True)
     server = uvicorn.Server(uvicorn.Config(main.app, host="0.0.0.0", port=8002, log_level="warning"))
-    threading.Thread(target=_drive, args=(sampler, server), daemon=True).start()
+    _serve_while_driving(server, lambda: _drive(sampler, server))
+
+
+def _serve_while_driving(server, drive) -> None:
+    """Serve until ``drive`` returns or raises; a driver failure stops the server and fails the process."""
+    failures: list[BaseException] = []
+
+    def run():
+        try:
+            drive()
+        except BaseException as exc:
+            failures.append(exc)
+            traceback.print_exc()
+        finally:
+            server.should_exit = True
+
+    threading.Thread(target=run, daemon=True).start()
     server.run()
+    if failures:
+        raise SystemExit(f"measurement driver failed: {failures[0]!r}")
+
+
+def _wait_for_count(count, target: int, timeout_s: int, what: str) -> None:
+    """Poll ``count()`` once a second until it reaches ``target``; fail with the last value seen."""
+    deadline = time.monotonic() + timeout_s
+    while (seen := count()) < target:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{what}: {seen} of {target} after {timeout_s}s")
+        time.sleep(1)
 
 
 def _drive(sampler: _Sampler, server) -> None:
@@ -393,10 +421,8 @@ def _drive(sampler: _Sampler, server) -> None:
 
     while not server.started:
         time.sleep(0.1)
-    deadline = time.monotonic() + 120
-    while get(STUB + "/__seen").get("POST /api/openclaw-adapter/gateway/cron -> 200", [0])[0] < 4:
-        assert time.monotonic() < deadline, "controller never registered its cron jobs"
-        time.sleep(1)
+    _wait_for_count(lambda: get(STUB + "/__seen").get("POST /api/openclaw-adapter/gateway/cron -> 200", [0])[0],
+                    4, 120, "controller never registered its cron jobs")
     time.sleep(8)
     sampler.mark("after_start")
 
@@ -411,10 +437,8 @@ def _drive(sampler: _Sampler, server) -> None:
     directory_reads()
     for number in (1, 2):
         sampler.mark(f"cycle_{number}_release", released=get(STUB + "/__release"))
-        deadline = time.monotonic() + 600
-        while sum(p["persona_cycle"].get("phase") == "terminal" for p in packets()) < 3 * number:
-            assert time.monotonic() < deadline, f"cycle {number} did not finish"
-            time.sleep(1)
+        _wait_for_count(lambda: sum(p["persona_cycle"].get("phase") == "terminal" for p in packets()),
+                        3 * number, 600, f"cycle {number} did not finish")
         time.sleep(20)
         sampler.mark(f"cycle_{number}_settled")
     for packet in packets():
@@ -424,7 +448,6 @@ def _drive(sampler: _Sampler, server) -> None:
             "turn": bool(data.get("turn")), "pool_cycle": str(data.get("pool_cycle") or packet.get("act"))[:600],
             "prompt_bytes": data.get("turn_input_bytes")}), flush=True)
     print("SEEN " + json.dumps(get(STUB + "/__seen")), flush=True)
-    server.should_exit = True
 
 
 def test_pre_turn_store_copy_is_released_before_the_final_append(tmp_path, monkeypatch):
@@ -474,6 +497,28 @@ def test_pre_turn_store_copy_is_released_before_the_final_append(tmp_path, monke
     assert packet["persona_cycle"]["phase"] == "terminal"
     assert seen_by_meetings == [3], "every earlier reader still gets the whole store"
     assert len(held) >= 3 and alive_at_append[-1] == 0
+
+
+def test_a_measurement_wait_that_times_out_stops_the_server_and_fails(monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+
+    clock, stopped = [0], threading.Event()
+
+    class Server:
+        should_exit = property(lambda self: stopped.is_set(), lambda self, value: stopped.set())
+
+        def run(self):
+            stopped.wait(30)
+
+    monkeypatch.setattr(sys.modules[__name__], "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+
+    with pytest.raises(SystemExit, match="cron jobs: 2 of 4 after 120s"):
+        _serve_while_driving(Server(), lambda: _wait_for_count(lambda: 2, 4, 120, "cron jobs"))
+
+    assert stopped.is_set() and clock[0] == 120
 
 
 PHASES = {
