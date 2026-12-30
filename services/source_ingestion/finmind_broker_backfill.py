@@ -57,7 +57,7 @@ from .connectors.finmind_taiwan import (
     FinMindLiveFetcher,
     FinMindQuotaError,
     FinMindTransientError,
-    broker_record_identity_error,
+    broker_stored_row_error,
     sanitize_finmind_message,
     _broker_absent,
     _broker_symbol,
@@ -881,7 +881,7 @@ def _emit_safe_traceback(day_s: str, token: str | None) -> None:
 
 def _broker_record_broken(record: Mapping[str, Any], trade_date: str) -> bool:
     return (record.get("dataset") not in (None, "tw_broker_top")
-            or broker_record_identity_error(record, trade_date) is not None)
+            or broker_stored_row_error(record, trade_date) is not None)
 
 
 def _record_symbols(store: Any, record: Mapping[str, Any]) -> set[str]:

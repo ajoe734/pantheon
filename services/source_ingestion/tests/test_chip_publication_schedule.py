@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, time, timedelta, timezone
 import pytest
 
@@ -750,3 +751,44 @@ def test_margin_chain_requires_comparable_numeric_evidence() -> None:
     rows_one_missing = [{"symbol": "2330", "margin_previous_balance": 100, "short_previous_balance": None}]
     with pytest.raises(ChipSessionUndecidable, match="matched 0, mismatched 1"):
         verify_margin_session_chain(twse, date(2026, 12, 24), rows_one_missing, stored_both)
+
+
+@pytest.mark.parametrize("mode", ["dual", "keyed_only"])
+@pytest.mark.parametrize("damage", ["none", "shared_extra", "one_row_left", "outer_trade_date"])
+def test_r25_stored_margin_rows_are_read_not_assumed(tmp_path, monkeypatch, mode, damage) -> None:
+    from services.source_ingestion.chip_publication_schedule import chip_stored_contract_error
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+
+    connector, dataset, day = "tw-official-twse-margin-balances", "tw_margin_short_balance", "2026-12-24"
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+
+    def row(symbol, **outer):
+        normalized = {"symbol": symbol, "symbol_canonical": f"{symbol}.TWSE", "venue": "TWSE", "date": day}
+        return {"source_id": f"tw-official:{dataset}:TWSE:{symbol}:abc", "connector_id": connector,
+                "dataset": dataset, **outer, "metadata": {"normalized_row": normalized}}
+
+    rows = [row("2330"), row("2317")]
+    if damage == "shared_extra":
+        rows.append({**row("2454"), "connector_id": "tw-other"})
+    elif damage == "one_row_left":
+        rows.pop()
+    elif damage == "outer_trade_date":
+        rows[1]["trade_date"] = "2026-12-23"
+    keyed_dataset_store(tmp_path, dataset).write_records(rows, ingest_run_id="run-1")
+    part = tmp_path / "normalized" / dataset / f"date={day}"
+    part.mkdir(parents=True)
+    (part / "run-1.jsonl").write_text("".join(json.dumps(item) + "\n" for item in rows))
+    problem = chip_stored_contract_error(
+        connector_id=connector, dataset=dataset, run_id="run-1", day=day, count=2, root=tmp_path)
+    assert (problem is None) == (damage in ("none", "shared_extra")), problem
+
+
+@pytest.mark.parametrize("field,value", [("symbol_canonical", "2330.TW"), ("symbol", " 2330")])
+def test_r25_official_id_refuses_a_value_that_would_change_the_writer_key(field, value) -> None:
+    from services.source_ingestion.chip_publication_schedule import _chip_source_id_error
+
+    row = {"symbol": "2330", "symbol_canonical": "2330.TWSE", "venue": "TWSE"}
+    args = ("tw-official:tw_margin_short_balance:TWSE:2330:abc", "tw-official-twse-margin-balances",
+            "tw_margin_short_balance", {})
+    assert _chip_source_id_error(*args, row) is None
+    assert _chip_source_id_error(*args, {**row, field: value})

@@ -332,24 +332,15 @@ def broker_record_identity_error(record: Mapping[str, Any], day: str) -> str | N
     holders = (record, meta, row)
     source_id = str(record.get("source_id") or "")
     parts = source_id.split(":")
-    compact = bool(len(parts) == 5 and _BROKER_RANK_RE.fullmatch(parts[4]))
-    if (len(parts) != 5 or parts[0] != "finmind-broker-top" or parts[2] != day or parts[3] not in ("buy", "sell")
-            or _broker_symbol(parts[1]) != parts[1] or not (compact or _BROKER_HASH_RE.fullmatch(parts[4]))):
+    if len(parts) != 5 or parts[0] != "finmind-broker-top" or parts[2] != day or not parts[4]:
         return f"source_id {source_id!r} does not name a broker row of {day}"
     declared = [h["dataset"] for h in holders if h.get("dataset") not in (None, "")]
     if any(value != "tw_broker_top" for value in declared):
         return f"record declares dataset {declared!r}, not 'tw_broker_top'"
-    # The key the keyed writer really builds (no normalisation) has to be the one the id names.
-    from ..daily_bars_store import KEYED_DATASETS, KeyedDatasetStore
-
-    keyed = KeyedDatasetStore(".", KEYED_DATASETS["tw_broker_top"]).key_of(record)
-    if (keyed is None or keyed[0][:3] != (parts[1], day, parts[3])
-            or not _BROKER_RANK_RE.fullmatch(keyed[0][3]) or (compact and keyed[0][3] != parts[4])):
-        return f"source_id {source_id!r} is not the keyed writer's key {keyed!r}"
     layers = [record, *_broker_holders(meta), *_broker_holders(row)]
     checks = [(("symbol_canonical", *_BROKER_SYMBOL_KEYS, "code"), parts[1], _broker_symbol),
               (("side", "direction"), parts[3], str)]
-    if compact:  # otherwise the adapter's 16-hex row hash
+    if parts[4].isdigit() and len(parts[4]) != 16:  # compact form; the adapter's row hash has 16 characters
         # Without its rank the writer would key this row by broker instead.
         if _broker_absent(row.get("rank")) and not _broker_absent(row.get("broker_id")):
             return f"source_id {source_id!r} names a rank the stored row no longer has"
@@ -364,6 +355,27 @@ def broker_record_identity_error(record: Mapping[str, Any], day: str) -> str | N
         return f"record names connector_id {stated!r}, not {connector!r}"
     bad = broker_stated_date_conflicts(holders, day)
     return f"record trade dates {bad} are not session {day}" if bad else None
+
+
+def broker_stored_row_error(record: Mapping[str, Any], day: str) -> str | None:
+    """``broker_record_identity_error`` plus what only a persisted row has to show: a writer-made id and the key
+    the keyed writer really builds from it, unnormalised. Run evidence may carry less than a stored row."""
+    from ..daily_bars_store import KEYED_DATASETS, KeyedDatasetStore
+
+    problem = broker_record_identity_error(record, day)
+    if problem:
+        return problem
+    source_id = str(record.get("source_id") or "")
+    parts = source_id.split(":")
+    compact = bool(_BROKER_RANK_RE.fullmatch(parts[4]))
+    if (parts[3] not in ("buy", "sell") or _broker_symbol(parts[1]) != parts[1]
+            or not (compact or _BROKER_HASH_RE.fullmatch(parts[4]))):
+        return f"source_id {source_id!r} does not name a broker row of {day}"
+    keyed = KeyedDatasetStore(".", KEYED_DATASETS["tw_broker_top"]).key_of(record)
+    if (keyed is None or keyed[0][:3] != (parts[1], day, parts[3])
+            or not _BROKER_RANK_RE.fullmatch(keyed[0][3]) or (compact and keyed[0][3] != parts[4])):
+        return f"source_id {source_id!r} is not the keyed writer's key {keyed!r}"
+    return None
 
 
 def broker_envelope_conflicts(payload: Any, *, symbol: str | None = None, trade_date: str | None = None) -> bool:

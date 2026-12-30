@@ -825,6 +825,10 @@ def _handle_stub_docker_call(
             state["posture_cleared"] = operation == "clear"
             state_file.write_text(json.dumps(state), encoding="utf-8")
             return 0, "", ""
+        if "chip_stored_contract_error" in cmd_str:
+            # The data volume behind source-ingest: these fixtures hold what their receipts claim unless told not to.
+            log_event("stored_probe", cid=target_cid)
+            return 0, json.dumps(state.get("stored_contract_error")) + "\n", ""
         log_event("docker_exec", cid=target_cid, cmd=cmd_args)
         live_source_cid = state.get("source_ingest_cid", "cid-source-ingest")
         if target_cid != live_source_cid:
@@ -869,6 +873,31 @@ def _handle_stub_docker_call(
 
 
 _STUB_TEARDOWNS: list[Any] = []
+
+
+@pytest.fixture(autouse=True)
+def _stored_data_boundary(monkeypatch):
+    """The stored-data check reads the source-ingest volume, which these tests do not have.
+
+    Synthetic receipts stand for data that is stored; a test that writes a real store gets the real check."""
+    from services.source_ingestion import chip_publication_schedule as cps
+
+    real = cps.chip_stored_contract_error
+
+    def boundary(**args):
+        root = cps._margin_store_root()
+        return real(**args) if any((root / tree).is_dir() for tree in ("keyed", "normalized")) else None
+
+    monkeypatch.setattr(cps, "chip_stored_contract_error", boundary)
+
+
+def _child_store_env(tmp_path: Path) -> dict[str, str]:
+    """For a verifier run as a child process: a ``docker`` whose stored-data probe finds the claimed rows."""
+    bin_dir = tmp_path / "fixture-docker"
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / "docker").write_text("#!/bin/sh\necho null\n")
+    (bin_dir / "docker").chmod(0o755)
+    return {"TW_CHIP_STORE_CONTAINER": "fixture-source-ingest", "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
 
 
 @pytest.fixture(autouse=True)
@@ -4723,7 +4752,7 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
                     ds,
                 ],
                 cwd=workdir,
-                env={**os.environ, "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers, **extra_env},
+                env={**os.environ, **_child_store_env(tmp_path), "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers, **extra_env},
                 text=True,
                 capture_output=True,
                 timeout=20,
@@ -11298,3 +11327,53 @@ def test_r24_readback_judges_the_whole_stored_margin_batch(tmp_path: Path, monke
     else:
         assert proc.returncode == 0, proc.stderr
         assert pf["status"] == "skipped", pf
+
+
+@pytest.mark.parametrize("mode", ["dual", "keyed_only", "run_files"])
+@pytest.mark.parametrize("damage", ["none", "first_100", "removed"])
+def test_r25_receipt_history_does_not_prove_the_rows_are_still_stored(
+    tmp_path: Path, monkeypatch, mode: str, damage: str,
+) -> None:
+    """The run wrote 105 SSF rows and kept its receipt; the stores then lost rows. A shared extra row stays legal."""
+    import gzip
+
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    root = tmp_path / "store"
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(root))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+    call = ssf_call(21, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+
+    def damage_stores(meta: dict, stored: dict) -> None:
+        if damage == "none":
+            return
+        if mode != "run_files":
+            store = keyed_dataset_store(root, "taifex_ssf_contracts")
+            records = store.records("2026-12-24")
+            store.delete_partition("2026-12-24")
+            if damage == "first_100":
+                store.write_records(records[:100], ingest_run_id="rebuilt")
+        if mode != "keyed_only":
+            path, = (root / "normalized" / "taifex_ssf_contracts" / "date=2026-12-24").glob("run-r8-1.*")
+            opener = gzip.open if path.suffix == ".gz" else open
+            with opener(path, "rt", encoding="utf-8") as handle:
+                lines = handle.readlines()
+            if damage == "removed":
+                path.rename(tmp_path / "isolated")
+            else:
+                with opener(path, "wt", encoding="utf-8") as handle:
+                    handle.writelines(lines[:100])
+
+    proc, pf, _ = _r8_store_and_replay(tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+                                       symbols=",".join(call["job_parameters"]["symbols"]), tamper=damage_stores)
+    if damage == "none":
+        assert proc.returncode == 0, proc.stderr
+        assert pf["status"] != "proceed", pf
+    else:
+        assert proc.returncode != 0 and "stored" in proc.stderr, (proc.stderr, proc.stdout)
+        assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf

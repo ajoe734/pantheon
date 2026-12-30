@@ -1138,7 +1138,7 @@ def test_r25_adapter_hash_form_is_an_accepted_identity(tmp_path):
     from services.source_ingestion.market_data_storage import _compact_keyed_record
 
     stored = _compact_keyed_record(record, "tw_broker_top")
-    assert fm.broker_record_identity_error(stored, DAY) is None
+    assert fm.broker_stored_row_error(stored, DAY) is None
 
 
 @pytest.mark.parametrize("sent,counted", [(False, 0), (True, 1)])

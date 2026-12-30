@@ -36,6 +36,10 @@ before any container mutation whenever the latest published session is already s
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import zlib
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 import hashlib
@@ -1326,6 +1330,8 @@ def _margin_row_date_error(connector_id: str, row: Mapping[str, Any], meta: Mapp
 def _chip_source_id_error(source_id: Any, connector_id: str, dataset: str, meta: Mapping[str, Any],
                           row: Mapping[str, Any]) -> str | None:
     """Why a stored record's id is not the official writer's ``prefix:dataset:...:hash`` for this very row."""
+    from .connectors.taiwan_official import _symbol_canonical
+
     parts = str(source_id or "").strip().split(":")
     official = connector_id.startswith("tw-official-")
     size = 6 if dataset == "taifex_tx_daily" else 5
@@ -1338,12 +1344,13 @@ def _chip_source_id_error(source_id: Any, connector_id: str, dataset: str, meta:
         symbols = {str(x["symbol"]).strip().upper() for x in (meta, row) if x.get("symbol")}
         if parts[2].upper() not in venues or stated - {parts[2].upper()} or symbols - {parts[3].upper()}:
             return bad
+        # The keyed writer builds its key from these values as they are, so each must be exactly what it wrote.
+        ticker = parts[3].upper()
+        canonical = {_symbol_canonical(ticker, parts[2])} | ({ticker} if ticker in ("TWSE", "TPEX") else set())
         for holder in (meta, row):
             for key in ("symbol", "symbol_canonical", "stock_id", "code"):
                 if holder.get(key) not in (None, ""):
-                    code, _, suffix = str(holder[key]).strip().upper().partition(".")
-                    if code != parts[3].upper() or (
-                            suffix and {"TW": "TWSE", "TWO": "TPEX"}.get(suffix, suffix) != parts[2].upper()):
+                    if str(holder[key]) not in (canonical if key == "symbol_canonical" else {ticker}):
                         return f"{bad}: {key} names {holder[key]!r}"
             # The official writer states no investor class; one would move the row to another keyed row.
             if any(holder.get(key) not in (None, "") for key in ("investor_class", "institution", "investor_type")):
@@ -1359,10 +1366,10 @@ def _chip_source_id_error(source_id: Any, connector_id: str, dataset: str, meta:
         named = {"contract": parts[2], "participant_group": parts[3]}
         keys = {key: {parts[2]} for key in ("contract_id", "symbol", "symbol_canonical")}
     for key, allowed in keys.items():
-        if any(str(x[key]).strip() not in allowed for x in (meta, row) if x.get(key) not in (None, "")):
+        if any(str(x[key]) not in allowed for x in (meta, row) if x.get(key) not in (None, "")):
             return f"{bad}: {key} disagrees"
     for key, value in named.items():
-        stated = {str(x[key]).strip() for x in (meta, row) if x.get(key)}
+        stated = {str(x[key]) for x in (meta, row) if x.get(key)}
         # Put/call rows have no participant group; their writer names them ``ALL``.
         if stated - {value} or (key == "participant_group" and not stated and value != "ALL"):
             return bad
@@ -1651,13 +1658,103 @@ def chip_receipt_storage_error(connector_id, dataset, receipts, run_id, session,
         problem = _margin_row_date_error(connector_id, row, meta, day) if dated or chains or not legacy else None
         if problem:
             return e(problem)
-    if mode == "keyed_only" and dataset in KEYED_DATASETS:
-        return None  # the keyed store is the only store of this dataset and was proven above
-    for receipt in found:
-        problem = _chip_run_file_error(
-            e, dataset, receipt["storage_refs"], run_id, day, count, meta, require_record_raw=ssf)
-        if problem:
-            return problem
+    # Under keyed_only the keyed store is the only store of this dataset; its receipts were proven above.
+    if not (mode == "keyed_only" and dataset in KEYED_DATASETS):
+        for receipt in found:
+            problem = _chip_run_file_error(
+                e, dataset, receipt["storage_refs"], run_id, day, count, meta, require_record_raw=ssf)
+            if problem:
+                return problem
+    # A receipt is history: what it claims has to be readable now.
+    problem = _probe_stored_contract(connector_id, dataset, run_id, day, count)
+    return e(problem) if problem else None
+
+
+# Set by the host-side preflight and terminal verifier, which cannot read the source-ingest data volume themselves.
+CHIP_STORE_CONTAINER_ENV = "TW_CHIP_STORE_CONTAINER"
+_STORE_PROBE_SCRIPT = (
+    "import json, sys\n"
+    "from services.source_ingestion.chip_publication_schedule import chip_stored_contract_error\n"
+    "print(json.dumps(chip_stored_contract_error(**json.load(sys.stdin))))\n"
+)
+
+
+def _probe_stored_contract(connector_id: str, dataset: str, run_id: str, day: str, count: int) -> str | None:
+    """``chip_stored_contract_error`` run where the stored data is; an unreadable answer is never a pass."""
+    args = {"connector_id": connector_id, "dataset": dataset, "run_id": run_id, "day": day, "count": count}
+    container = os.environ.get(CHIP_STORE_CONTAINER_ENV, "").strip()
+    if not container:
+        return chip_stored_contract_error(**args)
+    try:
+        done = subprocess.run(["docker", "exec", "-i", container, "python3", "-c", _STORE_PROBE_SCRIPT],
+                              input=json.dumps(args), capture_output=True, text=True, timeout=60, check=True)
+        answer = json.loads(done.stdout.strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
+        return f"stored data probe failed: {type(exc).__name__}"
+    return answer if answer is None or isinstance(answer, str) else "stored data probe returned no verdict"
+
+
+def _stored_chip_row_proves(row: Mapping[str, Any], connector_id: str, dataset: str, day: str) -> bool:
+    """One persisted row of this source that states only session ``day`` and names what its own id names."""
+    if row.get("connector_id") != connector_id:
+        return False
+    meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+    nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
+    outer = {key: value for key, value in row.items() if key != "metadata"}
+    if connector_id == "tw-finmind-broker-daily-report":
+        from .connectors.finmind_taiwan import broker_stored_row_error
+
+        return broker_stored_row_error(row, day) is None
+    if stated_row_date_conflicts((outer, meta, nrow), date.fromisoformat(day)):
+        return False
+    if connector_id == "tw-taifex-futures-options-chip" or row.get("source_id") in (None, ""):
+        return True  # SSF scope and raw rows are judged on the run's own record and receipts
+    return _chip_source_id_error(row.get("source_id"), connector_id, dataset, meta, nrow) is None
+
+
+def chip_stored_contract_error(*, connector_id: str, dataset: str, run_id: str, day: str, count: int,
+                               root: str | Path | None = None) -> str | None:
+    """Why the current stores no longer hold the ``count`` rows run ``run_id`` claims for session ``day``.
+
+    Read-only. A shared keyed partition may hold more than this run wrote; fewer provable rows are a loss."""
+    from .daily_bars_store import KEYED_DATASETS, DailyBarsError, KeyedDatasetStore
+    from .market_data_storage import _iter_normalized_rows, keyed_datasets_write_mode, normalized_dataset_base
+
+    base = Path(root) if root is not None else _margin_store_root()
+    mode = keyed_datasets_write_mode()
+
+    def proven(rows) -> int:
+        return len({str(row.get("source_id") or index) for index, row in enumerate(rows)
+                    if _stored_chip_row_proves(row, connector_id, dataset, day)})
+
+    try:
+        if mode != "run_files" and dataset in KEYED_DATASETS:
+            if connector_id == "tw-finmind-broker-daily-report":
+                from .finmind_broker_backfill import _broker_read_store
+
+                store = _broker_read_store(base)
+            else:
+                store = KeyedDatasetStore(base, KEYED_DATASETS[dataset])
+            check = store.verify_partition(day)
+            if not check.get("verified"):
+                return f"stored keyed partition {day} of {dataset} does not verify: {check.get('reason')}"
+            held = proven(store.records(day))
+            if held < count:
+                return f"stored keyed partition {day} of {dataset} proves {held} of the {count} claimed rows"
+        if not (mode == "keyed_only" and dataset in KEYED_DATASETS):
+            tree = normalized_dataset_base(base, dataset)
+            files = [path for path in sorted(tree.glob("date=*/*.jsonl*")) if path.name.split(".")[0] == run_id]
+            mine = [path for path in files if path.parent.name == f"date={day}"]
+            held = proven([row for path in mine for row in _iter_normalized_rows(path)])
+            if dataset in MULTI_SESSION_CHIP_DATASETS:
+                others = sum(len(list(_iter_normalized_rows(path))) for path in files if path not in mine)
+                complete = held > 0 and held + others >= count
+            else:
+                complete = held >= count
+            if not complete:
+                return f"stored run files of {dataset} session {day} prove {held} of the {count} claimed rows"
+    except (DailyBarsError, OSError, EOFError, ValueError, zlib.error) as exc:
+        return f"stored data of {dataset} session {day} is unreadable: {type(exc).__name__}"
     return None
 
 
@@ -1822,7 +1919,8 @@ def _stored_row_is_of_session(connector_id: str, row: Mapping[str, Any], meta: M
             "layers contradict each other (conflict)"
         )
     stated = [chain.get("session") for chain in chains[:1] if isinstance(chain, Mapping)]
-    bad = stated_row_date_conflicts((meta, nrow), session, stated)
+    outer = {key: value for key, value in row.items() if key != "metadata"}
+    bad = stated_row_date_conflicts((outer, meta, nrow), session, stated)
     if bad:
         raise ChipSessionUndecidable(
             f"{connector_id}: stored margin partition {session.isoformat()} holds a row dated {bad} (conflict)"

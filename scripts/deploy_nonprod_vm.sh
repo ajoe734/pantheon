@@ -1855,6 +1855,7 @@ verify_bounded_source_refresh_readback() {
     BOUNDED_REFRESH_PREFLIGHT_REASON="${BOUNDED_REFRESH_PREFLIGHT_REASON:-}" \
     BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE="${BOUNDED_REFRESH_PREFLIGHT_SESSION_DATE:-}" \
     BOUNDED_REFRESH_PREFLIGHT_SOURCE_ID="${BOUNDED_REFRESH_PREFLIGHT_SOURCE_ID:-}" \
+    TW_CHIP_STORE_CONTAINER="$(tw_chip_store_container)" \
     TW_REFRESH_SHARED_HELPERS_PY="$(emit_taiwan_refresh_shared_helpers)" \
     python3 - \
     "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" \
@@ -2862,6 +2863,11 @@ TW_MONITORED_CLOSE_PY
   } | docker exec -i "${cid}" python3 - >"${out_path}" 2>/dev/null || return 1
 }
 
+# The stored-data check of a chip session runs inside source-ingest, where the data volume is mounted.
+tw_chip_store_container() {
+  docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null | head -n1 || true
+}
+
 # Bounded per-run FinMind broker coverage read via the strict JWT/tenant boundary.
 # The short-lived HS256 token is minted in the container and never leaves it.
 fetch_finmind_source_records() {
@@ -3038,6 +3044,7 @@ check_taiwan_refresh_preflight() {
   FINMIND_SOURCE_RECORDS_PATH="${finmind_records_file}" \
     SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${bounded_session_selected_at:-${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-}}" \
     TW_MONITORED_CLOSE_SNAPSHOTS_PATH="${monitored_close_file}" \
+    TW_CHIP_STORE_CONTAINER="$(tw_chip_store_container)" \
     TW_REFRESH_SHARED_HELPERS_PY="$(emit_taiwan_refresh_shared_helpers)" \
     python3 - "${force}" <<'PREFLIGHT_PY'
 import json, os, sys, urllib.error, urllib.parse, urllib.request
