@@ -1,0 +1,167 @@
+{
+  "task_id": "REGIME-CANDIDATE-GOVERNANCE-APPROVAL-PATH-20261230",
+  "origin_task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+  "problem_register_class": "RC2",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "base_commit": "772958aba0f65d7ab4776c84102c3c86d8fcf7fe",
+  "hosted_behavior_claimed": false,
+  "operator_authorization": {
+    "timestamp": "2026-12-30T06:22:37Z",
+    "instruction": "/goal 都處理到好",
+    "follow_up_from": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+    "follow_up_timestamp": "2026-12-29T23:32:55Z",
+    "scope": "Close Registry regime candidate->approved promotion path backed by authoritative Governance ApprovalDecision, add deterministic offline positive and fail-closed negative tests, document operator approval runbook for 1.86590.84745; zero live hosted mutations inside this task."
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "manifest_sync_required": false,
+    "storage_manifest_touched": false,
+    "note": "Uses existing registry.entries, registry.market_state, and registry.regime_states writers only. Candidate/approved key namespacing adds zero new recurring jobs, emitters, or tables; when an approved model shares (market, session, model_set_version, revision) with a pre-existing legacy candidate row, at most that single candidate row is archived under the candidate: key prefix."
+  },
+  "governance_invariants": {
+    "paper_auto_approval_widened": false,
+    "paper_auto_approval_note": "services/governance/paper_approval_scope.py is untouched; dedicated paper automated gate (pantheon-dev-paper-provisioner) still accepts only strategy_spec and execution_bundle, never model_artifact.",
+    "governance_auth_bypassed": false,
+    "caller_supplied_approver_retired": true,
+    "regime_http_route_surface_unchanged": true,
+    "canonical_promotion_endpoint": "POST /api/registry/entries/{registry_id}/advance",
+    "regime_promotion_helpers_enforcement_scope": "validate_regime_candidate_for_approval and promote_regime_candidate in services/registry/regime/routes.py are non-HTTP programmatic/operator helpers with no production caller on POST /api/registry/entries/{registry_id}/advance. Their regime-metadata and validation-report checks apply only when invoked programmatically or manually (runbook Step 1); POST /advance enforces authoritative unscoped Governance ApprovalDecision, tenant, CAS, and retired-approver checks."
+  },
+  "changes": [
+    {
+      "path": "services/registry/regime/store.py",
+      "sha256": "3541d4c6c59546e3d969f22e8fff14d3f221b9c4427c463b4b2c12a7b80793ca",
+      "summary": "Isolated candidate vs approved rows under candidate: key prefix with legacy unprefixed candidate row archival/migration on approved commit for any candidate state (including invalidated rows from pre-change verify_inputs runs); kept serialization lock key status-agnostic across shared legacy keys; scoped get_market_state, get_regime, and evaluator_invalidate by model_status; restricted list_regimes(served_only=True) to model_status == 'approved'; added private _StatusScopedRegimeStore and RegimeStore.for_model_status() while preserving WRITE_METHODS and zero public writer prefixes."
+    },
+    {
+      "path": "services/registry/regime/routes.py",
+      "sha256": "161089b55bf3ddb8bf64d8bae520fdcfb308d9c9046adda1540e4b7aaa7fbb98",
+      "summary": "Kept exact 4 existing regime HTTP routes unchanged. Updated POST /api/registry/regime/evaluate to run RegimeEvaluator per model status using store.for_model_status(status) so promoting a candidate model to approved immediately allows computing and serving approved market_state and active RegimeState records for the same session and model_set_version. Added non-HTTP fail-closed validate_regime_candidate_for_approval() and promote_regime_candidate() programmatic/operator helpers (docstrings explicitly note no production caller on POST /api/registry/entries/{registry_id}/advance) delegating Governance verification, tenant scoping, CAS, and receipt replay to RegistryService.advance_artifact_state."
+    },
+    {
+      "path": "services/registry/tests/test_regime_governance_approval.py",
+      "sha256": "0c12a38aa955bc7b506d5228e4a8db38b9efd29fdb36ea90b6a00e747061b6ce",
+      "summary": "Added deterministic offline tests (no numpy/pandas/scipy/statsmodels dependency) covering positive promotion via real loopback HTTP ApprovalReader and acceptance.regime_hosted.check_models, promote_regime_candidate replay/divergence for 1.86590.84745, fail-closed negative refusals (missing/denied/503/retired approver/rejected/conditional/revoked/superseded/expired/provenance/tenant/target/auth/CAS/ineligible), non-widened paper auto-approval boundary, RegimeStore candidate/approved isolation and legacy migration for both proposed and invalidated legacy candidate market+regime rows, and post-promotion HTTP evaluate/readback."
+    }
+  ],
+  "operator_approval_runbook": {
+    "target_candidate": {
+      "registry_id": "reg-regime-tw-volatility-medium-1.86590.84745-5b241172",
+      "strategy_id": "regime-tw-volatility-medium",
+      "version": "1.86590.84745",
+      "owner_tenant": "tenant-dev",
+      "axis": "volatility",
+      "horizon": "medium",
+      "market": "TW",
+      "scope": "paper",
+      "validation_note": "3,660 trading days, validation_passed"
+    },
+    "preconditions": [
+      "This PR is reviewed by Claude, merged to dev, and deployed cleanly to hosted dev.",
+      "Use an authorized human Governance principal (governance_reviewer or risk_owner JWT) — never automated_gate or pantheon-dev-paper-provisioner.",
+      "Never supply caller-side approver in Registry advance body."
+    ],
+    "steps": [
+      {
+        "step": 1,
+        "action": "Read candidate entry from Registry to capture exact checksum, version, updated_at, owner_tenant, and confirm validation_passed + scope=paper.",
+        "method": "GET",
+        "path": "/api/registry/entries/reg-regime-tw-volatility-medium-1.86590.84745-5b241172",
+        "auth": "tenant-dev Registry read JWT",
+        "capture": ["entry.checksum", "entry.version", "entry.updated_at", "entry.owner_tenant", "entry.metadata.scope", "entry.evaluation_summary.validation.passed"]
+      },
+      {
+        "step": 2,
+        "action": "Propose an unscoped Governance ApprovalDecision bound to the exact Registry entry.",
+        "method": "POST",
+        "path": "/api/governance/approvals",
+        "headers": {"Idempotency-Key": "regime-approve-vol-med-1-86590-84745-propose"},
+        "auth": "tenant-dev Governance proposer/reviewer JWT",
+        "body": {
+          "expected_version": 0,
+          "target_type": "registry_entry",
+          "target_id": "reg-regime-tw-volatility-medium-1.86590.84745-5b241172",
+          "target_version": "1.86590.84745",
+          "candidate_digest": "<entry.checksum>",
+          "tenant_id": "tenant-dev",
+          "owner_user_id": "<reviewer-sub>",
+          "risk_level": "medium",
+          "expires_at": "<future-RFC3339-UTC-timestamp>"
+        }
+      },
+      {
+        "step": 3,
+        "action": "Decide the Governance ApprovalDecision as an authorized human governance_reviewer or risk_owner (outcome=approved, conditions=[], authorization_scope remains null).",
+        "method": "POST",
+        "path": "/api/governance/approvals/<decision_id>/decide",
+        "headers": {"Idempotency-Key": "regime-approve-vol-med-1-86590-84745-decide"},
+        "auth": "tenant-dev Governance reviewer/risk_owner JWT (not automated_gate)",
+        "body": {
+          "expected_version": 1,
+          "actor_role": "governance_reviewer",
+          "actor_id": "<reviewer-sub>",
+          "outcome": "approved",
+          "conditions": [],
+          "expires_at": "<future-RFC3339-UTC-timestamp>",
+          "rationale": "Paper regime volatility/medium candidate 1.86590.84745 passed 3,660-day walk-forward validation; operator authorization 2026-12-30T06:22:37Z."
+        }
+      },
+      {
+        "step": 4,
+        "action": "Advance the Registry candidate entry to approved referencing the authoritative Governance decision_id (omit approver).",
+        "method": "POST",
+        "path": "/api/registry/entries/reg-regime-tw-volatility-medium-1.86590.84745-5b241172/advance",
+        "auth": "tenant-dev Registry write JWT",
+        "body": {
+          "target_state": "approved",
+          "approval_decision_id": "<decision_id>",
+          "command_key": "approve-reg-regime-tw-volatility-medium-1.86590.84745-5b241172",
+          "expected_artifact_state": "candidate",
+          "expected_version": "1.86590.84745",
+          "expected_updated_at": "<entry.updated_at>"
+        }
+      },
+      {
+        "step": 5,
+        "action": "Verify Registry readback shows artifact_state=approved with complete approval_decision_id, approver, approved_at, and approval_evidence.",
+        "method": "GET",
+        "paths": [
+          "/api/registry/entries/reg-regime-tw-volatility-medium-1.86590.84745-5b241172",
+          "/api/registry/strategies/regime-tw-volatility-medium/latest-approved"
+        ],
+        "auth": "tenant-dev Registry read JWT"
+      },
+      {
+        "step": 6,
+        "action": "Evaluate or observe POST /api/registry/regime/evaluate for the latest complete TW trading session, confirm GET /api/registry/regime/market-state/TW/{session} and GET /api/registry/regime/states return approved/active records, then run offline acceptance/regime_hosted.py capture verification under REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115.",
+        "method": "POST / GET",
+        "paths": [
+          "/api/registry/regime/evaluate",
+          "/api/registry/regime/market-state/TW/<session>",
+          "/api/registry/regime/states"
+        ],
+        "offline_check": "python3 -m acceptance.regime_hosted <capture_dir> --session <YYYY-MM-DD> --tenant tenant-dev"
+      }
+    ]
+  },
+  "verification": {
+    "batch_1_and_3": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/tests/test_regime_governance_approval.py services/registry/regime/tests/test_store.py services/registry/regime/tests/test_profiles.py services/registry/test_paper_scope_registry.py services/registry/test_first_release_contract.py acceptance/test_regime_hosted.py services/registry/test_registry_auth_wiring.py",
+      "exit_code": 0,
+      "summary": "228 passed, 1 skipped, 3 warnings in 103.19s"
+    },
+    "batch_2": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/regime/tests/test_routes.py services/registry/regime/tests/test_evaluator.py",
+      "exit_code": 0,
+      "summary": "56 passed, 1 warning in 275.38s"
+    },
+    "static_invariants": {
+      "command": "python3 -m py_compile services/registry/regime/routes.py services/registry/regime/store.py services/registry/tests/test_regime_governance_approval.py + AST WRITE_METHODS caller scan + RegimeStore public_writers check",
+      "exit_code": 0,
+      "summary": "py_compile OK; callers: []; public_writers: set(); WRITE_METHODS: ('evaluator_commit', 'evaluator_invalidate')"
+    }
+  }
+}
