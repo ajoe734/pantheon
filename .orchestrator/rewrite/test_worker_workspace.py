@@ -3290,6 +3290,120 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         ]
         self._assert_planned_resumes(cases)
 
+    def test_leased_checkout_is_verified_before_any_other_tree(self) -> None:
+        def lease(state):
+            return state["worker_worktrees"]["leases"][self.task_id]
+
+        def stash(state):
+            self._git(self.worktree, "stash", "push", "-u")
+
+        def shared(state):
+            self._git(self.worktree, "switch", "--detach")
+            self._git(self.repo, "switch", self.source_branch)
+            (self.repo / "scoped_service.py").write_text("shared\n", encoding="utf-8")
+            lease(state)["path"] = str(self.repo)
+
+        def other_tree(prepare_original):
+            def corrupt(state):
+                other = self.root / "worktrees" / "other-v2"
+                stash(state)
+                self._git(
+                    self.repo, "worktree", "add", "-b", self.source_branch + "-v2",
+                    str(other), self.source_branch,
+                )
+                prepare_original(state)
+                for key, record in state["queue"]["events"].items():
+                    if key != "evt-0":
+                        record["intent"]["metadata"]["workspace_path"] = str(other)
+            return corrupt
+
+        def wrong_branch(state):
+            self._git(self.worktree, "switch", "-c", "task/OTHER")
+
+        def merge_head(state):
+            head = self._git(self.worktree, "rev-parse", "HEAD")
+            (self._gitdir() / "MERGE_HEAD").write_text(head + "\n", encoding="utf-8")
+
+        def hidden(state):
+            self._git(self.worktree, "update-index", "--assume-unchanged", "scoped_service.py")
+            (self.worktree / "scoped_service.py").write_text("hidden\n", encoding="utf-8")
+
+        def renumbered(then):
+            def corrupt(state):
+                branch = self.source_branch + "-v2"
+                self._git(self.worktree, "switch", "-c", branch)
+                first = self.root / "worktrees" / "moved-v2"
+                first.parent.mkdir(exist_ok=True)
+                self._git(self.repo, "worktree", "move", str(self.worktree), str(first))
+                lease(state).update(branch=branch, path=str(first))
+                then(first)
+            return corrupt
+
+        def moved_again(first):
+            self._git(
+                self.repo, "worktree", "move", str(first), str(first.with_name("again")),
+            )
+
+        def removed(*, pid=None, drop=None, **fields):
+            def corrupt(state):
+                shutil.rmtree(self.worktree)
+                if pid:
+                    state["workers"]["run-0"] = self._worker(pid=pid)
+                if drop:
+                    del lease(state)[drop]
+                lease(state).update(fields)
+            return corrupt
+
+        def held(change):
+            def corrupt(state):
+                change(lease(state))
+                self._hold_wip_writer()
+            return corrupt
+
+        def clean(change):
+            def corrupt(state):
+                stash(state)
+                change(state)
+            return corrupt
+
+        def queued(state):
+            state["queue"]["events"]["evt-9"] = {
+                "status": "queued", "lease_owner": "run-9",
+                "lease_acquired_at": "2026-12-29T00:00:00Z",
+                "intent": {"task_id": "OTHER", "workspace_path": str(self.worktree)},
+            }
+
+        def overlap(state):
+            state["worker_worktrees"]["leases"]["OTHER"] = {"path": str(self.worktree)}
+
+        cases = (
+            ("control", None, [1]),
+            ("lease names the shared checkout", shared, []),
+            ("clean replacement", other_tree(lambda state: None), [1]),
+            ("original held", other_tree(lambda state: self._hold_wip_writer()), []),
+            ("original on wrong branch", other_tree(wrong_branch), []),
+            ("original mid merge", other_tree(merge_head), []),
+            ("original hides a change", other_tree(hidden), []),
+            ("original moved twice", renumbered(moved_again), []),
+            ("vanished", removed(), [1]),
+            ("vanished, recorded writer alive", removed(pid=os.getpid()), []),
+            ("vanished, lease without path", removed(drop="path"), []),
+            ("vanished, other repository", removed(repository_id="other"), []),
+            ("lease without path", held(lambda row: row.pop("path")), []),
+            ("other repository", held(lambda row: row.update(repository_id="other")), []),
+            ("clean, unreleased delivery of another task", clean(queued), []),
+            ("clean, overlapping lease", clean(overlap), []),
+        )
+        for requeue in (False, True):
+            for name, corrupt, expected in cases:
+                with self.subTest(name, requeue=requeue):
+                    launches, _, state = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, expected)
+                    if not expected:
+                        self.assertEqual(list(self.root.rglob("manifest.json")), [])
+                        briefs = self.root.rglob(".orchestrator/worker-runtime/task-context/*")
+                        self.assertEqual(list(briefs), [])
+
     def _hold_wip_writer(self) -> None:
         holder = subprocess.Popen(
             [sys.executable, "-c",

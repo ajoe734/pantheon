@@ -57,7 +57,9 @@
     "A writer starting between the pre-refresh recheck and the fast-forward itself is not detectable here.",
     "An in-flight queue record that names no task blocks owner-WIP resume of every card until it ends.",
     "A leased directory that still has files but lost its worktree registration now refuses instead of being quarantined and recreated.",
-    "The brief destination check is path based; bind mounts and a link made between the check and the write are not detected."
+    "The brief destination check is path based; bind mounts and a link made between the check and the write are not detected.",
+    "A checkout moved outside git (plain mv) whose holder has no worker record cannot be found from the recorded path.",
+    "An old delivery or worker record that never gained release or exit proof now also blocks a clean or rebuilt owner checkout until it is reconciled."
   ],
   "review_round_2": {
     "reviewed_head": "0fb60e14d610",
@@ -203,6 +205,22 @@
     "validation": {
       "with_recovery_group": "after merging origin/dev 95402742e8: test_worker_workspace, test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 240 passed, 350 subtests passed, exit 0",
       "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1; run before the merge, which changed no .orchestrator file",
+      "not_rerun": "shared_quota and dev_plan"
+    }
+  },
+  "review_round_12": {
+    "reviewed_head": "15913829bca4",
+    "fixes": [
+      "Every entry refuses the shared status root and repository source checkout, whether the path comes from the request, the lease, a registration or the configured default.",
+      "Before a leased checkout is replaced or rebuilt, its lease must be complete (path, task, repository) and, on owner dispatch, no worker, live PID, delivery, unreleased lease or overlapping lease may hold it. A present original must also pass branch, visible-index, conflict and process checks and hold no WIP.",
+      "A vanished path is rebuilt only if Git no longer registers the task or lease branch elsewhere and no visible process refers to it; a recorded numbered branch is rebuilt, not the unnumbered one.",
+      "Clean trees get the same unreleased-delivery and overlapping-lease checks as dirty ones, and a new tree is not created while a writer record remains."
+    ],
+    "new_regressions": "test_leased_checkout_is_verified_before_any_other_tree: 16 cases, ordinary and review-requeue, through build_dispatch_plan, reserve_dispatch_plan and process_queue",
+    "validation": {
+      "test_worker_workspace": "174 passed, 243 subtests passed, exit 0",
+      "recovery_group": "test_host_storage, test_worker_recovery, LostLeaseWorkspaceRecoveryTests, LostLeaseWorktreeRecoveryEligibilityTests, CrossRepositoryWorkerWorkspaceTests: 67 passed, 139 subtests passed, exit 0",
+      "test_supervisor": "517 passed, 1 failed (the known_failure above), 218 subtests passed, exit 1",
       "not_rerun": "shared_quota and dev_plan"
     }
   }

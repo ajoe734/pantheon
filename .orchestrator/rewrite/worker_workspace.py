@@ -2166,6 +2166,92 @@ def _check_quiet_checkout(worktree_path: Path) -> None:
         raise RuntimeError("live_process")
 
 
+def _checkout_writer_refusal(
+    config: dict[str, Any], state: Mapping[str, Any], *, task_id: str, worktree_path: Path,
+) -> str | None:
+    """Why a writer may still hold this task or path, however clean the tree is."""
+    leases = (state.get("worker_worktrees") or {}).get("leases") or {}
+    if any(
+        key != task_id and isinstance(other, Mapping) and other.get("path")
+        and _paths_overlap(worktree_path, Path(str(other["path"])))
+        for key, other in leases.items()
+    ):
+        return "conflicting_lease"
+    events, workers = _activity_touching(state, task_id, worktree_path)
+    if any(
+        pid_is_alive(worker.get("pid"))
+        or str(worker.get("status") or "") not in _QUIESCENT_WORKER_STATUSES
+        for worker in workers
+    ) or any(
+        _paths_overlap(worktree_path, active)
+        for active in active_worker_workspace_roots(config, state)
+    ):
+        return "active_worker"
+    if any(
+        _layer(record).get("status") not in _AT_REST_DELIVERY_STATUSES
+        for record in events.values()
+    ):
+        return "queue.in_flight"
+    if _unreleased_delivery(config, state, task_id, worktree_path):
+        return "queue.unreleased_lease"
+    return None
+
+
+def _original_checkout_refusal(
+    config: dict[str, Any], state: Mapping[str, Any], *, task_id: str,
+    repository_id: str, source_root: Path, branch: str, requested: Path | None,
+    owner_dispatch: bool,
+) -> str | None:
+    """Why the leased checkout may not be left behind for another or a new one.
+
+    A lease whose checkout is used again is judged with that checkout. Before
+    it is replaced or rebuilt, its evidence must be complete and consistent.
+    """
+    leases = (state.get("worker_worktrees") or {}).get("leases") or {}
+    lease = leases.get(task_id)
+    if lease is None:
+        return None
+    if not isinstance(lease, Mapping):
+        return "lease"
+    for field, expected in (
+        ("task_id", task_id), ("workspace_task_id", task_id), ("repository_id", repository_id),
+    ):
+        if str(lease.get(field) or expected) != expected:
+            return f"lease.{field}"
+    recorded = Path(str(lease.get("path") or "")).expanduser()
+    if not recorded.is_absolute() or first_symlink_component(recorded) is not None:
+        return "lease.path"
+    leased = recorded.resolve()
+    if leased in {source_root.resolve(), Path(_status_root(config))}:
+        return "lease.shared_root"
+    present = _present_lease_path(lease, repository_id) is not None
+    if present and requested in (None, leased):
+        return None
+    if owner_dispatch and (refusal := _checkout_writer_refusal(
+        config, state, task_id=task_id, worktree_path=leased,
+    )):
+        return refusal
+    leased_branch = str(lease.get("branch") or branch)
+    if not task_branch_matches(leased_branch, branch):
+        return "lease.branch"
+    if present:
+        validate_worker_workspace_binding(source_root, leased, expected_branch=leased_branch)
+        _check_visible_index(leased)
+        _check_quiet_checkout(leased)
+        return None
+    # Gone is different from moved: Git still knows where a moved checkout is.
+    for record in _git_worktree_records(source_root):
+        path = record.get("worktree")
+        if (
+            path and "prunable" not in record
+            and Path(path).resolve() not in {leased, source_root.resolve()}
+            and _worktree_record_branch(record) in {branch, leased_branch}
+        ):
+            return "leased_checkout_moved"
+    _scan_process_users((str(leased),), prefix="leased_checkout")
+    return None
+
+
 def _owner_dispatch_safety_refusal(
     config: dict[str, Any], state: Mapping[str, Any], *,
     task_id: str, branch: str, worktree_path: Path,
@@ -2177,27 +2263,14 @@ def _owner_dispatch_safety_refusal(
     """
     try:
         _check_visible_index(worktree_path)
-        events, workers = _activity_touching(state, task_id, worktree_path)
-        if any(
-            pid_is_alive(worker.get("pid"))
-            or str(worker.get("status") or "") not in _QUIESCENT_WORKER_STATUSES
-            for worker in workers
-        ) or any(
-            _paths_overlap(worktree_path, active)
-            for active in active_worker_workspace_roots(config, state)
+        if refusal := _checkout_writer_refusal(
+            config, state, task_id=task_id, worktree_path=worktree_path,
         ):
-            return "active_worker"
-        if any(
-            _layer(record).get("status") not in _AT_REST_DELIVERY_STATUSES
-            for record in events.values()
-        ):
-            return "queue.in_flight"
+            return refusal
         if _index_git(worktree_path, *_FULL_STATUS):
             lease = (state.get("worker_worktrees") or {}).get("leases", {}).get(task_id)
             if isinstance(lease, Mapping) and lease.get("branch") and lease["branch"] != branch:
                 return "lease.branch"
-            if _unreleased_delivery(config, state, task_id, worktree_path):
-                return "queue.unreleased_lease"
         _check_quiet_checkout(worktree_path)
     except (OSError, RuntimeError, ValueError) as exc:
         return str(exc)
@@ -3151,8 +3224,30 @@ def prepare_worker_workspace(
         })
         return False, message
 
+    owner_reason = str(request.reason or "") in {
+        REASON_OWNED_READY, REASON_OWNED_IN_PROGRESS,
+    }
+    try:
+        original_refusal = _original_checkout_refusal(
+            config, state, task_id=workspace_task_id, repository_id=repository_id,
+            source_root=repo_root, branch=branch,
+            requested=workspace_path if request.metadata.get("workspace_path") else None,
+            owner_dispatch=owner_reason,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        original_refusal = str(exc)
+    if original_refusal:
+        return refuse(
+            "leased_workspace_rejected",
+            f"Cannot reuse task workspace for {workspace_task_id}: {original_refusal}",
+        )
     leased = _present_lease_path(leases.get(workspace_task_id), repository_id)
-    if leased is not None:
+    if leased is None:
+        # Rebuild a vanished checkout from the branch its lease recorded.
+        recorded = str(_layer(leases.get(workspace_task_id)).get("branch") or "")
+        if recorded and _git_ref_exists(repo_root, f"refs/heads/{recorded}"):
+            branch = recorded
+    else:
         try:
             worktree_path = _verify_leased_checkout(
                 repo_root, leased,
@@ -3190,6 +3285,16 @@ def prepare_worker_workspace(
     if existing:
         worktree_path = existing
         reused = True
+    if worktree_path.resolve() in {status_root, repo_root.resolve()}:
+        return refuse(
+            "shared_checkout_rejected",
+            f"Cannot dispatch {workspace_task_id} in a shared checkout: {worktree_path}.",
+        )
+    if not reused and owner_reason and (writer := _checkout_writer_refusal(
+        config, state, task_id=workspace_task_id, worktree_path=worktree_path,
+    )):
+        return refuse(writer, f"Cannot create task workspace {worktree_path}: {writer}.")
+    if existing:
         if repository_id == "pantheon" and (
             alias := _context_write_alias(worktree_path, request.task_id)
         ):
@@ -3324,9 +3429,7 @@ def prepare_worker_workspace(
     wip_verify: Callable[[], tuple[str, str]] | None = None
     wip_expected: tuple[str, str] | None = None
     if reused or creation_origin != "base_snapshot":
-        owner_dispatch = reused and not recovery_workspace and str(
-            request.reason or ""
-        ) in {REASON_OWNED_READY, REASON_OWNED_IN_PROGRESS}
+        owner_dispatch = reused and not recovery_workspace and owner_reason
         safety_refusal = _owner_dispatch_safety_refusal(
             config, state, task_id=workspace_task_id, branch=branch, worktree_path=worktree_path,
         ) if owner_dispatch else None
