@@ -555,13 +555,17 @@ def _project_observe_for_prompt(observe: Mapping[str, Any]) -> dict[str, Any]:
     return projected
 
 
-def _bound_action_source_excerpts(observe: Mapping[str, Any], limit: int) -> dict:
+def _bound_action_source_excerpts(observe: Mapping[str, Any], limit: int, *, keep_meeting=False) -> dict:
     """Prompt previews only; every selectable snapshot identity and stored Observe survive."""
     result = copy.deepcopy(observe)
     for lane in ("runnable", "verified_results"):
         for row in (result.get("meeting_actions") or {}).get(lane, []):
             tid = row.get("ticket_id")
             for ref in row.get("evidence_refs", []):
+                if keep_meeting and lane == "runnable":
+                    source = row.get("source_snapshots", {}).get(ref.get("snapshot"), ref)
+                    if source.get("kind") == "meeting_case_item":
+                        continue
                 text = ref.get("excerpt")
                 if isinstance(text, str) and len(text.encode("utf-8")) > limit:
                     orig_bytes = (
@@ -571,7 +575,10 @@ def _bound_action_source_excerpts(observe: Mapping[str, Any], limit: int) -> dic
                     )
                     offset = ref["excerpt_offset_bytes"] if type(ref.get("excerpt_offset_bytes")) is int else 0
                     kept = _truncate_utf8(text, limit) if limit else ""
-                    if kept:
+                    # An existing segment reader must resume at the start of an
+                    # omitted slice, never past text the model did not receive.
+                    if kept or (lane == "runnable" and ref.get("continuation_hint")
+                                and ref.get("kind") in {"research_note", "research_artifact"}):
                         kept_bytes = len(kept.encode("utf-8"))
                         ref.update(
                             excerpt=kept,
@@ -580,6 +587,9 @@ def _bound_action_source_excerpts(observe: Mapping[str, Any], limit: int) -> dic
                             excerpt_offset_bytes=offset,
                             excerpt_kept_bytes=kept_bytes,
                         )
+                        if not kept:
+                            ref.pop("excerpt")
+                            row["source_excerpts_omitted"] = True
                         if ref.get("kind") in {"research_note", "research_artifact"} and ref.get("artifact_id"):
                             next_off = offset + kept_bytes
                             ref["continuation_hint"] = {
@@ -746,11 +756,11 @@ def _largest_fitting_preview(render, maximum, best, budget):
 
 def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_details=None,
                               advisory_cuts=None, budget=TURN_INPUT_BYTES_BUDGET):
-    """Cut in order: returned work, action sources, evidence search previews, then advisory sections.
+    """Keep runnable meeting evidence ahead of old results and search, even after compaction.
 
-    The search tier uses the same UTF-8 limit for cycle and proposal case files.
-    Advisory sections are shortened only with every preview at zero, after which
-    search previews are refilled; advisory_cuts receives what was not shown.
+    These excerpts have no segment reader. Shorten advisory sections only as
+    needed after removing supplementary previews, then refill search across
+    both cycle and proposal cases. Keep the zero-preview floor as a fallback.
     On failure return the full projected prompt as before, and separately report
     its irreducible floor so turn_input_bytes still measures the refused input.
     """
@@ -772,10 +782,14 @@ def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_
         return _largest_fitting_preview(lambda n: render(_bound_prior_submission_excerpts(observe, n)),
                                         _prior_submission_excerpt_max_bytes(observe), best, budget)
     base = _compact_action_snapshot_fields(base)
-    required = _bound_action_source_excerpts(base, 0)
+
+    def with_meeting(limit):
+        return _bound_action_source_excerpts(base, limit, keep_meeting=True)
+
+    required = with_meeting(0)
     best = render(required)
     if len(best.encode()) <= budget:
-        return _largest_fitting_preview(lambda n: render(_bound_action_source_excerpts(base, n)),
+        return _largest_fitting_preview(lambda n: render(with_meeting(n)),
                                         _action_source_excerpt_max_bytes(base), best, budget)
 
     def previews(limit):
@@ -792,6 +806,42 @@ def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_
             size = len(floor.encode())
             if size <= budget:
                 break
+    if size > budget:
+        # Even without advisory data the complete set may not fit. A common
+        # UTF-8 cap preserves both snapshots and every ticket when possible.
+        minimal = _bound_action_source_excerpts(shown, 0)
+        floor = render(minimal, cycle, proposals)
+        size = len(floor.encode())
+        if size <= budget:
+            if advisory_cuts is not None:
+                advisory_cuts.update(_advisory_cuts(required, shown))
+            def fit_sources(obs):
+                full = render(obs, cycle, proposals)
+                if len(full.encode()) <= budget:
+                    return full
+                return _largest_fitting_preview(
+                    lambda n: render(_bound_action_source_excerpts(obs, n), cycle, proposals),
+                    _action_source_excerpt_max_bytes(obs), floor, budget)
+
+            best = fit_sources(shown)
+            if best != floor:
+                return best
+            # Markers alone may cost more than the remaining space. Try a
+            # complete short source before giving up on every ticket at once.
+            rows = shown["meeting_actions"]["runnable"]
+            candidates = [(len(_compact_json(ref["excerpt"]).encode()), i, j)
+                          for i, row in enumerate(rows) for j, ref in enumerate(row["evidence_refs"])
+                          if ref.get("excerpt")]
+            if candidates:
+                _, i, j = min(candidates)
+                row = minimal["meeting_actions"]["runnable"][i]
+                row["evidence_refs"][j] = rows[i]["evidence_refs"][j]
+                if not rows[i].get("source_excerpts_omitted") and all(
+                        r.get("excerpt") for r in row["evidence_refs"]):
+                    row.pop("source_excerpts_omitted", None)
+                return fit_sources(minimal)
+            return floor
+        shown = minimal
     if size <= budget:
         if advisory_cuts is not None:
             advisory_cuts.update(_advisory_cuts(required, shown))
@@ -825,14 +875,11 @@ def _compact_json(value):
 def _render_case_file_prompt(persona: Mapping[str, Any], observe_for_prompt: Mapping[str, Any],
                              case_for_prompt: Mapping[str, Any], *, projected: bool = False) -> str:
     returned_context = (
-        "For returned meeting actions, review_decision describes the correction to the same ticket. "
-        "prior_submission is returned work to correct, never an accepted result or approved source. "
-        "Use only the ticket's evidence_refs as supplied source support. Issuing sources retain their meeting_id; "
-        "reviewer_sources describes the verified reviewing snapshot and unavailable items. Select whichever sources "
-        "bear on the correction and copy their full reference objects, including checksum and meeting_id; an equal "
-        "artifact_id may describe different snapshots. source_snapshots, when present, maps each snapshot key to its "
-        "exact kind, checksum, meeting_id and case_file_id; expand snapshot with artifact_id when copying a reference. "
-        "Explicit omitted-preview flags mean no content preview was supplied, never infer its contents.\n"
+        "On returns, correct the same ticket per review_decision. prior_submission is neither accepted nor evidence. "
+        "Use only relevant ticket evidence_refs. reviewer_sources lists the verified review snapshot and gaps. "
+        "Copy full refs including checksum and issuing or reviewing meeting_id. Equal artifact_id may span versions. "
+        "Expand snapshot via this ticket's source_snapshots (kind, checksum, meeting_id, case_file_id) plus artifact_id. "
+        "Never infer omitted previews.\n"
         if any(r.get("state") == "returned" or r.get("prior_submission")
                for r in (observe_for_prompt.get("meeting_actions") or {}).get("runnable", []))
         else "")

@@ -80,16 +80,18 @@ def build_brokered_cycle_prompt(persona: Mapping[str, Any], observe: Mapping[str
     # Observe.research_child_agent_id supplies a tool target or a grant.
     actions = observe.get("meeting_actions")
     delegation = (
-        "Assess your meeting_actions.runnable Research tickets for independent counter-evidence or "
-        "parallel comparison of existing material. "
+        "For meeting_actions.runnable disputes or returns, could independent counter-evidence or parallel comparison "
+        "change your answer? Never invent missing originals. A blind check of existing excerpts can still test "
+        "conflicts across dates or definitions. Unchecked does not mean unavailable. "
         "If useful and not underway, use offered Tool Search to find sessions_spawn and call "
         "persona_capability_snapshot with query=sessions_spawn. "
         "For its unknown_or_degraded entry with discovery, call native tool_describe with discovery.tool_describe "
         "(openclaw:core:sessions_spawn), then refresh the snapshot with discovery.recheck (query and "
         "include_schema_ref=sessions_spawn) in the same run. "
-        "Only for effective, invocable sessions_spawn with verified schema and budget, consider "
+        "Only for effective, invocable sessions_spawn with verified schema and budget, delegate via "
         "tool_call(id=openclaw:core:sessions_spawn, args={agentId: entry.approved_child_agent_id, task: string}). "
-        "Give question, scoped material/refs, budget, deadline, output, counter-test and acceptance. "
+        "Give question, minimum approved shareable excerpts and refs, budget, deadline, output, counter-test "
+        "and acceptance. Never share private memory. "
         "Assume no child data access or writes. "
         "If unnecessary, unverified or refused, do not spawn; work solo or state the gap.\n"
         if isinstance(actions, Mapping) and actions.get("runnable") else ""

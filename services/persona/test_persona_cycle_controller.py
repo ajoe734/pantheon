@@ -5803,7 +5803,7 @@ def _neutral_turn(day):
     return {"persona_id": text(30)}, observe, case
 
 
-@pytest.mark.parametrize("day,raw,case_size", [(11, 115947, 32592), (14, 116162, 32434)])
+@pytest.mark.parametrize("day,raw,case_size", [(11, 115804, 32592), (14, 116019, 32434)])
 @pytest.mark.parametrize("revision", [False, True])
 def test_neutral_turn_decision_view_and_floor(day, raw, case_size, revision):
     c = regime_consumer
@@ -5856,7 +5856,9 @@ def test_neutral_turn_decision_view_and_floor(day, raw, case_size, revision):
     cycle = json.loads(prompt.split("\nRevision:")[0].rsplit("\n", 1)[1])
     assert c.case_file_item_ids(cycle) == c.case_file_item_ids(case)
     if revision:
-        assert all("excerpt" not in r for row in view["meeting_actions"]["runnable"] for r in row["evidence_refs"])
+        for row, original in zip(view["meeting_actions"]["runnable"], obs["meeting_actions"]["runnable"], strict=True):
+            assert [r["excerpt"] for r in row["evidence_refs"]] == [r["excerpt"] for r in original["evidence_refs"]]
+            assert "source_excerpts_omitted" not in row
         revised = json.loads(prompt.split("ProposalCaseFiles: ")[1])["0"]
         assert c.case_file_item_ids(revised) == c.case_file_item_ids(proposal)
         sent = revised["groups"]["evidence"]["items"][-1]
@@ -6139,8 +6141,19 @@ def test_advisory_tier_fits_the_dec_23_turn_without_touching_decision_inputs(mon
     assert len(prompt.encode()) <= c.TURN_INPUT_BYTES_BUDGET and not details
     assert (obs, case) == before
     _, observe, sent_case = _prompt_parts(prompt)
-    assert {k: v for k, v in observe.items() if k not in sections} == (
+    # The zero-preview floor must still match exactly after removing the restored text.
+    stripped = c._bound_action_source_excerpts(observe, 0)
+    assert {k: v for k, v in stripped.items() if k not in sections} == (
         {k: v for k, v in old_observe.items() if k not in sections})
+    returned = observe["meeting_actions"]["runnable"][0]
+    original = obs["meeting_actions"]["runnable"][0]["evidence_refs"]
+    restored = [r.get("excerpt") for r in returned["evidence_refs"]]
+    if revision:
+        assert returned["source_excerpts_omitted"] is True
+        assert sum(bool(text) for text in restored) == 1
+        assert original[1]["excerpt"] == restored[1]
+    else:
+        assert restored == [r["excerpt"] for r in original]
     for name in ("facts", "similar_history", "lessons"):
         assert sent_case["groups"][name] == old_case["groups"][name]
     assert [i["item_id"] for i in sent_case["groups"]["evidence"]["items"]] == (
