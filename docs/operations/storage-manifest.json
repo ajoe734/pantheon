@@ -3530,6 +3530,39 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
+   "bound_status": "unbounded",
+   "cadence": "Existing controller every 60 s by default, up to 1440 passes/day. At 64 MiB or with existing blocks, inspect up to 500 skips/pass. Reset or backdated admission can restore a member on demand.",
+   "cap": "Up to 64 skips and 524288 decoded bytes per block. No lifetime block or byte limit. Shared queue alerts at 100000000 B and 50000000 B/day.",
+   "cleanup": "After 7 days by default, replace snapshots with markers and remove receipts, sharing a 500-job budget per tick with live rows. Keep exact identities. Restore rewrites the block or deletes it when empty. Queue VACUUM and checkpoint reclaim space.",
+   "growth_driver": "Older canonical skips outside the 24 h discovery windows. Offline replay of 200527 jobs folded 187202 skips into 2997 blocks, 40468480 B allocated plus 12288 B for distillation_skip_expiry.",
+   "growth_per_day": "At 8874 folded skips/day with the replay mix, about 142 new blocks and 1918924 B/day including the expiry index before expiry. Scenario only. The default fold budget is 720000 candidates/day.",
+   "kind": "table",
+   "name": "distillation_skip_blocks",
+   "owner": "source_ingestion",
+   "readers": [
+    "services/source_ingestion/distillation_worker.py",
+    "services/source_ingestion/distillation_controller.py"
+   ],
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (source_ingestion, permanent distillation identities after RC3-DISTILL-PERM-INDEX-COMPACTION-DESIGN-20261230)"
+  },
+  {
+   "bound_status": "unbounded",
+   "cadence": "In the fold transaction on the existing 60 s controller tick, up to 500 new mappings/pass and 1440 passes/day by default. Restore can delete a mapping on demand.",
+   "cap": "At most 64 mappings per block. No lifetime row or byte limit. Shared queue alerts at 100000000 B and 50000000 B/day.",
+   "cleanup": "Delete the slot and block pair on restore only when the last matching member leaves. Snapshot expiry preserves the mapping for deduplication. Queue VACUUM and checkpoint reclaim space.",
+   "growth_driver": "One row per distinct 32-bit source slot in a block. Full source and version checks resolve collisions. Offline replay of 200527 jobs used 187202 mappings and 2256896 B allocated.",
+   "growth_per_day": "At 8874 folded skips/day with the replay mix, about 8874 mappings and 106984 B/day before restores. Scenario only. Up to 720000 inserts/day at the default maintenance cadence.",
+   "kind": "table",
+   "name": "distillation_skip_lookup",
+   "owner": "source_ingestion",
+   "readers": [
+    "services/source_ingestion/distillation_worker.py"
+   ],
+   "register_class": "RC3",
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (source_ingestion, permanent distillation identities after RC3-DISTILL-PERM-INDEX-COMPACTION-DESIGN-20261230)"
+  },
+  {
    "bound_proof": {
     "contains": "untyped_reason",
     "file": "services/source_ingestion/distillation_worker.py"
