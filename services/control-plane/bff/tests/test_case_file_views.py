@@ -2453,13 +2453,14 @@ def test_search_outcome_through_case_and_public_readback(monkeypatch, source, ou
                 "results_incomplete": incomplete, "incomplete_reason": "refill_round_limit_reached" if incomplete else None}
 
     monkeypatch.setattr(cf, "http_json", owner)
+    attempts = 2 if outcome == "timeout" else 1  # only a timeout is sent again, once
     if source == "daily_cycle":
         case = CycleOwners(None, None, env={}).case_file(
             {"persona_id": "persona-a", "tenant_id": TENANT},
             {"cycle_subject": {"families": ["momentum"], "underlyings": ["2330"]}},
             "cycle-1", "research_demand", [])
         detail = {"case_file_view": project_packet(packet_with(case))}
-        assert calls == ["cycle-1"]
+        assert calls == ["cycle-1"] * attempts
     else:
         monkeypatch.setattr("services.consultation.workflow_executor.memory_read_identity", lambda: ("", "", ()))
         case, _, _ = compose_meeting_case_file(
@@ -2468,7 +2469,7 @@ def test_search_outcome_through_case_and_public_readback(monkeypatch, source, ou
             supplied_case_file=None, tenant_id=TENANT, owners=cf.Owners())
         detail = shape_meeting_detail({"meeting_id": "mtg-1", "case_file": case},
                                       is_operator=True, caller_user_id="op", snapshot_at="2026-12-11T00:00:00Z")
-        assert calls == ["mtg-1"]
+        assert calls == ["mtg-1"] * attempts
 
     stored = case["groups"]["evidence"]
     probe = _load_probe()
