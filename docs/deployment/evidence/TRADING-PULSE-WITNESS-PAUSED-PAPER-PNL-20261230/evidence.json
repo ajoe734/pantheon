@@ -5,7 +5,7 @@
   "phase": "RC6 WP6.5",
   "recorded_at": "2026-12-30",
   "base_commit": "5084c458185f8ca0971694e73d4d7852a0b9be00",
-  "code_commit": "e716b6e160f1cc98e49f36be4b01af9cbb7fd275",
+  "code_commit": "f2f9a837e962ed6219196f875abc6799db38afa2",
   "delivery_state": "open_pr_pending_review",
   "hosted_receipt": {
     "root_run_id": "52685981233",
@@ -59,20 +59,21 @@
     "Review of f5c6f6a84f: a quarter-equity sample and its mark_refs prove a currency only when its runtime_id matches, its tenant_id is absent or matches, and its binding_id is in the authorized lineage; the paused flat-book proof refuses positions_by_underlying groups, a positions_status or positions_unavailable_reason, and non-empty ledger_book.positions. Eight Qinghe-only mutations run on both witnesses (two members, 16072.833438 TWD), plus an authorized earlier-sample positive; 24 of the mutation cases failed on the previous implementation.",
     "Review of 4784e7e011: a paused paper book must additionally prove its currency from evidence attributable to it (acceptance/trading_pulse_facts.py:_book_currency_evidence): tenant, runtime, capital pool/paper account and stage claims must not conflict, binding claims must be in the ledger book's authorized lineage, and a held mark must name its binding. All claims still count toward mixed/conflict, so nothing is loosened. Six Qinghe-only mutations run on both witnesses (two members, 16072.833438 TWD), plus authorized earlier-sample, held-mark and quote-ref positives (three members); 20 of the new mutation cases failed on the previous helper.",
     "Review of d7bc99b620: the paused-book proof refuses an authorized known sample whose fill_count is missing or above the book's; an observation whose period starts after its as_of is not currency evidence; on a stale or degraded source, another currency in any authorized sample or its mark_refs counts as mixed even when a summary scalar pins pnl_at (fresh sources unchanged). Five Qinghe-only mutations run on both witnesses with and without scalars, plus earlier-sample positives (fill_count 7, later period start within as_of); 12 of the new cases failed on the previous helper.",
-    "Review of d3114960a0: the proven paper book and carried probe amounts reconcile at a fixed absolute precision (no tolerance that grows with principal; fresh groups unchanged); distinct _counted_fill_ids may be absent or truncated but not exceed the book fill_count, and a non-list shape proves nothing; a foreign identity or non-paper stage on the book, account, facts, raw metrics/account_facts, last_fill or a latest observation drops the book (one shared _owned_by_book rule with currency evidence). Twelve Qinghe-only mutations run on both witnesses with and without summary scalars, plus consistent-claim positives, a 100,000,000 principal pair and a +0.000015 subtotal attack on both served lists; 51 of the new cases failed on the previous implementation."
+    "Review of d3114960a0: the proven paper book and carried probe amounts reconcile at a fixed absolute precision (no tolerance that grows with principal; fresh groups unchanged); distinct _counted_fill_ids may be absent or truncated but not exceed the book fill_count, and a non-list shape proves nothing; a foreign identity or non-paper stage on the book, account, facts, raw metrics/account_facts, last_fill or a latest observation drops the book (one shared _owned_by_book rule with currency evidence). Twelve Qinghe-only mutations run on both witnesses with and without summary scalars, plus consistent-claim positives, a 100,000,000 principal pair and a +0.000015 subtotal attack on both served lists; 51 of the new cases failed on the previous implementation.",
+    "Review of 14a6a5677a: the paused-book proof requires every period time the summary states (pnl_at, pnl_period_start_at, pnl_period_end_at, a structured pnl_period, or a date/timestamp-valued pnl_period or pnl_period_label) to be the observation's, because the browser witness reads pnl_period and pnl_period_label first; text display labels stay. A proven stale paper book with a summary PnL now supplies only the missing pnl_period_start_at, pnl_at and pnl_definition from the same observation, keeping PnL (including zero), stale provenance and the raw digest. 34 of the new cases failed on the previous helper."
   ],
   "changed_sha256": {
-    "acceptance/trading_pulse_facts.py": "3c9ccabcdf25e7797fde149467f4a49e07b5e4b101473ccd40983884e4814036",
+    "acceptance/trading_pulse_facts.py": "43bfac3a95367fe123a487b6e9818257ad9e055c93b9864d30bc2a772a374236",
     "acceptance/probes/trading-pulse-operator": "a98f3366d8d7709a46f32cea75c4305baf446e0da538d491a1bd2c06f8fa133d",
-    "acceptance/test_trading_pulse_operator.py": "a8f739241c42e9155076d5eb60051f647a35e5cd05355d2ffa08cc91132ee361",
+    "acceptance/test_trading_pulse_operator.py": "7354502fe169fe47d1ccf5899edb0f5af748e7f8cc133ed6eae8f76735effd95",
     "scripts/run_dev_trading_pulse_readonly_qa.py": "f23967872af9952acf2d88cdcd5931259e6fa19e142c0d68fa186f6f566e60bf",
-    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "7c49a909db738041e1408b85a470853ef8a880e77463f53c27e932f7e10ec208"
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "a5a1ce924f4b1274cd3c78bcd7ff48e059a8e101d59064d740bda396c34c9991"
   },
   "validation": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
       "exit_code": 0,
-      "result": "833 passed"
+      "result": "882 passed"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k trading_pulse",
@@ -92,7 +93,7 @@
     {
       "command": ".venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev",
       "exit_code": 0,
-      "result": "production +1047/-125, test +2009/-3, docs/evidence +187 (before this evidence refresh)"
+      "result": "production +1076/-126, test +2163/-3, docs/evidence +194 (before this evidence refresh)"
     },
     {
       "command": "git diff --check origin/dev...HEAD",
@@ -184,6 +185,12 @@
       "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
       "finding": "The in-repo BFF projection still sums three members (17978.110563 TWD), with or without Qinghe summary scalars, for Qinghe-only sources with: nine distinct _counted_fill_ids against a book of eight, or a non-list _counted_fill_ids; a latest observation with a foreign runtime_binding_id or pnl_binding_id; ledger_book deployment_stage=live or a foreign runtime_binding_id; account_facts deployment_mode=live or a foreign binding_id; a foreign binding_id on paper_account; a foreign runtime_id in raw metrics; last_fill deployment_stage=live. Both witnesses refuse and report two members (16072.833438 TWD). A book cash 0.00009 off is refused by both the BFF and the witnesses.",
       "disposition": "Witness fails closed. Product tightening needs its own task."
+    },
+    {
+      "class": "RC6 WP6.5",
+      "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
+      "finding": "For a Qinghe-only paused book whose raw pnl_period states another period (start_at 2099-01-01, as_of 2099-01-02), with or without summary scalars, the in-repo BFF still sums three members (17978.110563 TWD); both witnesses report two (16072.833438 TWD).",
+      "disposition": "Witness fails closed, so hosted QA would report the difference. Product tightening needs its own task."
     }
   ],
   "review": {
