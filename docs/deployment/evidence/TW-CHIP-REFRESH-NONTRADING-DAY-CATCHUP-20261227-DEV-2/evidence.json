@@ -21,7 +21,7 @@
   "r15_tests": "the verification entries below ran on this base plus the r15 code",
   "r22_tests": "the round_22 verification ran on 5084c458185f8ca0971694e73d4d7852a0b9be00 plus the r22 code; the later dev sync to the frozen base changed only BFF, persona and two other tasks' evidence files, none of this task's files",
   "round_23_tests": "the verification entries ran at 8e5424251ad329f156a355f2259f991c21d274e0 (dev 856db3f157 merged); the later dev sync to the frozen base changed only docs, openclaw, BFF persona, lean_runtime, persona, research and trade_journey files, none of the files under test",
-  "round_24_tests": "refresh and source batches ran at e8b7f138a14c97898ae4289ac431d2cd46e407c2; deploy, diagnostics and workflow tests ran on the same r24 code before the dev sync, which changed none of those files or what they test; the later dev sync from 255f923f85 to 255f923f85 changed only research and template-search probe files"
+  "round_24_tests": "refresh and source batches ran at e8b7f138a14c97898ae4289ac431d2cd46e407c2; deploy, diagnostics and workflow tests ran on the same r24 code before the dev sync, which changed none of those files or what they test; they ran with dev 71c9118ce2 merged, and the later dev sync to the frozen base changed only research, template-search probe and another task's evidence files"
  },
  "parent_card_isolation": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
