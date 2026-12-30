@@ -4,8 +4,8 @@
   "reviewer": "Codex",
   "phase": "RC6 WP6.5",
   "recorded_at": "2026-12-30",
-  "base_commit": "f07190f9f713f4139889bbeba7b4e1aeff1d6bd2",
-  "code_commit": "246d1cef99d85a82b293acf041758f4a681c5d1b",
+  "base_commit": "5084c458185f8ca0971694e73d4d7852a0b9be00",
+  "code_commit": "20eadd4d993604d5aed1537f120692694d781c8f",
   "delivery_state": "open_pr_pending_review",
   "hosted_receipt": {
     "root_run_id": "52685981233",
@@ -57,20 +57,21 @@
     "Review rework of head 8dc4df35e1: the probe rejects source_status=available or valuation_status=current on a stale independent source in both runtime_rows and inline rankings, with or without a subtotal; rejects mixed/unknown currency declarations when every ledger is proven in one currency; binding, tenant and runtime ID claims must match exactly (no str/strip widening); a paused book holding fills but written before its period start, or holding no fills but reporting a last fill, PnL or costs, is not proven. One after-close fixture now marks its excluded heartbeat-stale row stale, as the product does.",
     "Review of 7b91dd3245: the paused-book proof compares supplied capital_pool_id and paper_account_id values exactly, so a padded ID drops that book in both witnesses; the formal probe expects portfolio currency status from every independently read row (mixed rows stay mixed, PnL without a currency stays unknown) and rejects a narrower claim on the pulse summary, rankings summary or pnl card. Regression tests failed 12/12 on the previous implementation.",
     "Review of f5c6f6a84f: a quarter-equity sample and its mark_refs prove a currency only when its runtime_id matches, its tenant_id is absent or matches, and its binding_id is in the authorized lineage; the paused flat-book proof refuses positions_by_underlying groups, a positions_status or positions_unavailable_reason, and non-empty ledger_book.positions. Eight Qinghe-only mutations run on both witnesses (two members, 16072.833438 TWD), plus an authorized earlier-sample positive; 24 of the mutation cases failed on the previous implementation.",
-    "Review of 4784e7e011: a paused paper book must additionally prove its currency from evidence attributable to it (acceptance/trading_pulse_facts.py:_book_currency_evidence): tenant, runtime, capital pool/paper account and stage claims must not conflict, binding claims must be in the ledger book's authorized lineage, and a held mark must name its binding. All claims still count toward mixed/conflict, so nothing is loosened. Six Qinghe-only mutations run on both witnesses (two members, 16072.833438 TWD), plus authorized earlier-sample, held-mark and quote-ref positives (three members); 20 of the new mutation cases failed on the previous helper."
+    "Review of 4784e7e011: a paused paper book must additionally prove its currency from evidence attributable to it (acceptance/trading_pulse_facts.py:_book_currency_evidence): tenant, runtime, capital pool/paper account and stage claims must not conflict, binding claims must be in the ledger book's authorized lineage, and a held mark must name its binding. All claims still count toward mixed/conflict, so nothing is loosened. Six Qinghe-only mutations run on both witnesses (two members, 16072.833438 TWD), plus authorized earlier-sample, held-mark and quote-ref positives (three members); 20 of the new mutation cases failed on the previous helper.",
+    "Review of d7bc99b620: the paused-book proof refuses an authorized known sample whose fill_count is missing or above the book's; an observation whose period starts after its as_of is not currency evidence; on a stale or degraded source, another currency in any authorized sample or its mark_refs counts as mixed even when a summary scalar pins pnl_at (fresh sources unchanged). Five Qinghe-only mutations run on both witnesses with and without scalars, plus earlier-sample positives (fill_count 7, later period start within as_of); 12 of the new cases failed on the previous helper."
   ],
   "changed_sha256": {
-    "acceptance/trading_pulse_facts.py": "e32bc6a4ec202d21ffbb53073359f275dc90ec91be26a1620c96dacfb5269a29",
+    "acceptance/trading_pulse_facts.py": "b97c25a17485b2afa0f5f5a59250adc0c8ac47ca463e84ee1387b2ad718a9286",
     "acceptance/probes/trading-pulse-operator": "d8cba51983a598a252f6c82c6d57ede1ae98e097ee8a5ff86f69aeed93371ebb",
-    "acceptance/test_trading_pulse_operator.py": "9661ab0090f5823dbaefd1611cfcd530afe0e03fd8b14a7a296fdfff814fd072",
+    "acceptance/test_trading_pulse_operator.py": "7edead1affeefc0603c1644ddb51bf5572faa7bbf5b23786252fc3452e21fb92",
     "scripts/run_dev_trading_pulse_readonly_qa.py": "f23967872af9952acf2d88cdcd5931259e6fa19e142c0d68fa186f6f566e60bf",
-    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "ead076a5af84ffbabf4425bdb30bc16a001afbad129974374f7e8f6725a90d80"
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py": "7c49a909db738041e1408b85a470853ef8a880e77463f53c27e932f7e10ec208"
   },
   "validation": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_trading_pulse_operator.py scripts/test_run_dev_trading_pulse_readonly_qa.py",
       "exit_code": 0,
-      "result": "753 passed"
+      "result": "775 passed"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k trading_pulse",
@@ -90,7 +91,7 @@
     {
       "command": ".venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev",
       "exit_code": 0,
-      "result": "production +1001/-121, test +1933/-3, docs/evidence +173 (before this evidence refresh)"
+      "result": "production +1022/-122, test +1944/-3, docs/evidence +180 (before this evidence refresh)"
     },
     {
       "command": "git diff --check origin/dev...HEAD",
@@ -169,6 +170,12 @@
       "class": "RC6 WP6.5",
       "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
       "finding": "With no Qinghe summary scalars the in-repo BFF projection still sums three members (17978.110563 TWD) when the only currency claim is a raw mark_refs entry of a foreign binding, a held mark with a foreign tenant or runtime or no binding_id, or an earlier sample under an unbooked binding or a conflicting capital pool. With scalars it also does so for the foreign-binding ref and the three held-mark cases. Both witnesses refuse and report two members (16072.833438 TWD).",
+      "disposition": "Witness fails closed. Product tightening needs its own task."
+    },
+    {
+      "class": "RC6 WP6.5",
+      "owning_work_package": "Trading Pulse product readback (_pulse_paused_book_is_proven, outside this task's artifacts)",
+      "finding": "For Qinghe-only sources the in-repo BFF still sums three members (17978.110563 TWD) when: with no summary scalars, the only currency claim is an earlier sample counting 9 fills against a book of 8 or with a period start after its as_of; with or without scalars, an earlier sample counts 9 fills; with scalars, an earlier sample or its mark_refs names USD. Both witnesses refuse and report two members (16072.833438 TWD).",
       "disposition": "Witness fails closed. Product tightening needs its own task."
     }
   ],
