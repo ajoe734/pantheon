@@ -8,6 +8,22 @@
   "reviewer": "Claude",
   "delivery_state": "review",
   "manifest_sync_required": false,
+  "deployment_requirements_staging_and_production": {
+    "policy_learning_research_service_token_file": {
+      "default_in_compose": "/run/pantheon-principals/POLICY_LEARNING_RESEARCH_SERVICE_TOKEN",
+      "compose_services": [
+        "docker-compose.yml:policy-learning-svc (line 957)",
+        "docker-compose.yml:policy-learning-shadow-eval-scheduler (line 1020)"
+      ],
+      "precedence_rule": "services.service_token_file.configured_service_token checks <VAR>_FILE first and fails closed whenever <VAR>_FILE is non-empty (never falling back to <VAR>).",
+      "impact": "Because POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE has a non-empty default path in docker-compose.yml, a token provided only via POLICY_LEARNING_RESEARCH_SERVICE_TOKEN is never read in staging or production unless POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE is explicitly cleared ('').",
+      "required_provisioning": "Staging and production deployments MUST mount a mode-0600 regular file at POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE containing a valid signed reader JWT (viewer role, deployment tenant, matching Research JWT issuer/audience/secret), or explicitly set POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE='' if supplying the token purely via POLICY_LEARNING_RESEARCH_SERVICE_TOKEN."
+    },
+    "other_compose_token_file_defaults": [
+      "docker-compose.yml:EVOLUTION_RESEARCH_SERVICE_TOKEN_FILE defaults to /run/pantheon-principals/EVOLUTION_RESEARCH_SERVICE_TOKEN (lines 2927, 2987); docker-compose.control.yml line 633 defaults to ''.",
+      "docker-compose.yml:RESEARCH_AUTHORITY_READ_TOKEN_FILE and PANTHEON_RESEARCH_SERVICE_TOKEN_FILE default to /run/pantheon-principals/RESEARCH_AUTHORITY_READ_TOKEN (lines 1130-1131)."
+    ]
+  },
   "runtime_budget": {
     "new_or_changed_recurring_jobs": 0,
     "new_or_changed_emitters": 0,
@@ -63,7 +79,13 @@
       "services/research/experiment_orchestrator/persona_research_workflow.py: probe_p2c_research_workflow reads PANTHEON_RESEARCH_PROBE_TOKEN / RESEARCH_AUTHORITY_READ_TOKEN / PANTHEON_RESEARCH_SERVICE_TOKEN / RESEARCH_SERVICE_TOKEN via configured_service_token (no placeholder fallback); dispatch_persona_compute_request passes tenant_id to ResearchAuthorityHttpClient.",
       "scripts/run_evolution_program_simulation.py: enables PANTHEON_RESEARCH_AUTH_MODE=strict, mints EVOLUTION_RESEARCH_SERVICE_TOKEN HS256 JWT (mode 0600 file), and replaces all 4 placeholder tokens.",
       "scripts/project_research_to_bff_surfaces.py: adds _research_headers reading provisioned *_TOKEN_FILE and tenant env (no placeholder fallback); keeps 1-arg monkeypatched _get compatibility via inspect.signature.",
-      "scripts/project_console_data_route_workflows_to_bff_surfaces.py: adds _source_headers for research_orchestrator reading provisioned *_TOKEN_FILE and tenant env (no placeholder fallback)."
+      "scripts/project_console_data_route_workflows_to_bff_surfaces.py: adds _source_headers for research_orchestrator reading provisioned *_TOKEN_FILE and tenant env (no placeholder fallback); preserves unambiguous tenant_id in _normalize_job (anchor 8f85ed61b7)."
+    ],
+    "ci_regression_fixes_pr_9581": [
+      "Anchor 8f85ed61b7: restored stamped-only parity with Alpha Factory in services/research/main.py (removed _with_resolved_tenant, restored stamped-only filtering on paged /runs) and preserved unambiguous tenant_id in scripts/project_console_data_route_workflows_to_bff_surfaces.py; scripts/test_build_research_alpha_owner_export.py passes without test edits.",
+      "services/control-plane/bff/tests/test_console_data_route_workflows_projection.py: bound caller JWT and fixture row to tenant-console, added a newer foreign-tenant row (tenant-other) asserted hidden, and preserved items[0], total == 1, and surface status assertions.",
+      "services/policy-learning/tests/test_l12_imit_001_default_compose_loop.py: replaced only the mounted credential file path with a temp mode-0600 file holding the reader token (all other values remain rendered compose defaults, processed_count stays 2), and added test_default_compose_loop_refuses_research_readback_when_credential_file_missing asserting fail-closed refusal with no GET readback.",
+      "Merged origin/dev (PR #9577 persona memory limit 1g) cleanly into task branch (1217f8e162)."
     ]
   },
   "research_runs_caller_audit": [
@@ -100,52 +122,38 @@
     {"id": "RES-5", "class": "pre_existing_unrelated_test_failure", "owner_file": "services/control-plane/bff/test_bff_evolution_experiment_jobs_events_contract.py:605", "finding": "test_evolution_programs_candidates_list returns 503 ('Evolution decisions reader is unconfigured'; out of scope)."}
   ],
   "verification": {
-    "batch_a_principals_and_compose": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_issue_dev_paper_principals.py scripts/test_dev_paper_principal_renewal.py scripts/test_paper_runtime_topology_contract.py",
+    "batch_1_alpha_owner_export": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_build_research_alpha_owner_export.py",
       "exit_code": 0,
-      "result": "162 passed + 1 fixed rerun (1 passed in 4.72s: _ComposeLoader for !override tag in docker-compose.control.yml) = 163 passed"
+      "result": "199 passed, 15 warnings in 162.18s (0:02:42)"
     },
-    "batch_b_strict_mode_callers": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/experiment_orchestrator/test_authority.py services/evolution/test_l12_evo_001_downstream_integration.py services/policy-learning/tests/test_current_research_http_handoff.py services/policy-learning/tests/test_current_imitation_entrypoint.py services/policy-learning/tests/test_l12_imit_001_candidate_handoff.py services/research/tests/test_p2c_backtest_experiment_workflow.py",
+    "batch_1_console_projection": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/control-plane/bff/tests/test_console_data_route_workflows_projection.py",
       "exit_code": 0,
-      "result": "46 passed + 1 fixed rerun (1 passed in 29.68s: PANTHEON_RESEARCH_PROBE_TOKEN passed to CLI subprocess) = 47 passed"
+      "result": "1 passed, 3 warnings in 1.44s"
     },
-    "batch_c_bff_scoping_projection_simulation": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/control-plane/bff/tests/test_bff_jobs_tenant_scoping.py services/control-plane/bff/tests/test_console_research_projection.py scripts/test_run_evolution_program_simulation.py",
+    "batch_1_compose_loop": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/policy-learning/tests/test_l12_imit_001_default_compose_loop.py",
       "exit_code": 0,
-      "result": "62 passed, 103 warnings in 126.75s"
+      "result": "26 passed, 1 skipped (PANTHEON_TEST_POSTGRES_DSN unset), 15 warnings in 39.11s"
     },
-    "batch_d1_alpha_replication_pool_evolution": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/alpha_replication/test_replication_controller.py services/research/tests/test_alpha_owner_gate_readback.py services/research/tests/test_pool_evolution_integration.py",
+    "batch_2_principals_compose_research": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_issue_dev_paper_principals.py scripts/test_dev_paper_principal_renewal.py scripts/test_paper_runtime_topology_contract.py scripts/test_persona_cycle_owner_ports_compose_contract.py scripts/test_verify_research_alpha_owner_reads.py services/research/tests/test_research_runs_page.py services/research/tests/test_research_owner_totals.py services/research/tests/test_research_orchestrator_http_service.py",
       "exit_code": 0,
-      "result": "78 passed, 421 warnings in 499.96s"
+      "result": "343 passed, 809 warnings in 311.62s (0:05:11)"
     },
-    "batch_d2_broker_and_measurements_e2e": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_p2c_all_three_real_tool_types_in_one_persona_run_e2e_replay_and_late_receipt services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_tdb_01_to_05_real_node_mcp_oss_vectorbt_quantlib_dual_persona_e2e services/persona/test_tool_usage_measurements.py::test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe",
+    "batch_3_bff_jobs_scoping_and_contracts": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/control-plane/bff/tests/test_bff_jobs_tenant_scoping.py services/control-plane/bff/tests/test_bff_jobs_newest_first.py services/control-plane/bff/tests/test_job_read_bounded_owner_list.py services/control-plane/bff/tests/test_jobs_source_owner_contract.py services/control-plane/bff/tests/test_shell_summary_jobs_read.py services/control-plane/bff/tests/test_console_research_projection.py services/control-plane/bff/tests/test_research_jobs_action_receipts.py services/control-plane/bff/tests/test_research_commands_retry_identity.py services/control-plane/bff/tests/test_bff_jobs_compact_rows.py services/control-plane/bff/tests/test_receipt_research_routes.py services/control-plane/bff/tests/test_evolution_program_approval_dispatch.py services/control-plane/bff/tests/test_agora_research_candidate_governed.py",
       "exit_code": 0,
-      "result": "2 passed, 1 skipped (test_tdb_01_to_05 skipped), 27 warnings in 37.02s"
+      "result": "195 passed, 91 warnings in 267.90s (0:04:27)"
     },
-    "batch_e_bff_contracts_and_research_totals": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/control-plane/bff/tests/test_bff_jobs_newest_first.py services/control-plane/bff/tests/test_job_read_bounded_owner_list.py services/control-plane/bff/tests/test_jobs_source_owner_contract.py services/control-plane/bff/tests/test_shell_summary_jobs_read.py services/research/tests/test_research_runs_page.py services/research/tests/test_research_owner_totals.py",
+    "batch_4_strict_callers_handoff_simulation": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/research/experiment_orchestrator/test_authority.py services/evolution/test_l12_evo_001_downstream_integration.py services/policy-learning/tests/test_current_research_http_handoff.py services/policy-learning/tests/test_current_imitation_entrypoint.py services/policy-learning/tests/test_l12_imit_001_candidate_handoff.py services/research/tests/test_p2c_backtest_experiment_workflow.py scripts/test_run_evolution_program_simulation.py",
       "exit_code": 0,
-      "result": "92 passed, 183 warnings in 72.91s"
+      "result": "78 passed, 128 warnings in 185.20s (0:03:05)"
     },
-    "batch_f_agora_and_research_http": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/control-plane/bff/tests/test_agora_research_candidate_governed.py services/research/tests/test_research_orchestrator_http_service.py",
-      "exit_code": 0,
-      "result": "64 passed, 627 warnings in 84.80s"
-    },
-    "compose_persona_cycle_contract": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_persona_cycle_owner_ports_compose_contract.py",
-      "exit_code": 0,
-      "result": "12 passed, 2 warnings in 25.38s"
-    },
-    "bff_receipts_retry_compact": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q --tb=short services/control-plane/bff/tests/test_research_jobs_action_receipts.py services/control-plane/bff/tests/test_research_commands_retry_identity.py services/control-plane/bff/tests/test_bff_jobs_compact_rows.py services/control-plane/bff/tests/test_receipt_research_routes.py services/control-plane/bff/tests/test_evolution_program_approval_dispatch.py",
-      "exit_code": 0,
-      "result": "56 passed (receipts+retry) + 3 passed (compact_rows) + 13 passed (receipt_routes+evo_dispatch in 103.04s) = 72 passed"
-    },
-    "total_this_round_passed": 592,
+    "note_on_combined_batch_1": "When all 3 formerly-failing files ran in a single pytest process (task-54), 223 passed, 1 skipped, and 3 failed solely in test_offline_compose_renderer_matches_docker_compose_config[overrides0|1|2] because scripts/bff_route_manifest_backend.py:247 leaked RANKING_STORE_DSN=postgresql://test:test@localhost:5432/test into os.environ (HOST_RANKING_STORE_DSN is unset). Re-running each file standalone (matching CI process isolation) exited 0 across all 3 files.",
+    "total_this_round_passed": 842,
     "total_this_round_skipped": 1,
     "prior_round_unaffected_suites_summary": "At prior head 24851c8a32: batch_1b_bff_action_receipts_and_agora (84 passed), batch_1b_contracts (57 passed), research routes/memory (87 passed), retrain/alpha case file (142 passed), regime/template search (302 passed); total prior round 916 passed."
   }
