@@ -78,6 +78,7 @@ def test_park_then_expire_list_and_detail_report_terminal_reason_and_next_step()
 
 def test_park_then_runtime_release_preserves_park_in_same_journey(tmp_path, monkeypatch):
     from types import SimpleNamespace
+    from services.execution.lean_runtime import paper_runtime
     from services.execution.lean_runtime.paper_runtime import PaperRuntimeService, OrderEvent
     from services.execution.lean_runtime.runtime_identity import RuntimeIdentity
     from services.execution.lean_runtime.pending_signal_store import InMemoryPendingSignalStore
@@ -86,6 +87,15 @@ def test_park_then_runtime_release_preserves_park_in_same_journey(tmp_path, monk
     producer._daily_bar_reader = lambda *_: [{"symbol": pending["symbol"], "bar_frequency": "1d", "bar_start": "2026-11-27T09:00:00+08:00", "bar_availability_ts": "2026-11-27T16:00:00+08:00", "open": 220.0}]
     assert producer.settle_pending_intraday(binding, "2026-11-27T16:30:00+08:00") == 1
     [signal] = store.get_pending()
+
+    # Run outbox retention at the D+1 release, while the parked checkpoint is one day old.
+    class ReleaseClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            release = cls.fromisoformat(signal["timestamp"]).astimezone(timezone.utc)
+            return release.astimezone(tz) if tz else release.replace(tzinfo=None)
+
+    monkeypatch.setattr(paper_runtime, "datetime", ReleaseClock)
     monkeypatch.setenv("PANTHEON_LIFECYCLE_OUTBOX_PATH", str(tmp_path / "outbox.json"))
     runtime = PaperRuntimeService(
         store=InMemoryPendingSignalStore(),
