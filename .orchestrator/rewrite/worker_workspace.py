@@ -1147,6 +1147,76 @@ def _capability_set(process: Path, name: str) -> int:
     raise PermissionError(errno.EACCES, f"no {name} in process status", str(process))
 
 
+def _extract_cmdline_path_candidates(
+    args: Sequence[str], *, cwd: str | None = None,
+) -> list[tuple[str, bool]]:
+    """Extract (path, explicit) candidates from Git option forms and raw args."""
+    effective_base = cwd if (cwd and os.path.isabs(cwd)) else None
+    raw_items: list[tuple[str, bool, str | None]] = []
+    expect_path = False
+    expect_base = False
+    after_ddash = False
+
+    def advance_base(raw_base: str) -> None:
+        nonlocal effective_base
+        if not raw_base:
+            return
+        if os.path.isabs(raw_base):
+            effective_base = os.path.normpath(raw_base)
+        elif effective_base is not None:
+            effective_base = os.path.normpath(os.path.join(effective_base, raw_base))
+
+    for arg in args:
+        if not after_ddash and expect_path:
+            base_before = effective_base
+            raw_items.append((arg, True, base_before))
+            if expect_base:
+                advance_base(arg)
+            expect_path = False
+            expect_base = False
+            continue
+        if not after_ddash and arg == "--":
+            after_ddash = True
+            continue
+        if not after_ddash:
+            if arg.startswith("--git-dir="):
+                raw_items.append((arg[len("--git-dir="):], True, effective_base))
+                continue
+            if arg.startswith("--work-tree="):
+                raw_items.append((arg[len("--work-tree="):], True, effective_base))
+                continue
+            if arg in ("--git-dir", "--work-tree"):
+                expect_path = True
+                continue
+            if arg.startswith("-C") and len(arg) > 2:
+                value = arg[2:]
+                raw_items.append((value, True, effective_base))
+                advance_base(value)
+                continue
+            if arg == "-C":
+                expect_path = True
+                expect_base = True
+                continue
+        raw_items.append((arg, False, effective_base))
+
+    candidates: list[tuple[str, bool]] = []
+    for raw, explicit, base_for_item in raw_items:
+        if not raw:
+            continue
+        if os.path.isabs(raw):
+            candidates.append((raw, explicit))
+            norm = os.path.normpath(raw)
+            if norm != raw:
+                candidates.append((norm, explicit))
+        elif cwd is not None:
+            seen_bases: list[str] = []
+            for base in (base_for_item, cwd):
+                if base and os.path.isabs(base) and base not in seen_bases:
+                    seen_bases.append(base)
+                    candidates.append((os.path.normpath(os.path.join(base, raw)), explicit))
+    return candidates
+
+
 def _scan_process_users(
     roots: tuple[str, ...], *, prefix: str, lock_stat: os.stat_result | None = None,
 ) -> bool:
@@ -1157,10 +1227,38 @@ def _scan_process_users(
     non-dumpable or holds capabilities we lack,
     and the caller must then exclude its open files with kernel leases.
     """
+    resolved_roots = tuple(
+        dict.fromkeys(
+            path
+            for root in roots
+            for path in (os.path.normpath(root), os.path.realpath(root))
+        )
+    )
 
-    def refers(value: str) -> bool:
+    def refers(value: str, *, resolve_symlinks: bool = False) -> bool:
         value = value.removesuffix(" (deleted)")
-        return any(value == root or value.startswith(root + "/") for root in roots)
+        if not value:
+            return False
+        candidates = [value]
+        if os.path.isabs(value):
+            norm = os.path.normpath(value)
+            if norm != value:
+                candidates.append(norm)
+            if (
+                resolve_symlinks
+                and "\0" not in value
+                and "\n" not in value
+                and len(value) <= 4096
+            ):
+                with suppress(OSError):
+                    real = os.path.realpath(value)
+                    if real not in candidates:
+                        candidates.append(real)
+        return any(
+            cand == root or cand.startswith(root + "/")
+            for cand in candidates
+            for root in resolved_roots
+        )
 
     proc = Path("/proc")
     hidden = False
@@ -1178,7 +1276,11 @@ def _scan_process_users(
                     continue
                 if not own:
                     args = (process / "cmdline").read_bytes().split(b"\0")
-                    if any(refers(os.fsdecode(arg)) for arg in args):
+                    decoded_args = [os.fsdecode(arg) for arg in args if arg]
+                    if any(
+                        refers(cand, resolve_symlinks=explicit or "/" in cand)
+                        for cand, explicit in _extract_cmdline_path_candidates(decoded_args)
+                    ):
                         raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
                     try:
                         cwd = os.readlink(process / "cwd")
@@ -1207,8 +1309,22 @@ def _scan_process_users(
                             ) from denied
                         hidden = True
                         continue
-                    if refers(cwd):
+                    if refers(cwd, resolve_symlinks=True):
                         raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
+                    clean_cwd = cwd.removesuffix(" (deleted)")
+                    if any(
+                        refers(cand, resolve_symlinks=explicit or "/" in cand)
+                        for cand, explicit in _extract_cmdline_path_candidates(decoded_args, cwd=clean_cwd)
+                    ):
+                        raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
+                    for entry in (process / "environ").read_bytes().split(b"\0"):
+                        key, sep, value = entry.partition(b"=")
+                        if sep and key in (b"GIT_DIR", b"GIT_WORK_TREE", b"GIT_INDEX_FILE") and value:
+                            env_path = os.fsdecode(value)
+                            if not os.path.isabs(env_path) and os.path.isabs(clean_cwd):
+                                env_path = os.path.normpath(os.path.join(clean_cwd, env_path))
+                            if refers(env_path, resolve_symlinks=True):
+                                raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
                 for fd in (process / "fd").iterdir():
                     try:
                         if refers(os.readlink(fd)) or (
@@ -1456,7 +1572,7 @@ def _archive_review_index(
 def _check_index_operation(gitdir: Path) -> None:
     for marker in (
         "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply",
-        "sequencer", "BISECT_START", "index.lock.pid",
+        "sequencer", "BISECT_START", "index.lock.pid", "HEAD.lock",
     ):
         try:
             (gitdir / marker).lstat()
@@ -1636,6 +1752,9 @@ def _recover_stale_zero_index_lock(
             )
             if _index_identity(private_index) != private_index_id:
                 raise RuntimeError("index_lock_identity_changed")
+            _lease_every_file(worktree_path, prefix="index_lock")
+            _lease_every_file(index.parent, prefix="index_lock", skip=(lock, index))
+            _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
             _check_index_operation(index.parent)
             if _index_identity(index) != index_id or _index_identity(lock) != lock_id:
                 raise RuntimeError("index_lock_identity_changed")

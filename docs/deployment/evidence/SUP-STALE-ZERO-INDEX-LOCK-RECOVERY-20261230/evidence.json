@@ -9,7 +9,7 @@
     "merge_commit": "0af3715f22a4bbc52a633408260a722864e669d1"
   },
   "baseline_sha": "0af3715f22a4bbc52a633408260a722864e669d1",
-  "synced_dev_sha": "dd55414ccf9d05d96759ad11942f0981b4de2371",
+  "synced_dev_sha": "383dc342a2ad7a8c5c97fb21ac96dae60b440e2b",
   "scope": "Development tooling and tests only (.orchestrator/rewrite/worker_workspace.py, .orchestrator/rewrite/test_worker_workspace.py, and this evidence file). Isolated linked Git worktrees and temporary TaskStore; no live workspace, service, queue, or source task was touched.",
   "incident_context": "Around index_lock_no_parent_split in .orchestrator/rewrite/worker_workspace.py, an orphaned 0-byte index.lock on a clean unowned review worktree blocked evt-20261230T140601Z-7a8a4e4b (PR #9530) for 1h16m.",
   "reproduction": {
@@ -45,7 +45,9 @@
     "P1/P2 clean-state & postcondition hardening: snapshots index bytes into a temporary private_index outside worktree_path/index.parent before the second ExitStack and calls shared helper _check_stale_lock_clean_state(..., index_copy=private_index) (passing optional index= to _check_visible_index, _check_submodules non-recursively, _index_matches_parent, ls-files -u, and core.filemode=true status --porcelain --ignore-submodules=none --untracked-files=all) after the second _check_index_users, 4th _review_index_authority, and final _scan_process_users so worktree edits, untracked files, or mode changes (even with core.filemode=false) introduced at any of those hooks fail closed with index_lock_worktree_changed while the stale lock and lease stay intact. After release, _refresh_reused_worker_worktree enforces an equally strict postcondition checking lock absence, index identity, clean status, branch symbolic-ref, and _check_stale_lock_clean_state(worktree_path, index=index, head=head).",
     "RC4 test fixture fix: RecoveryCurrentbaseDeliveryTests.test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities now runs the shell child with cwd='/' and waits for user-space 'ready' output before scanning /proc (Actions job 163819389576 root cause: O_CLOEXEC errpipe closes before Linux create_elf_tables populates /proc/<pid>/cmdline, leaving args == [b'']). _scan_process_users production guards and all 5 subtests/refusal assertions remain unchanged.",
     "Returns 'stale_zero_index_lock_removed' and keeps HEAD pinned to the exact review delivery without attempting a fast-forward merge or creating any archive directory.",
-    "Non-empty locks, symlinks, hardlinks, active leases/workers/PIDs, unexpired lease_expires_at, foreign leases/events, live processes, non-dumpable git processes, in-progress git ops, scratch-only or dirty trees, mode-only changes, hidden index flags, dirty submodules, behind_base, owner dispatches, late inode replacements (including during final authorize), lease breaks, authority drift, and unlink errors all fail closed."
+    "P1 fix (Git external-path and HEAD.lock detection): _extract_cmdline_path_candidates parses --git-dir=<path>, --work-tree=<path>, separate --git-dir/--work-tree, -C<path> / -C <path> (tracking cumulative base across repeated -C), and raw args; _scan_process_users normalizes/realpath-resolves roots and checks absolute args, cwd, relative args against cwd/effective -C base, GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE in /proc/<pid>/environ, and open fds, while preserving the non-dumpable capability-proof guard and allowing unrelated repos; _check_index_operation now also refuses HEAD.lock as index_lock_git_operation_in_progress.",
+    "P1 fix (post-status live-user recheck before lock release): _recover_stale_zero_index_lock re-runs _lease_every_file(worktree_path), _lease_every_file(index.parent, skip=(lock, index)), and _scan_process_users((str(worktree_path), str(index.parent)), prefix='index_lock') immediately after _check_stale_lock_clean_state(..., index_copy=private_index) and private_index identity verification, strictly before _check_index_operation, identity/samestat/F_GETLEASE checks, and _release_verified_stale_lock, so no subprocess runs between the final live-user scan and moving lock.",
+    "Non-empty locks, symlinks, hardlinks, active leases/workers/PIDs, unexpired lease_expires_at, foreign leases/events, live processes (including external --git-dir=/--work-tree=/-C/GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE and late git processes started during private-index status), non-dumpable git processes, in-progress git ops (including HEAD.lock), scratch-only or dirty trees, mode-only changes, hidden index flags, dirty submodules, behind_base, owner dispatches, late inode replacements (including during final authorize), lease breaks, authority drift, and unlink errors all fail closed."
   ],
   "validation": {
     "py_compile": {
@@ -53,18 +55,23 @@
       "exit_code": 0
     },
     "focused_review_and_rc4": {
-      "command": "timeout 300 $PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"ReviewIndexLockTests or test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities\" --tb=short",
-      "result": "41 passed, 234 deselected, 111 subtests passed in 150.71s (0:02:30)",
+      "command": "timeout 420 $PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"ReviewIndexLockTests or test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities or test_process_exiting_during_the_scan_is_not_a_user\" --tb=short",
+      "result": "44 passed, 233 deselected, 122 subtests passed in 194.16s (0:03:14)",
+      "exit_code": 0
+    },
+    "full_test_worker_workspace": {
+      "command": "timeout 1800 $PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_worker_workspace.py --tb=short",
+      "result": "277 passed, 857 subtests passed in 1302.51s (0:21:42)",
       "exit_code": 0
     },
     "host_storage_and_worker_recovery": {
       "command": "timeout 120 $PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py --tb=short",
-      "result": "36 passed, 112 subtests passed in 7.64s",
+      "result": "36 passed, 112 subtests passed in 5.96s",
       "exit_code": 0
     },
     "supervisor_workspace": {
-      "command": "timeout 180 $PANTHEON_PY -m pytest -q .orchestrator/test_supervisor.py -k \"LostLeaseWorkspaceRecoveryTests or LostLeaseWorktreeRecoveryEligibilityTests or CrossRepositoryWorkerWorkspaceTests\" --tb=short",
-      "result": "31 passed, 493 deselected, 27 subtests passed in 76.93s (0:01:16)",
+      "command": "timeout 240 $PANTHEON_PY -m pytest -q .orchestrator/test_supervisor.py -k \"LostLeaseWorkspaceRecoveryTests or LostLeaseWorktreeRecoveryEligibilityTests or CrossRepositoryWorkerWorkspaceTests\" --tb=short",
+      "result": "31 passed, 493 deselected, 27 subtests passed in 95.82s (0:01:35)",
       "exit_code": 0
     },
     "runtime_mirror_guard": {

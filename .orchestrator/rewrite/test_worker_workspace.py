@@ -2820,6 +2820,197 @@ class ReviewIndexLockTests(unittest.TestCase):
             self.source.chmod(0o644)
             self.git("config", "core.filemode", "true")
 
+    @contextmanager
+    def _git_update_ref_tx(self, cmd, *, cwd, env=None, verify_head=None, prepare=False):
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        aborted = False
+        try:
+            proc.stdin.write("start\n")
+            proc.stdin.flush()
+            self.assertEqual(proc.stdout.readline().strip(), "start: ok")
+            if prepare:
+                proc.stdin.write(f"verify HEAD {verify_head}\nprepare\n")
+                proc.stdin.flush()
+                self.assertEqual(proc.stdout.readline().strip(), "prepare: ok")
+            yield proc
+        finally:
+            try:
+                if proc.poll() is None and proc.stdin is not None and not proc.stdin.closed:
+                    proc.stdin.write("abort\n")
+                    proc.stdin.flush()
+                    abort_line = proc.stdout.readline().strip() if proc.stdout is not None else ""
+                    _, stderr = proc.communicate(timeout=5)
+                    aborted = abort_line == "abort: ok" and proc.returncode == 0
+                    self.assertTrue(aborted, f"abort failed: {abort_line!r} rc={proc.returncode} err={stderr!r}")
+                else:
+                    proc.communicate(timeout=5)
+            except Exception:
+                proc.kill()
+                proc.communicate(timeout=5)
+                raise
+
+    def test_stale_zero_index_lock_refuses_external_git_dir_work_tree_and_head_lock(self):
+        other_repo = self.root / "unrelated-repo"
+        other_repo.mkdir()
+        self.fixture._git(other_repo, "init", "-b", "main")
+        (other_repo / "file.txt").write_text("unrelated\n", encoding="utf-8")
+        self.fixture._git(other_repo, "add", "file.txt")
+        self.fixture._git(
+            other_repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "-m", "unrelated initial",
+        )
+        other_head = self.fixture._git(other_repo, "rev-parse", "HEAD")
+        gitdir = self.index.parent
+        rel_gitdir = os.path.relpath(gitdir, self.repo)
+
+        with self.subTest("git_dir_eq_prepare_head_lock"):
+            info = self._setup_clean_zero_lock()
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            with self._git_update_ref_tx(
+                ["git", f"--git-dir={gitdir}", "update-ref", "--stdin"],
+                cwd="/", verify_head=self.head, prepare=True,
+            ):
+                self.assertTrue((gitdir / "HEAD.lock").exists())
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                    ok, error, request = self.prepare()
+                self.assertFalse(ok, error)
+                self.assertTrue(
+                    "index_lock_git_operation_in_progress" in error or "index_lock_in_use" in error,
+                    error,
+                )
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                self.assertEqual(self.lock.lstat().st_ino, info.st_ino)
+                self.assertEqual(self.index.read_bytes(), self.original)
+
+        for label, cmd, cwd, env in (
+            ("git_dir_eq_start_only", ["git", f"--git-dir={gitdir}", "update-ref", "--stdin"], "/", None),
+            ("git_dir_eq_trailing_slash", ["git", f"--git-dir={gitdir}/", "update-ref", "--stdin"], "/", None),
+            ("git_dir_eq_relative_cwd", ["git", f"--git-dir={rel_gitdir}", "update-ref", "--stdin"], self.repo, None),
+            ("git_dir_separate_arg", ["git", "--git-dir", str(gitdir), "update-ref", "--stdin"], "/", None),
+            (
+                "work_tree_eq_with_unrelated_git_dir",
+                ["git", f"--git-dir={other_repo / '.git'}", f"--work-tree={self.workspace}", "update-ref", "--stdin"],
+                "/",
+                None,
+            ),
+            (
+                "git_dir_env_var",
+                ["git", "update-ref", "--stdin"],
+                "/",
+                dict(os.environ, GIT_DIR=str(gitdir)),
+            ),
+        ):
+            with self.subTest(label):
+                info = self._setup_clean_zero_lock()
+                aged = self._aged_time_ns(info, 4560)
+                with self._git_update_ref_tx(cmd, cwd=cwd, env=env):
+                    self.assertFalse((gitdir / "HEAD.lock").exists())
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                        self.refused("index_lock_in_use")
+
+        with self.subTest("orphan_head_lock_without_live_process"):
+            info = self._setup_clean_zero_lock()
+            aged = self._aged_time_ns(info, 4560)
+            head_lock = gitdir / "HEAD.lock"
+            head_lock.write_text(self.head + "\n", encoding="utf-8")
+            try:
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                    self.refused("index_lock_git_operation_in_progress")
+            finally:
+                head_lock.unlink(missing_ok=True)
+
+        with self.subTest("unrelated_repo_control"):
+            info = self._setup_clean_zero_lock()
+            aged = self._aged_time_ns(info, 4560)
+            with self._git_update_ref_tx(
+                ["git", f"--git-dir={other_repo / '.git'}", f"--work-tree={other_repo}", "update-ref", "--stdin"],
+                cwd="/", verify_head=other_head, prepare=True,
+            ):
+                self.assertTrue((other_repo / ".git" / "HEAD.lock").exists())
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                    ok, error, request = self.prepare()
+                self.assertTrue(ok, error)
+                self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+                self.assertFalse(self.lock.exists())
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+                self.assertTrue((other_repo / ".git" / "HEAD.lock").exists())
+
+    def test_stale_zero_index_lock_refuses_live_git_started_during_private_index_status(self):
+        real_index_git = self.module._index_git
+        gitdir = self.index.parent
+
+        for label, cmd, cwd in (
+            ("in_worktree", ["git", "update-ref", "--stdin"], self.workspace),
+            ("external_git_dir_eq", ["git", f"--git-dir={gitdir}", "update-ref", "--stdin"], "/"),
+        ):
+            with self.subTest(label):
+                info = self._setup_clean_zero_lock()
+                orig_lock_ino = info.st_ino
+                aged = self._aged_time_ns(info, 4560)
+                prior_lease = dict(self.leases[self.task["id"]])
+                holder = {"proc": None, "fired": 0}
+
+                def wrapped_index_git(worktree, *args, **kwargs):
+                    if kwargs.get("index") is not None and "status" in args and holder["fired"] == 0:
+                        holder["fired"] += 1
+                        proc = subprocess.Popen(
+                            cmd,
+                            cwd=cwd,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                        )
+                        holder["proc"] = proc
+                        proc.stdin.write("start\n")
+                        proc.stdin.flush()
+                        self.assertEqual(proc.stdout.readline().strip(), "start: ok")
+                    return real_index_git(worktree, *args, **kwargs)
+
+                try:
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                            mock.patch.object(self.module, "_index_git", wrapped_index_git):
+                        ok, error, request = self.prepare()
+                    self.assertEqual(holder["fired"], 1)
+                    self.assertFalse(ok, error)
+                    self.assertIn("index_lock_in_use", error)
+                    self.assertNotIn("live_process", error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                    self.assertTrue(self.lock.exists())
+                    self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                    self.assertEqual(self.lock.read_bytes(), b"")
+                    self.assertEqual(self.index.read_bytes(), self.original)
+                    self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+                finally:
+                    proc = holder["proc"]
+                    if proc is not None:
+                        try:
+                            if proc.poll() is None:
+                                proc.stdin.write("abort\n")
+                                proc.stdin.flush()
+                                abort_line = proc.stdout.readline().strip()
+                                _, stderr = proc.communicate(timeout=5)
+                                self.assertEqual(abort_line, "abort: ok", stderr)
+                                self.assertEqual(proc.returncode, 0, stderr)
+                            else:
+                                proc.communicate(timeout=5)
+                        except Exception:
+                            proc.kill()
+                            proc.communicate(timeout=5)
+                            raise
+
 
 class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
     """Exercise archive revalidation through the real canonical handoff."""
