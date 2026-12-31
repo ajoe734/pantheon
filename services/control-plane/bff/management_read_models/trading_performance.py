@@ -516,9 +516,11 @@ def _extract_known_ledger_observations(
 
     Post-close ``marks_unavailable`` / ``missing_market_marks`` diagnostic entries are
     returned separately so the last known valued session sample remains visible.
+    One dated before the served sample of the same book is history, not a current
+    failure; an undated or same-instant one cannot be ordered and stays.
     """
     samples_by_at: Dict[datetime, Dict[str, Any]] = {}
-    post_close_failure: Optional[str] = None
+    failures: List[Tuple[Optional[datetime], str, str]] = []
     lineage = record_lineage_binding_ids(raw)
     for obs in raw.get("quarter_equity_observations") or []:
         if not isinstance(obs, Mapping):
@@ -532,7 +534,10 @@ def _extract_known_ledger_observations(
         if obs.get("status") != "known":
             reason = str(obs.get("reason") or "").strip()
             if reason in {"marks_unavailable", "missing_market_marks"}:
-                post_close_failure = reason
+                failed_at = parse_rfc3339(obs.get("as_of"))
+                # One dated after the snapshot is not part of it.
+                if snapshot_dt is None or failed_at is None or failed_at <= snapshot_dt:
+                    failures.append((failed_at, obs_bid, reason))
             continue
         if obs.get("valuation_method") != "fill_cash_ledger_mark_to_market":
             continue
@@ -550,6 +555,18 @@ def _extract_known_ledger_observations(
             continue
         samples_by_at[at] = {**obs, "as_of": iso_z(at), "pnl": pnl, "equity": equity, "initial_cash": initial_cash}
     ordered = sorted(samples_by_at.items(), key=lambda pair: pair[0])
+    valued_at, valued = ordered[-1] if ordered else (None, {})
+    valued_bid = str(valued.get("binding_id") or "").strip()
+
+    def _superseded(failed_at: Optional[datetime], failed_bid: str) -> bool:
+        same_book = bool(failed_bid and valued_bid) and (
+            failed_bid == valued_bid or {failed_bid, valued_bid} <= lineage)
+        return same_book and failed_at is not None and valued_at is not None and failed_at < valued_at
+
+    post_close_failure: Optional[str] = None
+    for failed_at, failed_bid, reason in failures:
+        if not _superseded(failed_at, failed_bid):
+            post_close_failure = reason
     return ordered, post_close_failure
 
 
