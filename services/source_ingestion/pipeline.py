@@ -2094,7 +2094,8 @@ class IngestPipelineService:
                         by_uri.setdefault(ref["uri"], ref)
             refs[key] = list(by_uri.values())
         refs["summary"] = {
-            **refs["summary"],
+            **({"skipped_index_rows": refs["summary"]["skipped_index_rows"]}
+               if "skipped_index_rows" in refs["summary"] else {}),
             "raw_ref_count": len(refs["raw_refs"]), "normalized_ref_count": len(refs["normalized_refs"]),
             "feature_ref_count": len(refs["feature_refs"]),
             "normalized_row_count": sum(r["row_count"] for r in refs["normalized_refs"]),

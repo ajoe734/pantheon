@@ -5876,6 +5876,8 @@ class CollectorBundleAdapter:
         rows = [r for r in bundle.items if r.get("dataset") == TW_MARKET_BREADTH_DATASET]
         if len(rows) != 1:
             raise SourceEvidenceError(f"expected one breadth table, got {len(rows)}")
+        if len(bundle.items) == 1:
+            raise SourceEvidenceError("missing MI_INDEX index table")
         if any(r.get("trade_date") != day or r.get("dataset") not in (TW_INDEX_DATASET, TW_MARKET_BREADTH_DATASET)
                for r in bundle.items):
             raise SourceEvidenceError("backfill trade date or dataset mismatch")

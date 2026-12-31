@@ -924,3 +924,39 @@ def test_breadth_scheduled_proof_and_mixed_receipt_replay(tmp_path):
     assert replay.storage_refs["keyed_receipts"][0]["status"] == "unchanged"
     assert replay.storage_refs["summary"]["skipped_index_rows"] == 56
     assert len(repo.list_source_records()) == 202
+
+
+def test_scheduled_breadth_ack_uses_committed_keyed_boundary(steady_stack, monkeypatch):
+    from services.source_ingestion import controller_worker as cw
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+    from services.source_ingestion.tests.test_collector_bundle_connector import _MiReplay, _BREADTH, _MI
+    from services.source_ingestion.tests.test_scheduled_connector import _intake_config
+
+    http, module, _ = steady_stack
+    runtime = module.runtime
+    root = runtime.market_data_storage_writer.root
+    day = "2012-01-02"
+    # steady_stack fixes the status clock at 2026-11-10 03:00 UTC.
+    transport = _MiReplay([day], start=datetime(2026, 11, 10, 2, tzinfo=timezone.utc))
+    monkeypatch.setattr(CollectorBundleAdapter, "_transport", lambda self: transport)
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(root))
+    assert http.post("/api/source-ingest/connectors", json=_intake_config(_MI)).status_code == 201
+    assert http.put(f"/api/source-ingest/connectors/{_MI}/schedule",
+                    json={"enabled": True, "interval_seconds": 86400}).status_code == 200
+
+    def tick():
+        result = cw.run_schedule_tick(api_url="http://source-ingest.test:8097", max_concurrency=1,
+                                      exclusive_connector_ids=[_MI], force_connector_ids=[_MI],
+                                      controller_token=runtime.controller_token)
+        assert result["summary"]["total_failed"] == 0, result["failed"]
+        return result["ran"][0]["receipt"]
+
+    receipt = tick()
+    assert receipt["normalized_count"] == 1
+    assert receipt["storage_refs"]["summary"]["skipped_index_rows"] == 56
+    assert runtime.store.get_watermark(_MI).value.endswith("#backfill-" + day)
+    store = keyed_dataset_store(root, _BREADTH)
+    assert store.verify_partition(day)["verified"]
+    assert tick()["normalized_count"] == 0
+    assert len(runtime.evidence_repository.list_source_records()) == 1
+    assert not any((root / folder).exists() for folder in ("raw", "normalized", "features"))

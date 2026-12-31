@@ -2436,16 +2436,27 @@ class KeyedDatasetStore:
                     return incoming
                 copy = {k: v for k, v in record.items() if k not in ("_hash", "breadth_versions")}
                 previous = versions.get(stamp)
+                if previous is not None:
+                    # A scheduled capture at the exact publication instant must
+                    # not erase the verified backfill boundary on daily replay.
+                    prior_meta = previous["metadata"]
+                    if ("skipped_index_rows" in prior_meta.get("collector", {})
+                            and prior_meta["normalized_row"] == copy["metadata"]["normalized_row"]):
+                        continue
                 if previous is None or self.content_hash(previous) != self.content_hash(copy):
                     versions[stamp] = copy
-        ordered = [versions[t] for t in sorted(versions)]
-        # Same MI_INDEX values already captured on hosted: retain the original
-        # publication once. A changed value (including a reversion) is a revision.
-        if len(ordered) == 2:
-            first, last = (v["metadata"] for v in ordered)
-            if (first.get("collector", {}).get("skipped_index_rows") is not None
-                    and first["normalized_row"] == last["normalized_row"]):
-                ordered.pop()
+        ordered = []
+        for stamp in sorted(versions):
+            version = versions[stamp]
+            meta = version["metadata"]
+            # Repeated captures of unchanged MI_INDEX counts are not revisions.
+            # Compare adjacent values so A -> B -> A keeps both changes.
+            if (ordered and meta.get("collector", {}).get("source_id") == "collector-tw-twse-index-breadth"
+                    and ordered[-1]["metadata"]["normalized_row"] == meta["normalized_row"]):
+                if "skipped_index_rows" in meta["collector"]:
+                    ordered[-1] = version
+                continue
+            ordered.append(version)
         latest = ordered.pop()
         if ordered:
             latest["breadth_versions"] = ordered

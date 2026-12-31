@@ -4557,11 +4557,15 @@ _MI = _REGIME_SOURCES[0]
 _REPORT_DAY = "2026-11-10"
 
 
-def _mi_template():
+def _mi_template(*, correction=False):
     fixture = Path(__file__).resolve().parents[3] / "deploy/collector/tests/fixtures/twse_mi_index_full_20261110.json"
     tables = json.loads(fixture.read_bytes())["tables"]
     index = next(t for t in tables if t["title"].endswith("價格指數(臺灣證券交易所)"))
     breadth = next(t for t in tables if t["title"] == "漲跌證券數合計")
+    if correction:
+        # Recompute raw, item and bundle digests for a changed report.
+        value = breadth["data"][0][1]
+        breadth["data"][0][1] = "10,251(" + value.split("(", 1)[1]
     rows, items, raw = [], [], {}
     url = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261110&type=ALLBUT0999&response=json"
 
@@ -4595,11 +4599,14 @@ def _mi_template():
 
 
 class _MiReplay(BundleTransport):
-    def __init__(self, days, *, daily=(), defect=None):
-        rows, items, self.raw = _mi_template()
+    def __init__(self, days, *, daily=(), defect=None, correction=False,
+                 start=datetime(2026, 12, 30, 7, tzinfo=timezone.utc)):
+        rows, items, self.raw = _mi_template(correction=correction)
         if defect == "missing":
             rows.pop()
             items.pop()
+        elif defect == "missing-index":
+            rows, items = rows[-1:], items[-1:]
         elif defect == "partial":
             rows.clear()
             items.clear()
@@ -4617,9 +4624,9 @@ class _MiReplay(BundleTransport):
                          "items.jsonl": b"".join((json.dumps(r, ensure_ascii=False) + "\n").encode() for r in rows)}
         self.entries = {}
         for i, day in enumerate(days):
-            stamp = datetime(2026, 12, 30, 7, tzinfo=timezone.utc) + timedelta(seconds=i * 5)
+            stamp = start + timedelta(seconds=i * 5)
             run = ("close-" if day in daily else "backfill-") + day
-            self.entries[run] = dict(source_id=_MI, run_id=run, date="2026-12-30", status=status,
+            self.entries[run] = dict(source_id=_MI, run_id=run, date=stamp.date().isoformat(), status=status,
                                      finished_at=stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
                                      bundle_sha256=manifest["bundle_sha256"])
 
@@ -4632,7 +4639,7 @@ class _MiReplay(BundleTransport):
                                                        last_run_at=last["finished_at"], cadence_seconds=86400)}}).encode()
         else:
             _, source, folder, run, name = relative_path.split("/", 4)
-            assert source == _MI and folder == "2026-12-30"
+            assert source == _MI and folder == self.entries[run]["date"]
             day = run[-10:]
             if name in self.raw:
                 data = self.raw[name]
@@ -4718,7 +4725,8 @@ def test_mi_backfill_provenance_no_raw_or_run_files_and_no_rewrite(tmp_path, mon
     assert snapshot() == before
 
 
-@pytest.mark.parametrize("defect,reason", [("missing", "breadth table"), ("--", "whole_market.advancers"),
+@pytest.mark.parametrize("defect,reason", [("missing", "breadth table"), ("missing-index", "index table"),
+                                           ("--", "whole_market.advancers"),
                                            (-1, "whole_market.advancers"), ("partial", "parse_failed")])
 def test_mi_refuses_bad_date_without_filling(tmp_path, defect, reason):
     pull = _mi_adapter(tmp_path, _MiReplay(["2012-01-02"], defect=defect)).pull()
@@ -4771,8 +4779,7 @@ def test_mi_overlap_revision_and_registry_cache(tmp_path, monkeypatch):
     reads.clear()
     assert load() == expected and not reads
     # A real daily panel with a correction remains visible only from the later capture.
-    correction = _MiReplay([days[-1]], daily=[days[-1]])
-    correction.template["items.jsonl"] = correction.template["items.jsonl"].replace(b'"advancers": 10250', b'"advancers": 10251')
+    correction = _MiReplay([days[-1]], daily=[days[-1]], correction=True)
     _mi_intake(_mi_adapter(tmp_path, correction), writer, run="correction")
     assert load() == expected + [("2026-12-30T07:00:00Z", 10251)] and len(reads) == 1
     reads.clear()
