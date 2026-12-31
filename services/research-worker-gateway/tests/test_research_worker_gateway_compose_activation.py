@@ -30,6 +30,27 @@ def test_compose_wires_research_worker_gateway_without_production_activation() -
     assert "research-worker-gateway-data" in compose["volumes"]
 
 
+def test_gateway_service_token_is_shared_only_with_its_callers_and_gateways() -> None:
+    services = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+    token = "RESEARCH_WORKER_GATEWAY_AUTH_TOKEN"
+    binding = "${RESEARCH_WORKER_GATEWAY_AUTH_TOKEN:-}"
+    assert services["operator-bff"]["environment"]["PANTHEON_RESEARCH_WORKER_GATEWAY_API_URL"] == (
+        "http://research-worker-gateway-svc:8103"
+    )
+    bindings = {
+        (name, key): value
+        for name, service in services.items()
+        for key, value in service.get("environment", {}).items()
+        if key == token or token in str(value)
+    }
+    assert bindings == {
+        ("operator-bff", token): binding,
+        ("research-worker-gateway-svc", token): binding,
+        ("research-worker-gateway-compute-svc", token): binding,
+        ("openclaw-gateway-adapter", "PERSONA_TOOL_BROKER_RESEARCH_WORKER_GATEWAY_TOKEN"): binding,
+    }
+
+
 def test_honest_stack_smoke_waits_for_research_worker_gateway() -> None:
     smoke = (ROOT / "scripts/smoke_honest_stack.py").read_text(encoding="utf-8")
 

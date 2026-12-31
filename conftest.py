@@ -78,9 +78,38 @@ def _module_realpath(module: ModuleType) -> str | None:
         return None
 
 
-def _is_transient_local_module(name: str, module: ModuleType) -> bool:
+def _scan_realpath(module: ModuleType, parents: dict[str, str]) -> str | None:
+    """``_module_realpath`` within one scan, resolving each parent directory once.
+
+    ``parents`` belongs to a single scan and is dropped with it. Anything that
+    is not a plain file under a resolvable parent (file symlink, ``.``/``..``
+    tail, bare name, NUL byte, non-``str``) takes ``_module_realpath``.
+    """
+
+    filename = getattr(module, "__file__", None)
+    if isinstance(filename, str) and "\0" not in filename:
+        head, tail = os.path.split(filename)
+        if head and tail not in ("", ".", ".."):
+            base = parents.get(head)
+            if base is None:
+                try:
+                    base = parents[head] = str(Path(head).resolve())
+                except (OSError, RuntimeError):
+                    # Let the full resolution report it, with its own message.
+                    return _module_realpath(module)
+            path = os.path.join(base, tail)
+            # Tested on the resolved parent: "missing/../link" reaches a link
+            # that the unresolved text does not.
+            if not os.path.islink(path):
+                return path
+    return _module_realpath(module)
+
+
+def _is_transient_local_module(
+    name: str, module: ModuleType, parents: dict[str, str] | None = None
+) -> bool:
     root_name = name.partition(".")[0]
-    path = _module_realpath(module)
+    path = _module_realpath(module) if parents is None else _scan_realpath(module, parents)
     if path is None:
         return False
 
@@ -106,8 +135,9 @@ def _is_transient_local_module(name: str, module: ModuleType) -> bool:
 
 
 def _clear_transient_local_modules() -> None:
+    parents: dict[str, str] = {}
     for name, module in list(sys.modules.items()):
-        if module is not None and _is_transient_local_module(name, module):
+        if module is not None and _is_transient_local_module(name, module, parents):
             del sys.modules[name]
 
 

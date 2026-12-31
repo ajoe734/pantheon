@@ -13,6 +13,7 @@ REGISTRY_EVIDENCE = ROOT / "docs/deployment/evidence/REGISTRY-MEMORY-LIMIT-PEAK-
 SEARCH_EVIDENCE = ROOT / "docs/deployment/evidence/TEMPLATE-SEARCH-HOSTED-REFUSALS-20261129/evidence.json"
 REPLAY_EVIDENCE = ROOT / "docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/evidence.json"
 OPENCLAW_GATEWAY_EVIDENCE = ROOT / "docs/deployment/evidence/DEV-FIX-0C8804CE2FFDCE85/evidence.json"
+PERSONA_EVIDENCE = ROOT / "docs/deployment/evidence/PERSONA-MEMORY-LIMIT-PEAK-SIZED-20261230/evidence.json"
 HOST_MIB = 32086
 
 
@@ -63,6 +64,15 @@ class ComposeMemoryLimits(unittest.TestCase):
             limit=gw_budget["limit"],
             limit_mib=gw_budget["limit_mib"],
             peak_mib=gw_budget["measured_post_pr9317_max_peak_bytes"] / 1024**2,
+        )
+        cls.persona_evidence = json.loads(PERSONA_EVIDENCE.read_text())
+        persona_budget = cls.persona_evidence["limit"]
+        persona = next(r for r in cls.evidence["services"] if r["service"] == "persona")
+        cls.evidence["sum_limits_mib"] += persona_budget["limit_mib"] - persona["limit_mib"]
+        persona.update(
+            limit=persona_budget["limit"],
+            limit_mib=persona_budget["limit_mib"],
+            peak_mib=persona_budget["recorded_capped_peak_bytes"] / 1024**2,
         )
 
     def test_every_root_service_has_env_overridable_limit(self):
@@ -216,6 +226,19 @@ class ComposeMemoryLimits(unittest.TestCase):
         self.assertIn("DEV-FIX-0C8804CE2FFDCE85", doc)
         self.assertIn("DEV_MEM_LIMIT_OPENCLAW_GATEWAY", doc)
         self.assertIn("2g", doc)
+
+    def test_persona_limit_covers_recorded_capped_peak(self):
+        budget = self.persona_evidence["limit"]
+        # OOM-killed at 512 MiB on 2026-12-30: the recorded peak is the old limit, a lower bound only.
+        peak = budget["recorded_capped_peak_bytes"]
+        self.assertGreaterEqual(peak, self.persona_evidence["hosted_facts"]["cgroup_anon_at_kill_bytes"])
+        self.assertGreaterEqual(peak, self.persona_evidence["hosted_facts"]["start_up_peak_bytes"])
+        self.assertEqual(budget["min_ratio"], 1.5)
+        cap = _mib(self.root["persona"]["mem_limit"]) * 1024**2
+        self.assertGreaterEqual(cap, budget["min_ratio"] * peak)
+        self.assertEqual(cap, budget["limit_mib"] * 1024**2)
+        doc = (ROOT / "docs/deployment/dev-container-memory-budget.md").read_text()
+        self.assertIn("PERSONA-MEMORY-LIMIT-PEAK-SIZED-20261230", doc)
 
     def test_search_svc_above_measured_peak(self):
         self.assertGreater(_mib(self.root["search-svc"]["mem_limit"]), int(11.5 * 1024))

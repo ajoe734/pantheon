@@ -41,7 +41,7 @@ from services.control_plane.bff.command_adapters.registry import (
     find_adapter,
 )
 
-OPERATOR_HEADERS = {"Authorization": "Bearer op-jobs-owner-001:operator"}
+OPERATOR_HEADERS = {"Authorization": "Bearer op-jobs-owner-001:operator:tenant-dev"}
 
 
 # --------------------------------------------------------------------------- #
@@ -67,12 +67,12 @@ def _fake_http_get_factory(responses: Dict[str, Dict[str, Any]]):
 @pytest.mark.parametrize(
     "prefix,native_id,detail_path,record",
     [
-        ("job-worker-", "wjob-20260913-001", "/api/research-worker-gateway/jobs/wjob-20260913-001", {"status": "running", "job_id": "wjob-20260913-001"}),
-        ("job-orchestrator-", "rrun-20260913-001", "/api/research-orchestrator/runs/rrun-20260913-001", {"status": "running", "run_id": "rrun-20260913-001"}),
-        ("job-trainer-", "pvjob-abc123", "/api/training/preview-jobs/pvjob-abc123", {"status": "pending", "job_id": "pvjob-abc123"}),
+        ("job-worker-", "wjob-20260913-001", "/api/research-worker-gateway/jobs/wjob-20260913-001", {"status": "running", "job_id": "wjob-20260913-001", "tenant_id": "tenant-dev"}),
+        ("job-orchestrator-", "rrun-20260913-001", "/api/research-orchestrator/runs/rrun-20260913-001", {"status": "running", "run_id": "rrun-20260913-001", "tenant_id": "tenant-dev"}),
+        ("job-trainer-", "pvjob-abc123", "/api/training/preview-jobs/pvjob-abc123", {"status": "pending", "job_id": "pvjob-abc123", "tenant_id": "tenant-dev"}),
         ("job-ingest-", "ingest-abc123", "/api/source-ingest/jobs/ingest-abc123", {"status": "completed", "ingest_run_id": "ingest-abc123"}),
-        ("job-policy-", "plj-20260913-001", "/api/policy-learning/jobs/plj-20260913-001", {"status": "queued", "job_id": "plj-20260913-001"}),
-        ("job-openclaw-", "wf-abc123", "/api/openclaw-adapter/workflows/jobs/wf-abc123", {"status": "running", "job_id": "wf-abc123"}),
+        ("job-policy-", "plj-20260913-001", "/api/policy-learning/jobs/plj-20260913-001", {"status": "queued", "job_id": "plj-20260913-001", "tenant_id": "tenant-dev"}),
+        ("job-openclaw-", "wf-abc123", "/api/openclaw-adapter/workflows/jobs/wf-abc123", {"status": "running", "job_id": "wf-abc123", "tenant_id": "tenant-dev"}),
     ],
 )
 def test_job_read_port_dispatches_each_source_by_prefix(monkeypatch, prefix, native_id, detail_path, record) -> None:
@@ -82,7 +82,7 @@ def test_job_read_port_dispatches_each_source_by_prefix(monkeypatch, prefix, nat
     port = JobReadPort(http_get=fake_get)
 
     job_id = f"{prefix}{native_id}"
-    job = port.get_job_bff(job_id)
+    job = port.get_job_bff(job_id, caller_tenant="tenant-dev")
 
     assert job is not None
     assert job["job_id"] == job_id
@@ -105,13 +105,13 @@ def test_job_read_port_list_composes_across_listable_sources(monkeypatch) -> Non
 
     def fake_get(url: str) -> Tuple[bool, Any]:
         if url == "http://worker.local/api/research-worker-gateway/jobs":
-            return True, {"items": [{"job_id": "wjob-20260913-001", "status": "running", "created_at": "2026-09-13T00:00:00Z"}]}
+            return True, {"items": [{"job_id": "wjob-20260913-001", "tenant_id": "tenant-dev", "status": "running", "created_at": "2026-09-13T00:00:00Z"}]}
         if url == "http://orchestrator.local/api/research-orchestrator/runs":
-            return True, {"items": [{"run_id": "rrun-20260913-001", "status": "completed", "created_at": "2026-09-12T00:00:00Z"}]}
+            return True, {"items": [{"run_id": "rrun-20260913-001", "tenant_id": "tenant-dev", "status": "completed", "created_at": "2026-09-12T00:00:00Z"}]}
         return True, None
 
     port = JobReadPort(http_get=fake_get)
-    jobs = port.list_jobs_bff()
+    jobs = port.list_jobs_bff(caller_tenant="tenant-dev")
     job_ids = {j["job_id"] for j in jobs}
     assert job_ids == {"job-worker-wjob-20260913-001", "job-orchestrator-rrun-20260913-001"}
     # Unconfigured sources are recorded as degraded, not fabricated as empty success.
@@ -146,14 +146,14 @@ class _JobsOnlyReadStore:
     def __init__(self, job_read: JobReadPort) -> None:
         self._job_read = job_read
 
-    def get_job_bff(self, job_id: str) -> Optional[Dict[str, Any]]:
-        return self._job_read.get_job_bff(job_id)
+    def get_job_bff(self, job_id: str, **kwargs: Any) -> Optional[Dict[str, Any]]:
+        return self._job_read.get_job_bff(job_id, **kwargs)
 
     def list_jobs_bff(self, **kwargs: Any) -> List[Dict[str, Any]]:
         return self._job_read.list_jobs_bff(**kwargs)
 
-    def get_job_logs_bff(self, job_id: str) -> List[Dict[str, Any]]:
-        return self._job_read.get_job_logs_bff(job_id)
+    def get_job_logs_bff(self, job_id: str, **kwargs: Any) -> List[Dict[str, Any]]:
+        return self._job_read.get_job_logs_bff(job_id, **kwargs)
 
     def dataset_source(self, dataset: str, **kwargs: Any) -> str:
         return "missing"
@@ -777,21 +777,21 @@ def test_default_job_read_port_preserves_404_missing_and_503_unavailable_visibil
             "wjob-20260913-001",
             "/api/research-worker-gateway/jobs/wjob-20260913-001",
             "research_worker_gateway",
-            {"status": "running", "job_id": "wjob-20260913-001", "logs": [{"message": "worker running"}]},
+            {"status": "running", "job_id": "wjob-20260913-001", "tenant_id": "tenant-dev", "logs": [{"message": "worker running"}]},
         ),
         (
             "job-orchestrator-",
             "rrun-20260913-001",
             "/api/research-orchestrator/runs/rrun-20260913-001",
             "research_orchestrator",
-            {"status": "running", "run_id": "rrun-20260913-001", "logs": [{"message": "orchestrator running"}]},
+            {"status": "running", "run_id": "rrun-20260913-001", "tenant_id": "tenant-dev", "logs": [{"message": "orchestrator running"}]},
         ),
         (
             "job-trainer-",
             "pvjob-abc123",
             "/api/training/preview-jobs/pvjob-abc123",
             "training_session",
-            {"status": "pending", "job_id": "pvjob-abc123", "logs": [{"message": "trainer pending"}]},
+            {"status": "pending", "job_id": "pvjob-abc123", "tenant_id": "tenant-dev", "logs": [{"message": "trainer pending"}]},
         ),
         (
             "job-ingest-",
@@ -805,14 +805,14 @@ def test_default_job_read_port_preserves_404_missing_and_503_unavailable_visibil
             "plj-20260913-001",
             "/api/policy-learning/jobs/plj-20260913-001",
             "policy_learning",
-            {"status": "queued", "job_id": "plj-20260913-001", "logs": [{"message": "policy queued"}]},
+            {"status": "queued", "job_id": "plj-20260913-001", "tenant_id": "tenant-dev", "logs": [{"message": "policy queued"}]},
         ),
         (
             "job-openclaw-",
             "wf-abc123",
             "/api/openclaw-adapter/workflows/jobs/wf-abc123",
             "openclaw_gateway_adapter",
-            {"status": "running", "job_id": "wf-abc123", "logs": [{"message": "openclaw running"}]},
+            {"status": "running", "job_id": "wf-abc123", "tenant_id": "tenant-dev", "logs": [{"message": "openclaw running"}]},
         ),
     ],
 )
@@ -878,11 +878,12 @@ def test_job_detail_and_logs_do_not_swallow_helper_type_error_into_legacy_fallba
     fake_get, _ = _fake_http_get_factory(
         {
             "/api/training/preview-jobs": [
-                {"status": "running", "job_id": "pvjob-abc123"},
+                {"status": "running", "job_id": "pvjob-abc123", "tenant_id": "tenant-dev"},
             ],
             "/api/training/preview-jobs/pvjob-abc123": {
                 "status": "running",
                 "job_id": "pvjob-abc123",
+                "tenant_id": "tenant-dev",
                 "logs": [{"message": "running"}],
             },
         }
@@ -972,11 +973,11 @@ def test_jobs_list_surface_metadata_healthy_rows_and_healthy_empty_with_legacy_d
     _configure_all_listable_job_sources(monkeypatch)
     state: Dict[str, Any] = {
         "orchestrator": [
-            {"run_id": "rrun-20261018-002", "status": "running", "created_at": "2026-10-18T11:00:00Z"},
-            {"run_id": "rrun-20261018-001", "status": "completed", "created_at": "2026-10-18T10:00:00Z"},
+            {"run_id": "rrun-20261018-002", "tenant_id": "tenant-dev", "status": "running", "created_at": "2026-10-18T11:00:00Z"},
+            {"run_id": "rrun-20261018-001", "tenant_id": "tenant-dev", "status": "completed", "created_at": "2026-10-18T10:00:00Z"},
         ],
         "trainer": [
-            {"job_id": "pvjob-20261018-001", "status": "completed", "created_at": "2026-10-18T09:00:00Z"},
+            {"job_id": "pvjob-20261018-001", "tenant_id": "tenant-dev", "status": "completed", "created_at": "2026-10-18T09:00:00Z"},
         ],
     }
 
@@ -1070,7 +1071,7 @@ def test_jobs_list_surface_metadata_partial_failure_and_all_unavailable(monkeypa
                 return False, None
             return True, {
                 "items": [
-                    {"run_id": "rrun-20261018-010", "status": "running", "created_at": "2026-10-18T12:00:00Z"}
+                    {"run_id": "rrun-20261018-010", "tenant_id": "tenant-dev", "status": "running", "created_at": "2026-10-18T12:00:00Z"}
                 ]
             }
         if url.split("?")[0].endswith("/api/training/preview-jobs"):
@@ -1078,7 +1079,7 @@ def test_jobs_list_surface_metadata_partial_failure_and_all_unavailable(monkeypa
                 return False, None
             return True, {
                 "items": [
-                    {"job_id": "pvjob-20261018-010", "status": "completed", "created_at": "2026-10-18T11:00:00Z"}
+                    {"job_id": "pvjob-20261018-010", "tenant_id": "tenant-dev", "status": "completed", "created_at": "2026-10-18T11:00:00Z"}
                 ]
             }
         return False, None
@@ -1184,7 +1185,7 @@ def test_jobs_list_diagnostics_isolated_across_concurrent_requests(monkeypatch) 
             barrier.wait()
             return True, {
                 "items": [
-                    {"job_id": "pvjob-iso-001", "status": "running", "created_at": "2026-10-18T12:00:00Z"}
+                    {"job_id": "pvjob-iso-001", "tenant_id": "tenant-dev", "status": "running", "created_at": "2026-10-18T12:00:00Z"}
                 ]
             }
         if url.endswith("/api/research-worker-gateway/jobs"):

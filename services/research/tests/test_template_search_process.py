@@ -192,7 +192,7 @@ def test_five_simultaneous_runs_are_serial_and_reuse_one_real_gate(service, chil
         start.wait(timeout=10)
         with pytest.raises(service._RetrainFinished):
             service._execute_template_search(*pair)
-        return service.get_run(pair[0])["template_search"]
+        return service.store.get_run(pair[0])["template_search"]
 
     with ThreadPoolExecutor(5) as pool:
         results = list(pool.map(execute, runs))
@@ -229,7 +229,7 @@ def test_waiting_cancel_starts_no_interpreter(service, children, monkeypatch):
             service.cancel_run(run[0])
         assert waiting.result(timeout=10) is None
     assert not children
-    assert service.get_run(run[0])["status"] == "canceled"
+    assert service.store.get_run(run[0])["status"] == "canceled"
 
 
 def test_admission_reaches_registration_in_child(service, monkeypatch, children, tmp_path):
@@ -237,7 +237,7 @@ def test_admission_reaches_registration_in_child(service, monkeypatch, children,
     rid, params = seed(service, 1)
     with pytest.raises(service._RetrainFinished):
         service._execute_template_search(rid, params)
-    receipt, = service.get_run(rid)["template_search"]["attempts"].values()
+    receipt, = service.store.get_run(rid)["template_search"]["attempts"].values()
     assert receipt["registration"]["status"] == "approved"
     assert receipt["registry_id"] == "registry-test"
     assert int((tmp_path / "registered").read_text()) == children[0].pid != os.getpid()
@@ -262,7 +262,7 @@ def test_terminal_failure_does_not_replay_stale_success(
         if worker.name == "retrain-executor-" + rid:
             worker.join(40)
             assert not worker.is_alive()
-    run = service.get_run(rid)
+    run = service.store.get_run(rid)
     assert run["status"] == service.store.get_task(rid)["status"] == "failed"
     result = run["template_search"]
     demand = service._search_demand(params)["discovery"]["template_search"]
@@ -462,7 +462,7 @@ def test_child_process_multi_evaluation_under_hosted_1_5_gib_cap(service, childr
     rid, params = seed(service, 10)
     with pytest.raises(service._RetrainFinished):
         service._execute_template_search(rid, params)
-    run = service.get_run(rid)
+    run = service.store.get_run(rid)
     result = run["template_search"]
     assert len(children) == 1 and children[0].returncode == 0
     assert result["reason"] == "search_completed"
@@ -474,7 +474,7 @@ def test_child_process_over_memory_hard_stop_under_hosted_1_5_gib_cap(service, c
     rid2, params2 = seed(service, 11)
     with pytest.raises(service._RetrainFinished):
         service._execute_template_search(rid2, params2)
-    run2 = service.get_run(rid2)
+    run2 = service.store.get_run(rid2)
     result2 = run2["template_search"]
     assert len(children) == 1 and children[0].returncode == 0
     assert result2["templates_attempted"] == 1

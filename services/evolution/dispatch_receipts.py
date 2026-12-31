@@ -24,6 +24,7 @@ that the refusal is now explicit and recorded instead of implied.
 from __future__ import annotations
 
 import http.client
+import inspect
 import json
 import os
 import urllib.error
@@ -31,6 +32,8 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
+
+from services.service_token_file import configured_service_token
 
 # Downstream outcome classes.  ``PENDING`` is deliberately distinct from
 # ``RETRYABLE``: a run that is still executing is a healthy in-flight dispatch,
@@ -121,12 +124,15 @@ def _http_json(
     *,
     payload: Mapping[str, Any] | None = None,
     timeout: float,
+    headers: Mapping[str, str] | None = None,
 ) -> tuple[int, Any]:
     data = json.dumps(dict(payload)).encode("utf-8") if payload is not None else None
-    headers = {"Accept": "application/json"}
+    req_headers = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
     if data is not None:
-        headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        req_headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         status = response.status
         body = response.read().decode("utf-8")
@@ -162,10 +168,12 @@ class ResearchPlaneAdapter:
         api_url: str,
         timeout: float = 20.0,
         http_json: Callable[..., tuple[int, Any]] = _http_json,
+        research_auth_token: str | None = None,
     ) -> None:
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
         self._http_json = http_json
+        self._research_auth_token = str(research_auth_token or "").strip() or None
 
     # -- submission ---------------------------------------------------------
 
@@ -269,6 +277,28 @@ class ResearchPlaneAdapter:
             raise ValueError("run-create response carried no run_id")
         return str(run_id)
 
+    def _resolve_research_token(self) -> str:
+        if self._research_auth_token:
+            return self._research_auth_token
+        for var in (
+            "EVOLUTION_RESEARCH_SERVICE_TOKEN",
+            "PANTHEON_RESEARCH_SERVICE_TOKEN",
+            "RESEARCH_SERVICE_TOKEN",
+        ):
+            value = configured_service_token(var)
+            if value:
+                return value
+        return ""
+
+    def _research_auth_headers(self, tenant_id: str) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        token = self._resolve_research_token()
+        if token:
+            headers["Authorization"] = token if token.startswith("Bearer ") else f"Bearer {token}"
+        if tenant_id:
+            headers["X-Tenant-Id"] = tenant_id
+        return headers
+
     # -- readback -----------------------------------------------------------
 
     def read_receipt(
@@ -278,11 +308,28 @@ class ResearchPlaneAdapter:
         expected_intent: Mapping[str, Any] | None = None,
     ) -> DispatchReceipt:
         """Read the full run record back, validate its tenant/decision, classify it."""
+        tenant_id = str((expected_intent or {}).get("tenant_id") or "").strip()
         try:
+            req_headers = self._research_auth_headers(tenant_id)
+        except RuntimeError as exc:
+            return DispatchReceipt(
+                outcome=OUTCOME_RETRYABLE,
+                downstream_kind=self.kind,
+                downstream_ref_id=downstream_ref_id,
+                detail=f"research run readback credential unavailable: {exc}",
+            )
+        try:
+            call_kwargs: dict[str, Any] = {"timeout": self.timeout}
+            if req_headers:
+                accepted = inspect.signature(self._http_json).parameters
+                if "headers" in accepted or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in accepted.values()
+                ):
+                    call_kwargs["headers"] = req_headers
             status, body = self._http_json(
                 "GET",
                 f"{self.api_url}/api/research-orchestrator/runs/{downstream_ref_id}",
-                timeout=self.timeout,
+                **call_kwargs,
             )
         except urllib.error.HTTPError as exc:
             outcome = _classify_http_error(exc)
@@ -419,10 +466,12 @@ class GovernanceFreezeOrderAdapter:
         api_url: str,
         timeout: float = 20.0,
         http_json: Callable[..., tuple[int, Any]] = _http_json,
+        research_auth_token: str | None = None,
     ) -> None:
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
         self._http_json = http_json
+        self._research_auth_token = str(research_auth_token or "").strip() or None
 
     def submit(self, intent: Mapping[str, Any]) -> DispatchReceipt:
         return DispatchReceipt(
@@ -608,6 +657,7 @@ def build_adapter_registry(
     timeout: float = 20.0,
     http_json: Callable[..., tuple[int, Any]] = _http_json,
     governance_api_url: str | None = None,
+    research_auth_token: str | None = None,
 ) -> dict[str, Any]:
     """Return the plane -> adapter registry used by the dispatch worker.
 
@@ -616,7 +666,10 @@ def build_adapter_registry(
     """
     registry: dict[str, Any] = {
         "research": ResearchPlaneAdapter(
-            api_url=research_api_url, timeout=timeout, http_json=http_json
+            api_url=research_api_url,
+            timeout=timeout,
+            http_json=http_json,
+            research_auth_token=research_auth_token,
         )
     }
     for plane, reason in _UNSUPPORTED_PLANE_REASONS.items():
@@ -633,6 +686,7 @@ def configured_adapter_registry(
     research_api_url: str | None = None,
     timeout: float = 20.0,
     http_json: Callable[..., tuple[int, Any]] = _http_json,
+    research_auth_token: str | None = None,
 ) -> dict[str, Any]:
     """Build the plane -> adapter registry from current environment configuration.
 
@@ -651,6 +705,7 @@ def configured_adapter_registry(
         timeout=timeout,
         http_json=http_json,
         governance_api_url=governance_api_url,
+        research_auth_token=research_auth_token,
     )
 
 

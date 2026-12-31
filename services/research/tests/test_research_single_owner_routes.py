@@ -1664,12 +1664,13 @@ def test_multi_stage_dag_restart_and_readback_preserves_dataset_binding(client: 
 
     research_main.resume_queued_plan_stages()
 
-    readback = client.get(f"/api/research-orchestrator/runs/{r2_id}").json()
+    read_headers = {"Authorization": "Bearer single-owner-reader:viewer", "X-Tenant-Id": "tenant-001"}
+    readback = client.get(f"/api/research-orchestrator/runs/{r2_id}", headers=read_headers).json()
     assert readback["parameters"]["dataset"]["dataset_id"] == "ds-B"
     assert any(ref.get("type") == "dataset" and ref.get("id") == "ds-B" for ref in readback["input_refs"] if isinstance(ref, dict))
     assert not any(ref.get("id") == "ds-A" for ref in readback["input_refs"] if isinstance(ref, dict))
 
-    status_readback = client.get(f"/api/research-orchestrator/runs/{r2_id}/status").json()
+    status_readback = client.get(f"/api/research-orchestrator/runs/{r2_id}/status", headers=read_headers).json()
     assert status_readback["status"] == "completed"
 
 

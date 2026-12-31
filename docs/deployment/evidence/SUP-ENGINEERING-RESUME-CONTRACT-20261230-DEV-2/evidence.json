@@ -1,0 +1,81 @@
+{
+  "task_id": "SUP-ENGINEERING-RESUME-CONTRACT-20261230-DEV-2",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "source_card": "SUP-ENGINEERING-RESUME-CONTRACT-20261230",
+  "return_point": "原卡在本卡合併後接回本證據，另按 #9519 最終版本核對釋租與工作樹測試。原卡保留整體與外部驗收。",
+  "scope": "只改隔離測試與本證據。未改正式程式、adapter、現役看板、scripts/test_ai_status.py。無新增或變更持久寫入者。",
+  "baseline": "846e94fed7",
+  "tested_file_blob": "451a37c639d215860637a7dec375a8fbba1d7e2e",
+  "prior_receipts": {
+    "pr_9561": "合併 818c1626350c8b6942697bb2fdb35d775811d907，已確認為 origin/dev 祖先。",
+    "source_card_8b9513475007": "原卡 next 記載 supervisor-auto-worker-board-09fb23c4.json SHA256 8b95134750070c61722552112ab395143e69d15f5ed98ee748a916458aef7a51 及其結果摘要。本次在部署目錄與 /tmp 找不到該檔，未重算雜湊。本證據的數字全部由本次重跑取得。"
+  },
+  "adapter": {
+    "active": "f952400021b8",
+    "board_py_sha256": "562dc567f2123cfe8be103855deccc2403c44bcf059e2263052ecb2973ff7d21",
+    "plan_py_sha256": "7d88c78fad9d54eb95656bf8ac5d66625f4803840b212f3feb8d1c8c634ad005",
+    "recovery_evidence_py_sha256": "12e7e66d12a22fd15237b869b8e4e32df23e81bb7db28c7260a00ff10c4da74e",
+    "isolation": "$TMPDIR 內的副本。設定、TaskStore、runtime 由測試 sandbox 建立。"
+  },
+  "reproduction": {
+    "before_change": "-k 'external_board_returned_scope or external_board_delivered_return': 1 passed, 2 skipped",
+    "cause": "[9453] 與 delivered_return 無條件轉入 assert_board_return_denial，plan.py 摘要不是兩個舊版時略過。"
+  },
+  "active_cases": {
+    "有審查": "test_external_board_returned_scope[9453-None]",
+    "無審查": "test_external_board_returned_scope[9104-None]",
+    "子卡已交付": "test_external_board_delivered_return[None]",
+    "越界拒絕": "test_external_board_returned_scope[9453-unrequested], [9104-unrequested], test_external_board_delivered_return[unrequested]"
+  },
+  "assertions": {
+    "legal": "journal 只追加一次狀態轉移與一次 audit outbox 確認。generation 加一。整列比對確認 owner、reviewer、brief、acceptance、dev_bridge、github_review_bridge、review_notes_zh 保留，handoffs 不變，blocker 以指定證明結案。既有稽核為前綴，新增 dev_plan_revised 與 supervisor_plan_revised，舊 return receipt 由 event 封存。子卡已交付另有一筆 adapter 原生 note，且不授予子卡檔案。",
+    "replay": "同一 revision 重送兩次皆為 'stale plan <id>'，五個檔案逐位元不變。之後真實 planner、queue、consumer 只啟動一次（provider 以本地子行程代替）。",
+    "unrequested": "只在 include 多加一個已追蹤的未請求測試檔，拒絕訊息 'scope differs from worker request'。journal、head、狀態、activity log、runtime/queue 逐位元不變。",
+    "signed_source": "原夾具沒有 dev_bridge。attach_signed_source 以測試金鑰走原生簽署 intake，綁定夾具自己的卡。只用於 external board 案例，原生夾具不變。"
+  },
+  "legacy_behavior": {
+    "recognized": "plan.py acf63b13e14b（1ae22de7558e）與 79fdc14f46fe（d0652cd2ebdc）沿用原拒絕斷言。recovery_evidence 7c981622bb91 的無審查原拒絕分支保留。舊版的 unrequested 案例略過，因合法請求本身就被拒絕。",
+    "change": "不在清單內的 plan.py 以前略過，現在必須成功復工。f24c5cba35b7（plan.py b9f6b41e9ff5）以前略過 [9453] 與 delivered_return，現在會以 'retain active or unverified return' 失敗（4 failed, 1 passed, 1 skipped）。它不是現役版本。"
+  },
+  "validation": [
+    {
+      "command": "DEV_PLAN_BOARD_DIR=<f952400021b8 副本> $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider -rs --tb=short .orchestrator/rewrite/test_dev_plan.py",
+      "exit": 0,
+      "passed": 802,
+      "skipped": 6,
+      "failed": 0,
+      "skips": "3 缺 rewrite.pre_9057、3 需 DEV_PLAN_LEGACY_BOARD_DIR。現役三組無略過。"
+    },
+    {
+      "command": "git archive HEAD 隔離樹加入 efb6269901^ 的 dev_plan.py 為 pre_9057.py，f952400021b8，-k external_board_resumes_after_scope_revision",
+      "exit": 0,
+      "passed": 4,
+      "note": "含全量略過的 3 項 pre_9057 案例"
+    },
+    {
+      "command": "DEV_PLAN_LEGACY_BOARD_DIR=<a2841d8cb1ce 副本> pytest -k legacy_board",
+      "exit": 0,
+      "passed": 3,
+      "note": "全量略過的另 3 項"
+    },
+    {
+      "command": "DEV_PLAN_BOARD_DIR=<1ae22de7558e 副本> 及 <d0652cd2ebdc 副本> 各跑 -k 'external_board_returned_scope or external_board_delivered_return'",
+      "exit": 0,
+      "result": "各 4 passed, 2 skipped"
+    },
+    {
+      "command": "未設 DEV_PLAN_BOARD_DIR（CI 形態）完整 test_dev_plan.py",
+      "exit": 0,
+      "passed": 765,
+      "skipped": 43,
+      "failed": 0
+    }
+  ],
+  "limitations": [
+    "external board 案例需 DEV_PLAN_BOARD_DIR。CI 綠燈不代表現役三組已執行，審查者需帶 adapter 副本重跑。",
+    "越界拒絕發生在原生 dev_plan 的請求範圍比對，未另測其他拒絕層。"
+  ],
+  "production_defects": "本範圍未發現。",
+  "manifest_sync_required": false
+}

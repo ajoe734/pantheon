@@ -46,7 +46,10 @@ if str(_RUNTIME_MANAGER_DIR) not in sys.path:
 
 from runtime_manager_client import RuntimeManagerClient
 from services.foundation.reliable_delivery import (
+    atomic_write_guard,
     atomic_write_text,
+    classify_json_object_file,
+    files_byte_identical,
     sweep_stale_temp_siblings,
 )
 from services.execution.lean_runtime.taiwan_cash_costs import (
@@ -9549,12 +9552,41 @@ class LifecycleTelemetryOutbox:
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self._path = Path(path)
-        sweep_stale_temp_siblings(self._path)
         self._lock = threading.RLock()
+        self._sweep_startup_temps()
         self._state = self._empty_state()
         self._load_error: str | None = None
         self._last_error: str | None = None
         self._load()
+
+    def _preserve_existing_temp(self, temp_path: Path) -> bool:
+        status = classify_json_object_file(temp_path)
+        if status == "invalid":
+            return False
+        if status == "valid" and files_byte_identical(temp_path, self._path):
+            return False
+        return True
+
+    def _sweep_startup_temps(self) -> None:
+        try:
+            with atomic_write_guard(self._path, blocking=True) as acquired:
+                if not acquired:
+                    log.warning(
+                        "skipped lifecycle outbox startup temp sweep for %s (guard unavailable)",
+                        self._path,
+                    )
+                    return
+                sweep_stale_temp_siblings(
+                    self._path,
+                    reclaim_corrupt_older_than_seconds=0,
+                )
+        except OSError as exc:
+            if not isinstance(exc, FileNotFoundError):
+                log.warning(
+                    "skipped lifecycle outbox startup temp sweep for %s: %s",
+                    self._path,
+                    exc,
+                )
 
     @classmethod
     def _empty_state(cls) -> dict[str, Any]:
@@ -9741,7 +9773,11 @@ class LifecycleTelemetryOutbox:
         self._require_healthy()
         try:
             serialized = json.dumps(state, sort_keys=True, allow_nan=False)
-            atomic_write_text(self._path, serialized)
+            atomic_write_text(
+                self._path,
+                serialized,
+                preserve_existing_temp=self._preserve_existing_temp,
+            )
             self._last_error = None
         except (OSError, TypeError, ValueError) as exc:
             self._last_error = f"{type(exc).__name__}: {exc}"

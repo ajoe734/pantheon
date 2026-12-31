@@ -6,6 +6,7 @@ non-hidden regular file there as a probe declaration.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 from datetime import datetime, timedelta, timezone
@@ -356,6 +357,56 @@ def ambiguous_registry_identity(people, bindings):
             or repeated(b.get("runtime_id") for b in bindings)
             or repeated(_binding_id(b) for b in bindings)
             or any(not _binding_claims_match(b, _binding_id(b)) for b in bindings if _binding_id(b)))
+
+
+def _same_json(before, after):
+    """Equality that keeps JSON types apart: == reads true as 1, the probe rule does not."""
+    return json.dumps(before, sort_keys=True) == json.dumps(after, sort_keys=True)
+
+
+def _same_records(before, after, identity, view=lambda record: record):
+    """True when two reads hold the same records, whatever their list order.
+
+    A list without one unique, non-blank text identity per object is compared exactly.
+    """
+    if _same_json(before, after):
+        return True
+    keyed = []
+    for records in (before, after):
+        if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
+            return False
+        by_id = {}
+        for record in records:
+            key = identity(record)
+            # Unique as ambiguous_registry_identity reads it: without surrounding space.
+            if not isinstance(key, str) or not key.strip() or key.strip() in by_id:
+                return False
+            by_id[key.strip()] = view(record)
+        keyed.append(by_id)
+    return _same_json(keyed[0], keyed[1])
+
+
+def _without_retired_update_time(binding):
+    retired = str(binding.get("status") or "").strip().lower() == "retired" or binding.get("retired_at")
+    return {**binding, "updated_at": None} if retired and "updated_at" in binding else binding
+
+
+def same_personas(before, after):
+    """Both witnesses join personas by identity, never by position."""
+    return _same_records(before, after, lambda p: p.get("persona_id") or p.get("id"))
+
+
+def same_runtime_bindings(before, after):
+    """Both witnesses join bindings by identity and exclude retired ones.
+
+    So list order and a retired binding's updated_at value carry nothing; every
+    other field must be equal.
+    """
+    def identity(binding):
+        claimed = _binding_id(binding)
+        return claimed if _binding_claims_match(binding, claimed) else None
+
+    return _same_records(before, after, identity, _without_retired_update_time)
 
 
 def market_input_pause_withholds_rank(binding):

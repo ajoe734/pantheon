@@ -76,7 +76,10 @@ def dispatch(research, world, monkeypatch, declaration=None, *, action="mutate",
     run = response.json()
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
-        run = client.get(f"/api/research-orchestrator/runs/{run['run_id']}").json()
+        run = client.get(
+            f"/api/research-orchestrator/runs/{run['run_id']}",
+            headers={"Authorization": "Bearer case-reader:viewer", "X-Tenant-Id": TENANT},
+        ).json()
         if run["status"] in {"completed", "failed"}:
             return run, admitted
         time.sleep(.02)

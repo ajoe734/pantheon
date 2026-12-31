@@ -407,6 +407,19 @@ class ToolCapabilityProposalParameters(_Strict):
             errors.extend(_check_capability_identifier_surface("capability_tags", tag))
         for dc in self.data_classes:
             errors.extend(_check_capability_identifier_surface("data_classes", dc))
+        existing_adapter_ref = str(self.existing_adapter_ref or "").strip()
+        underlying_oss = str(self.underlying_oss_candidate or "").strip()
+        if self.capability_gap_type == "missing_mcp_facade":
+            if not existing_adapter_ref and not underlying_oss:
+                errors.append("missing_mcp_facade_requires_existing_oss_or_adapter_ref")
+        elif self.capability_gap_type == "adapter_gap":
+            if not existing_adapter_ref and not underlying_oss:
+                errors.append("adapter_gap_requires_existing_adapter_or_oss_ref")
+        elif self.capability_gap_type == "underlying_oss_gap":
+            if not self.alternatives:
+                errors.append("underlying_oss_gap_requires_evaluated_alternatives")
+            if len(self.acceptance_cases) < 2:
+                errors.append("underlying_oss_gap_requires_positive_and_negative_acceptance_cases")
         if errors:
             raise ValueError("; ".join(sorted(set(errors))))
         return self
