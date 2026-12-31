@@ -1,0 +1,91 @@
+{
+  "task_id": "PERSONA-CYCLE-FOUR-TICKET-PROMPT-FIT-20261231",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "register_class": "Daily persona turn input budget, docs/operations/problem-register.md L1851. Follows #9207, #9549 and P3B.",
+  "source_base": "995c15d752527910e0cdacc39667b0b537fbe19b",
+  "source_commit": "e8066ebff11c3435a70e752ad8d4b56f126ea858",
+  "source_blobs": {
+    "services/persona/persona_cycle_controller.py": "cec9bbaeff7b367cfb8d7a97a088922872350021",
+    "services/persona/test_persona_cycle_controller.py": "d0678a716a1d05eb9216ced40e7ecf873725b201"
+  },
+  "scope": "Only _fit_prompt_within_budget changes at runtime. After supplementary previews have been exhausted, reuse shared Observe and CaseFile fields even when the first complete tool experience cannot fit or is absent. Keep the existing order for advisory cuts, meeting excerpts and search refill. Preserve early fits and return the full projected input on refusal.",
+  "reproduction": "Use the repository-provisioned Python as $PY. The fixture _four_ticket_turn(revision) uses neutral values and fixed byte widths calibrated to the brief's reconstructed initial floor. It contains one returned ticket and three open tickets with 7, 2, 1 and 1 meeting sources. The brief reported a hosted floor of 66412 B. These local measurements are independent of hosted data. No hosted access, business replay or model calls.",
+  "before_after": {
+    "method": "Load the controller from source_base as a temporary module and compare _build_budgeted_case_prompt with the same fixture and renderer. Count UTF-8 bytes, inspect failure_details and advisory_cuts. Expand each snapshot using source_snapshots, then compare every ref with the original. The two removed canonical refs both failed check_proposal_citations in each turn.",
+    "cap_bytes": 65536,
+    "initial": {
+      "old_refused_bytes": 89954,
+      "old_floor_bytes": 67160,
+      "shared_first_experience_zero_search_bytes": 69442,
+      "shared_without_experiences_zero_search_bytes": 65335,
+      "fitted_bytes": 65417,
+      "removed": {
+        "tool_experiences": 2
+      }
+    },
+    "revision": {
+      "old_refused_bytes": 94973,
+      "old_floor_bytes": 68195,
+      "shared_first_experience_zero_search_bytes": 70584,
+      "fitted_bytes": 65534,
+      "removed": {
+        "tool_experiences": 2,
+        "tool_capability_requests": 1,
+        "lesson_endorsement_waiting": 1
+      }
+    },
+    "invariants": "Both turns retain 11 excerpts totaling 3291 UTF-8 bytes, the 4 ticket anchors, observation rows, retrieved memory and CaseFile item IDs. The experience list goes from 5781 bytes to absent with no citation guidance. The same inputs with the list absent fit at 65417 and 65534 bytes. Empty lists fit at 65439 and 65534 bytes.",
+    "refusal": "Adding 10000 ASCII bytes to the mandate leaves the returned oversized inputs byte-identical and records no cuts. The initial and revision floors decrease from 77160 and 78195 B to 69744 and 70779 B. Subtracting only the reported excess yields 65536 B in both stages with all runnable source texts omitted. Floor buckets sum to the reported size.",
+    "controls": "Byte-identical prompt, cuts and failure details for both raw fits and first-row fits in both stages. For the latter, clear mandate, observations and similar_history items, replace the first experience with a tiny canonical_ref and enlarge the second summary by setting it to 12000 ASCII characters."
+  },
+  "validation": [
+    {
+      "command": "timeout 90 \"$PY\" -m pytest -q services/persona/test_persona_cycle_controller.py -k four_ticket --tb=short",
+      "before": {
+        "failed": 6,
+        "exit_code": 1
+      },
+      "after": {
+        "passed": 6,
+        "exit_code": 0
+      }
+    },
+    {
+      "command": "timeout 100 \"$PY\" -m pytest -q -p no:cacheprovider --tb=short services/persona/test_persona_cycle_controller.py -k 'four_ticket or advisory_tier or runnable_meeting_excerpts or p3b_pressure or shared_fields or runnable_partial or neutral_turn or decision_floor or tool_experience_advisory_cuts_boundary'",
+      "passed": 39,
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 320 \"$PY\" -m pytest -q -p no:cacheprovider --disable-warnings -rs --tb=short services/persona/test_meeting_action_execution.py -k 'budget or returned or citation or long_research_note or return_source'",
+      "passed": 17,
+      "deselected": 128,
+      "warnings": 1,
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 840 \"$PY\" -m pytest -q -p no:cacheprovider --disable-warnings -rs --tb=short services/persona/test_persona_cycle_controller.py integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_tool_experience.py",
+      "passed": 706,
+      "skipped": 2,
+      "skip_reason": "test_tool_experience.py:7194 treats leading/trailing space in a natural-language reason as a valid token boundary.",
+      "warnings": 5,
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 120 \"$PY\" -m pytest -q -p no:cacheprovider --tb=short services/persona/test_persona_cycle_controller.py -k 'four_ticket or advisory_tier or runnable_meeting_excerpts or p3b_pressure or shared_fields or runnable_partial or neutral_turn or decision_floor or tool_experience_advisory_cuts_boundary or utf8_budget_refuses or oversize_immutable_inputs or small_returned_prompt or small_revision_prompt'",
+      "passed": 44,
+      "exit_code": 0
+    }
+  ],
+  "runtime_budget": {
+    "new_or_changed_jobs_emitters_or_writers": 0,
+    "additional_scheduled_calls_per_day": 0,
+    "additional_persistent_bytes_per_day": 0,
+    "bound": "Same 65536-byte UTF-8 input limit and existing cut counters. Temporary shared views are released with the turn. No persistent storage, retention or cleanup changes."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [],
+  "delivery": "Local verification only. Independent review, CI and integration use the frozen PR head. The coordinator owns read-only dev verification after deployment.",
+  "validation_base": "36ca5c4c77a8b24e7c420b06c79e37aaf342a30d",
+  "refresh": "The full local suite and before/after comparison used validation_base. Rebased onto #9453 with unchanged controller and test blobs. The last focused command ran on source_base with these exact changes."
+}
