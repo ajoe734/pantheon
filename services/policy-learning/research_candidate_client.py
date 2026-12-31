@@ -13,6 +13,25 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
+from services.service_token_file import configured_service_token
+
+
+def _configured_research_read_token() -> str:
+    for var in (
+        "POLICY_LEARNING_RESEARCH_SERVICE_TOKEN",
+        "PANTHEON_RESEARCH_SERVICE_TOKEN",
+        "RESEARCH_SERVICE_TOKEN",
+    ):
+        try:
+            value = configured_service_token(var)
+        except RuntimeError as exc:
+            raise ResearchCandidateClientError(
+                f"Configured research service credential {var} unavailable"
+            ) from exc
+        if value:
+            return value
+    return ""
+
 RESEARCH_SERVICE_URL_ENV = "RESEARCH_SERVICE_URL"
 RESEARCH_ORCHESTRATOR_URL_ENV = "RESEARCH_ORCHESTRATOR_URL"
 DEFAULT_RESEARCH_SERVICE_URL = "http://research-orchestrator-svc:8101"
@@ -140,14 +159,11 @@ def post_imitation_candidate_intake_http(
     if explicit_auth:
         readback_headers["Authorization"] = str(explicit_auth)
     else:
-        research_token = (
-            os.getenv("PANTHEON_RESEARCH_SERVICE_TOKEN")
-            or os.getenv("RESEARCH_SERVICE_TOKEN")
-            or ""
-        ).strip()
-        readback_headers["Authorization"] = (
-            f"Bearer {research_token}" if research_token else "Bearer policy-learning-client:service"
-        )
+        research_token = _configured_research_read_token()
+        if research_token:
+            readback_headers["Authorization"] = (
+                research_token if research_token.lower().startswith("bearer ") else f"Bearer {research_token}"
+            )
     explicit_tenant = next(
         (v for k, v in headers.items() if k.lower() == "x-tenant-id" and str(v).strip()),
         None,

@@ -183,12 +183,14 @@ def _start_real_research_server(tmp_path: Path):
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     base_url = f"http://127.0.0.1:{port}"
+    import urllib.request
+
     deadline = time.time() + 10.0
     while time.time() < deadline:
         try:
-            probe = probe_p2c_research_workflow(base_url, timeout_seconds=1.0)
-            if probe.get("ok"):
-                break
+            with urllib.request.urlopen(f"{base_url}/health", timeout=1.0) as resp:
+                if resp.status == 200:
+                    break
         except Exception:  # noqa: BLE001
             time.sleep(0.05)
     else:
@@ -484,7 +486,12 @@ def test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_
     pytest.importorskip("vectorbt")
     module, server, thread, base_url = _start_real_research_server(tmp_path)
     try:
-        authority = ResearchAuthorityHttpClient(base_url, actor_id="persona:persona-alpha")
+        authority = ResearchAuthorityHttpClient(
+            base_url,
+            actor_id="persona:persona-alpha",
+            auth_token="persona-alpha-test:service",
+            tenant_id="tenant-alpha",
+        )
         as_of_ok = "2026-12-03T00:00:00Z"
         seed_store = StrategySpecSeedStore(path=tmp_path / "seeds.jsonl")
         dataset = _governed_tw_dataset()
@@ -668,6 +675,7 @@ def test_p2c_exploratory_seed_review_vs_formal_experiment_authority_http_replay_
             env={
                 **os.environ,
                 "PANTHEON_RESEARCH_PROBE_TENANT": "tenant-alpha",
+                "PANTHEON_RESEARCH_PROBE_TOKEN": "p2c-cli-probe:viewer",
                 "PYTHONPATH": os.pathsep.join(
                     [str(REPO_ROOT)] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])
                 ),
@@ -1005,3 +1013,92 @@ def test_r2_exploratory_seed_is_screened_by_store_negative_memory(tmp_path: Path
         with pytest.raises(PersonaResearchWorkflowError) as exc:
             run_exploratory_hypothesis_workflow(**_exploratory_kwargs(_governed_tw_dataset(), store))
     assert exc.value.reason == "exploratory_seed_rejected"
+
+
+def test_probe_p2c_strict_mode_reads_token_file_and_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import hashlib
+    import hmac
+    import json
+    import urllib.error
+
+    secret = "strict-p2c-probe-secret-key-" * 2
+    iss, aud = "p2c-issuer", "p2c-audience"
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", secret)
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_ISSUER", iss)
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_AUDIENCE", aud)
+    for var in (
+        "PANTHEON_RESEARCH_PROBE_TOKEN",
+        "PANTHEON_RESEARCH_PROBE_TOKEN_FILE",
+        "RESEARCH_AUTHORITY_READ_TOKEN",
+        "RESEARCH_AUTHORITY_READ_TOKEN_FILE",
+        "PANTHEON_RESEARCH_SERVICE_TOKEN",
+        "PANTHEON_RESEARCH_SERVICE_TOKEN_FILE",
+        "RESEARCH_SERVICE_TOKEN",
+        "RESEARCH_SERVICE_TOKEN_FILE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    module, server, thread, base_url = _start_real_research_server(tmp_path)
+    try:
+        # 1. No credential -> no placeholder sent, strict 401.
+        with pytest.raises(urllib.error.HTTPError) as exc_401:
+            probe_p2c_research_workflow(base_url, tenant_id="tenant-alpha")
+        assert exc_401.value.code == 401
+
+        # 2. Missing/unsafe *_TOKEN_FILE raises ValueError.
+        missing = tmp_path / "missing-probe-token"
+        monkeypatch.setenv("PANTHEON_RESEARCH_PROBE_TOKEN_FILE", str(missing))
+        with pytest.raises(ValueError, match="unavailable"):
+            probe_p2c_research_workflow(base_url, tenant_id="tenant-alpha")
+
+        insecure = tmp_path / "insecure-probe-token"
+        insecure.write_text("bad", encoding="utf-8")
+        insecure.chmod(0o644)
+        monkeypatch.setenv("PANTHEON_RESEARCH_PROBE_TOKEN_FILE", str(insecure))
+        with pytest.raises(ValueError, match="unavailable"):
+            probe_p2c_research_workflow(base_url, tenant_id="tenant-alpha")
+
+        # 3. Mode-0600 HS256 JWT token file succeeds via both PROBE and RESEARCH_AUTHORITY_READ env vars.
+        now = int(time.time())
+        enc = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=")
+        head = enc(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+        body = enc(
+            json.dumps(
+                {
+                    "sub": "pantheon-dev-research-authority-reader",
+                    "service": "pantheon-dev-research-authority-reader",
+                    "tenant_id": "tenant-alpha",
+                    "allowed_tenants": ["tenant-alpha"],
+                    "roles": ["viewer"],
+                    "scope": "pantheon:dev-owner-read",
+                    "iss": iss,
+                    "aud": aud,
+                    "iat": now - 5,
+                    "nbf": now - 5,
+                    "exp": now + 3600,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        )
+        jwt_token = (head + b"." + body + b"." + enc(hmac.new(secret.encode(), head + b"." + body, hashlib.sha256).digest())).decode("ascii")
+        token_file = tmp_path / "RESEARCH_AUTHORITY_READ_TOKEN"
+        token_file.write_text(jwt_token, encoding="utf-8")
+        token_file.chmod(0o600)
+
+        monkeypatch.setenv("PANTHEON_RESEARCH_PROBE_TOKEN_FILE", str(token_file))
+        res_probe = probe_p2c_research_workflow(base_url, tenant_id="tenant-alpha")
+        assert res_probe["ok"] is True
+
+        monkeypatch.delenv("PANTHEON_RESEARCH_PROBE_TOKEN_FILE", raising=False)
+        monkeypatch.setenv("RESEARCH_AUTHORITY_READ_TOKEN_FILE", str(token_file))
+        res_auth_read = probe_p2c_research_workflow(base_url, tenant_id="tenant-alpha")
+        assert res_auth_read["ok"] is True
+    finally:
+        server.should_exit = True
+        thread.join(timeout=3.0)

@@ -28,6 +28,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from services.service_token_file import configured_service_token
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -244,9 +246,35 @@ def _base_url(env_names: tuple[str, ...], default_base: str) -> str:
     return default_base.rstrip("/")
 
 
-def _get_json(base_url: str, path: str, timeout: float) -> Any:
+def _source_headers(source_id: str) -> dict[str, str]:
+    if source_id != "research_orchestrator":
+        return {}
+    headers: dict[str, str] = {}
+    for var in (
+        "PANTHEON_RESEARCH_SERVICE_TOKEN",
+        "RESEARCH_AUTHORITY_READ_TOKEN",
+        "RESEARCH_SERVICE_TOKEN",
+    ):
+        value = configured_service_token(var)
+        if value:
+            headers["Authorization"] = value if value.lower().startswith("bearer ") else f"Bearer {value}"
+            break
+    tenant_id = (
+        os.getenv("PANTHEON_TENANT_ID", "").strip()
+        or os.getenv("PANTHEON_BFF_TENANT_ID", "").strip()
+        or os.getenv("PANTHEON_DEV_BFF_TENANT_ID", "").strip()
+    )
+    if tenant_id:
+        headers["X-Tenant-Id"] = tenant_id
+    return headers
+
+
+def _get_json(base_url: str, path: str, timeout: float, *, headers: dict[str, str] | None = None) -> Any:
     url = f"{base_url.rstrip('/')}/{path.lstrip('/')}"
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    req_headers = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as response:
             text = response.read().decode("utf-8").strip()
@@ -301,7 +329,7 @@ def _collect_job_api_records(timeout: float) -> list[dict[str, Any]]:
     for spec in JOB_API_SOURCES:
         source_id = str(spec["source_id"])
         base = _base_url(tuple(spec["base_envs"]), str(spec["default_base"]))
-        payload = _get_json(base, str(spec["path"]), timeout)
+        payload = _get_json(base, str(spec["path"]), timeout, headers=_source_headers(source_id))
         for item in _items(payload):
             projected = _normalize_job(source_id, item)
             if projected is not None:

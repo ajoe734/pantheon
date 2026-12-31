@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol
 
 from services.research.experiments.models import ExperimentRun, ExperimentTask
+from services.service_token_file import configured_service_token
 from services.research.strategy_spec.models import (
     ApprovedStrategySpecVerificationError,
     StrategySpec,
@@ -145,17 +146,38 @@ class ResearchAuthorityHttpClient:
         self._auth_token = str(auth_token or "").strip() or None
         self._tenant_id = str(tenant_id or "").strip() or None
 
+    def _resolve_auth_token(self) -> str:
+        if self._auth_token:
+            return self._auth_token
+        for var in (
+            "ALPHA_REPLICATION_RESEARCH_SERVICE_TOKEN",
+            "RESEARCH_AUTHORITY_READ_TOKEN",
+            "PANTHEON_RESEARCH_SERVICE_TOKEN",
+            "RESEARCH_SERVICE_TOKEN",
+        ):
+            try:
+                value = configured_service_token(var)
+            except RuntimeError as exc:
+                raise ResearchAuthorityError(
+                    f"configured research authority credential {var} is unavailable",
+                    reason="research_auth_credential_unavailable",
+                ) from exc
+            if value:
+                return value
+        return ""
+
     def _auth_headers(self, tenant_id: str | None = None) -> dict[str, str]:
-        safe_actor = self._actor_id.replace(":", "-")
-        token = (
-            self._auth_token
-            or os.getenv("ALPHA_REPLICATION_RESEARCH_SERVICE_TOKEN")
-            or os.getenv("PANTHEON_RESEARCH_SERVICE_TOKEN")
-            or os.getenv("RESEARCH_SERVICE_TOKEN")
-            or f"{safe_actor}:service"
+        headers: dict[str, str] = {}
+        token = self._resolve_auth_token()
+        if token:
+            headers["Authorization"] = token if token.startswith("Bearer ") else f"Bearer {token}"
+        resolved_tenant = str(
+            tenant_id
+            or self._tenant_id
+            or os.getenv("PANTHEON_TENANT_ID")
+            or os.getenv("PANTHEON_BFF_TENANT_ID")
+            or ""
         ).strip()
-        headers = {"Authorization": token if token.startswith("Bearer ") else f"Bearer {token}"}
-        resolved_tenant = str(tenant_id or self._tenant_id or "").strip()
         if resolved_tenant:
             headers["X-Tenant-Id"] = resolved_tenant
         return headers
@@ -212,7 +234,7 @@ class ResearchAuthorityHttpClient:
             "created_at": task.created_at,
         }
         created = _mapping(
-            self._request("POST", "/api/research-orchestrator/tasks", body),
+            self._request("POST", "/api/research-orchestrator/tasks", body, tenant_id=tenant_id),
             "create ExperimentTask response",
         )
         authority_task_id = _required_text(created.get("task_id"), "authority task_id")
@@ -221,6 +243,7 @@ class ResearchAuthorityHttpClient:
                 "GET",
                 f"/api/research-orchestrator/tasks/{urllib.parse.quote(authority_task_id, safe='')}",
                 None,
+                tenant_id=tenant_id,
             ),
             "ExperimentTask readback",
         )
@@ -283,6 +306,7 @@ class ResearchAuthorityHttpClient:
                 "POST",
                 f"/api/research-orchestrator/tasks/{urllib.parse.quote(task_id, safe='')}/runs",
                 body,
+                tenant_id=tenant_id,
             ),
             "create ExperimentRun response",
         )
@@ -297,6 +321,7 @@ class ResearchAuthorityHttpClient:
                     "actor_id": self._actor_id,
                     "completed_at": run.finished_at or run.updated_at or run.created_at,
                 },
+                tenant_id=tenant_id,
             )
         readback = _mapping(
             self._request(
@@ -372,6 +397,7 @@ class ResearchAuthorityHttpClient:
                 "POST",
                 f"/api/research-orchestrator/runs/{urllib.parse.quote(run_id, safe='')}/artifacts",
                 body,
+                tenant_id=clean_tenant,
             ),
             "create ResearchArtifact response",
         )
@@ -411,6 +437,7 @@ class ResearchAuthorityHttpClient:
                 "GET",
                 f"/api/research-orchestrator/tasks/{urllib.parse.quote(task_id, safe='')}",
                 None,
+                tenant_id=tenant_id,
             ),
             "ExperimentTask GET readback",
         )
@@ -466,6 +493,7 @@ class ResearchAuthorityHttpClient:
             "GET",
             f"/api/research-orchestrator/runs/{urllib.parse.quote(run_id, safe='')}/artifacts",
             None,
+            tenant_id=tenant_id,
         )
         if not isinstance(payload, list):
             raise ResearchAuthorityError("ExperimentRun artifacts readback must be an array")

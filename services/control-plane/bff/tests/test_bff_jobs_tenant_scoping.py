@@ -625,3 +625,61 @@ def test_research_run_inherits_parent_task_tenant_for_list_detail_and_bff_gate(
     assert client.get("/api/research-orchestrator/runs", params={"limit": 50}, headers=hdrs_beta).json()["items"] == []
     assert client.get("/api/research-orchestrator/runs", headers=hdrs_beta).json() == []
     assert client.get("/api/research-orchestrator/runs/run-inherited", headers=hdrs_beta).status_code == 404
+
+
+def test_projection_scripts_strict_mode_read_token_file_and_omit_placeholder(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import project_console_data_route_workflows_to_bff_surfaces as console_proj
+    from scripts import project_research_to_bff_surfaces as research_proj
+
+    module = _setup_research_module(tmp_path, monkeypatch)
+    for var in (
+        "PANTHEON_RESEARCH_SERVICE_TOKEN",
+        "PANTHEON_RESEARCH_SERVICE_TOKEN_FILE",
+        "RESEARCH_AUTHORITY_READ_TOKEN",
+        "RESEARCH_AUTHORITY_READ_TOKEN_FILE",
+        "RESEARCH_SERVICE_TOKEN",
+        "RESEARCH_SERVICE_TOKEN_FILE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("PANTHEON_TENANT_ID", "tenant-a")
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(uvicorn.Config(module.app, log_level="error"))
+    thread = threading.Thread(target=lambda: server.run(sockets=[sock]), daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10.0
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.02)
+    base_url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+    try:
+        # 1. No credential configured -> empty header (no placeholder fallback), strict 401.
+        assert "Authorization" not in research_proj._research_headers()
+        assert "Authorization" not in console_proj._source_headers("research_orchestrator")
+        assert research_proj._get(f"{base_url}/api/research-orchestrator/runs", headers=research_proj._research_headers()) is None
+        assert console_proj._get_json(base_url, "/api/research-orchestrator/runs", 5.0, headers=console_proj._source_headers("research_orchestrator")) is None
+
+        # 2. Mode-0600 HS256 JWT token file works against strict research server for both projectors.
+        jwt_token = _jwt(tenant_id="tenant-a", roles=("viewer",))
+        token_file = tmp_path / "PANTHEON_RESEARCH_SERVICE_TOKEN"
+        token_file.write_text(jwt_token, encoding="utf-8")
+        token_file.chmod(0o600)
+        monkeypatch.setenv("PANTHEON_RESEARCH_SERVICE_TOKEN_FILE", str(token_file))
+
+        res_headers = research_proj._research_headers()
+        assert res_headers["Authorization"] == f"Bearer {jwt_token}"
+        assert res_headers["X-Tenant-Id"] == "tenant-a"
+        runs = research_proj._get(f"{base_url}/api/research-orchestrator/runs", headers=res_headers)
+        assert [r["run_id"] for r in runs] == ["run-a"]
+
+        con_headers = console_proj._source_headers("research_orchestrator")
+        assert con_headers["Authorization"] == f"Bearer {jwt_token}"
+        assert con_headers["X-Tenant-Id"] == "tenant-a"
+        con_runs = console_proj._get_json(base_url, "/api/research-orchestrator/runs", 5.0, headers=con_headers)
+        assert [r["run_id"] for r in con_runs] == ["run-a"]
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        sock.close()

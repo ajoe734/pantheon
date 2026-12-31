@@ -1611,15 +1611,26 @@ def probe_p2c_research_workflow(
     tenant_id: str | None = None,
 ) -> dict[str, Any]:
     """Executable read-only acceptance probe for Research Authority P2-C readiness (mutates zero state)."""
+    from services.service_token_file import configured_service_token
+
     root = str(base_url or "").rstrip("/")
     if not root:
         raise ValueError("base_url is required")
-    auth_token = (
-        str(authorization or "").strip()
-        or os.getenv("PANTHEON_RESEARCH_PROBE_TOKEN", "").strip()
-        or os.getenv("PANTHEON_RESEARCH_SERVICE_TOKEN", "").strip()
-        or "p2c-research-probe:viewer"
-    )
+    auth_token = str(authorization or "").strip()
+    if not auth_token:
+        for var in (
+            "PANTHEON_RESEARCH_PROBE_TOKEN",
+            "RESEARCH_AUTHORITY_READ_TOKEN",
+            "PANTHEON_RESEARCH_SERVICE_TOKEN",
+            "RESEARCH_SERVICE_TOKEN",
+        ):
+            try:
+                value = configured_service_token(var)
+            except RuntimeError as exc:
+                raise ValueError(f"configured research probe credential {var} is unavailable") from exc
+            if value:
+                auth_token = value
+                break
     resolved_tenant = (
         str(tenant_id or "").strip()
         or os.getenv("PANTHEON_RESEARCH_PROBE_TENANT", "").strip()
@@ -1630,9 +1641,12 @@ def probe_p2c_research_workflow(
     def _get(path: str) -> Any:
         req_headers = {
             "Accept": "application/json",
-            "Authorization": auth_token if auth_token.startswith("Bearer ") else f"Bearer {auth_token}",
             "X-Tenant-Id": resolved_tenant,
         }
+        if auth_token:
+            req_headers["Authorization"] = (
+                auth_token if auth_token.startswith("Bearer ") else f"Bearer {auth_token}"
+            )
         req = urllib.request.Request(f"{root}{path}", headers=req_headers, method="GET")
         with urllib.request.urlopen(req, timeout=float(timeout_seconds)) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -1779,7 +1793,11 @@ def dispatch_persona_compute_request(
             **common,
         )
     if mode == "formal_experiment":
-        authority = ResearchAuthorityHttpClient(authority_base_url, actor_id=f"persona:{persona_id}")
+        authority = ResearchAuthorityHttpClient(
+            authority_base_url,
+            actor_id=f"persona:{persona_id}",
+            tenant_id=tenant_id,
+        )
         return run_formal_experiment_workflow(
             authority=authority,
             strategy_spec=arguments.get("strategy_spec") or {},

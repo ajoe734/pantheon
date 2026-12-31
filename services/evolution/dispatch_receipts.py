@@ -33,6 +33,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
+from services.service_token_file import configured_service_token
+
 # Downstream outcome classes.  ``PENDING`` is deliberately distinct from
 # ``RETRYABLE``: a run that is still executing is a healthy in-flight dispatch,
 # not a delivery failure, and must not consume the outbox's retry budget in the
@@ -166,10 +168,12 @@ class ResearchPlaneAdapter:
         api_url: str,
         timeout: float = 20.0,
         http_json: Callable[..., tuple[int, Any]] = _http_json,
+        research_auth_token: str | None = None,
     ) -> None:
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
         self._http_json = http_json
+        self._research_auth_token = str(research_auth_token or "").strip() or None
 
     # -- submission ---------------------------------------------------------
 
@@ -273,20 +277,27 @@ class ResearchPlaneAdapter:
             raise ValueError("run-create response carried no run_id")
         return str(run_id)
 
-    @staticmethod
-    def _research_auth_headers(tenant_id: str) -> dict[str, str]:
-        if not tenant_id:
-            return {}
-        token = (
-            os.getenv("PANTHEON_RESEARCH_SERVICE_TOKEN")
-            or os.getenv("EVOLUTION_RESEARCH_SERVICE_TOKEN")
-            or os.getenv("RESEARCH_SERVICE_TOKEN")
-            or "evolution-dispatch-worker:service"
-        ).strip()
-        return {
-            "Authorization": token if token.startswith("Bearer ") else f"Bearer {token}",
-            "X-Tenant-Id": tenant_id,
-        }
+    def _resolve_research_token(self) -> str:
+        if self._research_auth_token:
+            return self._research_auth_token
+        for var in (
+            "EVOLUTION_RESEARCH_SERVICE_TOKEN",
+            "PANTHEON_RESEARCH_SERVICE_TOKEN",
+            "RESEARCH_SERVICE_TOKEN",
+        ):
+            value = configured_service_token(var)
+            if value:
+                return value
+        return ""
+
+    def _research_auth_headers(self, tenant_id: str) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        token = self._resolve_research_token()
+        if token:
+            headers["Authorization"] = token if token.startswith("Bearer ") else f"Bearer {token}"
+        if tenant_id:
+            headers["X-Tenant-Id"] = tenant_id
+        return headers
 
     # -- readback -----------------------------------------------------------
 
@@ -298,7 +309,15 @@ class ResearchPlaneAdapter:
     ) -> DispatchReceipt:
         """Read the full run record back, validate its tenant/decision, classify it."""
         tenant_id = str((expected_intent or {}).get("tenant_id") or "").strip()
-        req_headers = self._research_auth_headers(tenant_id)
+        try:
+            req_headers = self._research_auth_headers(tenant_id)
+        except RuntimeError as exc:
+            return DispatchReceipt(
+                outcome=OUTCOME_RETRYABLE,
+                downstream_kind=self.kind,
+                downstream_ref_id=downstream_ref_id,
+                detail=f"research run readback credential unavailable: {exc}",
+            )
         try:
             call_kwargs: dict[str, Any] = {"timeout": self.timeout}
             if req_headers:
@@ -447,10 +466,12 @@ class GovernanceFreezeOrderAdapter:
         api_url: str,
         timeout: float = 20.0,
         http_json: Callable[..., tuple[int, Any]] = _http_json,
+        research_auth_token: str | None = None,
     ) -> None:
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
         self._http_json = http_json
+        self._research_auth_token = str(research_auth_token or "").strip() or None
 
     def submit(self, intent: Mapping[str, Any]) -> DispatchReceipt:
         return DispatchReceipt(
@@ -636,6 +657,7 @@ def build_adapter_registry(
     timeout: float = 20.0,
     http_json: Callable[..., tuple[int, Any]] = _http_json,
     governance_api_url: str | None = None,
+    research_auth_token: str | None = None,
 ) -> dict[str, Any]:
     """Return the plane -> adapter registry used by the dispatch worker.
 
@@ -644,7 +666,10 @@ def build_adapter_registry(
     """
     registry: dict[str, Any] = {
         "research": ResearchPlaneAdapter(
-            api_url=research_api_url, timeout=timeout, http_json=http_json
+            api_url=research_api_url,
+            timeout=timeout,
+            http_json=http_json,
+            research_auth_token=research_auth_token,
         )
     }
     for plane, reason in _UNSUPPORTED_PLANE_REASONS.items():
@@ -661,6 +686,7 @@ def configured_adapter_registry(
     research_api_url: str | None = None,
     timeout: float = 20.0,
     http_json: Callable[..., tuple[int, Any]] = _http_json,
+    research_auth_token: str | None = None,
 ) -> dict[str, Any]:
     """Build the plane -> adapter registry from current environment configuration.
 
@@ -679,6 +705,7 @@ def configured_adapter_registry(
         timeout=timeout,
         http_json=http_json,
         governance_api_url=governance_api_url,
+        research_auth_token=research_auth_token,
     )
 
 

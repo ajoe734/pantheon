@@ -96,6 +96,7 @@ def integrated_state(tmp_path, monkeypatch, execution_approvals):
     registry = build_adapter_registry(
         research_api_url=RESEARCH_URL,
         http_json=research_http_json,
+        research_auth_token="evolution-dispatch-test:viewer",
     )
     monkeypatch.setattr(evo_main, "receipt_registry", registry)
 
@@ -284,3 +285,110 @@ def test_real_research_failure_is_compensated_and_survives_ledger_restart(
     assert obligation is not None
     assert obligation["downstream_ref_id"] == run["run_id"]
     assert obligation["resolved"] is False
+
+
+def test_research_plane_adapter_strict_mode_reads_token_file_and_fails_closed(
+    integrated_state,
+    tmp_path,
+    monkeypatch,
+):
+    import base64
+    import hashlib
+    import hmac
+    import json
+    import time
+    from services.evolution.dispatch_receipts import (
+        OUTCOME_RETRYABLE,
+        OUTCOME_SUCCEEDED,
+        OUTCOME_TERMINAL_ERROR,
+        ResearchPlaneAdapter,
+    )
+
+    secret = "strict-evolution-research-secret-" * 2
+    iss, aud = "evo-issuer", "evo-audience"
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", secret)
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_ISSUER", iss)
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_AUDIENCE", aud)
+    for var in (
+        "EVOLUTION_RESEARCH_SERVICE_TOKEN",
+        "EVOLUTION_RESEARCH_SERVICE_TOKEN_FILE",
+        "PANTHEON_RESEARCH_SERVICE_TOKEN",
+        "PANTHEON_RESEARCH_SERVICE_TOKEN_FILE",
+        "RESEARCH_SERVICE_TOKEN",
+        "RESEARCH_SERVICE_TOKEN_FILE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    integrated_state["research_store"].put_task(
+        {"task_id": "t-evo-strict", "constraints": {"tenant_id": TENANT_ID}}
+    )
+    integrated_state["research_store"].put_run(
+        {
+            "run_id": "r-evo-strict",
+            "task_id": "t-evo-strict",
+            "status": "completed",
+            "parameters": {"tenant_id": TENANT_ID, "decision_id": "dec-evo-strict"},
+        }
+    )
+
+    seen_auth: list[str | None] = []
+
+    def strict_http_json(method, url, *, payload=None, timeout=20.0, headers=None):
+        del timeout
+        seen_auth.append((headers or {}).get("Authorization"))
+        response = research_client.request(method, _path(url), json=payload, headers=headers)
+        if response.status_code >= 400:
+            raise _http_error(url, response.status_code)
+        return response.status_code, response.json()
+
+    adapter = ResearchPlaneAdapter(api_url=RESEARCH_URL, http_json=strict_http_json)
+    expected = {"tenant_id": TENANT_ID, "decision_id": "dec-evo-strict"}
+
+    # 1. No credential configured -> no placeholder sent, strict 401 -> terminal_error.
+    no_cred = adapter.read_receipt("r-evo-strict", expected_intent=expected)
+    assert no_cred.outcome == OUTCOME_TERMINAL_ERROR
+    assert "HTTP 401" in (no_cred.detail or "")
+    assert seen_auth[-1] is None
+
+    # 2. Missing/unsafe *_TOKEN_FILE returns retryable (never terminal_error).
+    missing_file = tmp_path / "missing-evo-token"
+    monkeypatch.setenv("EVOLUTION_RESEARCH_SERVICE_TOKEN_FILE", str(missing_file))
+    missing = adapter.read_receipt("r-evo-strict", expected_intent=expected)
+    assert missing.outcome == OUTCOME_RETRYABLE
+    assert "credential unavailable" in (missing.detail or "")
+
+    # 3. Valid mode-0600 HS256 JWT file succeeds for own tenant and rejects foreign tenant.
+    now = int(time.time())
+    enc = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=")
+    head = enc(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    body = enc(
+        json.dumps(
+            {
+                "sub": "pantheon-dev-evolution-research-reader",
+                "service": "pantheon-dev-evolution-research-reader",
+                "tenant_id": TENANT_ID,
+                "allowed_tenants": [TENANT_ID],
+                "roles": ["viewer"],
+                "scope": "pantheon:dev-owner-read",
+                "iss": iss,
+                "aud": aud,
+                "iat": now - 5,
+                "nbf": now - 5,
+                "exp": now + 3600,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    )
+    jwt_token = (head + b"." + body + b"." + enc(hmac.new(secret.encode(), head + b"." + body, hashlib.sha256).digest())).decode("ascii")
+    token_file = tmp_path / "EVOLUTION_RESEARCH_SERVICE_TOKEN"
+    token_file.write_text(jwt_token, encoding="utf-8")
+    token_file.chmod(0o600)
+    monkeypatch.setenv("EVOLUTION_RESEARCH_SERVICE_TOKEN_FILE", str(token_file))
+
+    ok = adapter.read_receipt("r-evo-strict", expected_intent=expected)
+    assert ok.outcome == OUTCOME_SUCCEEDED, ok
+    wrong = adapter.read_receipt("r-evo-strict", expected_intent={"tenant_id": "tenant-other", "decision_id": "dec-evo-strict"})
+    assert wrong.outcome == OUTCOME_TERMINAL_ERROR
+    assert "HTTP 403" in (wrong.detail or "")

@@ -322,6 +322,7 @@ def test_controller_evidence_refs_dereference_real_fastapi_authority(
     authority = ResearchAuthorityHttpClient(
         "http://research-orchestrator.test",
         transport=FastApiTransport(service_client),
+        auth_token="alpha-replication-worker:service",
     )
     seed_path = tmp_path / "distill_seeds.jsonl"
     seed_path.write_text(

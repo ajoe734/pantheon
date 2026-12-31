@@ -600,6 +600,16 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                 scope="pantheon:dev-owner-read",
                 now_epoch=now_epoch,
             ),
+            "EVOLUTION_RESEARCH_SERVICE_TOKEN": _mint_hs256_jwt(
+                jwt_secret,
+                sub="sim-evolution-research-reader",
+                tenant_id=tenant_id,
+                roles=["viewer"],
+                issuer=jwt_issuer,
+                audience=jwt_audience,
+                scope="pantheon:dev-owner-read",
+                now_epoch=now_epoch,
+            ),
             "RESEARCH_REGISTRY_SERVICE_TOKEN": _mint_hs256_jwt(
                 jwt_secret,
                 sub="sim-research-registry-writer",
@@ -668,6 +678,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
             "EVOLUTION_GOVERNANCE_SERVICE_TOKEN",
             "EVOLUTION_REGISTRY_SERVICE_TOKEN",
             "EVOLUTION_PERSONA_SERVICE_TOKEN",
+            "EVOLUTION_RESEARCH_SERVICE_TOKEN",
             "RESEARCH_REGISTRY_SERVICE_TOKEN",
             "RESEARCH_TRAINING_SERVICE_TOKEN",
         ):
@@ -786,12 +797,17 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
             "REGISTRY_GOVERNANCE_SERVICE_TOKEN_FILE": None,
             "EVOLUTION_REGISTRY_SERVICE_TOKEN": None,
             "EVOLUTION_PERSONA_SERVICE_TOKEN": None,
+            "EVOLUTION_RESEARCH_SERVICE_TOKEN": None,
             "RESEARCH_REGISTRY_SERVICE_TOKEN": None,
             "RESEARCH_TRAINING_SERVICE_TOKEN": None,
             "PANTHEON_REGISTRY_AUTH_MODE": "strict",
             "PANTHEON_REGISTRY_JWT_SECRET": jwt_secret,
             "PANTHEON_REGISTRY_JWT_ISSUER": jwt_issuer,
             "PANTHEON_REGISTRY_JWT_AUDIENCE": jwt_audience,
+            "PANTHEON_RESEARCH_AUTH_MODE": "strict",
+            "PANTHEON_RESEARCH_JWT_SECRET": jwt_secret,
+            "PANTHEON_RESEARCH_JWT_ISSUER": jwt_issuer,
+            "PANTHEON_RESEARCH_JWT_AUDIENCE": jwt_audience,
             "REGISTRY_STORE_BACKEND": "memory",
             "PERSONA_AUTH_MODE": "strict",
             "PERSONA_JWT_SECRET": jwt_secret,
@@ -1351,7 +1367,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                     _, pre_runs = _http_json(
                         "GET",
                         f"{research_server.url}/api/research-orchestrator/runs",
-                        token="evolution-program-simulation:operator",
+                        token=tokens["EVOLUTION_RESEARCH_SERVICE_TOKEN"],
                         tenant_id=tenant_id,
                     )
                     pre_outbox_records = pre_outbox.get("records") or []
@@ -1579,7 +1595,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                     _, mid_runs = _http_json(
                         "GET",
                         f"{research_server.url}/api/research-orchestrator/runs",
-                        token="evolution-program-simulation:operator",
+                        token=tokens["EVOLUTION_RESEARCH_SERVICE_TOKEN"],
                         tenant_id=tenant_id,
                     )
                     mid_outbox_records = mid_outbox.get("records") or []
@@ -1722,7 +1738,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                     _, research_run = _http_json(
                         "GET",
                         f"{research_server.url}/api/research-orchestrator/runs/{run_id}",
-                        token="evolution-program-simulation:operator",
+                        token=tokens["EVOLUTION_RESEARCH_SERVICE_TOKEN"],
                         tenant_id=tenant_id,
                     )
                     task_id = research_run["task_id"]
@@ -1802,7 +1818,7 @@ def run_simulation(config: SimulationConfig | None = None) -> dict[str, Any]:
                     _, all_runs = _http_json(
                         "GET",
                         f"{research_server.url}/api/research-orchestrator/runs",
-                        token="evolution-program-simulation:operator",
+                        token=tokens["EVOLUTION_RESEARCH_SERVICE_TOKEN"],
                         tenant_id=tenant_id,
                     )
                     # Check the family after replay even if Research returned no child ID.
