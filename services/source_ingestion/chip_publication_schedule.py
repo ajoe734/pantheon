@@ -1421,15 +1421,29 @@ def margin_session_chain_error(chain: Any, connector_id: str, day: str) -> str |
 
 def margin_chain_claim_error(chain: Mapping[str, Any], rows: int, without_previous: int, without_current: int) -> str | None:
     """Why a batch of ``rows`` stored rows cannot carry ``chain``: the write gates restated for readback and lookups."""
-    compared = chain.get("matched_count", 0) + chain.get("mismatched_count", 0)
-    if compared > rows - without_previous:
-        return (f"session_chain compares {compared} rows but only {rows - without_previous} of {rows} "
-                "carry a previous balance")
-    # The write gate counts every row without a previous balance as uncomparable, against the match ratio.
-    if (chain.get("status") != "first_load_accepted"
-            and chain.get("matched_count", 0) < MARGIN_CHAIN_MIN_MATCH_RATIO * (compared + without_previous)):
-        return (f"session_chain matched {chain.get('matched_count')} of {compared} compared and {without_previous} "
-                "uncomparable rows, below the write gate")
+    matched = chain.get("matched_count", 0)
+    compared = matched + chain.get("mismatched_count", 0)
+    if compared > rows:
+        return f"session_chain compares {compared} rows in a batch of {rows}"
+    if chain.get("status") != "first_load_accepted":
+        uncomparable = without_previous
+        if chain.get("connector_id") == "tw-official-twse-margin-balances":
+            if "uncomparable_count" in chain:
+                # Today's balances cannot tell us which pairs were blank against yesterday's anchor.
+                uncomparable = chain["uncomparable_count"]
+                if type(uncomparable) is not int or not 0 <= uncomparable <= rows - compared:
+                    return f"invalid session_chain uncomparable_count: {uncomparable!r}"
+            else:
+                # Legacy TWSE chains counted equal empty pairs as matches.
+                blank = max(0, compared - (rows - without_previous))
+                matched -= blank
+                compared -= blank
+                uncomparable = max(0, without_previous - blank - without_current)
+        elif compared > rows - without_previous:
+            return f"session_chain compares {compared} rows but only {rows - without_previous} carry a previous balance"
+        if matched <= 0 or matched < MARGIN_CHAIN_MIN_MATCH_RATIO * (compared + uncomparable):
+            return (f"session_chain matched {matched} of {compared} compared and {uncomparable} "
+                    "uncomparable rows, below the write gate")
     if rows - without_current < MARGIN_CHAIN_MIN_MATCH_RATIO * rows:
         return f"session_chain batch has current balances on only {rows - without_current} of {rows} rows"
     return None
@@ -2216,6 +2230,7 @@ def verify_margin_session_chain(
     uncomparable = _refuse_thin_overlap(
         f"{connector_id}: inferred session {inferred_session.isoformat()}", rows, stored_previous
     )
+    blank_pairs = one_sided = 0
     mismatched_symbols: list[str] = []
     for row in rows:
         symbol = str(row.get("symbol") or "").strip().upper()
@@ -2226,16 +2241,32 @@ def verify_margin_session_chain(
             row, prev, "margin_previous_balance", "short_previous_balance", strict_one_sided=True
         )
         if verdict is None:
-            uncomparable += 1
-        elif verdict:
+            values = (row.get("margin_previous_balance"), row.get("short_previous_balance"),
+                      prev.get("margin_balance"), prev.get("short_balance"))
+            if connector_id != "tw-official-twse-margin-balances" or any(
+                v is not None and _numeric_balance(v) is None for v in values
+            ):
+                uncomparable += 1
+                continue
+            if all(v is None for v in values):
+                blank_pairs += 1
+                continue
+            # No common numeric field, but at least one side has a balance: a mismatch.
+            one_sided += 1
+        if verdict:
             matched += 1
         else:
             mismatched += 1
             if len(mismatched_symbols) < MARGIN_CHAIN_MAX_MISMATCH_SYMBOLS:
                 mismatched_symbols.append(symbol)
     total = matched + mismatched + uncomparable
-    if not matched or matched < MARGIN_CHAIN_MIN_MATCH_RATIO * total:
-        uncomparable_note = f", uncomparable {uncomparable}" if uncomparable else ""
+    # Even a perfect match on a handful of numbers cannot rescue a depleted stored anchor.
+    sparse_anchor = len(stored_previous) - blank_pairs < MARGIN_CHAIN_MIN_MATCH_RATIO * len(stored_previous)
+    if sparse_anchor or not matched or matched < MARGIN_CHAIN_MIN_MATCH_RATIO * total:
+        missing = uncomparable + blank_pairs
+        uncomparable_note = f", uncomparable {missing}" if missing else ""
+        if one_sided:
+            uncomparable_note += f", mismatches include uncomparable {one_sided} one-sided pairs"
         raise ChipSessionUndecidable(
             f"{connector_id}: inferred session {inferred_session.isoformat()} fails the provider balance chain "
             f"(matched {matched}, mismatched {mismatched}{uncomparable_note}; need at least {MARGIN_CHAIN_MIN_MATCH_RATIO:.0%}); "
@@ -2243,9 +2274,12 @@ def verify_margin_session_chain(
         )
     for anchor in (stored_previous, *(stored for _, stored in earlier_sessions)):
         _refuse_replayed_batch(connector_id, inferred_session, rows, anchor)
-    return {"connector_id": connector_id, "session": inferred_session.isoformat(), "status": "chain_verified",
-            "matched_count": matched, "mismatched_count": mismatched, "first_load_accepted": False,
-            "mismatched_symbols": mismatched_symbols}
+    chain = {"connector_id": connector_id, "session": inferred_session.isoformat(), "status": "chain_verified",
+             "matched_count": matched, "mismatched_count": mismatched, "first_load_accepted": False,
+             "mismatched_symbols": mismatched_symbols}
+    if connector_id == "tw-official-twse-margin-balances":
+        chain["uncomparable_count"] = uncomparable
+    return chain
 
 
 def refuse_unbalanced_margin_batch(
