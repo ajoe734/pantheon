@@ -1161,18 +1161,62 @@ _GIT_GLOBAL_OPTS_WITH_ARG = frozenset({
     "-C", "-c", "--config-env", "--git-dir", "--work-tree",
     "--namespace", "--super-prefix", "--attr-source",
 })
+_GIT_EXE_CANDIDATES = (
+    "/usr/bin/git",
+    "/usr/local/bin/git",
+    "/usr/lib/git-core/git",
+    "/usr/libexec/git-core/git",
+)
+
+
+def _is_git_executable_name(name: bytes) -> bool:
+    return name == b"git" or name.startswith(b"git-")
+
+
+def _known_git_exe_inodes() -> frozenset[tuple[int, int]]:
+    inodes: set[tuple[int, int]] = set()
+    which_git = shutil.which("git")
+    candidates = (which_git, *_GIT_EXE_CANDIDATES) if which_git else _GIT_EXE_CANDIDATES
+    for candidate in candidates:
+        try:
+            st = os.stat(candidate)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            inodes.add((st.st_dev, st.st_ino))
+    return frozenset(inodes)
+
+
+def _is_valid_gitdir_dir(path: str) -> bool:
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise _UnresolvedGitCandidateError(f"cannot stat gitdir candidate: {exc}") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    try:
+        os.lstat(os.path.join(path, "HEAD"))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise _UnresolvedGitCandidateError(f"cannot lstat gitdir HEAD candidate: {exc}") from exc
+    return True
 
 
 def _extract_cmdline_path_candidates(
     args: Sequence[str], *, cwd: str | None = None, is_git_proc: bool = False,
-) -> tuple[list[tuple[str, bool]], list[str], str | None]:
-    """Extract (path, explicit) candidates, gitdir option candidates, and effective base."""
+) -> tuple[list[tuple[str, bool]], list[tuple[str, ...]], list[tuple[str, ...]], str | None]:
+    """Extract (path, explicit) candidates, grouped gitdir/worktree options, and effective base."""
     effective_base = cwd if (cwd and os.path.isabs(cwd)) else None
     raw_items: list[tuple[str, bool, str | None]] = []
     raw_gitdir_items: list[tuple[str, str | None]] = []
+    raw_worktree_items: list[tuple[str, str | None]] = []
     expect_path = False
     expect_base = False
     expect_gitdir = False
+    expect_worktree = False
     expect_other_opt_val = False
     in_global_opts = True
     after_ddash = False
@@ -1200,11 +1244,14 @@ def _extract_cmdline_path_candidates(
             raw_items.append((arg, True, base_before))
             if expect_gitdir:
                 raw_gitdir_items.append((arg, base_before))
+            if expect_worktree:
+                raw_worktree_items.append((arg, base_before))
             if expect_base:
                 advance_base(arg)
             expect_path = False
             expect_base = False
             expect_gitdir = False
+            expect_worktree = False
             continue
         if not after_ddash and arg == "--":
             after_ddash = True
@@ -1222,7 +1269,10 @@ def _extract_cmdline_path_candidates(
                     raw_gitdir_items.append((value, effective_base))
                 continue
             if arg.startswith("--work-tree="):
-                raw_items.append((arg[len("--work-tree="):], True, effective_base))
+                value = arg[len("--work-tree="):]
+                raw_items.append((value, True, effective_base))
+                if is_git_proc:
+                    raw_worktree_items.append((value, effective_base))
                 continue
             if arg == "--git-dir":
                 expect_path = True
@@ -1230,6 +1280,7 @@ def _extract_cmdline_path_candidates(
                 continue
             if arg == "--work-tree":
                 expect_path = True
+                expect_worktree = is_git_proc
                 continue
             if arg.startswith("-C") and len(arg) > 2:
                 value = arg[2:]
@@ -1245,27 +1296,34 @@ def _extract_cmdline_path_candidates(
                 continue
         raw_items.append((arg, False, effective_base))
 
-    def resolve_items(items: Sequence[tuple[str, str | None]]) -> list[str]:
+    def resolve_one(raw: str, base_for_item: str | None) -> tuple[str, ...]:
+        if not raw:
+            return ()
+        if os.path.isabs(raw):
+            return (raw,)
         resolved: list[str] = []
-        for raw, base_for_item in items:
-            if not raw:
-                continue
-            if os.path.isabs(raw):
-                resolved.append(raw)
-            else:
-                seen_bases: list[str] = []
-                for base in (base_for_item, effective_base, cwd):
-                    if base and os.path.isabs(base) and base not in seen_bases:
-                        seen_bases.append(base)
-                        resolved.append(os.path.join(base, raw))
-        return resolved
+        seen_bases: list[str] = []
+        for base in (base_for_item, effective_base, cwd):
+            if base and os.path.isabs(base) and base not in seen_bases:
+                seen_bases.append(base)
+                resolved.append(os.path.join(base, raw))
+        return tuple(resolved)
 
     candidates: list[tuple[str, bool]] = []
     for raw, explicit, base_for_item in raw_items:
-        for resolved in resolve_items([(raw, base_for_item)]):
+        for resolved in resolve_one(raw, base_for_item):
             candidates.append((resolved, explicit))
-    gitdir_candidates = resolve_items(raw_gitdir_items)
-    return candidates, gitdir_candidates, effective_base
+    gitdir_groups = [
+        group
+        for raw, base_for_item in raw_gitdir_items
+        if (group := resolve_one(raw, base_for_item))
+    ]
+    worktree_groups = [
+        group
+        for raw, base_for_item in raw_worktree_items
+        if (group := resolve_one(raw, base_for_item))
+    ]
+    return candidates, gitdir_groups, worktree_groups, effective_base
 
 
 _SCAN_PROCESS_USERS_MAX_PASSES = 8
@@ -1495,48 +1553,56 @@ def _scan_process_users(
         resolve_symlinks: bool = False,
         real_bases: dict[str, str] | None = None,
         known_bases: tuple[str, ...] = (),
+        strip_proc_deleted: bool = False,
     ) -> bool:
-        value = value.removesuffix(" (deleted)")
         if not value:
             return False
-        candidates = [value]
-        if os.path.isabs(value):
-            norm = os.path.normpath(value)
-            if norm != value:
-                candidates.append(norm)
-            if (
-                resolve_symlinks
-                and "\0" not in value
-                and len(value) <= 4096
-            ):
-                with suppress(OSError):
-                    real: str | None = None
-                    if real_bases is not None and known_bases:
-                        for base in known_bases:
-                            prefix_slash = base if base.endswith("/") else base + "/"
-                            if value.startswith(prefix_slash):
-                                tail = value[len(prefix_slash):]
-                                if tail and "/" not in tail and tail not in (".", ".."):
-                                    real_base = real_bases.get(base)
-                                    if real_base is None:
-                                        real_base = os.path.realpath(base)
-                                        real_bases[base] = real_base
-                                    real_cand = os.path.join(real_base, tail)
-                                    try:
-                                        st = os.lstat(real_cand)
-                                    except FileNotFoundError:
-                                        real = real_cand
-                                    else:
-                                        real = (
-                                            os.path.realpath(real_cand)
-                                            if stat.S_ISLNK(st.st_mode)
-                                            else real_cand
-                                        )
-                                    break
-                    if real is None:
-                        real = os.path.realpath(value)
-                    if real not in candidates:
-                        candidates.append(real)
+        raw_values = [value]
+        if strip_proc_deleted and value.endswith(" (deleted)"):
+            stripped = value.removesuffix(" (deleted)")
+            if stripped:
+                raw_values.append(stripped)
+        candidates: list[str] = []
+        for raw_val in raw_values:
+            if raw_val not in candidates:
+                candidates.append(raw_val)
+            if os.path.isabs(raw_val):
+                norm = os.path.normpath(raw_val)
+                if norm not in candidates:
+                    candidates.append(norm)
+                if (
+                    resolve_symlinks
+                    and "\0" not in raw_val
+                    and len(raw_val) <= 4096
+                ):
+                    with suppress(OSError):
+                        real: str | None = None
+                        if real_bases is not None and known_bases:
+                            for base in known_bases:
+                                prefix_slash = base if base.endswith("/") else base + "/"
+                                if raw_val.startswith(prefix_slash):
+                                    tail = raw_val[len(prefix_slash):]
+                                    if tail and "/" not in tail and tail not in (".", ".."):
+                                        real_base = real_bases.get(base)
+                                        if real_base is None:
+                                            real_base = os.path.realpath(base)
+                                            real_bases[base] = real_base
+                                        real_cand = os.path.join(real_base, tail)
+                                        try:
+                                            st = os.lstat(real_cand)
+                                        except FileNotFoundError:
+                                            real = real_cand
+                                        else:
+                                            real = (
+                                                os.path.realpath(real_cand)
+                                                if stat.S_ISLNK(st.st_mode)
+                                                else real_cand
+                                            )
+                                        break
+                        if real is None:
+                            real = os.path.realpath(raw_val)
+                        if real not in candidates:
+                            candidates.append(real)
         return any(
             cand == root or cand.startswith(root + "/")
             for cand in candidates
@@ -1548,7 +1614,7 @@ def _scan_process_users(
         for name in os.listdir(fd_dir):
             fd_path = os.path.join(fd_dir, name)
             try:
-                if refers(os.readlink(fd_path)) or (
+                if refers(os.readlink(fd_path), strip_proc_deleted=True) or (
                     lock_stat is not None and os.path.samestat(os.stat(fd_path), lock_stat)
                 ):
                     raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
@@ -1558,26 +1624,13 @@ def _scan_process_users(
     proc = Path("/proc")
     hidden = False
     scanned: dict[str, tuple[int, int, int, Any]] = {}
+    known_git_inodes = _known_git_exe_inodes()
     try:
         if (proc / "self").resolve(strict=True).name != own_pid:
             raise RuntimeError(f"{prefix}_process_view_unknown")
         for pass_idx in range(_SCAN_PROCESS_USERS_MAX_PASSES):
             gitfile_cache: dict[str, tuple[str, ...]] = {}
             dotgit_cache: dict[str, tuple[str, ...]] = {}
-
-            def refers_gitfile(path_value: str) -> bool:
-                return any(
-                    refers(target, resolve_symlinks=True)
-                    for target in _resolve_gitfile_targets(path_value, cache=gitfile_cache)
-                )
-
-            def refers_discovered_gitdir(dir_path: str) -> bool:
-                return any(
-                    refers(target, resolve_symlinks=True)
-                    for target in _discover_git_dotgit_targets(
-                        dir_path, dir_cache=dotgit_cache, gitfile_cache=gitfile_cache,
-                    )
-                )
 
             current_entries = [
                 process for process in proc.iterdir() if process.name.isdigit()
@@ -1635,37 +1688,64 @@ def _scan_process_users(
                         args = raw_cmdline.split(b"\0")
                     else:
                         args = []
-                    argv0_base = os.path.basename(args[0]) if args else b""
-                    is_git_proc = argv0_base == b"git" or argv0_base.startswith(b"git-")
                     decoded_args = [os.fsdecode(arg) for arg in args]
-                    abs_candidates, abs_gitdir_candidates, abs_effective_base = _extract_cmdline_path_candidates(
-                        decoded_args, is_git_proc=is_git_proc,
-                    )
-                    checked_abs: dict[str, bool] = {}
-                    checked_gitfile: set[str] = set()
-                    checked_discovery: set[str] = set()
-                    for cand, explicit in abs_candidates:
-                        resolve_symlinks = explicit or "/" in cand
-                        if refers(cand, resolve_symlinks=resolve_symlinks):
-                            raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
-                        checked_abs[cand] = checked_abs.get(cand, False) or resolve_symlinks
-                    for cand in abs_gitdir_candidates:
-                        checked_gitfile.add(cand)
-                        if refers_gitfile(cand):
-                            raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
-                    if is_git_proc and abs_effective_base:
-                        checked_discovery.add(abs_effective_base)
-                        if refers_discovered_gitdir(abs_effective_base):
-                            raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                    argv0_base = os.path.basename(args[0]) if args else b""
+                    comm = (process / "comm").read_bytes().strip()
+                    is_git_proc = _is_git_executable_name(argv0_base) or _is_git_executable_name(comm)
+                    exe_denied_exc: PermissionError | None = None
+                    exe_missing = False
+                    if not is_git_proc:
+                        exe_path = process / "exe"
+                        try:
+                            exe_link = os.readlink(exe_path)
+                        except PermissionError as denied:
+                            exe_denied_exc = denied
+                        except (FileNotFoundError, ProcessLookupError):
+                            exe_missing = True
+                        else:
+                            clean_exe = exe_link.removesuffix(" (deleted)")
+                            is_git_proc = _is_git_executable_name(
+                                os.path.basename(os.fsencode(clean_exe))
+                            )
+                            if not is_git_proc and known_git_inodes:
+                                with suppress(OSError):
+                                    exe_stat = os.stat(exe_path)
+                                    is_git_proc = (
+                                        (exe_stat.st_dev, exe_stat.st_ino) in known_git_inodes
+                                    )
                     try:
                         cwd = os.readlink(process / "cwd")
                     except PermissionError as denied:
+                        # Check absolute cmdline refs first so explicit users still report in_use.
+                        abs_candidates, abs_gitdir_groups, abs_worktree_groups, _ = (
+                            _extract_cmdline_path_candidates(decoded_args, is_git_proc=is_git_proc)
+                        )
+                        for cand, explicit in abs_candidates:
+                            if refers(cand, resolve_symlinks=explicit or "/" in cand):
+                                raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                        if is_git_proc:
+                            for is_gitdir, groups in (
+                                (True, abs_gitdir_groups),
+                                (False, abs_worktree_groups),
+                            ):
+                                for group in groups:
+                                    for cand in group:
+                                        if refers(cand, resolve_symlinks=True):
+                                            raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                                        if is_gitdir:
+                                            with suppress(_UnresolvedGitCandidateError):
+                                                if any(
+                                                    refers(target, resolve_symlinks=True)
+                                                    for target in _resolve_gitfile_targets(
+                                                        cand, cache=gitfile_cache,
+                                                    )
+                                                ):
+                                                    raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
                         # Linux denies this for non-dumpable tasks (the link
                         # turns root-owned) and for tasks holding capabilities
                         # we lack. A generic EACCES isn't either proof.
                         # Git can close a lock before committing it by rename.
-                        comm = (process / "comm").read_bytes().strip()
-                        names = (os.path.basename(args[0]) if args else b"", comm)
+                        names = (argv0_base, comm)
                         link_uid = (process / "cwd").lstat().st_uid
                         permitted = _capability_set(process, "CapPrm")
                         held = _capability_set(proc / "self", "CapEff")
@@ -1673,7 +1753,8 @@ def _scan_process_users(
                         lacks = bool(permitted & ~held) and not held & (1 << 19)
                         if (
                             (link_uid == euid and not lacks)
-                            or any(not name or name == b"git" or name.startswith(b"git-") for name in names)
+                            or is_git_proc
+                            or any(not name for name in names)
                             or any(os.fsencode(root) in arg for root in roots for arg in args)
                         ):
                             raise PermissionError(
@@ -1685,11 +1766,24 @@ def _scan_process_users(
                         hidden = True
                         scanned[pid_name] = identity
                         continue
-                    if refers(cwd, resolve_symlinks=True):
+                    if exe_denied_exc is not None:
+                        raise exe_denied_exc
+                    if refers(cwd, resolve_symlinks=True, strip_proc_deleted=True):
                         raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
-                    clean_cwd = cwd.removesuffix(" (deleted)")
-                    cmd_candidates, cmd_gitdir_candidates, effective_base = _extract_cmdline_path_candidates(
-                        decoded_args, cwd=clean_cwd, is_git_proc=is_git_proc,
+                    cwd_deleted = False
+                    clean_cwd = cwd
+                    if cwd.endswith(" (deleted)"):
+                        try:
+                            os.lstat(cwd)
+                        except (FileNotFoundError, NotADirectoryError):
+                            cwd_deleted = True
+                            clean_cwd = cwd.removesuffix(" (deleted)")
+                        except OSError:
+                            pass
+                    cmd_candidates, gitdir_groups, worktree_groups, effective_base = (
+                        _extract_cmdline_path_candidates(
+                            decoded_args, cwd=clean_cwd, is_git_proc=is_git_proc,
+                        )
                     )
                     env_bases = tuple(
                         dict.fromkeys(
@@ -1698,52 +1792,177 @@ def _scan_process_users(
                             if base and os.path.isabs(base)
                         )
                     )
-                    if is_git_proc:
-                        for base in env_bases:
-                            if base not in checked_discovery:
-                                checked_discovery.add(base)
-                                if refers_discovered_gitdir(base):
-                                    raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
                     real_bases: dict[str, str] = {}
                     for cand, explicit in cmd_candidates:
-                        resolve_symlinks = explicit or "/" in cand
-                        prev = checked_abs.get(cand)
-                        if prev is None or (resolve_symlinks and not prev):
+                        if refers(
+                            cand,
+                            resolve_symlinks=explicit or "/" in cand,
+                            real_bases=real_bases,
+                            known_bases=env_bases,
+                        ):
+                            raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+
+                    def classify_gitdir_candidate(cand: str) -> str:
+                        if refers(
+                            cand,
+                            resolve_symlinks=True,
+                            real_bases=real_bases,
+                            known_bases=env_bases,
+                        ):
+                            return "in_use"
+                        if not cand or not os.path.isabs(cand):
+                            return "unresolved"
+                        if "\0" in cand or len(cand) > 4096:
+                            raise _UnresolvedGitCandidateError("gitdir candidate path invalid or too long")
+                        try:
+                            st = os.stat(cand)
+                        except (FileNotFoundError, NotADirectoryError):
+                            return "unresolved"
+                        except OSError as exc:
+                            raise _UnresolvedGitCandidateError(
+                                f"cannot stat gitdir candidate: {exc}"
+                            ) from exc
+                        if stat.S_ISDIR(st.st_mode):
+                            return "unrelated" if _is_valid_gitdir_dir(cand) else "unresolved"
+                        if stat.S_ISREG(st.st_mode):
+                            targets = _resolve_gitfile_targets(cand, cache=gitfile_cache)
+                            if not targets:
+                                return "unresolved"
+                            if any(refers(t, resolve_symlinks=True) for t in targets):
+                                return "in_use"
+                            if any(_is_valid_gitdir_dir(t) for t in targets):
+                                return "unrelated"
+                            return "unresolved"
+                        return "unresolved"
+
+                    def check_gitdir_group(
+                        group: Sequence[str], *, require_resolved: bool, label: str,
+                    ) -> None:
+                        resolved_unrelated = False
+                        for cand in group:
+                            status = classify_gitdir_candidate(cand)
+                            if status == "in_use":
+                                raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                            if status == "unrelated":
+                                resolved_unrelated = True
+                        if require_resolved and not resolved_unrelated:
+                            raise _UnresolvedGitCandidateError(
+                                f"unresolved active git {label} target"
+                            )
+
+                    def check_existing_path_group(
+                        group: Sequence[str],
+                        *,
+                        require_resolved: bool,
+                        expect_dir: bool,
+                        label: str,
+                    ) -> None:
+                        resolved_unrelated = False
+                        for cand in group:
                             if refers(
                                 cand,
-                                resolve_symlinks=resolve_symlinks,
+                                resolve_symlinks=True,
                                 real_bases=real_bases,
                                 known_bases=env_bases,
                             ):
                                 raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
-                    for cand in cmd_gitdir_candidates:
-                        if cand not in checked_gitfile:
-                            checked_gitfile.add(cand)
-                            if refers_gitfile(cand):
-                                raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                            if not cand or not os.path.isabs(cand):
+                                continue
+                            if "\0" in cand or len(cand) > 4096:
+                                raise _UnresolvedGitCandidateError(
+                                    f"git {label} candidate path invalid or too long"
+                                )
+                            try:
+                                st = os.stat(cand)
+                            except (FileNotFoundError, NotADirectoryError):
+                                continue
+                            except OSError as exc:
+                                raise _UnresolvedGitCandidateError(
+                                    f"cannot stat git {label} candidate: {exc}"
+                                ) from exc
+                            if (
+                                (expect_dir and stat.S_ISDIR(st.st_mode))
+                                or (not expect_dir and stat.S_ISREG(st.st_mode))
+                            ):
+                                resolved_unrelated = True
+                        if require_resolved and not resolved_unrelated:
+                            raise _UnresolvedGitCandidateError(
+                                f"unresolved active git {label} target"
+                            )
+
+                    def env_group(raw_value: str) -> tuple[str, ...]:
+                        if os.path.isabs(raw_value):
+                            return (raw_value,)
+                        return tuple(os.path.join(base, raw_value) for base in env_bases)
+
+                    env_git_dir = ""
+                    env_work_tree = ""
+                    env_index_file = ""
                     for entry in (process / "environ").read_bytes().split(b"\0"):
                         key, sep, value = entry.partition(b"=")
-                        if sep and key in (b"GIT_DIR", b"GIT_WORK_TREE", b"GIT_INDEX_FILE") and value:
-                            env_path = os.fsdecode(value)
-                            if os.path.isabs(env_path):
-                                env_candidates = [env_path]
-                                matched = refers(env_path, resolve_symlinks=True)
-                            else:
-                                env_candidates = [os.path.join(base, env_path) for base in env_bases]
-                                matched = any(
-                                    refers(
-                                        env_cand,
-                                        resolve_symlinks=True,
-                                        real_bases=real_bases,
-                                        known_bases=env_bases,
-                                    )
-                                    for env_cand in env_candidates
-                                )
-                            if not matched and key == b"GIT_DIR":
-                                matched = any(refers_gitfile(env_cand) for env_cand in env_candidates)
-                            if matched:
+                        if not sep or not value:
+                            continue
+                        if key == b"GIT_DIR":
+                            env_git_dir = os.fsdecode(value)
+                        elif key == b"GIT_WORK_TREE":
+                            env_work_tree = os.fsdecode(value)
+                        elif key == b"GIT_INDEX_FILE":
+                            env_index_file = os.fsdecode(value)
+
+                    for group in gitdir_groups:
+                        check_gitdir_group(group, require_resolved=is_git_proc, label="--git-dir")
+                    if env_git_dir:
+                        check_gitdir_group(
+                            env_group(env_git_dir),
+                            require_resolved=(is_git_proc and not gitdir_groups),
+                            label="GIT_DIR",
+                        )
+                    for group in worktree_groups:
+                        check_existing_path_group(
+                            group, require_resolved=is_git_proc, expect_dir=True, label="--work-tree",
+                        )
+                    if env_work_tree:
+                        check_existing_path_group(
+                            env_group(env_work_tree),
+                            require_resolved=(is_git_proc and not worktree_groups),
+                            expect_dir=True,
+                            label="GIT_WORK_TREE",
+                        )
+                    if env_index_file:
+                        check_existing_path_group(
+                            env_group(env_index_file),
+                            require_resolved=is_git_proc,
+                            expect_dir=False,
+                            label="GIT_INDEX_FILE",
+                        )
+                    if is_git_proc and not gitdir_groups and not env_git_dir:
+                        discovery_bases = tuple(
+                            dict.fromkeys(
+                                base
+                                for base in (effective_base, None if cwd_deleted else clean_cwd)
+                                if base and os.path.isabs(base)
+                            )
+                        )
+                        discovered_unrelated = False
+                        for base in discovery_bases:
+                            if not os.path.isdir(base):
+                                continue
+                            targets = _discover_git_dotgit_targets(
+                                base, dir_cache=dotgit_cache, gitfile_cache=gitfile_cache,
+                            )
+                            if not targets:
+                                continue
+                            if any(refers(target, resolve_symlinks=True) for target in targets):
                                 raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                            if any(_is_valid_gitdir_dir(target) for target in targets):
+                                discovered_unrelated = True
+                        if not discovered_unrelated:
+                            raise _UnresolvedGitCandidateError(
+                                "unresolved active git repository target"
+                            )
                     inspect_fds(process)
+                    if exe_missing:
+                        raise _UnresolvedGitCandidateError("process exe unavailable")
                     scanned[pid_name] = identity
                 except _UnresolvedGitCandidateError as exc:
                     if _process_is_exiting(process):
