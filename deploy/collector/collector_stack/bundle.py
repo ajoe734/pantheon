@@ -262,7 +262,7 @@ class BundleWriter:
         skip_unchanged: bool = True,
     ) -> WrittenBundle:
         """A complete run of trade-date items that all match the kept bundles writes nothing and returns
-        the kept bundle, as long as the source's newest published bundle is under half a cadence old.
+        the kept bundle, as long as the source's newest published bundle is under 3/4 of a cadence old.
         Otherwise a bundle is written, hard-linking every raw file a kept bundle of that date holds."""
         if status not in VALID_BUNDLE_STATUSES:
             raise ValueError(f"bundle status must be one of {sorted(VALID_BUNDLE_STATUSES)}, got {status!r}")
@@ -431,9 +431,9 @@ class BundleWriter:
                     newest["finished_at"], "finished_at")
             except (OSError, ValueError, KeyError, TypeError):
                 return None
-            # Under half a cadence: it cannot pass hosted's twice-cadence limit before the next run.
+            # 3/4 of a cadence plus the longest timer gap (one cadence) stays inside hosted's twice-cadence limit.
             if newest.get("status") != "complete" or not (
-                    timedelta() <= age < timedelta(seconds=policy.cadence_seconds / 2)):
+                    timedelta() <= age < timedelta(seconds=policy.cadence_seconds * 0.75)):
                 return None
             self.state_store.record_kept_bundles(policy.source_id, {
                 day: {**kept[day], "checked_at": finished_iso,

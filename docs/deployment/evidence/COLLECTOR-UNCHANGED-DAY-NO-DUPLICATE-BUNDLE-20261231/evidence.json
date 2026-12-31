@@ -1,0 +1,63 @@
+{
+  "task_id": "COLLECTOR-UNCHANGED-DAY-NO-DUPLICATE-BUNDLE-20261231",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "manifest_sync_required": false,
+  "rule": "BundleWriter.write_bundle: a complete run whose items all carry trade_date and match, per date, the (item_id, content_sha256) set of the newest complete bundle that stored that date writes nothing while the source's newest published bundle is under 3/4 cadence old; otherwise it writes a bundle and hard-links every raw file the kept bundle of that date already holds loose.",
+  "interpretation_for_review": [
+    "Acceptance 1 (no new raw files) and 3 (status stays current, hosted unchanged) conflict when a day stays unchanged for over 48 hours (weekends, holidays): hosted requires status.last_run_at to equal a published bundle's finished_at and be under twice the cadence old. A bundle is therefore republished about once a day with hard-linked raw files: a new manifest.json and items.jsonl, no new raw file.",
+    "A kept bundle already packed into raw.zip (older than 30 days) cannot be linked; such a republish writes raw files again.",
+    "The check of a skipped run is recorded in collector-state.json kept_bundles (checked_at, checked_run_count)."
+  ],
+  "offline_replay_2026_12_29": {
+    "status": "not_done_missing_input",
+    "missing": "The five real 2026-12-29 collector-tw-tpex-price-history bundles (manifest.json of each run). They are on the collector host; no copy was found in this worker workspace. The host was not logged in to or changed.",
+    "not_substituted": "No synthetic data is offered as a measurement. tests/test_unchanged_day_no_duplicate_bundle.py proves the rule on synthetic rows only.",
+    "how_to_replay": "Copy the five run directories, then feed each run's items (item_id, raw bytes, trade_date) in finished_at order to BundleWriter.write_bundle on an empty root and count the files and bytes under bundles/."
+  },
+  "runtime_budget": {
+    "basis": "Arithmetic from the task card figures (read-only host measurement 2026-12-31), not a replay and not a post-deploy measurement.",
+    "inputs": {
+      "free_inodes": 2112161,
+      "inodes_per_day_before": 93000,
+      "tpex_price_inodes_per_day_before": 69000,
+      "files_per_tpex_copy": 13800
+    },
+    "per_trading_day_inodes_after": {
+      "all_copies_identical": 37800,
+      "two_full_distinct_copies": 51600
+    },
+    "per_non_trading_day_inodes_after_upper_bound": 24000,
+    "tpex_files_saved_per_trading_day": {
+      "all_copies_identical": 55200,
+      "two_full_distinct_copies": 41400
+    },
+    "tpex_raw_disk_bytes_saved_per_trading_day": {
+      "all_copies_identical": 226099200,
+      "two_full_distinct_copies": 169574400,
+      "basis": "one 4 KiB block per raw file of about 1 KB"
+    },
+    "daily_content_byte_growth_after": "not measured; manifest.json and items.jsonl bytes per TPEx run are unknown",
+    "projected_inodes_exhausted": {
+      "before": "2027-01-23 (card: 01-23 to 01-26)",
+      "after_two_full_distinct_copies": "2027-02-23",
+      "after_all_copies_identical": "2027-03-08"
+    },
+    "assumptions": [
+      "deployed from 2027-01-01",
+      "the other 24,000 inodes a day are unchanged, although other trade-date sources also stop repeating",
+      "no relief from packing or pruning",
+      "TWSE calendar from tw_exchange_holidays.json"
+    ],
+    "kept_bundles_state": "271 B per trade date per source, capped at 1,000 dates per source"
+  },
+  "storage_manifest": "updated: entry 'Collector host bundles' and new entry for kept_bundles",
+  "verification": {
+    "deploy/collector: pytest tests": "875 passed, 8 skipped",
+    "pytest services/source_ingestion/tests/test_collector_*.py": "616 passed, 4 skipped (run before the threshold change from 1/2 to 3/4 cadence)",
+    "pytest test_collector_bundle_connector.py -k unchanged_trade_day": "1 passed (final code)",
+    "scripts/check_storage_manifest.py": "passed, 0 failures",
+    "python -m unittest scripts.test_check_storage_manifest": "11 tests OK"
+  },
+  "collector_host_changes": "none"
+}
