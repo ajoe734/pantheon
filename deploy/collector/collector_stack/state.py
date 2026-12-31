@@ -40,6 +40,8 @@ LOGIN_URL_INDICATORS = (
 )
 
 RATE_LIMIT_BACKOFF_SECONDS = 86400
+# Newest trade dates remembered per source (the longest history, TWSE suspensions since 2024, is ~700).
+KEPT_TRADE_DATE_LIMIT = 1000
 
 
 def _utc(value: str) -> datetime:
@@ -484,6 +486,20 @@ class CollectorStateStore:
         entries[source_id] = dict(snapshot)
         self._save_all(data)
         return True
+
+    @_transaction
+    def kept_bundles(self, source_id: str) -> dict[str, dict[str, Any]]:
+        """Per trade date: the newest complete bundle that stored it, and the digest of its items."""
+        return dict(self._load_all().get("kept_bundles", {}).get(source_id, {}))
+
+    @_transaction
+    def record_kept_bundles(self, source_id: str, entries: Mapping[str, Mapping[str, Any]]) -> None:
+        data = self._load_all()
+        stored = data.setdefault("kept_bundles", {}).setdefault(source_id, {})
+        stored.update(entries)
+        for day in sorted(stored)[:-KEPT_TRADE_DATE_LIMIT]:
+            del stored[day]
+        self._save_all(data)
 
     @_transaction
     def close_capture_status(self) -> dict[str, Any]:

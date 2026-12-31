@@ -1062,6 +1062,7 @@ class CollectorRunner:
             finished_at=finished_iso,
             skipped_count=skipped,
             reason=reason,
+            skip_unchanged=not route_errors,
         )
         if route_errors:
             manifest_with_errors = dict(written.manifest)
