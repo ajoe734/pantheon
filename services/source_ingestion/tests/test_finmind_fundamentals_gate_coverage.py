@@ -3015,11 +3015,20 @@ def _run_gate_control_step(
     return plan, records, next_wm
 
 
+def _parsed_finmind_error(status: object, msg: str = "unavailable") -> FinMindFetchError:
+    raw = json.dumps({"status": status, "msg": msg, "data": []}).encode()
+    with pytest.raises(FinMindFetchError) as caught:
+        FinMindLiveFetcher().parse_json_payload(raw, {"http_status": 200})
+    return caught.value
+
+
+@pytest.mark.parametrize("app_status", [None, 500, 503, "503", 599], ids=["transport", "500", "503", "str503", "599"])
 @pytest.mark.parametrize(
     ("connector_id", "dataset"),
     [(MONTHLY, "tw_monthly_revenue"), (QUARTERLY, "tw_financial_statement")],
 )
 def test_transient_error_three_runs_does_not_defer_and_recovers_on_day4(
+    app_status: int | str | None,
     monkeypatch: pytest.MonkeyPatch,
     connector_id: str,
     dataset: str,
@@ -3046,17 +3055,19 @@ def test_transient_error_three_runs_does_not_defer_and_recovers_on_day4(
         calls: list[tuple[str, str | None, str | None, str | None]] = []
         base = _fake_finmind_fetch(calls=calls)
 
-        def _fetch(self, ds_name, *, symbol=None, start_date=None, end_date=None, _day=day, _base=base):
-            if symbol == "2454":
-                if _day == "2026-12-29" and dataset == "tw_financial_statement":
-                    # Partial companion failure on balance sheet must also skip without strike.
-                    if ds_name == FINMIND_BALANCE_SHEET_DATASET:
-                        calls.append((ds_name, symbol, start_date, end_date))
-                        raise FinMindTransientError(transient_msgs[_day])
-                    return _base(self, ds_name, symbol=symbol, start_date=start_date, end_date=end_date)
+        error = FinMindTransientError(transient_msgs[day]) if app_status is None else _parsed_finmind_error(app_status)
+        if app_status is not None:
+            # Only rotation may skip these. Broker retries FinMindTransientError.
+            assert type(error) is FinMindFetchError
+            assert error.quota_meta == {"http_status": 200}
+
+        def _fetch(self, ds_name, *, symbol=None, start_date=None, end_date=None):
+            # On day two fail only the quarterly companion, after the main dataset succeeded.
+            companion_only = day == "2026-12-29" and dataset == "tw_financial_statement"
+            if symbol == "2454" and (not companion_only or ds_name == FINMIND_BALANCE_SHEET_DATASET):
                 calls.append((ds_name, symbol, start_date, end_date))
-                raise FinMindTransientError(transient_msgs[_day])
-            return _base(self, ds_name, symbol=symbol, start_date=start_date, end_date=end_date)
+                raise error
+            return base(self, ds_name, symbol=symbol, start_date=start_date, end_date=end_date)
 
         prev_wm = wm
         with patch.object(FinMindLiveFetcher, "fetch_dataset", _fetch):
@@ -3158,7 +3169,7 @@ def test_transient_error_preserves_prior_strikes_via_real_live_fetcher_http5xx_a
     }
     prior_strike = {
         "attempts": 2,
-        "last_attempt_date": "2026-12-27",
+        "last_attempt_date": "2026-12-24",
         "deferred_until": None,
         "reason": "no_rows",
     }
@@ -3169,7 +3180,7 @@ def test_transient_error_preserves_prior_strikes_via_real_live_fetcher_http5xx_a
             "backfilled": ["2000.TWSE", "2317.TWSE", "2330.TWSE"],
             "incomplete": {"2454.TWSE": dict(prior_strike)},
             "maint_after": None,
-            "last_run_date": "2026-12-27",
+            "last_run_date": "2026-12-24",
         },
         target_universe=[*active, *non_active],
     )
@@ -3196,6 +3207,8 @@ def test_transient_error_preserves_prior_strikes_via_real_live_fetcher_http5xx_a
             params = dict(parse_qsl(urlsplit(request.full_url).query))
             sym = params.get("data_id")
             if sym == "2454":
+                if day_mode == "app_503":
+                    return _FakeResp(b'{"status":"503","msg":"unavailable"}')
                 if day_mode == "http_503":
                     raise urllib.error.HTTPError(
                         request.full_url,
@@ -3218,7 +3231,7 @@ def test_transient_error_preserves_prior_strikes_via_real_live_fetcher_http5xx_a
 
         return _fake_open
 
-    for day, mode in (("2026-12-28", "http_503"), ("2026-12-29", "disconnect")):
+    for day, mode in (("2026-12-25", "http_503"), ("2026-12-28", "disconnect"), ("2026-12-29", "app_503")):
         with patch("services.source_ingestion.connectors.finmind_taiwan.open_external_url", _make_urlopen(mode)):
             _plan, records, wm = _run_gate_control_step(
                 rule=rule,
@@ -3323,19 +3336,18 @@ def test_non_transient_errors_and_text_not_relaxed_keep_strikes_and_boundaries(
     )["page_symbols"]
 
     # 2. Plain FinMindFetchError with "HTTP 503 service unavailable timeout" text MUST still count as fetch_error.
-    with patch.object(
-        FinMindLiveFetcher,
-        "fetch_dataset",
-        _fake_finmind_fetch_with_errors(
-            error_for={"2454": FinMindFetchError("HTTP 503 service unavailable timeout")}
-        ),
-    ):
-        _p, r_text, wm_text = _run_gate_control_step(
-            rule=rule, connector=connector, fetch_cfg=fetch_cfg, dataset=dataset,
-            active=active, resolved=resolved, watermark=seed_wm, day="2026-12-28", trace_id="text-not-relaxed",
-        )
-    assert r_text[0].metadata["refresh_coverage"]["per_symbol"]["2454"]["failure_reason"] == "fetch_error"
-    assert parse_finmind_fundamental_cursor(wm_text)["incomplete"]["2454.TWSE"]["attempts"] == 1
+    errors = [FinMindFetchError("HTTP 503 service unavailable timeout")]
+    for status in (400, 499, 600, True, 503.0, 503.9, " 503", "+503", "0503", "5_03", "５０３", "unknown", [503], {}):
+        errors.append(_parsed_finmind_error(status, "HTTP 503 service unavailable timeout"))
+    for error in errors:
+        fetch = _fake_finmind_fetch_with_errors(error_for={"2454": error})
+        with patch.object(FinMindLiveFetcher, "fetch_dataset", fetch):
+            _p, r_text, wm_text = _run_gate_control_step(
+                rule=rule, connector=connector, fetch_cfg=fetch_cfg, dataset=dataset,
+                active=active, resolved=resolved, watermark=seed_wm, day="2026-12-28", trace_id="text-not-relaxed",
+            )
+        assert r_text[0].metadata["refresh_coverage"]["per_symbol"]["2454"]["failure_reason"] == "fetch_error"
+        assert parse_finmind_fundamental_cursor(wm_text)["incomplete"]["2454.TWSE"]["attempts"] == 1
 
     # 3. Empty rows (no_rows) still counts as a real strike.
     with patch.object(FinMindLiveFetcher, "fetch_dataset", _fake_finmind_fetch(empty_for={"2454"})):
@@ -3362,7 +3374,7 @@ def test_non_transient_errors_and_text_not_relaxed_keep_strikes_and_boundaries(
     with patch.object(
         FinMindLiveFetcher,
         "fetch_dataset",
-        _fake_finmind_fetch_with_errors(error_for={"2454": FinMindQuotaError("HTTP 429 quota")}, calls=calls_q),
+        _fake_finmind_fetch_with_errors(error_for={"2454": _parsed_finmind_error(429)}, calls=calls_q),
     ):
         _p, r_q, wm_q = _run_gate_control_step(
             rule=rule, connector=connector, fetch_cfg=fetch_cfg, dataset=dataset,
@@ -3377,7 +3389,7 @@ def test_non_transient_errors_and_text_not_relaxed_keep_strikes_and_boundaries(
     with patch.object(
         FinMindLiveFetcher,
         "fetch_dataset",
-        _fake_finmind_fetch_with_errors(error_for={"2454": FinMindCredentialError("bad token")}),
+        _fake_finmind_fetch_with_errors(error_for={"2454": _parsed_finmind_error(503, "Your level is insufficient")}),
     ):
         with pytest.raises(FinMindCredentialError):
             _run_gate_control_step(
@@ -3385,18 +3397,16 @@ def test_non_transient_errors_and_text_not_relaxed_keep_strikes_and_boundaries(
                 active=active, resolved=resolved, watermark=seed_wm, day="2026-12-28", trace_id="cred-fail",
             )
 
-    # 7. Transient error on active symbol propagates unchanged (fails closed).
-    with patch.object(
-        FinMindLiveFetcher,
-        "fetch_dataset",
-        _fake_finmind_fetch_with_errors(error_for={"2330": FinMindTransientError("HTTP 503")}),
-    ):
-        with pytest.raises(SourceEvidenceError) as active_exc:
-            _run_gate_control_step(
-                rule=rule, connector=connector, fetch_cfg=fetch_cfg, dataset=dataset,
-                active=active, resolved=resolved, watermark=seed_wm, day="2026-12-28", trace_id="active-503",
-            )
-    assert isinstance(active_exc.value.__cause__, FinMindTransientError)
+    # 7. Both active failures propagate with the original cause.
+    for error in (FinMindTransientError("HTTP 503"), _parsed_finmind_error(503)):
+        fetch = _fake_finmind_fetch_with_errors(error_for={"2330": error})
+        with patch.object(FinMindLiveFetcher, "fetch_dataset", fetch):
+            with pytest.raises(SourceEvidenceError) as active_exc:
+                _run_gate_control_step(
+                    rule=rule, connector=connector, fetch_cfg=fetch_cfg, dataset=dataset,
+                    active=active, resolved=resolved, watermark=seed_wm, day="2026-12-28", trace_id="active-503",
+                )
+        assert active_exc.value.__cause__ is error
 
     # 8. max_records budget cap on non-active symbol skips without adding incomplete strike.
     tight_cap = (76 if dataset == "tw_monthly_revenue" else 18) + 1
@@ -3423,7 +3433,9 @@ def test_non_transient_errors_and_text_not_relaxed_keep_strikes_and_boundaries(
     assert parse_finmind_fundamental_cursor(wm_cap)["incomplete"] == {}
 
 
+@pytest.mark.parametrize("app_status", [None, 503])
 def test_transient_error_runtime_write_before_cursor_and_peer_storage(
+    app_status: int | None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     settled_universe_fixture: dict[str, Any],
@@ -3437,6 +3449,8 @@ def test_transient_error_runtime_write_before_cursor_and_peer_storage(
     )
     rt, client = _setup_runtime(tmp_path, monkeypatch, isolated_root)
     headers = {"Authorization": f"Bearer {rt.controller_token}"}
+
+    error = FinMindTransientError("HTTP 503") if app_status is None else _parsed_finmind_error(app_status)
 
     # Write failure MUST leave watermark as None (write-before-cursor preserved).
     rt_wfail, client_wfail = _setup_runtime(tmp_path / "write_fail", monkeypatch, isolated_root)
@@ -3452,7 +3466,7 @@ def test_transient_error_runtime_write_before_cursor_and_peer_storage(
         patch.object(
             FinMindLiveFetcher,
             "fetch_dataset",
-            _fake_finmind_fetch_with_errors(error_for={"2454": FinMindTransientError("HTTP 503")}),
+            _fake_finmind_fetch_with_errors(error_for={"2454": error}),
         ),
         patch.object(MarketDataStorageWriter, "write_run", side_effect=OSError("disk full")),
     ):
@@ -3473,7 +3487,7 @@ def test_transient_error_runtime_write_before_cursor_and_peer_storage(
     with patch.object(
         FinMindLiveFetcher,
         "fetch_dataset",
-        _fake_finmind_fetch_with_errors(error_for={"2454": FinMindTransientError("HTTP 503")}),
+        _fake_finmind_fetch_with_errors(error_for={"2454": error}),
     ):
         sched_ok = rt.run_scheduled_connectors(
             RunScheduledRequest(max_concurrency=1, force_connector_ids=[MONTHLY], exclusive_connector_ids=[MONTHLY])

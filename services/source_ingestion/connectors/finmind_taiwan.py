@@ -1337,11 +1337,13 @@ class FinMindFetchError(RuntimeError):
     """A bounded, sanitized provider refusal, with safe quota metadata."""
 
     def __init__(self, message: str, *, provider_msg: str = "", quota_meta: Mapping[str, Any] | None = None,
-                 request_sent: bool = True):
+                 request_sent: bool = True, api_status: int | None = None):
         super().__init__(message)
         self.request_sent = request_sent
         self.provider_msg = provider_msg
         self.quota_meta = dict(quota_meta or {})
+        # Keep error status separate from quota metadata persisted by intraday backfill.
+        self.api_status = api_status
 
 
 class FinMindCredentialError(FinMindFetchError):
@@ -1881,7 +1883,11 @@ class FinMindLiveFetcher:
                 msg = sanitize_finmind_message(payload.get("msg") or f"FinMind API returned status {app_code}", self.resolve_token())
                 error = (FinMindCredentialError if app_code in (401, 403) or "your level is" in msg.lower()
                          else FinMindQuotaError if app_code in (402, 429) else FinMindFetchError)
-                raise error(f"FinMind API status {app_code}: {msg}", provider_msg=msg, quota_meta=quota_meta)
+                # int() also accepts floats, signs, whitespace and underscores.
+                # Preserve only explicit integer or canonical decimal status codes.
+                explicit_code = type(app_status) is int or app_status == str(app_code)
+                raise error(f"FinMind API status {app_code}: {msg}", provider_msg=msg, quota_meta=quota_meta,
+                            api_status=app_code if explicit_code and 100 <= app_code <= 599 else None)
             quota_meta["api_status"] = app_code
 
         return dict(payload), quota_meta

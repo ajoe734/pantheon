@@ -1,0 +1,79 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "FINMIND-GATE-TRANSIENT-STRIKES-20261231-APP-STATUS",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "problem_register": "RC2 company data, docs/operations/problem-register.md:1566 and MARKET-DATA-ONE-WRITE-HOSTED-ACCEPTANCE-20261117",
+  "baseline": "PR #9613 merged at 047cbdf4b8f4a47b77b640adb7607f862bfc15e8. The three relevant files match d120f18134. This addresses residual app_level_5xx_in_http_200_json_body.",
+  "scope": "Local synthetic offline controls only. No hosted call, deployment, provider traffic or inference about actual companies.",
+  "implementation": [
+    "Keep the provider error type and message. Record the validated API code separately on FinMindFetchError because intraday backfill persists quota_meta.",
+    "Only non-active rotation checks the error or its immediate cause for HTTP 200 with explicit JSON 500..599. Exact integer or canonical three-digit decimal string only. Keep credential propagation, quota stop and transport handling.",
+    "Reuse transient_fetch_error. Missing and failed remain visible with no coverage, no strike change and no new same-run retry."
+  ],
+  "offline_replay": {
+    "setup": "Mock open_external_url with HTTP 200. Use FinMindLiveFetcher, provider adapter, _run_gate_control_step and parsed cursor for monthly revenue and quarterly statements. Active 2330/2317, rotating 2454/2000. Fail 2454 only on 2026-12-28 through 30, restore on 31.",
+    "statuses": [
+      500,
+      503,
+      "503"
+    ],
+    "observations_per_version": 24,
+    "before_all_six": "fetch_error attempts 1, 2, 3. Deferred until 2027-01-29. Day four maintenance omits 2454, still not backfilled.",
+    "after_all_six": "Days one to three transient_fetch_error, zero rows, no incomplete or backfilled entry for 2454. Day four stays in backfill and covers 2454 with 59 monthly or 19 quarterly rows.",
+    "broker_before_and_after": "run_whole_market_session with two expected symbols, real fetch_broker_report and mocked _get_raw returning the same three errors. Each run stopped at one request, transient_skipped=0, status=provider_refused, provider_reason_code=provider_error, provider_http_status=200, provider_msg=unavailable.",
+    "stdout_sha256_including_broker_before": "1a5f76b8e6a26f0f366fe48cfcc495c9c7c1d2ef0dceec6b0d0fc745e5f42a79",
+    "stdout_sha256_including_broker_after": "198a5ee0d91f0fa85ddbb6f1163d4e7c427b8490a00c10d5e31c5ecd4a4e5dc8"
+  },
+  "verification": [
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py -k 'transient_error_three_runs or transient_error_preserves_prior or non_transient_errors' --tb=line",
+      "exit_code": 1,
+      "result": "Red before production edits. 10 expected missing skipped_reason failures, 4 controls passed."
+    },
+    {
+      "command": "python3 scripts/check_test_wall_clock.py check && python3 scripts/ci_test_inventory.py check",
+      "exit_code": 0
+    },
+    {
+      "command": "python -m py_compile services/source_ingestion/{configured,connectors/finmind_taiwan,tests/test_finmind_fundamentals_gate_coverage}.py",
+      "exit_code": 0
+    },
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py --tb=short --durations=5",
+      "exit_code": 0,
+      "result": "57 passed, 3 deprecation warnings. Includes JSON 599, malformed status, message-only 503, 400, empty, missing companion, prior strikes, peer success, active, credential, quota, HTTP 503, disconnect and write failure before cursor."
+    },
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_finmind_{taiwan_connectors,broker_*,kbar,kbar_availability,fundamentals,fundamentals_history_page,fundamentals_freshness,fundamentals_readback_source_age}.py services/source_ingestion/tests/test_{active_universe,intraday_backfill}.py --tb=short",
+      "exit_code": 0,
+      "result": "493 passed, 1 deprecation warning."
+    },
+    {
+      "command": "Repeat red selection with final tests on isolated source_ingestion from 047cbdf4b8, then on rebased branch",
+      "result": "10 failed as expected and 4 passed on baseline (exit 1), identical baseline replay digest. 14 passed (exit 0) on updated dev plus fix. Confirmed byte-identical production and test edits across rebase."
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_code": 0,
+      "result": "Before evidence, production net +16 and test net +14. Check repeated on published scope during owner handoff."
+    }
+  ],
+  "manifest_sync_required": false,
+  "runtime_budget": {
+    "delta": "No new or changed writer, job, storage format, polling, request limit or retention. Zero additional reserved bytes/day or same-run retries. A recovered symbol consumes an existing rotation slot.",
+    "reference": "docs/deployment/evidence/FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222/evidence.json, historical 112-filer estimates",
+    "cadence": "Existing weekday after-close slots 10:30 and 12:30 UTC. Two connectors, one page per tick, backfill/maintenance caps 8/24 monthly and 20/30 quarterly. Max 500 records per run.",
+    "requests": "One monthly and two quarterly requests per symbol. Existing 100/min policy and 6000/h shared ledger. Broker 2400/h and KBar 4500/h self-limits untouched.",
+    "size_and_growth": "Original estimate 28.20 MB for 112 filers plus 4.09 MB initial monthly revisions. Unchanged reruns add 0 dataset bytes/day after dedup. Approx. 1.02 MB/month revenue and 368 KB/quarter statements. Two watermarks, estimated 1535..34510 bytes each, journal 3..6 KB/day.",
+    "bounds_and_cleanup": "500 backfilled and 200 incomplete cursor entries, existing JsonlIngestScheduleStore compaction, raw gzip and 2555-day raw retention policy. Genuine missing data retains three strikes and 30-day deferral."
+  },
+  "residual_findings": [
+    "Persistent upstream 5xx can occupy a bounded slot on future rotations until recovery, as with transport failures in #9613.",
+    "Original #9179 serialized storage-manifest sync for the datasets and watermarks remains separate. No manifest edit here.",
+    "MARKET-DATA-ONE-WRITE-HOSTED-ACCEPTANCE-20261117 retains hosted coverage and served-card/backtest verification including scripts/probe_gate_market_fundamentals.py. This source change makes no hosted acceptance claim."
+  ],
+  "base_commit": "06203f0c94539aba2a06d9a701631487f0038a91"
+}
