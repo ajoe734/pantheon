@@ -274,17 +274,15 @@ class BundleWriter:
         date_str = run_date or finished_iso[:10]
 
         digests: dict[str, str] = {}
-        kept: dict[str, dict[str, Any]] = {}
         if status == "complete" and not self.publishing_marker and not run_id.startswith(_COMPONENT_RUN_PREFIX):
             digests = trade_date_digests(items)
-        if digests:
-            kept = self.state_store.kept_bundles(policy.source_id)
-            if skip_unchanged:
-                unchanged = self._check_unchanged(
-                    policy=policy, digests=digests, kept=kept, finished_iso=finished_iso,
-                    skipped_count=skipped_count)
-                if unchanged is not None:
-                    return unchanged
+        if digests and skip_unchanged:
+            unchanged = self._check_unchanged(
+                policy=policy, digests=digests, finished_iso=finished_iso, skipped_count=skipped_count)
+            if unchanged is not None:
+                return unchanged
+        # Only a hint for hard links: raw names are content hashes, and a link that fails is written.
+        kept = self.state_store.kept_bundles(policy.source_id) if digests else {}
 
         bundle_dir = self.bundles_dir / policy.source_id / date_str / run_id
         raw_dir = bundle_dir / "raw"
@@ -312,6 +310,8 @@ class BundleWriter:
             content_hash = sha256_hex(item.raw_bytes)
             raw_rel_path = f"raw/{content_hash}.{ext}"
             raw_file_path = bundle_dir / raw_rel_path
+            # Never write in place: the path may already be a hard link shared with a published bundle.
+            raw_file_path.unlink(missing_ok=True)
             earlier = kept.get(str(item.extra_fields.get("trade_date")))
             if not (earlier and self._link_raw(policy.source_id, earlier, raw_file_path)):
                 raw_file_path.write_bytes(item.raw_bytes)
@@ -362,32 +362,34 @@ class BundleWriter:
         manifest_path = bundle_dir / "manifest.json"
         _atomic_write_json(manifest_path, manifest)
 
-        self._update_index(
-            source_id=policy.source_id,
-            date_str=date_str,
-            run_id=run_id,
-            finished_at=finished_iso,
-            status=status,
-            bundle_sha256=bundle_hash,
-        )
-        if digests:
-            self.state_store.record_kept_bundles(policy.source_id, {
-                day: {"date": date_str, "run_id": run_id, "digest": digest,
-                      "checked_at": finished_iso, "checked_run_count": 0}
-                for day, digest in digests.items()
-            })
-        if self.publishing_marker:
-            (bundle_dir / self.publishing_marker).unlink(missing_ok=True)
-        self.update_host_status(
-            source_id=policy.source_id,
-            status=status,
-            last_run_at=finished_iso,
-            last_run_id=run_id,
-            paused_reason=paused_reason,
-            cadence_seconds=policy.cadence_seconds,
-            skipped_count=skipped_count,
-            reason=reason,
-        )
+        # One transaction: a concurrent check never sees the index ahead of kept_bundles or status.
+        with self.state_store.transaction():
+            self._update_index(
+                source_id=policy.source_id,
+                date_str=date_str,
+                run_id=run_id,
+                finished_at=finished_iso,
+                status=status,
+                bundle_sha256=bundle_hash,
+            )
+            if digests:
+                self.state_store.record_kept_bundles(policy.source_id, {
+                    day: {"date": date_str, "run_id": run_id, "digest": digest,
+                          "checked_at": finished_iso, "checked_run_count": 0}
+                    for day, digest in digests.items()
+                })
+            if self.publishing_marker:
+                (bundle_dir / self.publishing_marker).unlink(missing_ok=True)
+            self.update_host_status(
+                source_id=policy.source_id,
+                status=status,
+                last_run_at=finished_iso,
+                last_run_id=run_id,
+                paused_reason=paused_reason,
+                cadence_seconds=policy.cadence_seconds,
+                skipped_count=skipped_count,
+                reason=reason,
+            )
 
         return WrittenBundle(
             source_id=policy.source_id,
@@ -411,39 +413,45 @@ class BundleWriter:
         return True
 
     def _check_unchanged(
-        self, *, policy: SourceFetchPolicy, digests: Mapping[str, str],
-        kept: Mapping[str, Mapping[str, Any]], finished_iso: str, skipped_count: int,
+        self, *, policy: SourceFetchPolicy, digests: Mapping[str, str], finished_iso: str, skipped_count: int,
     ) -> WrittenBundle | None:
+        with self.state_store.transaction():
+            return self._check_unchanged_locked(
+                policy=policy, digests=digests, finished_iso=finished_iso, skipped_count=skipped_count)
+
+    def _check_unchanged_locked(
+        self, *, policy: SourceFetchPolicy, digests: Mapping[str, str], finished_iso: str, skipped_count: int,
+    ) -> WrittenBundle | None:
+        kept = self.state_store.kept_bundles(policy.source_id)
         if any(kept.get(day, {}).get("digest") != digest for day, digest in digests.items()):
             return None
         holders = {day: self._kept_dir(policy.source_id, kept[day]) for day in digests}
         if not all((path / "manifest.json").is_file() for path in holders.values()):
             return None
-        with self.state_store.transaction():
-            # Hosted verifies status.json against the newest published bundle, so status keeps naming it.
-            try:
-                index = json.loads((self.bundles_dir / "index.json").read_text(encoding="utf-8"))
-                newest = max(
-                    (e for e in index["bundles"] if e.get("source_id") == policy.source_id
-                     and not str(e.get("run_id")).startswith(_COMPONENT_RUN_PREFIX)),
-                    key=lambda e: (str(e["finished_at"]), str(e["run_id"])))
-                age = _parse_manifest_utc(finished_iso, "finished_at") - _parse_manifest_utc(
-                    newest["finished_at"], "finished_at")
-            except (OSError, ValueError, KeyError, TypeError):
-                return None
-            # 3/4 of a cadence plus the longest timer gap (one cadence) stays inside hosted's twice-cadence limit.
-            if newest.get("status") != "complete" or not (
-                    timedelta() <= age < timedelta(seconds=policy.cadence_seconds * 0.75)):
-                return None
-            self.state_store.record_kept_bundles(policy.source_id, {
-                day: {**kept[day], "checked_at": finished_iso,
-                      "checked_run_count": int(kept[day].get("checked_run_count", 0)) + 1}
-                for day in digests
-            })
-            self._update_host_status(
-                source_id=policy.source_id, status="complete", last_run_at=newest["finished_at"],
-                last_run_id=newest["run_id"], cadence_seconds=policy.cadence_seconds,
-                skipped_count=skipped_count, updated_at=finished_iso)
+        # Hosted verifies status.json against the newest published bundle, so status keeps naming it.
+        try:
+            index = json.loads((self.bundles_dir / "index.json").read_text(encoding="utf-8"))
+            newest = max(
+                (e for e in index["bundles"] if e.get("source_id") == policy.source_id
+                 and not str(e.get("run_id")).startswith(_COMPONENT_RUN_PREFIX)),
+                key=lambda e: (str(e["finished_at"]), str(e["run_id"])))
+            age = _parse_manifest_utc(finished_iso, "finished_at") - _parse_manifest_utc(
+                newest["finished_at"], "finished_at")
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        # 3/4 of a cadence plus the longest timer gap (one cadence) stays inside hosted's twice-cadence limit.
+        if newest.get("status") != "complete" or not (
+                timedelta() <= age < timedelta(seconds=policy.cadence_seconds * 0.75)):
+            return None
+        self.state_store.record_kept_bundles(policy.source_id, {
+            day: {**kept[day], "checked_at": finished_iso,
+                  "checked_run_count": int(kept[day].get("checked_run_count", 0)) + 1}
+            for day in digests
+        })
+        self._update_host_status(
+            source_id=policy.source_id, status="complete", last_run_at=newest["finished_at"],
+            last_run_id=newest["run_id"], cadence_seconds=policy.cadence_seconds,
+            skipped_count=skipped_count, updated_at=finished_iso)
         day = max(digests)
         bundle_dir = holders[day]
         return WrittenBundle(

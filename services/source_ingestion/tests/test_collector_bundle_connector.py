@@ -4880,11 +4880,11 @@ def test_unchanged_trade_day_runs_keep_the_hosted_no_new_data_boundary(tmp_path,
         cursors.append(result.next_cursor)
         return result, files
 
-    run('first', 3)
+    run('first', 21)
     first, before = pull()
     assert first.records and first.observed['health_state'] == 'healthy'
-    run('again-1', 2)
-    run('again-2', 1)
+    run('again-1', 20)
+    run('again-2', 19)
     second, after = pull()
     assert second.records == () and second.no_new_data is True and second.complete is True
     assert second.observed['health_state'] == 'healthy', second.observed
@@ -4893,4 +4893,15 @@ def test_unchanged_trade_day_runs_keep_the_hosted_no_new_data_boundary(tmp_path,
         [n for n in before if n.startswith('bundles/' + source)]
     status = json.loads(after['status.json'])
     assert status['sources'][source]['last_run_id'] == 'first'
-    assert datetime.fromisoformat(status['updated_at'].replace('Z', '+00:00')) == now - timedelta(hours=1)
+    assert datetime.fromisoformat(status['updated_at'].replace('Z', '+00:00')) == now - timedelta(hours=19)
+
+    # 21h after 'first' (past 3/4 of the daily cadence) the same content is published again as hard links.
+    run('aged', 0)
+    third, republished = pull()
+    assert third.observed['health_state'] == 'healthy', third.observed
+    assert third.complete is True
+    # A published bundle is consumed again, as every scheduled run was before; the record ids do not change.
+    assert sorted(r.source_id for r in third.records) == sorted(r.source_id for r in first.records)
+    assert json.loads(republished['status.json'])['sources'][source]['last_run_id'] == 'aged'
+    raw = [p for p in (root / 'bundles' / source).rglob('raw/*')]
+    assert len({p.stat().st_ino for p in raw}) * 2 == len(raw)

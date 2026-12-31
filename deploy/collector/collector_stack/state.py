@@ -266,6 +266,11 @@ class CollectorStateStore:
                 raise CollectorStateError(f"collector state section {section!r} must be a JSON object: {self.state_file}")
         if "close_capture" in loaded and not isinstance(loaded["close_capture"], dict):
             raise CollectorStateError(f"collector state section 'close_capture' must be a JSON object: {self.state_file}")
+        kept = loaded.get("kept_bundles", {})
+        if not isinstance(kept, dict) or not all(
+                isinstance(days, dict) and all(isinstance(entry, dict) for entry in days.values())
+                for days in kept.values()):
+            raise CollectorStateError(f"collector state section 'kept_bundles' is corrupt: {self.state_file}")
         return loaded
 
     def _save_all(self, data: Mapping[str, Any]) -> None:

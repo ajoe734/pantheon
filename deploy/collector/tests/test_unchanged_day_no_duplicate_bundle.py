@@ -6,6 +6,8 @@ Offline only. The rows are synthetic: these tests prove the rule, they measure n
 import json
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from collector_stack.bundle import (
     BundleWriter,
     CollectedItem,
@@ -14,6 +16,7 @@ from collector_stack.bundle import (
     verify_bundle_directory,
 )
 from collector_stack.config import load_collector_config
+from collector_stack.state import CollectorStateError
 
 SOURCE = "collector-tw-tpex-price-history"
 START = datetime(2026, 12, 29, 6, 40, tzinfo=timezone.utc)
@@ -143,3 +146,46 @@ def test_remembered_trade_dates_are_capped(tmp_path, monkeypatch):
     for n, day in enumerate(("2026-12-24", "2026-12-28", "2026-12-29")):
         _write(writer, policy, f"run{n}", n, _items(START, day=day))
     assert sorted(writer.state_store.kept_bundles(SOURCE)) == ["2026-12-28", "2026-12-29"]
+
+
+def test_rows_sharing_bytes_never_rewrite_a_published_raw_file(tmp_path):
+    writer, policy = _writer(tmp_path)
+    twins = [CollectedItem(item_id=name, url="https://example.test/q", fetched_at=utc_iso(START),
+                           published_at=None, text=None, lang="zh-TW", hashed_author=None,
+                           raw_bytes=b"same", raw_extension="json", extra_fields={"trade_date": DAY})
+             for name in ("a", "b")]
+    first = _write(writer, policy, "friday", 0, twins)
+    (raw,) = first.bundle_dir.glob("raw/*")
+    before = raw.stat()
+    second = _write(writer, policy, "saturday", 24, twins)
+
+    after = raw.stat()
+    assert (after.st_ino, after.st_mtime_ns, after.st_nlink) == (before.st_ino, before.st_mtime_ns, 2)
+    verify_bundle_directory(second.bundle_dir)
+
+
+def test_check_does_not_write_back_a_stale_reference(tmp_path, monkeypatch):
+    writer, policy = _writer(tmp_path)
+    _write(writer, policy, "first", 0)
+    other, _ = _writer(tmp_path)
+    changed = _items(START, closes=("10", "20", "31"))
+    read = writer.state_store.kept_bundles
+
+    def read_then_concurrent_publish(source_id):
+        kept = read(source_id)
+        if not writer.state_store._lock_depth:  # an unlocked read lets another timer publish here
+            _write(other, policy, "concurrent", 1, changed)
+        return kept
+
+    monkeypatch.setattr(writer.state_store, "kept_bundles", read_then_concurrent_publish)
+    _write(writer, policy, "again", 2)
+    assert read(SOURCE)[DAY]["run_id"] in _runs(tmp_path)[-1:]
+
+
+@pytest.mark.parametrize("value", [[], {SOURCE: []}, {SOURCE: {DAY: "run"}}])
+def test_corrupt_kept_bundles_state_is_refused(tmp_path, value):
+    writer, _ = _writer(tmp_path)
+    writer.state_store.state_file.parent.mkdir(parents=True, exist_ok=True)
+    writer.state_store.state_file.write_text(json.dumps({"kept_bundles": value}))
+    with pytest.raises(CollectorStateError):
+        writer.state_store.kept_bundles(SOURCE)
