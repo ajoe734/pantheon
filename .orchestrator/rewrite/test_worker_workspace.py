@@ -4398,9 +4398,21 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
 
     # -- exited writer through planner -> reservation -> process_queue -------
 
-    def _planned_exit_resume(self, corrupt=None, *, requeue=False, lease_kept=True):
+    def _save_runtime_state(self, config, state):
+        state_file = config.get("paths", {}).get("state_file")
+        if not state_file:
+            return
+        Path(state_file).parent.mkdir(parents=True, exist_ok=True)
+        import runtime_state
+
+        runtime_state.save_runtime_state(config, {**state, "version": 2})
+
+    def _planned_exit_resume(
+        self, corrupt=None, *, requeue=False, lease_kept=True, sync_after_corrupt=True
+    ):
         """One real plan/reserve/process round in a fresh checkout."""
         import contextlib
+        import copy
         self.doCleanups()
         self.setUp()
         sup, ts, config, task = self._real_flow_fixture()
@@ -4419,8 +4431,24 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 config, state, {"tasks": [task]}, [], live_total=0, activity_events=[]
             )
             self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
+            self._save_runtime_state(config, state)
+            pre_corrupt = (
+                copy.deepcopy(state)
+                if (corrupt is not None and sync_after_corrupt == "leases_only")
+                else None
+            )
             if corrupt:
                 corrupt(state)
+            if corrupt is not None and sync_after_corrupt == "leases_only":
+                self._save_runtime_state(
+                    config,
+                    {
+                        **pre_corrupt,
+                        "worker_worktrees": copy.deepcopy(state["worker_worktrees"]),
+                    },
+                )
+            elif corrupt is not None and sync_after_corrupt:
+                self._save_runtime_state(config, state)
             lease = dict(state["worker_worktrees"]["leases"].get(self.task_id) or {})
             sup.process_queue(config, state)
         if not launches and lease_kept:
@@ -4946,7 +4974,10 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             ("leased agent", leased(target_agent=["broken"]), []),
         ):
             with self.subTest(name):
-                launches, _, _ = self._planned_exit_resume(corrupt)
+                launches, _, _ = self._planned_exit_resume(
+                    corrupt,
+                    sync_after_corrupt=name not in {"unrelated completed", "unknown task in flight"},
+                )
                 self.assertEqual(launches, expected)
 
     def test_change_during_archive_compare_leaves_checkout_unadvanced(self) -> None:
@@ -5052,9 +5083,16 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 self.assertEqual(self._full_snapshot(), before)
 
     def _assert_planned_resumes(self, cases) -> None:
-        for name, corrupt, expected in cases:
+        for item in cases:
+            if len(item) == 4:
+                name, corrupt, expected, sync_after_corrupt = item
+            else:
+                name, corrupt, expected = item
+                sync_after_corrupt = True
             with self.subTest(name):
-                launches, before, state = self._planned_exit_resume(corrupt)
+                launches, before, state = self._planned_exit_resume(
+                    corrupt, sync_after_corrupt=sync_after_corrupt,
+                )
                 self.assertEqual(launches, expected)
                 if not expected:
                     self.assertEqual(self._full_snapshot(), before)
@@ -5078,15 +5116,15 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
 
         task = {"id": self.task_id}
         self._assert_planned_resumes((
-            ("live metadata path", mine, []),
-            ("live snapshot task", live(request_snapshot={"task_id": self.task_id}), []),
-            ("live metadata task", live(metadata={"task": task}), []),
+            ("live metadata path", mine, [], False),
+            ("live snapshot task", live(request_snapshot={"task_id": self.task_id}), [], False),
+            ("live metadata task", live(metadata={"task": task}), [], False),
             ("live snapshot metadata task",
-             live(request_snapshot={"metadata": {"task_id": self.task_id}}), []),
+             live(request_snapshot={"metadata": {"task_id": self.task_id}}), [], False),
             ("previous metadata path", previous(metadata={"workspace_path": away}), []),
             ("previous metadata task", previous(metadata={"task_id": "OTHER"}), []),
             ("previous snapshot task", previous(request_snapshot={"task_id": "OTHER"}), []),
-            ("unrelated live worker", live(metadata={"workspace_path": away}), [1]),
+            ("unrelated live worker", live(metadata={"workspace_path": away}), [1], False),
             ("previous slot", previous(
                 agent_id="claude2_1", metadata={"task": task},
             ), [1]),
@@ -5632,9 +5670,9 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             }
 
         self._assert_planned_resumes((
-            ("other card on this checkout", other_card(), []),
+            ("other card on this checkout", other_card(), [], False),
             ("same task unknown status", unknown_status, []),
-            ("other card elsewhere", other_card("/nonexistent/elsewhere"), [1]),
+            ("other card elsewhere", other_card("/nonexistent/elsewhere"), [1], False),
         ))
 
     def test_clean_checkout_with_a_possible_writer_is_not_launched(self) -> None:
@@ -5670,7 +5708,9 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             ("quiet", None, [1]), ("worker path only", worker, []), ("event only", event, []),
         ):
             with self.subTest(name):
-                launches, _, _ = self._planned_exit_resume(cleaned(extra))
+                launches, _, _ = self._planned_exit_resume(
+                    cleaned(extra), sync_after_corrupt=(name != "worker path only"),
+                )
                 self.assertEqual(launches, expected)
 
     def test_bound_path_cannot_abandon_uncommitted_leased_work(self) -> None:
@@ -5829,6 +5869,12 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             ("foreign active lease by workspace_task_id", foreign_lease(active=True)),
             ("foreign lease by workspace_task_id", foreign_lease()),
         )
+        orphan_worker_cases = {
+            "worker workspace_task_id",
+            "worker metadata workspace_task_id",
+            "worker snapshot workspace_task_id",
+            "worker snapshot metadata workspace_task_id",
+        }
         for requeue in (False, True):
             with self.subTest("legitimate control", requeue=requeue):
                 launches, before, _ = self._planned_exit_resume(requeue=requeue)
@@ -5842,7 +5888,9 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             for name, corrupt in refusal_cases:
                 with self.subTest(name, requeue=requeue):
                     launches, before, state = self._planned_exit_resume(
-                        capture(corrupt), requeue=requeue,
+                        capture(corrupt),
+                        requeue=requeue,
+                        sync_after_corrupt=(name not in orphan_worker_cases),
                     )
                     self.assertEqual(launches, [])
                     self.assertEqual(state["worker_worktrees"]["leases"], seen_leases["before"])
@@ -6188,6 +6236,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 )
                 self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
                 new_id = next(key for key in state["queue"]["events"] if key != "evt-0")
+                self._save_runtime_state(config, state)
                 sup.process_queue(config, state)
                 rec = state["queue"]["events"][new_id]
                 if first_mode == "transient":
@@ -6208,9 +6257,11 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 if tamper:
                     tamper(state, new_id, sup)
                 lease_before = copy.deepcopy(state["worker_worktrees"]["leases"][self.task_id])
+                self._save_runtime_state(config, state)
                 sup.process_queue(config, state)
                 if launches:
                     # A third pass must not launch a second time.
+                    self._save_runtime_state(config, state)
                     sup.process_queue(config, state)
                 return launches, before, state, new_id, lease_before
 
@@ -6358,6 +6409,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
                 new_id = next(key for key in state["queue"]["events"] if key != "evt-0")
                 for mode in sequence:
+                    self._save_runtime_state(config, state)
                     sup.process_queue(config, state)
                     rec = state["queue"]["events"][new_id]
                     if mode == "transient":
@@ -6374,9 +6426,11 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                         for field in ("run_id", "lease_owner", "lease_acquired_at", "lease_expires_at"):
                             rec.pop(field, None)
                         rec["status"] = "pending"
+                self._save_runtime_state(config, state)
                 sup.process_queue(config, state)
                 if launches:
                     # A subsequent pass must not launch a second time.
+                    self._save_runtime_state(config, state)
                     sup.process_queue(config, state)
                 return launches, before, state, new_id
 
@@ -6429,13 +6483,16 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                     )
                     self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
                     new_id = next(key for key in state["queue"]["events"] if key != "evt-0")
+                    self._save_runtime_state(config, state)
                     sup.process_queue(config, state)
                     rec = state["queue"]["events"][new_id]
                     self.assertEqual(rec["status"], "retry_backoff")
                     rec["next_retry_at"] = "2020-01-01T00:00:00Z"
                     # Simulate _set_pending_wait_reason before prepare updates prelaunch_admission.
                     sup._set_pending_wait_reason(rec, "health_refresh_required")
+                    self._save_runtime_state(config, state)
                     sup.process_queue(config, state)
+                    self._save_runtime_state(config, state)
                     sup.process_queue(config, state)
                 self.assertEqual(launches, [1], state["queue"]["events"][new_id])
                 self.assertEqual(self._full_snapshot(), before)
@@ -6525,6 +6582,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                         )
                         self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
                         new_id = next(key for key in state["queue"]["events"] if key != "evt-0")
+                        self._save_runtime_state(config, state)
                         sup.process_queue(config, state)
                         rec = state["queue"]["events"][new_id]
                         worker_workspace.cleanup_inactive_worker_worktrees(config, state)
@@ -6540,6 +6598,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                         else:
                             state.pop("delivery_health", None)
                             state = ts.with_healthy_delivery_health(config, state)
+                        self._save_runtime_state(config, state)
                         sup.process_queue(config, state)
                     self.assertEqual(launches, [1], state["queue"]["events"][new_id])
                     self.assertEqual(self._full_snapshot(), before)
@@ -6662,6 +6721,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                     config, state, {"tasks": [task]}, [], live_total=0, activity_events=[]
                 )
                 self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
+                self._save_runtime_state(config, state)
                 sup.process_queue(config, state)
             self.assertEqual(launches, [1])
             rebuilt = Path(state["worker_worktrees"]["leases"][self.task_id]["path"])
@@ -6811,7 +6871,15 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             for name, corrupt in negatives:
                 with self.subTest(name, requeue=requeue):
                     launches, before, state = self._planned_exit_resume(
-                        capture(corrupt), requeue=requeue,
+                        capture(corrupt),
+                        requeue=requeue,
+                        sync_after_corrupt=(
+                            name
+                            not in {
+                                "running worker nested queue_event_id live pid",
+                                "running worker nested queue_event_id live child_pid",
+                            }
+                        ),
                     )
                     self.assertEqual(launches, [])
                     self.assertEqual(state["worker_worktrees"]["leases"], seen["leases"])
@@ -6978,6 +7046,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             healthy = state["delivery_health"]
             state["delivery_health"] = {"version": 1, "endpoints": {}, "accounts": {}}
             demand: list[dict[str, str]] = []
+            self._save_runtime_state(config, state)
             sup.process_queue(config, state, health_refresh_demand=demand)
             self.assertEqual(launches, [])
             self.assertEqual(state["queue"]["events"][event_id]["status"], "pending")
@@ -6986,6 +7055,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
 
             # Health recovered: exactly one same-owner launch, WIP untouched.
             state["delivery_health"] = healthy
+            self._save_runtime_state(config, state)
             sup.process_queue(config, state)
             self.assertEqual(launches, [1], state["queue"]["events"][event_id])
             self._assert_wip_preserved(before)
@@ -6993,6 +7063,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
 
             # Duplicate/restart replay of the same plan launches nothing more.
             self.assertFalse(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
+            self._save_runtime_state(config, state)
             sup.process_queue(config, state)
             self.assertEqual(launches, [1])
             self._assert_wip_preserved(before)
@@ -7033,6 +7104,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 )
             # Stale in the real queue path: event is completed, never launched.
             self._write_status(config, variants["intent"])
+            self._save_runtime_state(config, state)
             sup.process_queue(config, state)
             record = state["queue"]["events"][event_id]
             self.assertEqual(launches, [])
@@ -7058,6 +7130,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             )
             self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
             event_id = sup.queue_events(state)[0]["event_id"]
+            self._save_runtime_state(config, state)
             sup.process_queue(config, state)
         self.assertEqual(launches, [])
         self.assertEqual(state["queue"]["events"][event_id]["status"], "pending")
@@ -7102,6 +7175,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 config, state, {"tasks": [task]}, [], live_total=0, activity_events=[]
             )
             self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
+            self._save_runtime_state(config, state)
             sup.process_queue(config, state)
         # Owner WIP is resumed at its own head: never stashed, never conflicted,
         # index/worktree/head/attribution byte-identical; no auto-commit.
@@ -7445,7 +7519,15 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         for requeue in (False, True):
             for name, corrupt in cases.items():
                 with self.subTest(name=name, requeue=requeue):
-                    launches, before, _ = self._planned_exit_resume(corrupt, requeue=requeue)
+                    launches, before, _ = self._planned_exit_resume(
+                        corrupt,
+                        requeue=requeue,
+                        sync_after_corrupt=(
+                            "leases_only"
+                            if name == "lease_active_run_id_busy_worker_child_pid"
+                            else True
+                        ),
+                    )
                     self.assertEqual(launches, [], (name, requeue))
                     self.assertEqual(self._full_snapshot(), before)
             with self.subTest(name="positive_control", requeue=requeue):
