@@ -697,3 +697,55 @@ def test_series_folding_is_read_order_independent_for_reverting_corrections(tmp_
         (ts[0], 33.0, ts[0]), (ts[1], 33.0, ts[1]), (ts[2], 35.0, ts[2]),
         (ts[3], 35.0, ts[3]), (ts[4], 33.0, ts[4]), (ts[5], 33.0, ts[5]),
     ]
+
+
+def test_cache_limits_deletion_and_failed_parse(tmp_path, monkeypatch):
+    import gzip
+
+    cache = F.NormalizedFileCache()
+    monkeypatch.setattr(cache, "MAX_FILES", 1)
+    base = tmp_path / "normalized" / "tw_macro_series"
+    rows = [_wrap("tw_macro_series", row) for row in _macro_series_records()]
+    first = base / "a.jsonl"
+    second = base / "b.jsonl.gz"
+    _write_jsonl(first, rows)
+    with gzip.open(second, "wt", encoding="utf-8") as stream:
+        stream.write(first.read_text(encoding="utf-8"))
+
+    def check():
+        assert F.load_governed_observations(tmp_path, file_cache=cache) == F.load_governed_observations(tmp_path)
+        assert cache._bytes <= cache.MAX_BYTES and cache._count <= cache.MAX_FILES
+
+    check()
+    assert list(cache._files["tw_macro_ndc"]) == [str(first)]
+    first.unlink()
+    check()
+    assert list(cache._files["tw_macro_ndc"]) == [str(second)]
+    with gzip.open(second, "at", encoding="utf-8") as stream:
+        stream.write("invalid ndc_ JSON\n")
+    for _ in range(2):
+        with pytest.raises(json.JSONDecodeError):
+            F.load_governed_observations(tmp_path, file_cache=cache)
+        assert cache._count == cache._bytes == 0
+    second.unlink()
+    _write_jsonl(first, rows)
+    monkeypatch.setattr(cache, "MAX_BYTES", 1024)
+    check()
+    assert cache._count == cache._bytes == 0
+
+
+def test_cache_keeps_errors_and_rechecks_taifex_cutoffs(tmp_path):
+    cache = F.NormalizedFileCache()
+    day = "2026-12-15"
+    for offset, ts in enumerate(("2026-12-15T16:30:00Z", "2026-12-16T07:00:00Z")):
+        rows = _taifex_futures_session_rows(day, available_time=ts, ingest_time=ts, net_offset=offset)
+        _write_jsonl(tmp_path / "normalized" / "taifex_futures_chip" / f"run-{offset}.jsonl",
+                     [_wrap("taifex_futures_chip", row) for row in rows])
+    malformed = dict(dataset="tw_index_daily", date=day, series_id=F.TAIEX_ENTITY, close=23000.0)
+    _write_jsonl(tmp_path / "normalized" / "tw_index_daily" / "missing-ingest.jsonl",
+                 [_wrap("tw_index_daily", malformed)])
+    for cutoff in ("2026-12-16", "2026-12-14", "2026-12-15"):
+        args = dict(decision_time=cutoff, digest_time="2026-12-16")
+        expected, notes = F.load_governed_observations(tmp_path, **args)
+        assert "no ingest_time" in notes["tw_index_daily"]["error"]
+        assert F.load_governed_observations(tmp_path, file_cache=cache, **args) == (expected, notes)

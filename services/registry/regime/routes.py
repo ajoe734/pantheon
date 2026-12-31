@@ -59,7 +59,9 @@ def _observations_loader(
     def load():
         from pathlib import Path
 
-        from services.research.regime.features import load_governed_observations, missing_input_datasets
+        from services.research.regime.features import (
+            REGISTRY_FILE_CACHE, load_governed_observations, missing_input_datasets,
+        )
 
         root = _store_root()
         if not Path(root).is_dir():
@@ -68,7 +70,8 @@ def _observations_loader(
         if missing:
             raise EvaluationRefused("session_data_incomplete", "missing_datasets:" + ",".join(missing))
         return load_governed_observations(
-            root, decision_time=decision_time, digest_time=digest_time, datasets=datasets
+            root, decision_time=decision_time, digest_time=digest_time, datasets=datasets,
+            file_cache=REGISTRY_FILE_CACHE,
         )[0]
 
     return load
