@@ -1804,6 +1804,45 @@ def test_unconfigured_or_failing_registry_never_blocks_or_invents_a_regime(syste
     assert packet["orient"]["regime_state_ref"] is None and packet["persona_cycle"]["failure_reason"] is None
 
 
+def test_cycle_only_extends_evaluate_timeout_and_continues_on_expiry(system, monkeypatch):
+    from io import BytesIO
+
+    calls = []
+    expire = False
+    original = regime_consumer.urlopen
+
+    def respond(request, timeout):
+        if request.host != "registry":
+            return original(request, timeout=timeout)
+        calls.append((request.get_method(), request.selector, timeout))
+        if expire:
+            raise TimeoutError()
+        response = BytesIO(b'{"sets": []}')
+        response.status = 200
+        return response
+
+    monkeypatch.setattr(regime_consumer, "urlopen", respond)
+    transport = regime_consumer.transport_from_env(
+        {"REGISTRY_URL": "http://registry", "PERSONA_REGISTRY_SERVICE_TOKEN": "test"}, "tenant-a")
+    regime_consumer.observe_regime(transport, session="2026-12-24", strategy_ids=["momentum"])
+    assert calls == [
+        ("POST", "/api/registry/regime/evaluate", 90),
+        ("GET", "/api/registry/regime/strategies/momentum/active", 20),
+        ("GET", "/api/registry/regime/market-state/TW/2026-12-24", 20),
+    ]
+    regime_consumer.http_transport("http://registry", "test", "tenant-a")(
+        "POST", "/api/registry/regime/evaluate", {})
+    assert calls[-1][-1] == 20
+
+    expire = True
+    controller, _, owner, _ = system
+    controller.owners.regime_transport = transport
+    packet = controller.consume_run(owner.list_json()[0], "job-1", run(1))
+    assert calls[4:] == [("POST", "/api/registry/regime/evaluate", 90)]
+    assert packet["persona_cycle"]["regime"]["reason"] == "registry_unavailable:TimeoutError:evaluate"
+    assert packet["persona_cycle"]["failure_reason"] is None
+
+
 @pytest.mark.parametrize("failed_call,stage", [
     (1, "evaluate"), (2, "active"), (3, "active"), (4, "market-state"),
 ])
