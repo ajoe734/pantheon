@@ -6,6 +6,7 @@ import math
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -189,6 +190,104 @@ def test_wrong_tenant_and_roster_change_are_unproven(tmp_path):
     assert ev["reason_code"] == "viewer_tenant_mismatch"
     ev, _, _ = run(tmp_path / "b", net=Net(roster_change=True))
     assert ev["reason_code"] == "roster_changed_during_read"
+
+
+class SecondRead(Net):
+    """Registry reads where only the closing read is rewritten."""
+
+    def __init__(self, path, rewrite, both=list):
+        super().__init__()
+        self.path, self.rewrite, self.both, self.reads = path, rewrite, both, 0
+
+    def __call__(self, url, method, headers, body, timeout):
+        status, doc = super().__call__(url, method, headers, body, timeout)
+        if url.endswith(self.path):
+            self.reads += 1
+            data = [{**r, "updated_at": "2026-12-30T00:00:00Z"} if r.get("status") == "retired" else dict(r)
+                    for r in self.both(copy.deepcopy(doc["data"]))]
+            doc = {"data": self.rewrite(data) if self.reads > 1 else data}
+        return status, doc
+
+
+def witnessed_sources(tmp_path, path, rewrite, both=list):
+    net = SecondRead(path, rewrite, both)
+    caller = qa.Caller(make(tmp_path), ENV, http=net, probe=probe,
+                       now=lambda: datetime(2026, 12, 30, tzinfo=timezone.utc))
+    caller.token = TOKEN
+    sources = caller.build_sources("https://api.dev.mvl-cap.tw")
+    assert net.reads == 2
+    return sources, net
+
+
+def patched(key, **change):
+    return lambda data: [{**r, **change} if key in r.values() else r for r in data]
+
+
+def first_patched(**change):
+    return lambda data: [{**data[0], **change}, *data[1:]]
+
+
+@pytest.mark.parametrize("path,rewrite", [
+    ("/api/v1/runtime-bindings", patched("rb-3", updated_at="2026-12-30T00:00:15Z")),
+    ("/api/v1/runtime-bindings", lambda data: data[::-1]),
+    ("/api/v1/personas", lambda data: data[::-1]),
+])
+def test_retired_timestamp_or_order_change_keeps_the_same_witness(tmp_path, path, rewrite):
+    expected, plain = witnessed_sources(tmp_path / "a", path, lambda data: data)
+    actual, net = witnessed_sources(tmp_path / "b", path, rewrite)
+    assert actual == expected
+    assert net.calls == plain.calls  # no extra reads or retry
+
+
+@pytest.mark.parametrize("path,rewrite", [
+    ("/api/v1/runtime-bindings", patched("rb-1", updated_at="2026-12-30T00:00:15Z")),
+    ("/api/v1/runtime-bindings", patched("rb-3", retired_at="2026-12-30T00:00:15Z")),
+    ("/api/v1/runtime-bindings", patched("rb-3", status="active")),
+    ("/api/v1/runtime-bindings", patched("rb-3", status="paused")),
+    ("/api/v1/runtime-bindings", patched("rb-3", tenant_id="other")),
+    ("/api/v1/runtime-bindings", patched("rb-3", strategy_id="s9")),
+    ("/api/v1/runtime-bindings", patched("rb-3", persona_id="p2")),
+    ("/api/v1/runtime-bindings", patched("rb-3", runtime_id="rt-9")),
+    ("/api/v1/runtime-bindings", patched("rb-3", runtime_binding_id="rb-9")),
+    ("/api/v1/runtime-bindings", patched("rb-3", metadata={"updated_at": "2026-12-30T00:00:15Z"})),
+    ("/api/v1/runtime-bindings", patched("rb-1", status="paused")),
+    ("/api/v1/runtime-bindings", lambda data: data[1:]),
+    ("/api/v1/runtime-bindings", lambda data: data[:2]),
+    ("/api/v1/runtime-bindings", lambda data: data + [data[-1]]),
+    ("/api/v1/runtime-bindings", lambda data: data[::-1] + [{"status": "retired"}]),
+    ("/api/v1/personas", patched("p1", updated_at="2026-12-30T00:00:15Z")),
+    ("/api/v1/personas", lambda data: data + [data[0]]),
+    ("/api/v1/personas", first_patched(persona_id=["p1"])),
+    ("/api/v1/personas", first_patched(persona_id={"id": "p1"})),
+])
+def test_effective_or_unproven_roster_change_stays_unproven(tmp_path, path, rewrite):
+    with pytest.raises(qa.Unproven) as raised:
+        witnessed_sources(tmp_path, path, rewrite)
+    assert raised.value.code == "roster_changed_during_read"
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("closing", [1, 1.0])
+def test_json_type_change_in_a_classifier_flag_stays_unproven(tmp_path, order, closing):
+    flagged = patched("p2", metadata={"is_probe": True})
+    net = SecondRead("/api/v1/personas", lambda data: patched("p2", metadata={"is_probe": closing})(data)[::order], flagged)
+    caller = qa.Caller(make(tmp_path), ENV, http=net)  # real default classifier
+    caller.token = TOKEN
+    with pytest.raises(qa.Unproven) as raised:
+        caller.build_sources("https://api.dev.mvl-cap.tw")
+    assert raised.value.code == "roster_changed_during_read" and net.reads == 2
+
+
+@pytest.mark.parametrize("claim", [
+    {"runtime_binding_id": " rb-1 "},
+    {"runtime_binding_id": "rb-1"},
+    {"binding_id": "rb-1"},
+])
+def test_retired_binding_without_its_own_identity_is_compared_exactly(tmp_path, claim):
+    with pytest.raises(qa.Unproven) as raised:
+        witnessed_sources(tmp_path, "/api/v1/runtime-bindings",
+                          patched("rt-3", updated_at="2026-12-30T00:00:15Z"), patched("rt-3", **claim))
+    assert raised.value.code == "roster_changed_during_read"
 
 
 def test_missing_history_and_cli(tmp_path):
