@@ -524,6 +524,14 @@ class VerifiedBundle:
         return str(self.manifest.get("status"))
 
     @property
+    def breadth_backfill_day(self) -> str | None:
+        if self.source_id == "collector-tw-twse-index-breadth":
+            day = _run_trade_date(self.run_id)
+            if day and self.run_id == f"backfill-{day}":
+                return day
+        return None
+
+    @property
     def unresolved_partial(self) -> bool:
         return self.status == "partial" and not self.resolution
 
@@ -4450,6 +4458,25 @@ class CollectorBundleAdapter:
                         and self.dataset not in SURVIVORSHIP_EVIDENCE_DATASETS
                         and self.dataset != CORPORATE_ACTION_DATASET):
                     candidate = self._verified_metadata(transport, entry)
+                    day = candidate.breadth_backfill_day
+                    if day and candidate.status != "paused":
+                        # Manifest, items digest and id coverage are already verified. Only the
+                        # retained row consumes raw-read and delivery budget, even at cap one.
+                        try:
+                            candidate = self._breadth_backfill(candidate, day)
+                        except SourceEvidenceError as exc:
+                            rejected_items.append({
+                                "source_id": self.source_id, "run_id": candidate.run_id,
+                                "cursor": key, "trade_date": day, "reason": str(exc)[:300],
+                            })
+                            # A producer partial remains a partial, subject to the usual
+                            # independent recovery rule. Never deliver its incomplete rows.
+                            if candidate.status == "complete":
+                                rejected_keys.add(key)
+                                verified.append(replace(candidate, items=()))
+                                window_stops[key] = 0
+                                continue
+                            candidate = replace(candidate, items=())
                     metadata_bundle = candidate
                     if candidate.status == "complete":
                         kept_rows = []
@@ -5704,6 +5731,18 @@ class CollectorBundleAdapter:
             publication = publication_available_time(
                 self.source_id, str(metadata.get("dataset") or self.dataset), str(row.get("trade_date") or "").strip(),
                 published_at, fetched_at)
+            if bundle.breadth_backfill_day and metadata.get("dataset") == TW_MARKET_BREADTH_DATASET:
+                # Same MI_INDEX report and publication convention as the index block.
+                publication = publication_available_time(
+                    self.source_id, TW_INDEX_DATASET, bundle.breadth_backfill_day, published_at, fetched_at)
+                if publication is None:
+                    raise SourceEvidenceError(f"invalid breadth publication for {bundle.run_id}")
+                del metadata["raw_uri"]
+                metadata["source_uri"] = url
+                metadata["collector"].update(
+                    skipped_index_rows=len(bundle.manifest_items) - 1,
+                    manifest_sha256=_manifest_sha(bundle.manifest),
+                )
             if publication is not None:
                 metadata["available_time"] = _iso(publication)
                 metadata[COLLECTOR_CAPTURE_TIME_FIELD] = _iso(fetched_at)
@@ -5830,6 +5869,23 @@ class CollectorBundleAdapter:
         elif not str(out.get("symbol") or "").strip() or not (out.get("suspended_date") or out.get("resumed_date")):
             raise SourceEvidenceError(f"collector suspension item {item_id} lacks a symbol or a dated event")
         return out
+
+    def _breadth_backfill(self, bundle: VerifiedBundle, day: str) -> VerifiedBundle:
+        if bundle.status != "complete":
+            raise SourceEvidenceError(str(bundle.manifest.get("reason") or "partial breadth bundle"))
+        rows = [r for r in bundle.items if r.get("dataset") == TW_MARKET_BREADTH_DATASET]
+        if len(rows) != 1:
+            raise SourceEvidenceError(f"expected one breadth table, got {len(rows)}")
+        if any(r.get("trade_date") != day or r.get("dataset") not in (TW_INDEX_DATASET, TW_MARKET_BREADTH_DATASET)
+               for r in bundle.items):
+            raise SourceEvidenceError("backfill trade date or dataset mismatch")
+        row = rows[0]
+        self._regime_market_row(str(row["id"]), row, {})
+        for group in BREADTH_GROUPS:
+            counts = row[group]
+            if counts["limit_up"] > counts["advancers"] or counts["limit_down"] > counts["decliners"]:
+                raise SourceEvidenceError(f"invalid {group} limit count exceeds total")
+        return replace(bundle, items=(row,))
 
     @staticmethod
     def _regime_market_row(item_id: str, row: Mapping[str, Any], metadata: Mapping[str, Any]) -> dict[str, Any]:
@@ -6431,6 +6487,8 @@ class CollectorBundleAdapter:
         # Called only by the native delivery acknowledgement, after the
         # scheduler/pipeline's existing persistence checks. Raw caching and
         # legacy eager pulls never create this receipt.
+        if bundle.breadth_backfill_day:
+            return  # the committed keyed row binds the manifest, no raw cache to seal
         bundle_dir = self._raw_bundle_path(bundle)
         component = bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX)
         if component and not bundle_dir.is_dir():
@@ -7357,6 +7415,20 @@ class CollectorBundleAdapter:
         connector for the same trade date are matched by content_sha256 and size
         against that earlier bundle's local raw file. No network raw reads are made.
         """
+        if day := bundle.breadth_backfill_day:
+            from ..daily_bars_store import keyed_dataset_store
+
+            store = keyed_dataset_store(self._raw_root(), TW_MARKET_BREADTH_DATASET)
+            if store is None or not store.verify_partition(day)["verified"]:
+                return False
+            digest = _manifest_sha(bundle.manifest)
+            for record in store.records(day):
+                for version in (record, *record.get("breadth_versions", ())):
+                    collector = version["metadata"].get("collector", {})
+                    if (version["connector_id"] == self.connector_id
+                            and collector.get("manifest_sha256") == digest):
+                        return True
+            return False
         root = self._raw_bundle_path(bundle)
         if bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX):
             # No listed row left to store is proven by the store itself. Otherwise (the symbol list
@@ -7416,6 +7488,8 @@ class CollectorBundleAdapter:
 
     def _write_raw(self, plan: Sequence[tuple[VerifiedBundle, Mapping[str, Any]]], records: Sequence[SourceRecord]) -> None:
         for bundle, _ in plan:
+            if bundle.breadth_backfill_day:
+                continue
             if bundle.run_id.startswith(VOLUME_COMPONENT_RUN_PREFIX) and bundle.status != "complete":
                 raise SourceEvidenceError(
                     f"collector bundle volume components must have status 'complete', got {bundle.status!r}"

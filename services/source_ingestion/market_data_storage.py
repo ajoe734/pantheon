@@ -109,10 +109,10 @@ def feature_files_enabled(env: Mapping[str, str] | None = None) -> bool:
 def normalized_dataset_base(root: str | Path, dataset: str, *, env: Mapping[str, str] | None = None) -> Path:
     """Directory a reader scans for ``date=*/<file>.jsonl[.gz]`` of a dataset. Declared 6A datasets
     resolve to the keyed store when ``PANTHEON_KEYED_DATASET_READER=keyed``; everything else (and the
-    default) is the run-file tree. Both trees hold the same record shape."""
+    default) is the run-file tree, except breadth, whose history exists only in keyed."""
     from .daily_bars_store import KEYED_DATASETS, keyed_dataset_dir
 
-    if keyed_dataset_reader_mode(env) == "keyed" and dataset in KEYED_DATASETS:
+    if dataset == "tw_market_breadth_daily" or (keyed_dataset_reader_mode(env) == "keyed" and dataset in KEYED_DATASETS):
         return keyed_dataset_dir(root, dataset)
     return Path(root) / "normalized" / dataset
 
@@ -285,6 +285,7 @@ class MarketDataStorageManifest:
     created_at: str = field(default_factory=utc_now_iso)
     schema_version: str = "market_data_storage_manifest.v1"
     skipped_not_listed_count: int = 0
+    skipped_index_rows: int = 0
     unchanged_company_profile_venues: tuple[str, ...] = ()
     skipped_unchanged_fundamentals_count: int = 0
     # Keyed partitions of this run refused by their section 6A day budget (dual mode: the run files were written).
@@ -342,6 +343,7 @@ class MarketDataStorageManifest:
                 "feature_ref_count": len(self.feature_refs),
                 "normalized_row_count": sum(int(ref.get("row_count") or 0) for ref in self.normalized_refs),
                 "skipped_not_listed_count": self.skipped_not_listed_count,
+                **({"skipped_index_rows": self.skipped_index_rows} if self.skipped_index_rows else {}),
                 **unchanged,
                 **skipped_fund,
             },
@@ -1187,6 +1189,7 @@ class MarketDataStorageWriter:
                             )
                     aux_handled_slugs.add(dataset_slug)
 
+            skipped_index_rows = 0
             for (dataset, run_date), dataset_records in sorted(grouped.items()):
                 dataset_slug = _slug(dataset)
                 if dataset_slug in aux_handled_slugs:
@@ -1194,7 +1197,25 @@ class MarketDataStorageWriter:
                 if skip_daily_run_files and dataset_slug == _slug(_DAILY_BAR_DATASET):
                     continue  # daily_bars (dual write below) is the only store of this dataset
 
-                if keyed_mode != "run_files" and dataset_slug in KEYED_DATASETS:
+                if dataset_slug == "tw_market_breadth_daily" and any(
+                    (r.metadata.get("collector") or {}).get("source_id") == "collector-tw-twse-index-breadth"
+                    for r in dataset_records
+                ):
+                    # The reader always needs keyed breadth, including on a daily run.
+                    # Write a mixed day together, then keep only scheduled rows for dual writes.
+                    self._write_keyed(dataset_slug, run_date, dataset_records, ingest_run_id=result.run.ingest_run_id,
+                                      fail_closed=True, receipts=keyed_receipts)
+                    scheduled = []
+                    for record in dataset_records:
+                        collector = record.metadata.get("collector") or {}
+                        if "skipped_index_rows" in collector:
+                            skipped_index_rows += collector["skipped_index_rows"]
+                        else:
+                            scheduled.append(record)
+                    dataset_records = scheduled
+                    if not scheduled or keyed_mode == "keyed_only":
+                        continue
+                elif keyed_mode != "run_files" and dataset_slug in KEYED_DATASETS:
                     self._write_keyed(dataset_slug, run_date, dataset_records, ingest_run_id=result.run.ingest_run_id,
                                       rejections=keyed_rejections, receipts=keyed_receipts)
                     if keyed_mode == "keyed_only":
@@ -1307,6 +1328,7 @@ class MarketDataStorageWriter:
             skipped_not_listed_count=skipped_not_listed,
             unchanged_company_profile_venues=unchanged_venues,
             skipped_unchanged_fundamentals_count=skipped_fundamentals,
+            skipped_index_rows=skipped_index_rows,
             keyed_rejections=tuple(keyed_rejections),
             keyed_receipts=tuple({k: v for k, v in r.items() if k != "_keys"} for r in keyed_receipts.values()),
         )
