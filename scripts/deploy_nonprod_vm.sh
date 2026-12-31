@@ -9333,8 +9333,8 @@ post_up_stage_services() {
     projector_recreate) echo "loop-run-projector-scheduler" ;;
     projection_bootstrap) echo "postgres" ;;
     paper_principal_issuer) echo "dev-paper-principal-issuer" ;;
-    search_dependency_prestart) echo "search-svc" ;;
-    bff_recreate|bff_lifecycle_readiness|bff_source_sha|bff_auth_gate|ppl_alloc_009_proof_gate) echo "operator-bff" ;;
+    bff_dependency_prestart) echo "" ;;
+    bff_cutover|bff_recreate|bff_lifecycle_readiness|bff_source_sha|bff_auth_gate|ppl_alloc_009_proof_gate) echo "operator-bff" ;;
     source_refresh_readback) echo "source-ingest" ;;
     steady_service_baseline|candidate_image_seal|source_refresh_active_symbols|docker_compose_up|retire_dormant_profiles|caddy_ingress|exact_component_deployment|bff_exact_component_deployment|evolution_daily_sweep|paper_fleet|trade_journey_residual) echo "" ;;
     *) echo "" ;;
@@ -9487,28 +9487,84 @@ start_dev_paper_principal_issuer() {
   [[ "${issuer_sha}" == "${PANTHEON_DEPLOY_SHA}" ]] || { info "issuer exact source identity mismatch"; return 1; }
 }
 
-prepare_dev_root_search_dependency() {
-  local wt="${PANTHEON_DEV_SEARCH_PRESTART_WAIT_TIMEOUT_SECONDS:-660}" plan=""
-  [[ "${wt}" =~ ^[1-9][0-9]*$ ]] && (( wt <= 1800 )) || { info "invalid PANTHEON_DEV_SEARCH_PRESTART_WAIT_TIMEOUT_SECONDS=${wt}" >&2; return 1; }
+wait_for_dev_compose_completed_successfully() {
+  local wt="$1" dl svc cid st ec p="${PANTHEON_DEV_COMPOSE_COMPLETED_POLL_SECONDS:-1}"
+  shift; dl=$(( $(date +%s) + wt ))
+  for svc in "$@"; do
+    while :; do
+      cid="$(with_dev_root_compose_env run_dev_candidate_compose ps -a -q "$svc" 2>/dev/null | head -n1 || true)"
+      if [[ -n "$cid" ]]; then
+        read -r st ec < <(docker inspect --format "{{.State.Status}} {{.State.ExitCode}}" "$cid" 2>/dev/null || echo "unknown 1")
+        [[ "$st" == exited && "$ec" == 0 ]] && break
+        [[ "$st" == exited || "$st" == dead ]] && { info "dep $svc exited ($st:$ec)" >&2; return 1; }
+      fi
+      (( $(date +%s) >= dl )) && { info "dep $svc completion timeout (${wt}s)" >&2; return 1; }
+      sleep "$p"
+    done
+  done
+}
+
+prepare_dev_root_bff_dependencies() {
+  DEV_ROOT_BFF_CUTOVER_SKIP=false
+  local wt="${PANTHEON_DEV_BFF_DEPS_PRESTART_WAIT_TIMEOUT_SECONDS:-${PANTHEON_DEV_SEARCH_PRESTART_WAIT_TIMEOUT_SECONDS:-660}}" plan="" k v ok=0
+  local -a a=()
+  [[ "$wt" =~ ^[1-9][0-9]*$ ]] && (( wt <= 1800 )) || { info "invalid wait timeout=$wt" >&2; return 1; }
   plan="$(with_dev_root_compose_env run_dev_candidate_compose config --format json 2>/dev/null | python3 -c '
-import json, sys
-s = (json.load(sys.stdin) or {}).get("services") or {}
-if "search-svc" not in s or "operator-bff" not in s: print("skip:service_absent"); sys.exit(0)
-dm = lambda n: (lambda r: {x: {} for x in r} if isinstance(r, list) else r if isinstance(r, dict) else {})((s.get(n) or {}).get("depends_on"))
-if "search-svc" not in dm("operator-bff"): print("skip:not_bff_dependency"); sys.exit(0)
-seen, st = set(), ["search-svc"]
-while st:
-    for d in dm(st.pop()):
-        if d == "operator-bff": raise SystemExit("search-svc transitively depends on operator-bff; refusing pre-start")
-        if d not in seen: seen.add(d); st.append(d)
-print("prestart:" + ",".join(sorted(seen)))
+import json,sys
+s=(json.load(sys.stdin) or {}).get("services") or {}
+if "operator-bff" not in s: print("skip:service_absent"); sys.exit(0)
+dm=lambda n:(lambda r:{x:{"condition":"service_started","required":True} for x in r} if isinstance(r,list) else r if isinstance(r,dict) else {})((s.get(n) or {}).get("depends_on"))
+dd=dm("operator-bff")
+if not dd: print("skip:no_bff_dependencies"); sys.exit(0)
+cm={"service_healthy":"h","service_completed_successfully":"c","service_started":"s"}
+b={r+c:[] for r in "ro" for c in "hcs"}; oa,tg=[],[]
+for d,cfg in sorted(dd.items()):
+    cfg=cfg if isinstance(cfg,dict) else {}
+    req,cond=cfg.get("required",True),cfg.get("condition") or "service_started"
+    if not isinstance(req,bool): raise SystemExit(f"invalid required on {d}")
+    if cond not in cm: raise SystemExit(f"unsupported condition on {d}: {cond}")
+    if d not in s:
+        if req: raise SystemExit(f"required dependency {d} absent")
+        oa.append(d); continue
+    tg.append(d); b[("r" if req else "o")+cm[cond]].append(d)
+seen=set()
+for rt in tg:
+    st=[rt]
+    while st:
+        for d in dm(st.pop()):
+            if d=="operator-bff": raise SystemExit(f"{rt} transitively depends on operator-bff")
+            if d in s and d not in seen: seen.add(d); st.append(d)
+if not tg: print("skip:optional_only_absent"); sys.exit(0)
+for k,v in b.items():
+    if v: print(k+"="+",".join(v))
+if oa: print("oa="+",".join(oa))
 ')" || return $?
-  case "${plan}" in
-    skip:*) info "search-svc pre-start skipped (${plan#skip:})"; return 0 ;;
-    prestart:*) info "pre-starting candidate search-svc and dependencies (${plan#prestart:}) before operator-bff replacement (wait_timeout=${wt}s)" ;;
-    *) info "unable to verify search-svc compose dependency order" >&2; return 1 ;;
+  case "$plan" in
+    skip:service_absent) DEV_ROOT_BFF_CUTOVER_SKIP=true; info "bff deps skipped (service_absent)"; return 0 ;;
+    skip:*) info "bff deps skipped (${plan#skip:})"; return 0 ;;
   esac
-  with_dev_root_compose_env run_dev_candidate_compose up -d --wait --wait-timeout "${wt}" search-svc
+  while IFS== read -r k v; do
+    [[ -n "$k" ]] || continue; ok=1; IFS=, read -r -a a <<< "$v"
+    case "$k" in
+      oa) info "skipping absent optional BFF deps: ${a[*]}" ;;
+      rh) with_dev_root_compose_env run_dev_candidate_compose up -d --wait --wait-timeout "$wt" "${a[@]}" || return $? ;;
+      rc) with_dev_root_compose_env run_dev_candidate_compose up -d "${a[@]}" && wait_for_dev_compose_completed_successfully "$wt" "${a[@]}" || return $? ;;
+      rs) with_dev_root_compose_env run_dev_candidate_compose up -d "${a[@]}" || return $? ;;
+      oh) with_dev_root_compose_env run_dev_candidate_compose up -d --wait --wait-timeout "$wt" "${a[@]}" || info "warning: optional BFF deps (${a[*]}) not healthy; continuing" ;;
+      oc) (with_dev_root_compose_env run_dev_candidate_compose up -d "${a[@]}" && wait_for_dev_compose_completed_successfully "$wt" "${a[@]}") || info "warning: optional BFF deps (${a[*]}) not completed; continuing" ;;
+      os) with_dev_root_compose_env run_dev_candidate_compose up -d "${a[@]}" || info "warning: optional BFF deps (${a[*]}) not started; continuing" ;;
+      *) info "invalid dependency plan" >&2; return 1 ;;
+    esac
+  done <<< "$plan"
+  (( ok )) || { info "empty dependency plan" >&2; return 1; }
+}
+
+cutover_dev_root_operator_bff() {
+  [[ "${DEV_ROOT_BFF_CUTOVER_SKIP:-false}" == true ]] && { info "bff cutover skipped (service_absent)"; return 0; }
+  local wt="${PANTHEON_DEV_BFF_CUTOVER_WAIT_TIMEOUT_SECONDS:-180}"
+  [[ "$wt" =~ ^[1-9][0-9]*$ ]] && (( wt <= 1800 )) || { info "invalid bff cutover timeout=$wt" >&2; return 1; }
+  with_dev_root_compose_env run_dev_candidate_compose up -d operator-bff || return $?
+  with_dev_root_compose_env run_dev_candidate_compose up -d --no-deps --no-recreate --wait --wait-timeout "$wt" operator-bff
 }
 
 # The FE restore-sealed action exits before the FE controller's own expected
@@ -9767,8 +9823,10 @@ case "${PANTHEON_DEPLOY_COMPONENT}" in
         "$@"
     }
     cleanup_stale_compose_replacement_containers
-    prepare_dev_root_search_dependency \
-      || rollback_dev_bff_on_failure "search_dependency_prestart"
+    prepare_dev_root_bff_dependencies \
+      || rollback_dev_bff_on_failure "bff_dependency_prestart"
+    cutover_dev_root_operator_bff \
+      || rollback_dev_bff_on_failure "bff_cutover"
     with_dev_root_compose_env \
       run_dev_candidate_compose up -d \
       || rollback_dev_bff_on_failure "docker_compose_up"
