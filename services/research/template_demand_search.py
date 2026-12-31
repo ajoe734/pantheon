@@ -474,9 +474,9 @@ def unserved_gate_market_datasets(
     return tuple(sorted({ds for ds, _ in pairs if ds and ds not in available}))
 
 
-def _finance_symbols(symbols: Sequence[str], registry: Mapping[str, Mapping[str, str]],
+def _finance_symbols(symbols: Sequence[str], allowlist: Mapping[str, Mapping[str, Any]],
                      store_path: Path) -> list[str]:
-    """Filers the newest stored official list of their venue marks as finance and insurance.
+    """Listed filers the newest stored official list of their venue marks as finance and insurance.
 
     A company without a readable classification is not in the result, so it stays required.
     """
@@ -487,7 +487,7 @@ def _finance_symbols(symbols: Sequence[str], registry: Mapping[str, Mapping[str,
     finance = []
     for symbol in symbols:
         code = bare_symbol(symbol)
-        venue = registry[code]["venue"]
+        venue = allowlist[code]["venue"]
         if venue not in codes:
             try:
                 codes[venue] = latest_stored_industry_codes(store_path, venue) or {}
@@ -531,7 +531,9 @@ def _fundamental_universe(symbols: Collection[str], store_path: Path) -> dict[st
             unknown.append(symbol)
     return {"listing_date": state.last_success_date, "filers": filers,
             "non_filers": non_filers, "unknown_symbols": unknown,
-            "finance": _finance_symbols(filers, state.ordinary_share_registry, store_path)}
+            # The registry keeps a company's first venue and delisted names, so classify listed ones only.
+            "finance": _finance_symbols([s for s in filers if state.is_listed(bare_symbol(s))],
+                                        state.allowlist, store_path)}
 
 
 def _attach_market_fundamentals(

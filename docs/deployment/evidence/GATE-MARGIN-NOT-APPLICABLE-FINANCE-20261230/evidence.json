@@ -5,15 +5,16 @@
   "evidence_type": "functional_source_only",
   "hosted_verification": "not performed; left to the operator acceptance task (no VM/SSH access, no operator keys read)",
   "behaviour": {
-    "rule": "tw_quarterly_statements.gross_margin and operating_margin do not apply to a filer whose newest stored official classification code is 17 (finance and insurance)",
+    "rule": "tw_quarterly_statements.gross_margin and operating_margin do not apply to a currently listed filer (venue from the newest listing allowlist) whose newest stored official classification code is 17 (finance and insurance)",
     "gap_reason": "a remaining gap carries :not_applicable=<symbols>; a boundary emptied by the exclusion stays held as coverage=0/0",
     "no_invented_values": "finance filers get no margin series; margin cards exclude them from the candidate pool (fundamentals_not_applicable) and from the PIT history measurement",
+    "absent_from_latest_list": "a filer no longer on the newest listing is not classified and keeps its filing obligation",
     "unchanged": "gate thresholds, trial budgets, availability lags, benchmark, price-only cards, eps/roe/revenue requirements, mixed daily inputs",
     "probe": "datasets.<dataset>.fields.<field>.not_applicable_symbols lists the symbols per field; a 0/0 hold counts as held, not as an invalid verdict"
   },
   "industry_source": {
     "listing_state_has_industry": false,
-    "read": "stored official classification normalized/tw_industry_classification via market_data_storage.latest_stored_industry_codes, one call per venue present among the filers",
+    "read": "stored official classification normalized/tw_industry_classification via market_data_storage.latest_stored_industry_codes, one call per venue present among the listed filers",
     "read_cost": "per _fundamental_universe call: parses the run files of the newest date partition for each venue; walks older partitions (retained lists are capped at 60 per venue) only when a venue has no list there",
     "local_measurement": {"companies": {"TWSE": 1100, "TPEx": 900}, "partition_bytes": 1020000, "ms_per_venue": {"TWSE": 42.2, "TPEx": 40.4}, "note": "synthetic lists on a loaded development host, not hosted data"},
     "other_callers": "services/source_ingestion/active_universe.py also calls _fundamental_universe, so it pays the same read; it uses only filers/non_filers/unknown_symbols and needs no change",
@@ -31,10 +32,14 @@
     "Clearing the margin gap does not by itself serve a card: other gaps such as monthly revenue 25/55 still hold it."
   ],
   "test_changes": "only additions to services/research/tests/test_gate_market_fundamentals.py (plus one import); no existing test or assertion changed",
+  "review_fix": {
+    "finding": "classification used the share registry venue, which keeps a company's first venue and delisted names",
+    "regression": "test_finance_classification_follows_the_latest_listing: two ListingState.apply_listing updates on the 55-filer shape; absent 2881 keeps margins at 53/54, TPEX to TWSE mover 2881 gives 53/53; both cases failed before the fix"
+  },
   "verification": {
     "interpreter": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider",
     "passed": {
-      "services/research/tests/test_gate_market_fundamentals.py": 73,
+      "services/research/tests/test_gate_market_fundamentals.py": 75,
       "services/research/tests/test_template_demand_search.py": 214,
       "services/research/tests/test_card_gate_evaluation_ready.py": 56,
       "services/research/vectorbt/test_adapter.py": 80,

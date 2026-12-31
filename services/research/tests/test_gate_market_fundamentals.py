@@ -3848,6 +3848,39 @@ def test_finance_margins_are_not_applicable_on_the_hosted_shape(tmp_path, monkey
     assert "not_applicable" not in gaps[(QUARTERLY, "roe")]
 
 
+@pytest.mark.parametrize("case", ["absent_from_latest_list", "moved_venue"])
+def test_finance_classification_follows_the_latest_listing(tmp_path, monkeypatch, case):
+    dataset, store, filers = _hosted_shape(tmp_path, monkeypatch)
+
+    def parsed(day, venue_of_2881):
+        venues = {s: "TPEX" if s == TPEX_FILER else "TWSE" for s in ["0050.TW", *filers]}
+        venues["2881.TW"] = venue_of_2881
+        return [listing.ParsedListing(venue, day, tuple(listing.ListingRow(
+            listing.bare_symbol(s), venue, "fixture", "CEOGEU" if s == "0050.TW" else "ESVUFR", False)
+            for s, v in venues.items() if v == venue)) for venue in ("TWSE", "TPEX")]
+
+    # Two daily updates: the share registry keeps the first venue and every symbol ever listed.
+    state = listing.ListingState()
+    state.apply_listing(parsed("2026-01-05", "TPEX" if case == "moved_venue" else "TWSE"),
+                        listing_date="2026-01-05")
+    today = listing._taipei_today()
+    state.apply_listing(parsed(today, "TWSE" if case == "moved_venue" else None), listing_date=today)
+    state.save(tmp_path / listing.HOSTED_STATE_FILENAME)
+    assert state.is_listed("2881") is (case == "moved_venue")
+
+    market = tds.market_from_dataset(dataset, root=store)
+    gaps = _gaps(market, dataset, *((QUARTERLY, field) for field in MARGINS))
+    fields = market["fundamentals"][QUARTERLY]["fields"]
+    for field in MARGINS:
+        if case == "moved_venue":
+            assert fields[field]["coverage"] == "53/53"
+            assert gaps == {}
+        else:
+            gap = gaps[(QUARTERLY, field)]
+            assert (gap["covered"], gap["boundary"], gap["uncovered_symbols"]) == (53, 54, ["2881.TW"])
+            assert gap["not_applicable"] == ["2891.TW"]
+
+
 @pytest.mark.parametrize("case", ["no_industry_file", "industry_unknown", "other_industry", "stale_listing"])
 def test_margin_still_holds_without_a_finance_classification(tmp_path, monkeypatch, case):
     kwargs: dict[str, Any] = {}
