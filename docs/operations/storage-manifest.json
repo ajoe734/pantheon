@@ -9014,6 +9014,24 @@
    "readers": [
     "scripts/measure_hosted_storage.py"
    ],
+   "taifex_ssf_contracts": {
+    "task": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
+    "kind": "runtime_budget",
+    "owner": "source_ingestion (market-data)",
+    "pattern": "market_data_store/{keyed,raw/<source>,normalized}/taifex_ssf_contracts/date=*/",
+    "writer": "MarketDataStorageWriter.write_run stores snapshot_empty_underlyings, snapshot_record_count, snapshot_market_date and the ssf-empty tombstone symbol.",
+    "cadence": "One scheduled session per trading day, plus catch-up, forced and replay ingests.",
+    "count_at_hosted_scale": "Unmeasured. Model one current keyed part and manifest per session. Default dual mode also writes one raw and one normalized file per run ID and date.",
+    "size": "Offline sample from #9453 with 76 contracts x 5 rows measured 89273 B compressed for the keyed part. Repeated contract lists can grow quadratically. Hosted and run-file bytes unknown.",
+    "growth_per_day": "At sample scale about 0.09 MB plus metadata per new session. Same-date keyed rewrites replace the generation. Add the raw and normalized bytes for each new dual run, including retries with new IDs.",
+    "cap": "Keyed writer refuses and unlinks a candidate above 100000 B compressed per date before publication. Readback requires keyed proof. Dual run files can still be written. TAIFEX_SSF_MAX_RECORDS limits the provider run to 5000 records. No verified run-file byte or aggregate count cap.",
+    "cleanup": "Old parts removed after manifest swap. Keyed dates older than 750 calendar days are eligible for retention sweeping subject to pins and deletion safeguards. No verified automatic cleanup or expiry of SSF run files.",
+    "bound_status": "unbounded",
+    "bound_proof": {
+     "file": "services/source_ingestion/daily_bars_store.py",
+     "contains": "retention=750, budget=int(0.1 * _MB)"
+    }
+   },
    "taiex_replay": {
     "task": "COLLECTOR-TAIEX-BUNDLE-PROVENANCE-REPLAY-20261230",
     "pattern": "market_data_store/{raw/collector-tw-twse-taiex-history,normalized}/tw_index_daily/date=YYYY-MM-DD/<ingest_run_id>.jsonl",
@@ -9482,6 +9500,66 @@
    "bound_proof": {
     "file": "scripts/git/auto_integrator.py",
     "contains": "PR_CACHE_MAX_BYTES = 131072"
+   }
+  },
+  {
+   "name": "Source-ingest scheduler tick run identities",
+   "task": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
+   "kind": "container_log",
+   "owner": "source_ingestion (market-data)",
+   "register_class": "RC3",
+   "pattern": "source-ingest-scheduler stdout",
+   "writer": "controller_worker.run_controller_loop emits ran_frontier_runs and ran_ingest_run_ids on the existing JSON tick line.",
+   "cadence": "Default interval 60 s. Successful ticks include both arrays, even when empty. Failed ticks include only populated arrays from the available schedule.",
+   "count_at_hosted_scale": "Unmeasured. One log stream per container. One binding per selected ran item and one ID per nonempty run ID. Nominal 1440 ticks/day at 60 s, subject to overrides, work duration and retries.",
+   "size": "About 271 B per ran item in #9453. Two empty fields add 47 B to a compact success line. Hosted log bytes unknown.",
+   "growth_per_day": "Estimate 271 B x daily ran items plus empty-tick overhead (67680 B for 1440 idle successes). Excludes other tick fields and log framing.",
+   "cap": "No Compose logging limit or verified aggregate byte or time limit. Tick and concurrency settings do not bound retained logs.",
+   "cleanup": "Local container logs follow container removal. No independent rotation or expiry verified.",
+   "bound_status": "unbounded",
+   "bound_proof": {
+    "file": "services/source_ingestion/controller_worker.py",
+    "contains": "\"ran_frontier_runs\": _extract_ran_frontier_runs("
+   }
+  },
+  {
+   "name": "Bounded source refresh scheduler log copy",
+   "task": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
+   "kind": "temporary_file",
+   "owner": "nonprod deployment / source_ingestion",
+   "register_class": "RC3",
+   "pattern": "${evidence_dir}/scheduler.log",
+   "writer": "verify_bounded_source_refresh_readback redirects docker logs including stderr into its mktemp directory.",
+   "cadence": "Once per bounded refresh readback reaching log capture with the scheduler profile enabled.",
+   "count_at_hosted_scale": "One temporary file per active capture. Hosted invocations and concurrency unmeasured.",
+   "size": "One full scheduler log dump per capture, possibly partial on error. Hosted bytes unknown.",
+   "growth_per_day": "Bytes written equal the sum of dump sizes. Normally 0 B retained after cleanup. Each interruption may leave one copy.",
+   "cap": "No tail or byte limit on capture. Peak bytes depend on log volume and concurrent checks.",
+   "cleanup": "Explicit removal of the evidence directory on handled failure and success. No guaranteed expiry for interrupted copies.",
+   "bound_status": "unbounded",
+   "bound_proof": {
+    "file": "scripts/deploy_nonprod_vm.sh",
+    "contains": "docker logs \"${scheduler_container_id}\" > \"${evidence_dir}/scheduler.log\" 2>&1"
+   }
+  },
+  {
+   "name": "FinMind broker first damaged generation",
+   "task": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
+   "kind": "quarantine",
+   "owner": "source_ingestion (market-data)",
+   "register_class": "RC3",
+   "pattern": "market_data_store/keyed/tw_broker_top/_damaged/date=*/",
+   "writer": "_BrokerStore._keep_damaged copies existing partition files and manifest.json before replacement.",
+   "cadence": "Only on broker writes when strict read fails and recovery cannot reproduce the committed rows and digest.",
+   "count_at_hosted_scale": "Unmeasured. Expect zero normally. One directory per affected session with available source files. An existing directory is never overwritten.",
+   "size": "Hosted bytes unknown. Estimate up to 6000000 B of normally budgeted compressed data plus manifest per session. Copying damaged files does not recheck their size.",
+   "growth_per_day": "Normally 0 B. Add actual copied bytes and metadata per newly quarantined session, less released copies.",
+   "cap": "One first generation per session until release. No enforced quarantine byte cap or total session limit. Active partition and backfill budgets cover separate data.",
+   "cleanup": "Backfill and whole-market writers call release_damaged after replacement passes completeness checks. Removal is best effort. The 750-day keyed sweep does not cover quarantine. Incomplete replacements or failed removals have no verified expiry and need coordinator follow-up.",
+   "bound_status": "unbounded",
+   "bound_proof": {
+    "file": "services/source_ingestion/finmind_broker_backfill.py",
+    "contains": "def _keep_damaged(self, manifest):"
    }
   }
  ]
