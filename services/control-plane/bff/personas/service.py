@@ -57,7 +57,7 @@ from services.control_plane.cron.persona_cron_registrar import (
 from services.control_plane.bff.core.owner_reads import (
     ReadSnapshots, authorization as owner_authorization, cached_owner_call,
     request_read_scope, selected_tenant, shared_persona_directory_list, submit_owner_read,
-    reusable_read_snapshot, read_model_snapshot, cockpit_read_reuse,
+    reusable_read_snapshot, read_model_snapshot, cockpit_read_reuse, verified_caller_tenant,
 )
 from ..tools_integrations.capability_catalog import tool_records, skill_records
 
@@ -10706,11 +10706,9 @@ def _pm12_exclusion_telemetry_refs(
     now and before the quarter ends. Anything unproven is not cited.
     """
     refs: List[Dict[str, Any]] = []
-    tenant = selected_tenant.get()
-    binding_id = str(row.get("runtime_binding_id") or "")
     now = datetime.now(timezone.utc)
     end = _audit_datetime(quarter_window.get("end_exclusive_at"))
-    if not tenant or not binding_id or end is None:
+    if end is None:
         return refs
     for runtime_id in runtime_ids:
         record = telemetry_cache.get(runtime_id)
@@ -10736,7 +10734,14 @@ def _pm12_exclusion_telemetry_refs(
 
 def _pm12_summary_owned_by_row(record: Dict[str, Any], row: Dict[str, Any]) -> bool:
     """The summary names the caller's tenant and the row's binding, or a lineage holding both."""
-    tenant = selected_tenant.get()
+    if owner_authorization.get():
+        try:
+            tenant = verified_caller_tenant()
+        except Exception:
+            # An unverified header cannot establish ownership of a ledger.
+            return False
+    else:
+        tenant = selected_tenant.get()
     binding_id = str(row.get("runtime_binding_id") or "")
     record_binding = str(record.get("runtime_binding_id") or record.get("binding_id") or "")
     return bool(

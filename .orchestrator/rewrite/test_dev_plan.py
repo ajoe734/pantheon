@@ -833,7 +833,7 @@ def test_log_failure_leaves_original_untouched(sandbox, monkeypatch):
     refused(journal, {"brief": "extra"})
 
 
-def admitted_task(monkeypatch, *, work="functional", persist=True, tool=False):
+def admitted_task(monkeypatch, *, work="functional", persist=True, tool=False, **spec):
     """Exercise the native signed intake and its durable admission with test-only keys."""
     from development_bridge import dev_bridge_dispatcher as dispatcher
     from development_bridge import dev_bridge_signer as signer
@@ -846,7 +846,7 @@ def admitted_task(monkeypatch, *, work="functional", persist=True, tool=False):
         documents=[{"path": "docs/design.md", "sourceRefs": ["design"]}],
         tasks=[dict(id="source", owner="Codex", reviewer="Antigravity", title="Add search filter",
                     targetRepo="pantheon", artifacts=["services/search/filter.py"],
-                    acceptance=["preserve defaults"], summary="Filter", phase="Development")],
+                    acceptance=["preserve defaults"], summary="Filter", phase="Development") | spec],
         **({"tool_capability_intake": {"request_id": "sample"}} if tool else {}),
     )
     keys = {"fixture": os.urandom(32)}
@@ -1831,24 +1831,31 @@ def test_returned_scope_refuses_unsafe_resume(returned_scope, sandbox, deny):
     refused(journal, dict(artifacts=task["artifacts"] + files, next="Repair both tests"), resolve_scope=True)
 
 
-def test_external_board_returned_scope(returned_scope, monkeypatch, tmp_path):
+@pytest.mark.parametrize("deny", [None, "unrequested"])
+def test_external_board_returned_scope(returned_scope, monkeypatch, tmp_path, deny):
+    journal, before, files = returned_scope
+    before = attach_signed_source(monkeypatch, journal)
     board = manager(monkeypatch)
     from plan import digest, revision
     import recovery_evidence
 
-    journal, before, files = returned_scope
     source, = before["tasks"]
     key = source["id"]
     assert recovery_evidence.historical(api, before, source)
     plan = dict(id=key, include=files, resume=True, next="Repair both tests", reason="Admit omitted tests",
                 cleared={"1-" + digest(before["blockers"][0])[:12]: "Both requested tests verified"})
     expected = {key: revision(before, key)}
-    if source.get("github_review_bridge"):
+    reviewed = bool(source.get("github_review_bridge"))
+    # Only the observed external adapters are expected to refuse nonempty include.
+    adapter = hashlib.sha256(Path(recovery_evidence.__file__).read_bytes()).hexdigest()
+    legacy = (legacy_return_adapter() if reviewed
+              else adapter == "7c981622bb916875dcfb1d1a8521dc6ea8bdc8bbbc7ba215456a27a981553ea6")
+    if legacy and deny:
+        pytest.skip("legacy adapter refuses the legal request. Its denial is asserted by the case without an extra file")
+    if legacy and reviewed:
         assert_board_return_denial(board, tmp_path, journal, before, expected, plan)
         return
-    # Only the observed external adapter is expected to refuse nonempty include.
-    adapter = hashlib.sha256(Path(recovery_evidence.__file__).read_bytes()).hexdigest()
-    if adapter == "7c981622bb916875dcfb1d1a8521dc6ea8bdc8bbbc7ba215456a27a981553ea6":
+    if legacy:
         history = api.load_logs()
         with pytest.raises(ValueError, match="retain active or unverified return") as denial:
             board.commit(config(tmp_path), expected, [plan])
@@ -1856,12 +1863,10 @@ def test_external_board_returned_scope(returned_scope, monkeypatch, tmp_path):
         assert "bind_return" in frames and "apply_dev_plan" not in frames
         assert store.load_snapshot(journal)["state"] == before and api.load_logs() == history
         return
-    result = board.commit(config(tmp_path), expected, [plan])
-    saved = store.load_snapshot(journal)["state"]
-    assert saved["tasks"] == [result[key]] and result[key]["artifacts"] == source["artifacts"] + files
-    assert result[key]["generation"] == 2 and result[key]["status"] == "in_progress"
-    assert "review_requeue_intent" not in result[key] and saved["blockers"][0]["status"] == "resolved"
-    assert_one_launch(journal, monkeypatch)
+    queued = assert_board_return_resume(board, tmp_path, monkeypatch, journal, before, expected, plan,
+                                        added=files, deny=deny)
+    if not deny:
+        assert set(files) <= set(queued["target_files"])
 
 
 @pytest.mark.parametrize("path", ["tests/test_previous.py", "docs/operations/storage-manifest.json"])
@@ -3229,26 +3234,126 @@ def test_delivered_return_resumes_without_new_scope(sandbox, monkeypatch):
     assert [e["type"] for e in api.load_logs()].count("dev_plan_revised") == 1
 
 
-def test_external_board_delivered_return(sandbox, monkeypatch, tmp_path):
-    """The installed adapter still refuses this card before the native editor runs."""
-    # Build the board first: the adapter directory has its own supervisor module.
-    journal, before, _ = returned_delivery(sandbox, monkeypatch)
+@pytest.mark.parametrize("deny", [None, "unrequested"])
+def test_external_board_delivered_return(sandbox, monkeypatch, tmp_path, deny):
+    """A legacy adapter refuses this card before the native editor runs. A current one resumes it once."""
+    # Build the card first: the adapter directory has its own supervisor module.
+    journal, _, _ = returned_delivery(sandbox, monkeypatch)
+    before = attach_signed_source(monkeypatch, journal)
     board = manager(monkeypatch)
     from plan import digest, revision
 
     plan = dict(id="consumer", include=[AGENT_SYNC], resume=True, next="Sync dev", reason="Child delivered it",
                 cleared={"1-" + digest(before["blockers"][0])[:12]: "Child merge verified"})
-    assert_board_return_denial(board, tmp_path, journal, before, {"consumer": revision(before, "consumer")}, plan)
+    expected = {"consumer": revision(before, "consumer")}
+    if legacy_return_adapter():
+        if deny:
+            pytest.skip("legacy adapter refuses the legal request. Its denial is asserted by the case without an extra file")
+        assert_board_return_denial(board, tmp_path, journal, before, expected, plan)
+        return
+    queued = assert_board_return_resume(board, tmp_path, monkeypatch, journal, before, expected, plan,
+                                        added=[], delivered=[AGENT_SYNC], deny=deny)
+    if not deny:
+        assert AGENT_SYNC not in queued["target_files"]
+
+
+def legacy_return_adapter():
+    """Adapters observed to refuse a returned-review resume. Any other adapter must resume it."""
+    import plan as adapter
+
+    return hashlib.sha256(Path(adapter.__file__).read_bytes()).hexdigest() in {
+        "acf63b13e14b2f7b9f1351c13ba5c40572132977b7a0e0873ebd79567e7f9a72",
+        "79fdc14f46fea16545f764a418b699d8bdce9d723ffba0f7385a30a73e8a74f2",
+    }
+
+
+def attach_signed_source(monkeypatch, journal):
+    """Admit a signed source for the fixture's own card, keeping its roles, files and history."""
+    state = store.load_snapshot(journal)["state"]
+    task, = state["tasks"]
+    spec = {k: task[k] for k in ("id", "title", "owner", "reviewer", "artifacts", "acceptance")}
+    signed = admitted_task(monkeypatch, **spec)
+    # The signature also binds these obligations to the card.
+    task.update({k: signed[k] for k in ("dev_bridge", "target_repo", "summary_zh", "phase", "execution_resources")
+                 if k in signed})
+    store.append_state_commit(journal, state, source="isolated-test")
+    api.STATUS_FILE.write_text(json.dumps(state))
+    return store.load_snapshot(journal)["state"]
+
+
+def assert_board_return_resume(board, tmp_path, monkeypatch, journal, before, expected, plan, *,
+                               added, delivered=(), deny=None):
+    """One legal commit, two refused replays and one launch, or an untouched card for an extra file."""
+    source, = before["tasks"]
+    key = source["id"]
+    files = (journal, store._head_path(journal), api.STATUS_FILE, api.LOG_FILE, api.ORCHESTRATOR_STATE_FILE)
+
+    def contents():
+        return [p.read_bytes() if p.exists() else None for p in files]
+
+    initial = contents()
+    if deny:
+        extra = "tests/test_unrequested.py"
+        Path(extra).parent.mkdir(parents=True, exist_ok=True)
+        Path(extra).touch()
+        subprocess.run(["git", "add", "--", extra], check=True, timeout=10)
+        with pytest.raises(ValueError, match="^scope differs from worker request$"):
+            board.commit(config(tmp_path), expected, [plan | {"include": plan["include"] + [extra]}])
+        assert contents() == initial
+        return None
+
+    history = api.load_logs()
+    commits = journal.read_bytes()
+    result = board.commit(config(tmp_path), expected, [plan])
+    appended = journal.read_bytes()
+    assert appended.startswith(commits)
+    # One state transition, then the native acknowledgement of its audit outbox.
+    transition, acknowledgement = [json.loads(line) for line in appended[len(commits):].splitlines()]
+    assert [op["path"] for op in acknowledgement["delta"]["ops"]] == [["status_activity_outbox"]]
+    after = store.load_snapshot(journal)["state"]
+    assert store.apply_state_delta(before, transition["delta"])["tasks"] == after["tasks"]
+    saved, = after["tasks"]
+    assert result[key] == saved and after == json.loads(api.STATUS_FILE.read_text())
+
+    # Roles, brief, acceptance, signed source and review history are all part of this equality.
+    generation = api.task_assignment_generation(source)
+    row_expected = source | dict(status="in_progress", generation=generation + 1, next=plan["next"],
+                                 artifacts=source["artifacts"] + added, last_update=saved["last_update"])
+    receipt = row_expected.pop("review_requeue_intent")
+    row_expected.pop("waiting_for")
+    assert saved == row_expected and after["handoffs"] == before["handoffs"]
+    issue, = after["blockers"]
+    proof, = plan["cleared"].values()
+    assert issue == before["blockers"][0] | dict(status="resolved", resolution=proof,
+                                                resolved_at=issue["resolved_at"], resolved_by="Orchestrator")
+
+    logs = api.load_logs()
+    assert logs[:len(history)] == history
+    native, *notes, shared = logs[len(history):]
+    # A request settled without a new file also leaves the adapter's native note.
+    assert [(e["type"], e["task_id"]) for e in notes] == ([] if added else [("note", key)])
+    assert native["type"] == "dev_plan_revised" and shared["type"] == "supervisor_plan_revised"
+    assert native["task_id"] == shared["task_id"] == key
+    assert native["agent"] == shared["agent"] == "Orchestrator"
+    assert native["expected_sha256"] == api.task_mutation_cas_digest(source)
+    assert native["changes"]["review_requeue_intent"] == [receipt, None]
+    assert native["changes"]["generation"] == [source.get("generation"), generation + 1]
+    assert shared["cleared"] == plan["cleared"]
+    assert [d["path"] for d in native.get("scope_deliveries", [])] == list(delivered)
+
+    committed = contents()
+    for _ in range(2):
+        with pytest.raises(ValueError, match=f"^stale plan {key}$"):
+            board.commit(config(tmp_path), expected, [plan])
+        assert contents() == committed
+    queued = assert_one_launch(journal, monkeypatch)
+    assert queued["task_generation"] == saved["generation"] and queued["target_display_name"] == source["owner"]
+    assert not queued.get("review_requeue_intent_id")
+    assert queued["event_id"] != receipt["queue_event_id"] and queued["event_key"] != receipt["event_key"]
+    return queued
 
 
 def assert_board_return_denial(board, tmp_path, journal, before, expected, plan):
-    import plan as adapter
-
-    if hashlib.sha256(Path(adapter.__file__).read_bytes()).hexdigest() not in {
-        "acf63b13e14b2f7b9f1351c13ba5c40572132977b7a0e0873ebd79567e7f9a72",
-        "79fdc14f46fea16545f764a418b699d8bdce9d723ffba0f7385a30a73e8a74f2",
-    }:
-        pytest.skip("adapter changed; verify returned-review resume against it")
     issue, = before["blockers"]
     assert issue["requested_artifacts"] == plan["include"]
     assert issue["task_generation"] == before["tasks"][0]["review_requeue_intent"]["task_generation"]

@@ -10,6 +10,7 @@ so exact retries are harmless and divergent replays fail closed.
 from __future__ import annotations
 
 import codecs
+import errno
 import json
 import logging
 import math
@@ -1705,7 +1706,13 @@ def atomic_write_guard(
         yield directory_fd is not None
 
 
-def atomic_write_text(target: str | Path, text: str, *, encoding: str = "utf-8") -> None:
+def atomic_write_text(
+    target: str | Path,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    preserve_existing_temp: Callable[[Path], bool] | None = None,
+) -> None:
     """Durably replace ``target`` through one deterministic temp file.
 
     The temp file is removed on every exit path, so a failed write leaves no
@@ -1714,15 +1721,61 @@ def atomic_write_text(target: str | Path, text: str, *, encoding: str = "utf-8")
     cross-process directory flock spans opening the temp file through
     ``os.replace`` and ``finally`` cleanup so cooperating cleaners using
     ``atomic_write_guard`` cannot unlink in-flight writes or newly committed
-    targets.
+    targets.  When ``preserve_existing_temp`` is supplied, an existing temp
+    file is inspected under the same lock: non-regular, preserved, or changed
+    files raise ``FileExistsError`` untouched, and only a temp created by this
+    call is removed in ``finally``.
     """
 
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = atomic_temp_path(target)
     with _atomic_write_dir_guard(target.parent, blocking=True) as directory_fd:
+        should_cleanup_temp = preserve_existing_temp is None
         try:
-            with temporary.open("w", encoding=encoding) as handle:
+            if preserve_existing_temp is None:
+                handle = temporary.open("w", encoding=encoding)
+            else:
+                try:
+                    existing_stat: os.stat_result | None = os.lstat(temporary)
+                except FileNotFoundError:
+                    existing_stat = None
+                if existing_stat is not None:
+                    if not stat.S_ISREG(existing_stat.st_mode):
+                        raise FileExistsError(
+                            errno.EEXIST,
+                            "preserved non-regular temp file",
+                            str(temporary),
+                        )
+                    if preserve_existing_temp(temporary):
+                        raise FileExistsError(
+                            errno.EEXIST,
+                            "preserved existing temp file",
+                            str(temporary),
+                        )
+                    if not _stat_matches(os.lstat(temporary), existing_stat):
+                        raise FileExistsError(
+                            errno.EEXIST,
+                            "preserved changed temp file",
+                            str(temporary),
+                        )
+                    os.unlink(temporary)
+                fd = os.open(
+                    temporary,
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                    0o666,
+                )
+                should_cleanup_temp = True
+                try:
+                    handle = os.fdopen(fd, "w", encoding=encoding)
+                except Exception:
+                    os.close(fd)
+                    raise
+            with handle:
                 handle.write(text)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -1730,10 +1783,11 @@ def atomic_write_text(target: str | Path, text: str, *, encoding: str = "utf-8")
             if directory_fd is not None:
                 os.fsync(directory_fd)
         finally:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if should_cleanup_temp:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 class AtomicJsonRecordStore:
