@@ -1,0 +1,55 @@
+{
+  "task_id": "PERSONA-TOOL-R1-CHILD-BUDGET-READBACK-20261231",
+  "register_class": "RC2 WP2.3 Persona tool R1, problem-register.md L1569–1570, continuing #9484, #9524 and #9549",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "source_base": "36ca5c4c77a8b24e7c420b06c79e37aaf342a30d",
+  "source_under_test": "806e2e38613f695933a33044aa8612daedf2e5ec",
+  "incident": "Coordinator brief for 2026-12-31 10:00 UTC, BE 383dc342a2, run 52933886212. 青禾 and 衡岳 verified sessions_spawn and their child IDs but reported unverified cost and quota. The historical originals gap remains separate. No hosted access by this worker.",
+  "reproduction": {
+    "command": "python -m pytest -q 'services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_native_spawn_snapshot_requires_same_run_description_and_approved_child[verified]' --tb=short",
+    "before": "On source_base with a regression assertion only, the verified entry had (cost, quota) == ('unknown', 'unknown'). Expected failure, exit 1.",
+    "after": "On a fresh default run one snapshot leaves 79 of 80 aggregate parent calls. The test checks a forged catalog cost, quota and target cannot override the broker."
+  },
+  "contract": {
+    "surface": "Only the verified, invocable effective entry gets the preview after schema, identity, parent, child, tenant, owner and pin checks. Existing string cost and object quota fields. The snapshot reserves nothing.",
+    "cost": "1 child slot while active. Provider price and quota unknown.",
+    "semantics": "The parent limit is the sum of configured run limits used for spawn admission. Remaining includes the pending snapshot debit. Native authorization audit rows and delegation markers are excluded. Child max broker calls is the intersection ceiling, subject to per-tool limits. TTL is for the broker run from correlation, without a guarantee of wall time or completion. Dispatch rechecks available calls, concurrency and current authority. No provider balance, fee waiver or price is inferred.",
+    "prompt": "Unchanged. Existing daily and CaseFile guidance requires verified budget, permits a bounded check of shareable excerpts and requires owner readback for evidence. Missing originals remain missing. No change to controller or business decisions."
+  },
+  "validation": [
+    {
+      "command": "python -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py -k 'spawn or p0c or r1_native or r1_read_action or p1b_broker_child or p3c_pre_delivery' --tb=short --disable-warnings",
+      "passed": 59,
+      "exit": 0,
+      "coverage": "Same run, different session/persona, expired description, pin mismatch, target and tenant, one call left, exhausted, one slot left, full, and intervening consumption, expiry, revocation or allowlist removal before the inner hook. Refusal records no new delegation."
+    },
+    {
+      "command": "python -m pytest -q services/openclaw-gateway-adapter/tests/test_persona_tool_call_real_openclaw.py::test_research_child_through_tool_call_returns_once --tb=short --disable-warnings",
+      "passed": 2,
+      "exit": 0,
+      "environment": "Isolated real OpenClaw 2026.7.1 Gateway, compiled plugin, scripted local provider and fixture owners. Same-run tool_describe and recheck. Both with and without a refused sessions_yield attempt.",
+      "provider_visible_quota_after_two_snapshots": {
+        "parent_call_limit": 80,
+        "parent_calls_remaining": 78,
+        "max_concurrent_children": 2,
+        "available_child_slots": 2,
+        "child_max_broker_calls": 8,
+        "child_run_ttl_seconds": 300
+      },
+      "per_case": "One correlated approved child, one completion, one announce and one owner artifact readback. Child output remains untrusted. This verifies transport and enforcement only. No autonomous hosted decision was observed."
+    },
+    {
+      "command": "python -m pytest -q integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_persona_cycle_controller.py::test_updated_guidance_preserves_65536_budget_across_draft_preview_and_revision --tb=short --disable-warnings",
+      "passed": 54,
+      "exit": 0,
+      "coverage": "UTF-8 draft, preview and revision within 65536 bytes plus OODA runtime regressions."
+    }
+  ],
+  "runtime_budget": "Existing in-memory snapshot response only. No new or changed recurring job, emitter or persistent writer. Incremental persistent writes and growth per day are zero. Existing run and delegation retention and cleanup unchanged.",
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "Existing concurrency reads and reservation writes are separate operations. Intervening consumption is tested at dispatch. No claim of atomic admission for simultaneous requests across workers."
+  ],
+  "delivery": "Independent review and CI required. Deployment and read-only hosted acceptance remain with the coordinator. Future natural delegation is observational only."
+}
