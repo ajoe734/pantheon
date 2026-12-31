@@ -601,21 +601,19 @@ def test_research_run_inherits_parent_task_tenant_for_list_detail_and_bff_gate(
 
     paged = client.get("/api/research-orchestrator/runs", params={"limit": 50}, headers=hdrs_alpha)
     assert paged.status_code == 200, paged.text
-    paged_items = paged.json()["items"]
-    assert [r["run_id"] for r in paged_items] == ["run-inherited"]
-    assert paged_items[0]["tenant_id"] == "tenant-alpha"
+    assert paged.json()["items"] == []
 
     unpaged = client.get("/api/research-orchestrator/runs", headers=hdrs_alpha)
     assert unpaged.status_code == 200, unpaged.text
     unpaged_items = unpaged.json()
     assert [r["run_id"] for r in unpaged_items] == ["run-inherited"]
-    assert unpaged_items[0]["tenant_id"] == "tenant-alpha"
+    assert "tenant_id" not in unpaged_items[0]
 
     detail = client.get("/api/research-orchestrator/runs/run-inherited", headers=hdrs_alpha)
     assert detail.status_code == 200, detail.text
     detail_body = detail.json()
-    assert detail_body["tenant_id"] == "tenant-alpha"
-    assert job_record_allowed_for_tenant(
+    assert "tenant_id" not in detail_body
+    assert not job_record_allowed_for_tenant(
         detail_body, tenant_scope=TENANT_SCOPE_TENANT, caller_tenant="tenant-alpha"
     )
     assert not job_record_allowed_for_tenant(
@@ -625,6 +623,25 @@ def test_research_run_inherits_parent_task_tenant_for_list_detail_and_bff_gate(
     assert client.get("/api/research-orchestrator/runs", params={"limit": 50}, headers=hdrs_beta).json()["items"] == []
     assert client.get("/api/research-orchestrator/runs", headers=hdrs_beta).json() == []
     assert client.get("/api/research-orchestrator/runs/run-inherited", headers=hdrs_beta).status_code == 404
+
+    dispatched = client.post(
+        "/api/research-orchestrator/tasks/task-alpha/runs",
+        json={"adapter": "stub", "requested_mode": "stub", "dispatch_mode": "stub", "actor_id": "op-alpha"},
+    )
+    assert dispatched.status_code == 201, dispatched.text
+    dispatched_body = dispatched.json()
+    assert dispatched_body["tenant_id"] == "tenant-alpha"
+    dispatched_id = dispatched_body["run_id"]
+
+    paged_after = client.get("/api/research-orchestrator/runs", params={"limit": 50}, headers=hdrs_alpha)
+    assert paged_after.status_code == 200, paged_after.text
+    assert [r["run_id"] for r in paged_after.json()["items"]] == [dispatched_id]
+    assert job_record_allowed_for_tenant(
+        dispatched_body, tenant_scope=TENANT_SCOPE_TENANT, caller_tenant="tenant-alpha"
+    )
+    assert not job_record_allowed_for_tenant(
+        dispatched_body, tenant_scope=TENANT_SCOPE_TENANT, caller_tenant="tenant-beta"
+    )
 
 
 def test_projection_scripts_strict_mode_read_token_file_and_omit_placeholder(
@@ -679,6 +696,7 @@ def test_projection_scripts_strict_mode_read_token_file_and_omit_placeholder(
         assert con_headers["X-Tenant-Id"] == "tenant-a"
         con_runs = console_proj._get_json(base_url, "/api/research-orchestrator/runs", 5.0, headers=con_headers)
         assert [r["run_id"] for r in con_runs] == ["run-a"]
+        assert console_proj._normalize_job("research_orchestrator", con_runs[0])["tenant_id"] == "tenant-a"
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)

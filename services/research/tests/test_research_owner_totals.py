@@ -59,7 +59,7 @@ def test_unfiltered_arrays_retain_unscoped_tasks_and_scope_authenticated_runs(ow
         runs = client.get(BASE + "runs", headers=auth_headers)
     assert runs.status_code == 200
     assert {r["run_id"]: r.get("tenant_id") for r in runs.json()} == {
-        "legacy": "t1", "stamped": "t1"}
+        "legacy": None, "stamped": "t1"}
     assert runs.headers["X-Total-Count"] == "2"
     assert runs.headers["X-Export-Total-Count"] == "3"
 

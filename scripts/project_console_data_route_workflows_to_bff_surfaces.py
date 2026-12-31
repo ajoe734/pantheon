@@ -292,6 +292,32 @@ def _first_value(record: dict[str, Any], keys: tuple[str, ...]) -> Any:
     return None
 
 
+def _extract_unambiguous_tenant(record: dict[str, Any]) -> str | None:
+    stamps: set[str] = set()
+    containers: list[Any] = [
+        record,
+        record.get("parameters"),
+        record.get("constraints"),
+        record.get("metadata"),
+    ]
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        for key in ("tenant_id", "tenantId"):
+            raw = container.get(key)
+            if raw is None:
+                continue
+            clean = str(raw).strip()
+            if not clean:
+                continue
+            if clean == "*":
+                return None
+            stamps.add(clean)
+    if len(stamps) == 1:
+        return next(iter(stamps))
+    return None
+
+
 def _normalize_job(source_id: str, record: dict[str, Any]) -> dict[str, Any] | None:
     raw_id = _first_value(record, ("job_id", "run_id", "ingest_run_id", "task_id", "id"))
     if raw_id in (None, ""):
@@ -319,6 +345,9 @@ def _normalize_job(source_id: str, record: dict[str, Any]) -> dict[str, Any] | N
         "source_ref": f"{source_id}:{producer_job_id}",
         "source_payload": record,
     }
+    tenant_id = _extract_unambiguous_tenant(record)
+    if tenant_id:
+        normalized["tenant_id"] = tenant_id
     if isinstance(record.get("logs"), list):
         normalized["logs"] = record["logs"]
     return normalized

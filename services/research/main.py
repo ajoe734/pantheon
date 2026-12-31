@@ -4855,12 +4855,6 @@ def _run_owner_tenant(run: Dict[str, Any]) -> Optional[str]:
     return stamp
 
 
-def _with_resolved_tenant(run: Dict[str, Any], tenant_id: str) -> Dict[str, Any]:
-    if str(run.get("tenant_id") or "").strip():
-        return run
-    return {**run, "tenant_id": tenant_id}
-
-
 @app.get("/api/research-orchestrator/runs")
 def list_runs(
     response: Response,
@@ -4878,7 +4872,7 @@ def list_runs(
     (pre-filter source total).
 
     With ``limit`` (1..``RUN_PAGE_MAX``) or ``cursor``: returns the caller
-    tenant's runs only, newest first by (created_at, run_id), as
+    tenant's stamped runs only, newest first by (created_at, run_id), as
     ``{tenant_id, items, count, limit, order, next_cursor}``.
     """
     tenant_id = _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id
@@ -4892,7 +4886,7 @@ def list_runs(
         _check_source_rows(expected, rows, "run_id")
         mine = _tenant_runs(rows, tenant_id)
         _export_total_headers(response, len(mine), len(rows))
-        return [_with_resolved_tenant(r, tenant_id) for r in mine]
+        return mine
     every = store.list_runs()  # one snapshot: totals, ownership and matches describe the same rows
     matches = (
         r for r in every
@@ -4904,30 +4898,36 @@ def list_runs(
         mine = _tenant_runs(every, tenant_id)
         _export_total_headers(response, len(mine), len(every))
         wanted = {r.get("run_id") for r in matches}
-        return [_with_resolved_tenant(r, tenant_id) for r in mine if r.get("run_id") in wanted]
+        return [r for r in mine if r.get("run_id") in wanted]
     try:
         tasks = list(store.task_snapshot().items()) + list(query_plan_store.task_snapshot().items())
     except ValueError as exc:
         raise _incomplete_source() from exc
     task_owner = {tid: _row_owner_tenant(task, "task_id") for tid, task in tasks if isinstance(task, dict)}
 
-    def _paged_owner(run: Dict[str, Any]) -> Optional[str]:
+    def _paged_stamped_owner(run: Dict[str, Any]) -> Optional[str]:
+        direct_tenant = str(run.get("tenant_id") or "").strip()
+        if not direct_tenant:
+            return None
         stamp = _row_owner_tenant(run, "run_id")
-        tid = run.get("task_id")
-        parent_owner = task_owner.get(tid) if tid is not None else None
-        if parent_owner is not None and stamp is not None and stamp != parent_owner:
+        if stamp != direct_tenant:
             raise _incomplete_source()
-        return parent_owner or stamp
+        tid = run.get("task_id")
+        if tid is not None:
+            parent_owner = task_owner.get(tid)
+            if parent_owner is not None and parent_owner != stamp:
+                raise _incomplete_source()
+        return stamp
 
     page_size = limit or 50
     after = _decode_run_cursor(cursor) if cursor else None
     mine = (
         r for r in matches
-        if _paged_owner(r) == tenant_id
+        if _paged_stamped_owner(r) == tenant_id
         and (after is None or _run_page_key(r) < after)
     )
     window = heapq.nlargest(page_size + 1, mine, key=_run_page_key)
-    items = [_with_resolved_tenant(r, tenant_id) for r in window[:page_size]]
+    items = window[:page_size]
     return {
         "tenant_id": tenant_id,
         "items": items,
@@ -4948,7 +4948,7 @@ def get_run(
     run = _get_run_or_404(run_id)
     if _run_owner_tenant(run) != tenant_id:
         raise HTTPException(status_code=404, detail="research run not found")
-    return _with_resolved_tenant(run, tenant_id)
+    return run
 
 
 @app.get("/api/research-orchestrator/runs/{run_id}/status")
