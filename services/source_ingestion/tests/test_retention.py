@@ -194,6 +194,27 @@ def test_keyed_datasets_expire_by_their_declared_retention_and_macro_never(world
     assert report["stores"]["keyed"]["datasets"]["tw_community_daily"]["partitions"] == 1
 
 
+def test_keyed_plan_keeps_breadth_training_history_and_expires_community(world):
+    days = _weekdays("2026-01-09", 3660)
+    assert days[0] == "2012-01-02"
+    breadth = keyed_dataset_store(world.root, "tw_market_breadth_daily")
+    breadth.write_records(
+        ({"market": market, "trade_date": day} for day in days for market in ("TWSE", "TPEx")),
+        ingest_run_id="breadth-history",
+    )
+    assert breadth.partitions() == days
+    community = keyed_dataset_store(world.root, "tw_community_daily")
+    community.write_records([{"symbol": "2330", "trade_date": days[0], "platform": "ptt"}], ingest_run_id="old")
+
+    report = _sweeper(world, mode="dry_run").run()
+    assert report["status"] == "dry_run" and not report["large_delete_override"]
+    keyed = report["stores"]["keyed"]
+    assert keyed["total_partitions"] == 3661 and keyed["pinned_dates_kept"] == 0
+    assert {name: item["partitions"] for name, item in keyed["datasets"].items()} == {"tw_community_daily": 1}
+    assert keyed["would_delete_partitions"] == 1 and keyed["deleted_partitions"] == 0
+    assert keyed["delete_share"] == 1 / 3661 < report["max_delete_share"] == 0.20
+
+
 def test_tw_broker_top_retention_days_is_750_and_sweeper_keeps_full_two_year_backfill_window(tmp_path):
     decl = dbs.KEYED_DATASETS["tw_broker_top"]
     assert decl.retention_days == 750

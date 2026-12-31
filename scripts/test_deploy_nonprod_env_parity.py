@@ -216,6 +216,8 @@ error() {{ echo "$*" >&2; exit 1; }}
 rollback_dev_bff_on_failure() {{ echo "rollback: $*" >&2; exit 1; }}
 validate_dev_candidate_override() {{ return 0; }}
 cleanup_stale_compose_replacement_containers() {{ :; }}
+prepare_dev_root_bff_dependencies() {{ :; }}
+cutover_dev_root_operator_bff() {{ :; }}
 retire_unselected_one_shot_service_containers() {{ :; }}
 cap_dev_docker_builder_cache_after_build() {{ :; }}
 
@@ -273,6 +275,8 @@ error() {{ echo "$*" >&2; exit 1; }}
 rollback_dev_bff_on_failure() {{ echo "rollback: $*" >&2; exit 1; }}
 validate_dev_candidate_override() {{ return 0; }}
 cleanup_stale_compose_replacement_containers() {{ :; }}
+prepare_dev_root_bff_dependencies() {{ :; }}
+cutover_dev_root_operator_bff() {{ :; }}
 retire_unselected_one_shot_service_containers() {{ :; }}
 cap_dev_docker_builder_cache_after_build() {{ :; }}
 
@@ -288,6 +292,152 @@ cap_dev_docker_builder_cache_after_build() {{ :; }}
     rec_env = events[0]["env"]
     assert rec_env["COMPOSE_PROFILES"] == "root,dev-paper-principals"
     assert rec_env["PANTHEON_TJ_E2E_FIXTURE_INGEST_ENABLED"] == "true"
+
+
+def test_root_bff_dependency_prestart_and_cutover_env_parity_and_rollback(tmp_path: Path) -> None:
+    """Real prepare_dev_root_bff_dependencies and cutover_dev_root_operator_bff run before full root up
+    with identical runtime env, and roll back cleanly at bff_dependency_prestart / bff_cutover."""
+    dep_bin = tmp_path / "dep_bin"
+    dep_bin.mkdir(parents=True, exist_ok=True)
+    events_file = tmp_path / "dep_stub_events.jsonl"
+    compose_json = {
+        "services": {
+            "operator-bff": {
+                "depends_on": {
+                    "search-svc": {"condition": "service_healthy", "required": True},
+                    "init-job": {"condition": "service_completed_successfully", "required": True},
+                    "loop-run-projector-scheduler": {"condition": "service_started", "required": True},
+                    "reconciliation-drift-svc": {"condition": "service_healthy", "required": False},
+                }
+            },
+            "search-svc": {},
+            "init-job": {},
+            "loop-run-projector-scheduler": {},
+            "reconciliation-drift-svc": {},
+        }
+    }
+    docker_stub = f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+events_file = Path({repr(str(events_file))})
+compose_json = {repr(json.dumps(compose_json))}
+args = sys.argv[1:]
+if args and args[0] == "compose":
+    with events_file.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({{
+            "command": "docker_compose",
+            "argv": args,
+            "env": dict(os.environ),
+        }}) + "\\n")
+    if "config" in args and "--format" in args and "json" in args:
+        sys.stdout.write(compose_json)
+        sys.exit(0)
+    if "ps" in args and "-a" in args and "-q" in args:
+        sys.stdout.write("cid-init-job\\n")
+        sys.exit(0)
+    if "up" in args and os.environ.get("STUB_DEP_WAIT_FAIL") == "1" and "search-svc" in args:
+        sys.exit(1)
+    if "up" in args and os.environ.get("STUB_CUTOVER_WAIT_FAIL") == "1" and "--no-recreate" in args and "operator-bff" in args:
+        sys.exit(1)
+    sys.exit(0)
+if args and args[0] == "inspect":
+    sys.stdout.write("exited 0\\n")
+    sys.exit(0)
+sys.exit(0)
+"""
+    docker_bin = dep_bin / "docker"
+    docker_bin.write_text(docker_stub, encoding="utf-8")
+    docker_bin.chmod(0o755)
+
+    source = _read_deploy_script()
+    with_env_func = _extract_function(source, "with_dev_bff_runtime_env")
+    run_candidate_func = _extract_function(source, "run_dev_candidate_compose")
+    wait_completed_func = _extract_function(source, "wait_for_dev_compose_completed_successfully")
+    prepare_deps_func = _extract_function(source, "prepare_dev_root_bff_dependencies")
+    cutover_bff_func = _extract_function(source, "cutover_dev_root_operator_bff")
+    root_invocation = _extract_root_rollout_invocation(source)
+
+    script_payload = f"""#!/bin/bash
+set -euo pipefail
+info() {{ :; }}
+error() {{ echo "$*" >&2; exit 1; }}
+rollback_dev_bff_on_failure() {{ echo "rollback: $*" >&2; exit 1; }}
+validate_dev_candidate_override() {{ return 0; }}
+cleanup_stale_compose_replacement_containers() {{ :; }}
+retire_unselected_one_shot_service_containers() {{ :; }}
+cap_dev_docker_builder_cache_after_build() {{ :; }}
+memory_llm_bridge_env() {{ :; }}
+
+{with_env_func}
+{run_candidate_func}
+{wait_completed_func}
+{prepare_deps_func}
+{cutover_bff_func}
+
+{root_invocation}
+"""
+
+    env = _build_test_env(tmp_path, dep_bin)
+    env["PANTHEON_DEV_COMPOSE_PROFILES"] = "root,dev-paper-principals"
+    env["PANTHEON_DEV_PAPER_EXPRESSION_LAYER"] = "on"
+    env["PANTHEON_DEV_COMPOSE_COMPLETED_POLL_SECONDS"] = "0.1"
+
+    # Positive case: config -> req_h -> req_c (+ps) -> req_s -> opt_h -> bff up -> bff wait -> full root up
+    result = subprocess.run(["bash", "-s"], input=script_payload, env=env, text=True, capture_output=True)
+    assert result.returncode == 0, f"Root BFF dep pre-start rollout failed: {result.stderr}"
+
+    events = _read_recorded_events(events_file)
+    up_events = [e for e in events if e.get("command") == "docker_compose" and "up" in e["argv"]]
+    assert [e["argv"][-2:] if e["argv"][-2:] == ["up", "-d"] else e["argv"][-1] for e in up_events] == [
+        "search-svc",
+        "init-job",
+        "loop-run-projector-scheduler",
+        "reconciliation-drift-svc",
+        "operator-bff",
+        "operator-bff",
+        ["up", "-d"],
+    ]
+    assert "--wait" in up_events[0]["argv"]
+    assert "--wait" not in up_events[2]["argv"]
+    assert "--no-recreate" in up_events[5]["argv"]
+
+    expected_vars = {
+        "PANTHEON_TJ_E2E_FIXTURE_INGEST_ENABLED": "true",
+        "COMPOSE_PROFILES": "root,dev-paper-principals",
+        "PANTHEON_PAPER_EXPRESSION_LAYER": "on",
+        "PANTHEON_BFF_CORS_ORIGINS": "https://app.dev.mvl-cap.tw",
+        "PANTHEON_BFF_AUTH_MODE": "strict",
+        "PANTHEON_BFF_AUTH_STUB": "false",
+        "PANTHEON_EXTERNAL_EGRESS": "deny",
+        "SOURCE_INGEST_CONTROLLER_MODE": "reconcile_only",
+        "GIT_SHA": env["PANTHEON_DEPLOY_SHA"],
+        "PANTHEON_PPL_ALLOC_009_DEV_PROOF_ENABLED": "false",
+    }
+    for idx, ev in enumerate(up_events):
+        _assert_expected_env_parity(ev["env"], expected_vars, (), f"phase3_up_{idx}")
+
+    # Failure 1: required dep fails -> rollback: bff_dependency_prestart without touching BFF or full up
+    events_file.unlink()
+    fail_res = subprocess.run(
+        ["bash", "-s"], input=script_payload, env=dict(env, STUB_DEP_WAIT_FAIL="1"), text=True, capture_output=True
+    )
+    assert fail_res.returncode != 0
+    assert "rollback: bff_dependency_prestart" in fail_res.stderr
+    fail_ups = [e for e in _read_recorded_events(events_file) if e.get("command") == "docker_compose" and "up" in e["argv"]]
+    assert len(fail_ups) == 1
+    assert fail_ups[0]["argv"][-1] == "search-svc"
+
+    # Failure 2: BFF cutover wait fails -> rollback: bff_cutover without invoking full up -d
+    events_file.unlink()
+    cut_res = subprocess.run(
+        ["bash", "-s"], input=script_payload, env=dict(env, STUB_CUTOVER_WAIT_FAIL="1"), text=True, capture_output=True
+    )
+    assert cut_res.returncode != 0
+    assert "rollback: bff_cutover" in cut_res.stderr
+    cut_ups = [e for e in _read_recorded_events(events_file) if e.get("command") == "docker_compose" and "up" in e["argv"]]
+    assert cut_ups[-1]["argv"][-1] == "operator-bff"
+    assert "--no-recreate" in cut_ups[-1]["argv"]
 
 
 def test_bff_only_recreate_runs_without_profiles_and_without_tj_fixture(tmp_path: Path) -> None:
@@ -485,6 +635,8 @@ error() {{ echo "$*" >&2; exit 1; }}
 rollback_dev_bff_on_failure() {{ echo "rollback: $*" >&2; exit 1; }}
 validate_dev_candidate_override() {{ return 0; }}
 cleanup_stale_compose_replacement_containers() {{ :; }}
+prepare_dev_root_bff_dependencies() {{ :; }}
+cutover_dev_root_operator_bff() {{ :; }}
 retire_unselected_one_shot_service_containers() {{ :; }}
 cap_dev_docker_builder_cache_after_build() {{ :; }}
 
@@ -553,6 +705,8 @@ error() {{ echo "$*" >&2; exit 1; }}
 rollback_dev_bff_on_failure() {{ echo "rollback: $*" >&2; exit 1; }}
 validate_dev_candidate_override() {{ return 0; }}
 cleanup_stale_compose_replacement_containers() {{ :; }}
+prepare_dev_root_bff_dependencies() {{ :; }}
+cutover_dev_root_operator_bff() {{ :; }}
 retire_unselected_one_shot_service_containers() {{ :; }}
 cap_dev_docker_builder_cache_after_build() {{ :; }}
 
@@ -687,6 +841,8 @@ error() {{ echo "$*" >&2; exit 1; }}
 rollback_dev_bff_on_failure() {{ echo "rollback: $*" >&2; exit 1; }}
 validate_dev_candidate_override() {{ return 0; }}
 cleanup_stale_compose_replacement_containers() {{ :; }}
+prepare_dev_root_bff_dependencies() {{ :; }}
+cutover_dev_root_operator_bff() {{ :; }}
 retire_unselected_one_shot_service_containers() {{ :; }}
 cap_dev_docker_builder_cache_after_build() {{ :; }}
 

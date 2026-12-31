@@ -1,0 +1,107 @@
+{
+  "task_id": "DISCOVERY-L2-INTERRUPTED-STREAM-20261231",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "register_class": "RC2 Discovery / Strategy discovery produces nothing",
+  "chain": "DISCOVERY-W3-HOSTED-ACCEPTANCE-20261110",
+  "base": "995c15d752527910e0cdacc39667b0b537fbe19b",
+  "tested_source_commit": "164040096458144e0bbb50840e32262622fbe1cd",
+  "scope": "Structured HTTP adapter error classification only. Match the exact top-level error_code OPENCLAW_RESPONSES_STREAM_INTERRUPTED at HTTP 502 after policy and billing checks. The shared HTTP client retains its existing interactive retry policy for transport errors. L2 uses one dispatch per extraction.",
+  "validation": {
+    "environment": "Offline fixtures, local loopback and temporary SQLite. No hosted or provider requests.",
+    "provision": "vdir=$(mktemp -d) && PY=$(python3 scripts/dev/provision_python_distribution.py --venv-dir \"$vdir/venv\" --print-python)",
+    "focused_command": "timeout 150 \"$PY\" -m pytest -q --tb=short -p no:cacheprovider services/source_ingestion/tests/test_{semantic_extraction,hypothesis_extraction}.py -k 'l2_adapter_error_classification or interrupted_stream_502 or adapter_tool_mismatch_502'",
+    "before": {
+      "commit": "3f1270c493ab1c4a24fc1522763d458644def7c4",
+      "exit_code": 1,
+      "failed": 3,
+      "passed": 10,
+      "observed": [
+        "Client returned wrong_tool for interrupted stream.",
+        "Regular attempt was skipped with zero extraction retries.",
+        "Interruption on the single answer-shape retry closed with hypothesis_extraction_failed: wrong_tool."
+      ]
+    },
+    "intermediate": {
+      "exit_code": 1,
+      "failed": 1,
+      "passed": 12,
+      "observed": "Worker scheduled retry_wait at +60 seconds. Corrected the test's +5 second expectation to match the existing outage minimum. No scheduling change."
+    },
+    "after": {
+      "exit_code": 0,
+      "passed": 13,
+      "observed": [
+        "Client returns transport_error with original body, no unsent refund, no card and zero inline retries.",
+        "A 502 carrying valid-looking card data records one unavailable outcome and one sent attempt. The queue retains the code and waits 60 seconds. A restarted worker makes no early request. At the deadline a 200 yields one card, with two HTTP calls counted against both daily and per-source limits.",
+        "After a 422 invalid JSON answer the one paid retry ending in interruption closes as unavailable. No third call.",
+        "Tool mismatch stays terminal. Unknown, nested, non-object and malformed error bodies retain wrong_tool. Policy, billing, 422 validation and 504 timeout retain priority."
+      ]
+    },
+    "first_suite": {
+      "command": "timeout 150 \"$PY\" -m pytest -q --tb=short -p no:cacheprovider services/source_ingestion/tests/test_{semantic_extraction,semantic_extraction_admission,hypothesis_card,hypothesis_extraction,distillation_worker}.py",
+      "exit_code": 124,
+      "result": "Timed out before pytest summary. No pass claimed."
+    },
+    "repeated_interruption_simulation": {
+      "exit_code": 0,
+      "method": "In isolated temporary databases, use _queue_worker with the mock HTTP 502 interruption on every request. Set hypothesis_card._today from the queue clock starting at START. Advance to job.next_attempt_at for at most 16 ticks. Check at most one request per tick, zero cards, zero answer-shape retries, ledger total equal to HTTP count, and terminal l2_extraction_attempts_exhausted with the original transport code.",
+      "cases": [
+        {
+          "daily_cap": 400,
+          "compile_reserve": false,
+          "calls_by_day": [
+            3,
+            3
+          ],
+          "total": 6
+        },
+        {
+          "daily_cap": 400,
+          "compile_reserve": true,
+          "calls_by_day": [
+            3,
+            2
+          ],
+          "total": 5
+        },
+        {
+          "daily_cap": 2,
+          "compile_reserve": false,
+          "calls_by_day": [
+            2,
+            2,
+            2
+          ],
+          "total": 6
+        }
+      ]
+    },
+    "suite": {
+      "command": "timeout 360 \"$PY\" -m pytest -q -rs --tb=short -p no:cacheprovider services/source_ingestion/tests/test_{semantic_extraction,semantic_extraction_admission,hypothesis_card,hypothesis_extraction,distillation_worker}.py",
+      "exit_code": 0,
+      "passed": 465,
+      "seconds": 163.26,
+      "deprecation_warnings": 47
+    }
+  },
+  "runtime_budget": {
+    "change": "No new or modified job, emitter or persistent writer. Existing queue backoff, ledger and cleanup remain unchanged.",
+    "inline_l2_dispatches_per_attempt": 1,
+    "default_shared_daily_cap": 400,
+    "per_source_daily_cap": 3,
+    "per_source_total_cap": 6,
+    "compile_reserve_when_enabled": 1,
+    "answer_shape_paid_retries_per_version": 1,
+    "outage_backoff_seconds": {
+      "minimum": 60,
+      "maximum": 600
+    }
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    "The five invalid JSON failures in the dispatch brief are separate from interrupted transport. Existing answer-shape handling remains in force.",
+    "Historical outcomes are unchanged. No replay or hosted writes. The coordinator owns rollout verification.",
+    "Offline suites emitted existing FastAPI, Starlette TestClient and jsonschema deprecation warnings outside the changed paths."
+  ]
+}

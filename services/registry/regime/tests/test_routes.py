@@ -307,6 +307,10 @@ def test_default_root_is_the_market_data_store_and_matches_compose_and_contract(
     assert "/data/source-ingest/market_data_store" in (PKG / "contract.md").read_text(encoding="utf-8")
 
 
+def _physical_dir(root, physical):
+    return root / ("keyed" if physical == "tw_market_breadth_daily" else "normalized") / physical
+
+
 def test_reader_follows_source_ingest_run_file_and_keyed_trees(tmp_path, monkeypatch):
     from services.research.regime.features import REGIME_INPUT_DATASETS, missing_input_datasets
     from services.source_ingestion.daily_bars_store import KEYED_DATASETS
@@ -315,8 +319,10 @@ def test_reader_follows_source_ingest_run_file_and_keyed_trees(tmp_path, monkeyp
     root = tmp_path / "market_data_store"
     assert missing_input_datasets(root) == list(REGIME_INPUT_DATASETS)
     for d in REGIME_INPUT_DATASETS:
-        (root / "normalized" / normalized_dataset_for(d)).mkdir(parents=True, exist_ok=True)
+        _physical_dir(root, normalized_dataset_for(d)).mkdir(parents=True, exist_ok=True)
     assert missing_input_datasets(root) == []
+    # Remove the one keyed directory already present before checking every absence.
+    (root / "keyed" / "tw_market_breadth_daily").rmdir()
     monkeypatch.setenv("PANTHEON_KEYED_DATASET_READER", "keyed")
     keyed = [d for d in REGIME_INPUT_DATASETS if normalized_dataset_for(d) in KEYED_DATASETS]
     assert keyed and set(missing_input_datasets(root)) == set(keyed)
@@ -337,7 +343,7 @@ def test_evaluate_succeeds_over_hosted_physical_store_and_409s_on_absent_dir(cli
     root = tmp_path / "market_data_store"
     for physical in ("tw_index_daily", "tw_market_breadth_daily", "tw_institutional_flow",
                      "tw_margin_short_balance", "taifex_futures_chip", "taifex_options_chip", "tw_macro_series"):
-        (root / "normalized" / physical).mkdir(parents=True, exist_ok=True)
+        _physical_dir(root, physical).mkdir(parents=True, exist_ok=True)
 
     # Poison flow and margin files: evaluate must never open them.
     for physical in ("tw_institutional_flow", "tw_margin_short_balance"):
@@ -463,7 +469,7 @@ def test_latest_complete_session_taifex_dedup_uses_evaluated_session_cutoff(monk
     root = tmp_path / "market_data_store"
     for physical in ("tw_index_daily", "tw_market_breadth_daily", "tw_institutional_flow",
                      "tw_margin_short_balance", "taifex_futures_chip", "taifex_options_chip", "tw_macro_series"):
-        (root / "normalized" / physical).mkdir(parents=True, exist_ok=True)
+        _physical_dir(root, physical).mkdir(parents=True, exist_ok=True)
 
     idx_path = root / "normalized" / "tw_index_daily" / "date=2026-12-23" / "run-1.jsonl"
     idx_path.parent.mkdir(parents=True, exist_ok=True)
@@ -549,9 +555,17 @@ def test_verify_inputs_detects_late_revisions_after_session_day(client, seeded, 
     root = tmp_path / "market_data_store"
     for physical in ("tw_index_daily", "tw_market_breadth_daily", "tw_institutional_flow",
                      "tw_margin_short_balance", "taifex_futures_chip", "taifex_options_chip", "tw_macro_series"):
-        (root / "normalized" / physical).mkdir(parents=True, exist_ok=True)
+        _physical_dir(root, physical).mkdir(parents=True, exist_ok=True)
 
     def _write_rec(rel_path: str, dataset: str, rows: list[dict]) -> None:
+        if dataset == "tw_market_breadth_daily":
+            from services.source_ingestion.daily_bars_store import keyed_dataset_store
+
+            keyed_dataset_store(root, dataset).write_records([
+                {"source_id": "test", "connector_id": "c-test", "dataset": dataset,
+                 "metadata": {"normalized_row": dict(r, market="TW")}} for r in rows
+            ])
+            return
         p = root / "normalized" / dataset / rel_path
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("\n".join(json.dumps({
@@ -781,3 +795,199 @@ def test_opt_in_refuses_stale_data_and_keeps_no_regime_model(client, seeded, mon
     _hosted(monkeypatch, "2026-12-23T10:02:00Z")
     none = _evaluate(client, fresh, "2026-12-23", latest_complete_session=True)
     assert none.status_code == 409 and none.json()["detail"]["code"] == "no_regime_model"
+
+
+def test_evaluate_reopens_only_changed_files(client, seeded, monkeypatch, tmp_path):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from services.research.regime import features as F
+    from services.research.regime.tests import test_features as data
+
+    headers = seeded[0]
+    day, now = "2026-12-23", "2026-12-24T10:00:00Z"
+    for name in data.HOSTED_PHYSICAL_DIRS:
+        _physical_dir(tmp_path, name).mkdir(parents=True)
+    monkeypatch.setenv(routes.STORE_ROOT_ENV, str(tmp_path))
+    monkeypatch.setattr(routes, "_observations_loader", _REAL_LOADER)
+    monkeypatch.setattr(routes, "utc_now_iso", lambda: now)
+
+    def write(dataset, rows, name="initial"):
+        path = tmp_path / "normalized" / dataset / f"date={day}" / f"{name}.jsonl"
+        data._write_jsonl(path, [data._wrap(dataset, r) for r in rows])
+        return path
+
+    ts = day + "T16:30:00Z"
+    index = dict(dataset="tw_index_daily", date=day, series_id=F.TAIEX_ENTITY, open=22950.0,
+                 high=23050.0, low=22900.0, close=23000.0, available_time=ts, ingest_time=ts)
+    idx = write("tw_index_daily", [index])
+    macro = write("tw_macro_series", data._macro_series_records())
+    fut = write("taifex_futures_chip", data._taifex_futures_session_rows(day, available_time=ts, ingest_time=ts))
+    opt = write("taifex_options_chip", [data._taifex_options_session_row(day, available_time=ts, ingest_time=ts)])
+    opened = []
+    original = Path.open
+
+    def count(path, mode="r", *args, **kwargs):
+        if tmp_path / "normalized" in path.parents and "r" in mode:
+            opened.append(path)
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", count)
+
+    def evaluate():
+        response = _evaluate(client, headers, day, latest_complete_session=True, verify_inputs=True)
+        assert response.status_code == 200, response.text
+        return response.json()["sets"][0]["revision"]
+
+    assert evaluate() == 1
+    assert sorted(opened) == sorted([idx, macro, fut, opt])
+    opened.clear()
+    assert evaluate() == 1
+    assert opened == []
+
+    reference = S.RegimeStore()
+
+    def compare_streaming():
+        args = dict(decision_time=day, digest_time=now)
+        with monkeypatch.context() as scope:
+            scope.setattr(Path, "open", original)
+            expected, notes = F.load_governed_observations(tmp_path, **args)
+        assert F.load_governed_observations(tmp_path, file_cache=F.REGISTRY_FILE_CACHE, **args) == (expected, notes)
+        S.E.RegimeEvaluator(reference, lambda: expected, clock=lambda: now).evaluate(
+            session=day, models=registry_auth.list_regime_evaluation_models(), strategies=[], verify_inputs=True)
+        actual = get_regime_store().list_market_states("TW", day)[-1]
+        assert actual["input_digest"] == S.E.input_digest(expected, day, now)
+        assert actual == reference.list_market_states("TW", day)[-1]
+        return expected, notes
+
+    compare_streaming()
+    old = idx.stat()
+    write("tw_index_daily", [{**index, "close": 23001.0}])
+    os.utime(idx, ns=(old.st_atime_ns, old.st_mtime_ns))
+    assert idx.stat().st_size == old.st_size
+    opt.unlink()
+    late = "2026-12-24T08:00:00Z"
+    revision = write("taifex_futures_chip", data._taifex_futures_session_rows(
+        day, available_time=late, ingest_time=late, net_offset=50), "revision")
+    assert evaluate() == 2
+    assert sorted(opened) == sorted([idx, revision])
+
+    # Both HTTP handlers hold their preflight rows simultaneously.
+    opened.clear()
+    rows = []
+    ready = Barrier(2, timeout=15)
+    preflight = routes._preflight_observations
+
+    def together(*args, **kwargs):
+        result = preflight(*args, **kwargs)
+        rows.append(result[0])
+        ready.wait()
+        return result
+
+    monkeypatch.setattr(routes, "_preflight_observations", together)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(evaluate) for _ in range(2)]
+        assert [job.result(timeout=30) for job in futures] == [2, 2]
+    assert opened == []
+    expected, notes = compare_streaming()
+    assert rows[0] == rows[1] == expected
+    assert notes["taifex_market_put_call"]["rows"] == 0
+    assert rows[0][0]["value"] == 23001.0
+    rows[0][0]["value"] = 0
+    next(o for o in rows[0] if "constituent_entities" in o)["constituent_entities"].clear()
+    assert rows[1] == expected
+    assert preflight(routes.EvaluateRequest(session=day, latest_complete_session=True), now)[0] == expected
+
+
+def measure_history_preflight():
+    """Manual Linux benchmark in a fresh process. Keep 230 MB of fixture I/O out of routine CI."""
+    import gc
+    import json
+    import tempfile
+    from datetime import date, timedelta
+
+    from services.research.regime import features as F
+    from services.research.regime.tests import test_features as data
+    from services.source_ingestion.tests.test_collector_bundle_connector import (
+        pull_regime_records, regime_collector_files,
+    )
+
+    def rss_kib():
+        return int(next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines()
+                        if line.startswith("VmRSS:")))
+
+    with tempfile.TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        files = regime_collector_files(root / "collector")
+        panel = [r for r in pull_regime_records(files, root, patch, "collector-tw-twse-index-breadth")[1]
+                 if r.metadata["dataset"] == "tw_index_daily"]
+        history = pull_regime_records(files, root, patch, "collector-tw-twse-taiex-history")[1]
+        assert len(panel) == 56 and len(history) == 15
+        for name in data.HOSTED_PHYSICAL_DIRS:
+            _physical_dir(root, name).mkdir(parents=True)
+
+        dates = []
+        d = date(2026, 12, 28)
+        while len(dates) < 3666:
+            if d.weekday() < 5:
+                dates.append(d.isoformat())
+            d -= timedelta(days=1)
+        # Replay duplicate runs of the same day. Only the run provenance changes.
+        days = dates + ["2026-12-24"] * 4830 + ["2026-12-28"] * 992 + ["2026-12-23"] * 915
+        count = size = 0
+        for i, day in enumerate(days):
+            folder = root / "normalized" / "tw_index_daily" / f"date={day}"
+            folder.mkdir(exist_ok=True)
+            path = folder / f"ingest-{i:06}.jsonl"
+            # 1,259 complete panels, one partial panel and 9,143 single TAIEX history runs.
+            records = panel if 3 <= i < 1262 else panel[:4] if i == 1262 else [history[0]]
+            with path.open("w", encoding="utf-8") as handle:
+                for record in records:
+                    event = day + "T06:30:00Z"
+                    row = {**record.metadata["normalized_row"], "trade_date": day, "date": day}
+                    meta = {**record.metadata, "normalized_row": row, "trade_date": day, "event_time": event,
+                            "available_time": event, "ingest_time": f"2026-12-29T00:00:{i % 60:02}.{i:06}Z",
+                            "trace_id": f"replay-{i:06}"}
+                    handle.write(json.dumps(dict(source_id=record.source_id, connector_id=record.connector_id,
+                                                 content_ref=record.content_ref, dataset="tw_index_daily", metadata=meta),
+                                            ensure_ascii=False, separators=(",", ":")) + "\n")
+                    count += 1
+            size += path.stat().st_size
+        assert (len(days), len(set(days)), count) == (10403, 3666, 79651)
+        patch.setenv(routes.STORE_ROOT_ENV, str(root))
+        cache = F.NormalizedFileCache()
+        patch.setattr(F, "REGISTRY_FILE_CACHE", cache)
+        request = routes.EvaluateRequest(session=dates[0], latest_complete_session=True)
+        original_open = Path.open
+        opens = 0
+
+        def count_open(path, *args, **kwargs):
+            nonlocal opens
+            if path.suffix == ".jsonl" and root / "normalized" in path.parents:
+                opens += 1
+            return original_open(path, *args, **kwargs)
+
+        patch.setattr(Path, "open", count_open)
+        times, resident, file_opens = [], [], []
+        gc.collect()
+        before = rss_kib()
+        for _ in range(2):
+            opens = 0
+            start = time.perf_counter()
+            result = routes._preflight_observations(request, "2026-12-31T10:00:00Z")
+            times.append(time.perf_counter() - start)
+            file_opens.append(opens)
+            resident.append(rss_kib())
+            assert result[1] == dates[0] and cache._count == 10403
+            if len(times) == 1:
+                first = result
+            else:
+                assert result == first
+        assert file_opens == [10403, 0]
+        delta = max(resident) - before
+        print(json.dumps(dict(files=len(days), folders=len(set(days)), rows=count, bytes=size,
+                              seconds=times, file_opens=file_opens, rss_before_kib=before, rss_after_kib=resident,
+                              added_mib=delta / 1024, charged_bytes=cache._bytes, observations=len(result[0]))))
+        # Check the two-second warm budget against the reported timings in the task evidence.
+        assert delta < 64 * 1024

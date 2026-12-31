@@ -16,6 +16,7 @@ import pytest
 from services.registry import candidate_pool as cp
 from services.registry import factor_rule as fr
 from services.registry.strategy_artifact import strategy_artifact_checksum, validate_strategy_artifact
+from services.research.strategy_spec.conversion import build_card_strategy_artifact
 from services.research import template_demand_search as tds
 from services.research.alpha_replication import replication_controller as rc
 from services.research.alpha_replication.admission import (
@@ -47,6 +48,8 @@ TENANT = "tenant-a"
 
 
 # --- real schema-validated factor_rule_v1 StrategyArtifact builders -----------------------------------------
+
+_GOVERNED_SYMBOLS: dict[str, list[str]] = {}  # strategy_id -> governed list the fixture card was bound to
 
 def _ctl(key: str, val: Any, lo: Any, hi: Any, step: Any) -> dict[str, Any]:
     return {
@@ -89,6 +92,7 @@ def _screened_artifact(
         _ctl("pool_count", 10, 1, 60, 1),
         *(extra_controls or []),
     ]
+    _GOVERNED_SYMBOLS[strategy_id] = ["2330.TW", "2317.TW"]
     immutable = {
         "market": "TW",
         "symbols": ["2330.TW", "2317.TW"],
@@ -225,6 +229,23 @@ def _two_unserved_datasets_artifact(
     )
 
 
+def _governed_card_metadata(artifact: dict[str, Any]) -> dict[str, Any]:
+    """Card metadata in the compiler's own shape: the rule, compiled against a governed binding whose symbol
+    list is the one the fixture declared, never one read back from artifact.parameters."""
+    rule = {key: artifact[key] for key in ("strategy_logic", "parameters", "mutation_surface")}
+    binding = {"dataset_id": PIN, "symbols": list(_GOVERNED_SYMBOLS[artifact["strategy_id"]]),
+               "source_dataset_refs": [f"daily_bars:{PIN}"]}
+    compiled = build_card_strategy_artifact(rule, strategy_id=artifact["strategy_id"], dataset_binding=binding,
+                                            source_ids=_strategy_spec()["provenance"]["source_refs"])
+    return {
+        "card_wiring": {"status": "gate_ready", "reason": "compiled_rule_bound"},
+        "factor_rule_v1": rule,
+        "strategy_artifact": compiled,
+        "strategy_artifact_checksum": strategy_artifact_checksum(compiled),
+        "backtest_dataset": {**binding, "binding": "governed_reference", "scope": "all_governed_tw"},
+    }
+
+
 def _draft_entry(
     registry_id: str,
     artifact: dict[str, Any],
@@ -233,12 +254,7 @@ def _draft_entry(
 ) -> dict[str, Any]:
     spec = _strategy_spec(strategy_id=artifact["strategy_id"])
     spec["data_dependencies"] = [{"ref": PIN, "kind": "dataset"}]
-    spec["metadata"] = {
-        "card_wiring": {"status": "gate_ready", "reason": "compiled_rule_bound"},
-        "strategy_artifact": artifact,
-        "strategy_artifact_checksum": strategy_artifact_checksum(artifact),
-        "backtest_dataset": {"dataset_id": PIN, "binding": "governed_reference", "scope": "all_governed_tw"},
-    }
+    spec["metadata"] = _governed_card_metadata(artifact)
     return {
         "registry_id": registry_id,
         "strategy_id": artifact["strategy_id"],

@@ -1,0 +1,32 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "TW-INDUSTRY-CLASSIFICATION-UNCHANGED-READBACK-20261230",
+  "owner": "Claude",
+  "reviewer": "Antigravity",
+  "delivery_state": "ready_for_independent_review_not_merged_deployed_or_accepted",
+  "base_dev_sha": "9b9992d4f0b1e279b2c6a9edcf58fea9b475422d",
+  "problem": "An unchanged official industry list writes no new evidence, so the retained record keeps the older run id and the terminal readback refused both venues with record_run_mismatch.",
+  "superseding_fix_check": "no superseding fix on dev; with origin/dev 9b9992d4f0 controller_worker.py in place of the delivered one, both venues still fail the unchanged case with record_run_mismatch",
+  "fix": {
+    "runtime.py": "_retained_industry_list_proof adds a bounded retained_list_proof item to the controller readback, only for the two official industry connectors whose latest receipt says the venue was unchanged",
+    "controller_worker.py": "_unchanged_industry_list_proven lets record_run_mismatch pass only when latest receipt, source_health marker, proof, record provenance (venue, dataset, tenant, run) and full counts agree; every other check is unchanged"
+  },
+  "retained_evidence_rule": "The record's run must be the run that wrote the venue's newest stored list, with a completed ingest run and a completed receipt. A missing receipt is accepted only when the run is older than the receipt retention window (30 days hosted), because retention drops receipts but never runs.",
+  "verification": [
+    "tests/test_industry_classification_storage_guard.py: 14 passed (real run_job, storage guard, runtime readback, JSON round trip, real terminal validator, both venues)",
+    "tests/test_controller_worker.py: 275 passed",
+    "tests/test_{chip_readback_published_session_freshness,controller_worker_dlq_backlog,controller_worker_manual_once,finmind_broker_readback_provenance,finmind_fundamentals_readback_source_age,ingest_receipt_snapshot_refs_bounded,registry_receipt_summary,tw_close_reconcile}.py: 165 passed",
+    "tests/test_{reconcile_tolerates_newer_state,scheduled_connector,hypothesis_compiler,store_copy_content_binding}.py: 255 passed, 1 skipped",
+    "tests/test_{collector_market_provenance_bound,e2e_source_ingest_distillation_acceptance,finmind_fundamentals_gate_coverage,product_v2_source_distillation_r3}.py: 70 passed, 3 skipped",
+    "tests/test_{persona_source_reconciler,collector_newest_session_hosted_throughput,taiwan_official_connectors}.py -k 'industry or readback or company_profile or newest': 28 passed, 237 deselected",
+    "test_service.py -k 'readback or freshness or receipt': 4 passed, 38 deselected",
+    "All ran before merging base_dev_sha; that merge changed no services/source_ingestion file."
+  ],
+  "cost": "One newest stored list file is read per industry connector per controller readback, only while its latest receipt is unchanged: about 11 to 12 ms per venue locally on a synthetic 1098 (753 KB) or 900 (617 KB) row file. No new writer, job, schedule or persisted data.",
+  "manifest_sync_required": false,
+  "residuals": [
+    "Source age is unchanged by design: the retained record's available_time still ages, so a venue whose list stays unchanged for more than 10 days (daily cadence limit) fails with source_data_stale. Accepting a confirmed list past that age needs an owner decision.",
+    "If a changed list is stored but its evidence step fails, later unchanged runs stay refused (record_run_mismatch) until the list changes again; the storage guard does not resend the evidence.",
+    "Hosted proof is not done: local tests only, no deployment or provider request."
+  ]
+}

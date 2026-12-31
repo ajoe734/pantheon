@@ -19,7 +19,7 @@ import time as _time_mod
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import date, date as _date_cls, datetime, time, timedelta, timezone
+from datetime import date, date as _date_cls, date as _sd, datetime, datetime as _sdt, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from email.utils import parsedate_to_datetime
@@ -162,7 +162,9 @@ def latest_published_broker_session(
     now_t = now.astimezone(_TAIPEI_TZ)
     cursor = now_t.date() if now_t.timetz().replace(tzinfo=None) >= FINMIND_BROKER_PUBLICATION_TIME_TAIPEI else now_t.date() - timedelta(days=1)
     for _ in range(max_lookback_days):
-        if cursor.weekday() < 5 and (is_session_day is None or is_session_day(cursor)):
+        # A governed-calendar predicate decides weekends itself (calendar-declared Saturday sessions).
+        weekend_decided = getattr(is_session_day, "authoritative_weekends", False)
+        if (weekend_decided or cursor.weekday() < 5) and (is_session_day is None or is_session_day(cursor)):
             return cursor
         cursor -= timedelta(days=1)
     raise ValueError("no published broker session found within lookback window")
@@ -209,22 +211,435 @@ def _number(value: Any) -> float | None:
         return None
 
 
+_STRICT_FINMIND_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_STRICT_FINMIND_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$"
+)
+
+
+def parse_strict_finmind_broker_date(value: Any) -> str | None:
+    """Return canonical ``YYYY-MM-DD`` only for exact ISO dates or ISO datetimes."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if _STRICT_FINMIND_DATE_RE.fullmatch(text):
+        try:
+            return date.fromisoformat(text).isoformat()
+        except ValueError:
+            return None
+    if _STRICT_FINMIND_DATETIME_RE.fullmatch(text):
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).date().isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _bare_tw_symbol(value: Any) -> str:
+    text = _text(value).upper()
+    for suffix in (".TWSE", ".TPEX", ".TWO", ".TW"):
+        if text.endswith(suffix):
+            return text[: -len(suffix)]
+    return text
+
+
+def _broker_absent(value: Any) -> bool:
+    """Only ``None`` and blank text state nothing; 0 or False is a broken value, not a missing one."""
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _broker_symbol(value: Any) -> str | None:
+    """Bare stock code of a stated value, ``None`` when it cannot name a stock."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    text = _bare_tw_symbol(str(value))
+    return text if text.strip("0") else None
+
+
+_BROKER_DATE_KEYS = ("date", "mdate", "trade_date", "Date")
+_BROKER_SYMBOL_KEYS = ("stock_id", "data_id", "symbol", "stock_code")
+
+
+def _broker_holders(value: Any) -> list[Mapping[str, Any]]:
+    """A broker row or envelope with its nested ``raw_row`` levels; every level states the same identity."""
+    holders: list[Mapping[str, Any]] = []
+    while isinstance(value, Mapping):
+        holders.append(value)
+        value = value.get("raw_row")
+    return holders
+
+
+def _broker_wrapper_clean(value: Any) -> bool:
+    """A broker row and each ``raw_row`` level restate identity or row fields: no error and no row container."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return True
+    if not isinstance(value, Mapping):
+        return False
+    status, msg = value.get("status"), value.get("msg")
+    msg = "" if _broker_absent(msg) else str(msg).strip().lower()
+    if status not in (None, "") and str(status).strip() not in ("200", "201"):
+        return False
+    if msg not in ("", "success") or value.get("error") or value.get("errors"):
+        return False
+    if any(value.get(name) is not None for name in ("data", "results", "items")):
+        return False
+    return _broker_wrapper_clean(value.get("raw_row"))
+
+
+def _refuse_unpublished_broker_date(value: Any) -> None:
+    """One gate before a report is requested and before its records are built: a closed or unpublished day has none."""
+    from ..finmind_broker_backfill import broker_trade_date_error
+
+    day = parse_strict_finmind_broker_date(value)
+    refused = broker_trade_date_error(day or str(value), datetime.now(timezone.utc))
+    if refused:
+        raise FinMindFetchError(f"FinMind broker report refused: {refused}")
+
+
+def broker_stated_date_conflicts(holders: Sequence[Any], day: str) -> list[str]:
+    """Dates under any name the storage readback reads (``as_of_date``, ``event_time``, ...) that are not ``day``.
+
+    A FinMind date may be an ISO datetime under any of these names, as in ``parse_strict_finmind_broker_date``."""
+    from ..chip_publication_schedule import stated_row_date_conflicts
+    from .taiwan_official import _parse_strict_tw_date
+
+    def parse(value: Any) -> date | None:
+        iso = parse_strict_finmind_broker_date(value)
+        return date.fromisoformat(iso) if iso else _parse_strict_tw_date(value)
+
+    return stated_row_date_conflicts(holders, date.fromisoformat(day), also_keys=frozenset({"mdate"}), parse=parse)
+
+
+def finmind_bare_symbol(value):
+    text = str(value).strip().upper()
+    for suffix in (".TWSE", ".TPEX", ".TWO", ".TW"):
+        if text.endswith(suffix):
+            return text[: -len(suffix)]
+    return text
+
+
+def finmind_record_run_id(record):
+    if not isinstance(record, dict):
+        return ""
+    prov = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
+    meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), dict) else {}
+    ids = {str(x.get("source_ingest_run_id") or "").strip() for x in (prov, meta, row)} - {""}
+    return ids.pop() if len(ids) == 1 else ""
+
+
+def finmind_batch_storage_error(record, receipts, session, freshness=None, latest_record=None, records=()):
+    from ..chip_publication_schedule import chip_receipt_storage_error
+
+    # A source record is not a stored row: its batch receipt must prove the write of this session.
+    rid, lid = finmind_record_run_id(record), finmind_record_run_id(latest_record)
+    count = lambda run_id: next((r.get("normalized_count") for r in reversed(receipts) if isinstance(r, dict) and r.get("ingest_run_id") == run_id), None)
+    job = lambda rec: ((rec.get("metadata") or {}).get("ingest_job") or {}).get("symbols")
+    # Judge the whole batch, old or latest: its stocks need stored rows and its records name one job.
+    peers = [(x, covered) for x in records if x.get("connector_id") == record.get("connector_id") and finmind_record_run_id(x) == rid
+    for covered in [finmind_coverage([x], (), accept=lambda _: True, expected_date=session)[2]] if covered]
+    stocks = {s for _, covered in peers for s in covered}
+    if stocks and (type(count(rid)) is not int or len(stocks) > count(rid)):
+        return f"batch {rid!r} claims {len(stocks)} stocks but stored {count(rid)!r} rows"
+    if any(job(x) != job(record) for x, _ in peers):
+        return f"records of batch {rid!r} disagree on its job symbols"
+    state = freshness if isinstance(freshness, dict) else {}
+    latest, run = (state.get(k) if isinstance(state.get(k), dict) else {} for k in ("latest_receipt", "latest_run"))
+    check = lambda rec, run_id, last_run, fresh: chip_receipt_storage_error(
+    "tw-finmind-broker-daily-report", "tw_broker_top", receipts, run_id, session, count(run_id), rec.get("metadata"), last_run, fresh, rec)
+    # An older batch rests on its own receipts. The latest one (every caller also passes latest_record itself) is judged by
+    # the real readback: latest record, run and receipt must name one batch that has a stored receipt.
+    if rid != lid:
+        return check(record, rid, {"ingest_run_id": rid, "normalized_count": count(rid), "status": "completed"}, None)
+    if not lid or latest.get("ingest_run_id") != lid or run.get("ingest_run_id") != lid or count(lid) is None:
+        return f"latest_source_record/latest_run/latest_receipt are not one receipted batch: {lid!r}/{run.get('ingest_run_id')!r}/{latest.get('ingest_run_id')!r}"
+    if not finmind_coverage([latest_record], (), accept=lambda _: True, expected_date=session)[0]:
+        return f"latest_source_record does not state its batch, stock and session {session!r} consistently"
+    if job(record) != job(latest_record):
+        return f"records of batch {rid!r} disagree on its job symbols: {job(record)!r} != {job(latest_record)!r}"
+    return check(latest_record, lid, run, freshness) or check(record, rid, run, freshness)
+
+
+def finmind_selected_batch_error(run_id, receipts, records, attribute):
+    # Every receipt of a batch this refresh ran must be a success, and a selected batch must own at least one stock.
+    found = [r for r in receipts if isinstance(r, dict) and r.get("ingest_run_id") == run_id and r.get("connector_id") == "tw-finmind-broker-daily-report"]
+    for r in found:
+        stored = r.get("normalized_count")
+        refused = (r.get("storage_refs") or {}).get("keyed_rejections")
+        if r.get("status") != "completed" or r.get("typed_failure") is not None or r.get("rejected_count") not in (None, 0) or r.get("raw_count") not in (None, stored) or refused:
+            return f"storage evidence for batch {run_id!r}: receipt status={r.get('status')!r} rejected_count={r.get('rejected_count')!r} keyed_rejections={refused!r}"
+    if not found or (attribute and not any(finmind_record_run_id(x) == run_id for x in records)):
+        return f"storage evidence for batch {run_id!r}: no receipt or no proven source record of this session"
+    return None
+
+
+def finmind_coverage(records, expected, *, accept, expected_date=None):
+    import re as _fre
+    covd,pm,seen=set(),set(),False
+    wanted=[finmind_bare_symbol(x) for x in expected]
+    exp_d=""
+    if expected_date is not None and str(expected_date).strip():
+        _re_e=str(expected_date).strip()
+        try:
+            if not _fre.fullmatch(r"\d{4}-\d{2}-\d{2}",_re_e):raise ValueError(_re_e)
+            exp_d=_sd.fromisoformat(_re_e).isoformat()
+        except ValueError:return False,list(dict.fromkeys(wanted)),[],[]
+    for rec in records:
+        if not isinstance(rec,dict) or not accept(rec):continue
+        m=rec.get("metadata") if isinstance(rec.get("metadata"),dict) else {}
+        p=rec.get("provenance") if isinstance(rec.get("provenance"),dict) else {}
+        rw=m.get("normalized_row") if isinstance(m.get("normalized_row"),dict) else {}
+        cv=m.get("refresh_coverage")
+        if cv is not None and not isinstance(cv,dict):continue
+        sp=str(rec.get("source_id") or "").strip().split(":")
+        ok_s=len(sp)>=4 and sp[0]=="finmind-broker-top"
+        ss,sd=(sp[1].strip(),sp[2].strip()) if ok_s else("","")
+        holders=[h for x in(m,p,rw) for h in _broker_holders(x)]
+        dr=[x.get(k) for x in holders for k in("trade_date","date","mdate","Date","as_of_date","event_time")]+[sd]
+        if isinstance(cv,dict) and cv.get("trade_date") not in(None,""):dr.append(cv.get("trade_date"))
+        ds,bad=set(),False
+        for v in dr:
+            if v is None:continue
+            if not isinstance(v,str):bad=True;break
+            t=v.strip()
+            if not t:continue
+            try:
+                if _fre.fullmatch(r"\d{4}-\d{2}-\d{2}",t):ds.add(_sd.fromisoformat(t).isoformat())
+                elif _fre.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?",t):ds.add(_sdt.fromisoformat(t.replace("Z","+00:00")).date().isoformat())
+                else:raise ValueError(t)
+            except ValueError:bad=True;break
+        if bad or len(ds)!=1:continue
+        rd=next(iter(ds))
+        # The write's rule over every date layer (price_date, trading_date, payload_raw_dates, ...).
+        if(exp_d and rd!=exp_d) or broker_stated_date_conflicts((m,p,rw),rd):continue
+        if len({str(x.get("source_ingest_run_id") or "").strip() for x in(p,m,rw)}-{""})>1:continue
+        sy={_broker_symbol(v) for v in[x.get(k) for x in holders for k in("symbol","stock_id","data_id","stock_code")]+[ss] if not _broker_absent(v)}
+        if len(sy)!=1 or None in sy:continue
+        rs=next(iter(sy))
+        if isinstance(cv,dict):
+            cc={finmind_bare_symbol(x) for x in(cv.get("covered_symbols") or []) if str(x or "").strip()}
+            gone={finmind_bare_symbol(x) for x in(cv.get("missing_symbols") or [])}
+            pm.update(gone)
+            # A stated list is binding, even an empty one: the stock must be covered and not declared missing.
+            if("covered_symbols" in cv and rs not in cc) or rs in gone:continue
+        job=m.get("ingest_job")
+        if isinstance(job,dict) and job.get("symbols") is not None and rs not in{finmind_bare_symbol(x) for x in job["symbols"]}:continue
+        seen=True;covd.add(rs)
+    return seen,[x for x in dict.fromkeys(wanted) if x not in covd],sorted(covd),sorted(pm)
+
+
+_BROKER_RANK_RE = re.compile(r"[1-9][0-9]{0,3}")
+_BROKER_HASH_RE = re.compile(r"[0-9a-f]{16}")
+
+
+def broker_record_identity_error(record: Mapping[str, Any], day: str) -> str | None:
+    """Why a stored ``finmind-broker-top:symbol:date:side:x`` record contradicts its own id or declared dates.
+
+    ``x`` is the rank in the compact keyed form and a 16-digit row hash in the adapter form. Every alias the keyed
+    writer may build its key from has to name what the id names."""
+    meta = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
+    row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
+    holders = (record, meta, row)
+    source_id = str(record.get("source_id") or "")
+    parts = source_id.split(":")
+    if len(parts) != 5 or parts[0] != "finmind-broker-top" or parts[2] != day or not parts[4]:
+        return f"source_id {source_id!r} does not name a broker row of {day}"
+    declared = [h["dataset"] for h in holders if h.get("dataset") not in (None, "")]
+    if any(value != "tw_broker_top" for value in declared):
+        return f"record declares dataset {declared!r}, not 'tw_broker_top'"
+    layers = [record, *_broker_holders(meta), *_broker_holders(row)]
+    checks = [(("symbol_canonical", *_BROKER_SYMBOL_KEYS, "code"), parts[1], _broker_symbol),
+              (("side", "direction"), parts[3], str)]
+    if parts[4].isdigit() and len(parts[4]) != 16:  # compact form; the adapter's row hash has 16 characters
+        # Without its rank the writer would key this row by broker instead.
+        if _broker_absent(row.get("rank")) and not _broker_absent(row.get("broker_id")):
+            return f"source_id {source_id!r} names a rank the stored row no longer has"
+        checks.append((("rank", "broker_rank"), parts[4], str))
+    for keys, named, canonical in checks:
+        stated = [h[key] for h in layers for key in keys if not _broker_absent(h.get(key))]
+        if any(canonical(value) != (_broker_symbol(named) if canonical is _broker_symbol else named) for value in stated):
+            return f"source_id {source_id!r} contradicts {keys[0]} {stated!r}"
+    connector = "tw-finmind-broker-daily-report"
+    stated = [h["connector_id"] for h in holders if h.get("connector_id") not in (None, "")]
+    if any(value != connector for value in stated):
+        return f"record names connector_id {stated!r}, not {connector!r}"
+    bad = broker_stated_date_conflicts(holders, day)
+    return f"record trade dates {bad} are not session {day}" if bad else None
+
+
+def broker_stored_row_error(record: Mapping[str, Any], day: str) -> str | None:
+    """``broker_record_identity_error`` plus what only a persisted row has to show: a writer-made id and the key
+    the keyed writer really builds from it, unnormalised. Run evidence may carry less than a stored row."""
+    from ..daily_bars_store import KEYED_DATASETS, KeyedDatasetStore
+
+    problem = broker_record_identity_error(record, day)
+    if problem:
+        return problem
+    source_id = str(record.get("source_id") or "")
+    parts = source_id.split(":")
+    compact = bool(_BROKER_RANK_RE.fullmatch(parts[4]))
+    if (parts[3] not in ("buy", "sell") or _broker_symbol(parts[1]) != parts[1]
+            or not (compact or _BROKER_HASH_RE.fullmatch(parts[4]))):
+        return f"source_id {source_id!r} does not name a broker row of {day}"
+    keyed = KeyedDatasetStore(".", KEYED_DATASETS["tw_broker_top"]).key_of(record)
+    if (keyed is None or keyed[0][:3] != (parts[1], day, parts[3])
+            or not _BROKER_RANK_RE.fullmatch(keyed[0][3]) or (compact and keyed[0][3] != parts[4])):
+        return f"source_id {source_id!r} is not the keyed writer's key {keyed!r}"
+    return None
+
+
+def broker_envelope_conflicts(payload: Any, *, symbol: str | None = None, trade_date: str | None = None) -> bool:
+    """True when a date or stock code stated above the broker rows contradicts the request or a row."""
+    if not isinstance(payload, Mapping):
+        return False
+    holders = _broker_holders(payload) + _broker_holders(payload.get("data"))
+    rows = _rows_from_payload(payload)  # every supported form: data, data.data/results/items, results, items
+    day = parse_strict_finmind_broker_date(trade_date) if trade_date else None
+    # Without a requested day the rows name it: a date stated above them under any name must still agree.
+    days = {day} if day else {
+        parse_strict_finmind_broker_date(n.get(k)) for h in rows for n in _broker_holders(h) for k in _BROKER_DATE_KEYS
+    } - {None}
+    if any(broker_stated_date_conflicts(holders, stated_day) for stated_day in days):
+        return True
+    for keys, parse, wanted in (
+        (_BROKER_DATE_KEYS, parse_strict_finmind_broker_date, trade_date),
+        (_BROKER_SYMBOL_KEYS, _broker_symbol, symbol),
+    ):
+        stated = {parse(h[k]) or "?" for h in holders for k in keys if not _broker_absent(h.get(k))}
+        if not stated:
+            continue
+        known = {parse(x) for h in rows for n in _broker_holders(h) for k in keys if (x := n.get(k))}
+        if wanted:
+            known.add(parse(wanted))
+        if len(stated | (known - {None, ""})) != 1:
+            return True
+    return False
+
+
+def broker_payload_rows(payload: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...] | None:
+    """Rows of one broker envelope in any supported form.
+
+    ``()`` only for an explicitly empty list in an otherwise clean envelope; ``None`` when the body cannot be
+    read without dropping something: no container at all, an error or unknown filled field, two filled
+    containers or a non-row. ``None`` is never an empty day, so the request stays retryable.
+    """
+    names = ("data", "results", "items")
+    found: list[Any] = []
+    explicit_empty = False
+
+    def walk(envelope: Mapping[str, Any], top: bool) -> None:
+        nonlocal explicit_empty
+        for key, value in envelope.items():
+            if key in names:
+                if isinstance(value, list):
+                    if value:
+                        found.append(value)
+                    else:
+                        explicit_empty = True
+                elif top and key == "data" and isinstance(value, Mapping) and value:
+                    if set(value) & set(names):
+                        walk(value, False)
+                    else:
+                        found.append([value])
+                elif value is not None and value != {}:
+                    found.append(None)
+            elif value is None or (isinstance(value, str) and not value.strip()):
+                continue
+            elif key == "status":
+                if str(value).strip() not in ("200", "201"):
+                    found.append(None)
+            elif key == "msg":
+                if str(value).strip().lower() != "success":
+                    found.append(None)
+            elif key == "raw_row":
+                if not _broker_wrapper_clean(value):
+                    found.append(None)
+            elif key not in _BROKER_DATE_KEYS + _BROKER_SYMBOL_KEYS:
+                found.append(None)
+
+    walk(payload, True)
+    if not found:
+        return () if explicit_empty else None
+    rows = found[0]
+    if len(found) > 1 or rows is None or any(not isinstance(row, Mapping) for row in rows):
+        return None
+    return tuple(rows)
+
+
+def validate_broker_row_identity(
+    row: Mapping[str, Any],
+    *,
+    expected_symbol: str | None = None,
+    expected_trade_date: str | None = None,
+) -> tuple[str, str] | None:
+    """Validate strict date, date-alias consistency, and symbol match for one broker row."""
+    if not isinstance(row, Mapping) or not _broker_wrapper_clean(row):
+        return None
+    holders = _broker_holders(row)
+    parsed_dates: set[str] = set()
+    for raw in (h.get(key) for h in holders for key in _BROKER_DATE_KEYS):
+        if _broker_absent(raw):
+            continue
+        parsed = parse_strict_finmind_broker_date(raw)
+        if parsed is None:
+            return None
+        parsed_dates.add(parsed)
+    if len(parsed_dates) != 1:
+        return None
+    row_date = next(iter(parsed_dates))
+    if expected_trade_date is not None and _text(expected_trade_date):
+        expected_day = parse_strict_finmind_broker_date(expected_trade_date)
+        if expected_day is None or row_date != expected_day:
+            return None
+    if broker_stated_date_conflicts((row,), row_date):
+        return None
+    row_symbols: set[str] = set()
+    for raw in (h.get(key) for h in holders for key in _BROKER_SYMBOL_KEYS):
+        if _broker_absent(raw):
+            continue
+        bare = _broker_symbol(raw)
+        if bare is None:
+            return None
+        row_symbols.add(bare)
+    if len(row_symbols) != 1:
+        return None  # the request scope is never evidence of which stock a row describes
+    expected_bare = _bare_tw_symbol(expected_symbol) if expected_symbol else ""
+    row_symbol = next(iter(row_symbols))
+    if expected_bare and row_symbol != expected_bare:
+        return None
+    return row_date, row_symbol
+
+
+def _object_rows(rows: Sequence[Any]) -> tuple[dict[str, Any], ...]:
+    if any(not isinstance(row, Mapping) for row in rows):
+        raise SourceEvidenceError("FinMind payload contains a non-object row; refusing to drop it")
+    return tuple(dict(row) for row in rows)
+
+
 def _rows_from_payload(payload: Mapping[str, Any] | Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], ...]:
     if isinstance(payload, Mapping):
         data = payload.get("data")
         if isinstance(data, list):
-            return tuple(dict(row) for row in data if isinstance(row, Mapping))
+            return _object_rows(data)
         if isinstance(data, Mapping):
             nested = data.get("data") or data.get("results") or data.get("items")
             if isinstance(nested, list):
-                return tuple(dict(row) for row in nested if isinstance(row, Mapping))
+                return _object_rows(nested)
             return (dict(data),)
         for key in ("results", "items"):
             value = payload.get(key)
             if isinstance(value, list):
-                return tuple(dict(row) for row in value if isinstance(row, Mapping))
+                return _object_rows(value)
     if isinstance(payload, Sequence) and not isinstance(payload, (str, bytes, bytearray)):
-        return tuple(dict(row) for row in payload if isinstance(row, Mapping))
+        return _object_rows(payload)
     return tuple()
 
 
@@ -509,13 +924,31 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
         available_time: str | None = None,
     ) -> tuple[dict[str, Any], ...]:
         grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-        for row in _rows_from_payload(payload):
-            row_symbol = _text(_first(row, "stock_id", "data_id", "symbol", "stock_code"), symbol or "").upper()
-            row_date = _text(_first(row, "date", "mdate"), trade_date or "")
+        if trade_date is not None and _text(trade_date):
+            if parse_strict_finmind_broker_date(trade_date) is None:
+                return ()
+        if broker_envelope_conflicts(payload, symbol=symbol, trade_date=trade_date):
+            return ()
+        # One reading of the envelope for every entry point: an unreadable body yields no rows.
+        raw_items = broker_payload_rows(payload) if isinstance(payload, Mapping) else _rows_from_payload(payload)
+        if raw_items is None:
+            return ()
+        validated_items: list[tuple[dict[str, Any], str, str]] = []
+        for row in raw_items:
+            ident = validate_broker_row_identity(
+                row,
+                expected_symbol=symbol,
+                expected_trade_date=trade_date,
+            )
+            if ident is None:
+                return ()
+            row_date, row_symbol = ident
+            validated_items.append((row, row_date, row_symbol))
+        for row, row_date, row_symbol in validated_items:
             broker = _text(_first(row, "securities_trader", "broker", "券商"))
             broker_id = _text(_first(row, "securities_trader_id", "broker_id", "券商代號"))
-            if not row_symbol or not row_date or not broker:
-                continue
+            if not broker:
+                return ()  # an unattributable row leaves the whole packet unaccepted, never a partial ranking
             key = (row_date, row_symbol, broker_id, broker)
             bucket = grouped.setdefault(
                 key,
@@ -571,6 +1004,8 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
         trace_id: str = "",
     ) -> tuple[SourceRecord, ...]:
         records: list[SourceRecord] = []
+        if trade_date is not None and _text(trade_date):
+            _refuse_unpublished_broker_date(trade_date)
         # api_endpoint is only the actual transport request URL supplied by the caller;
         # never the derived fallback, and never a URL carrying secrets.
         request_endpoint = _safe_request_endpoint(source_url)
@@ -578,13 +1013,16 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
             # Reject before any record is built so a secret-bearing URL is never
             # retained in source_url, api_endpoint, body or readback.
             raise FinMindFetchError("FinMind broker request URL carries credentials or is not a clean http(s) URL")
-        for row in self.top_rows_from_payload(
+        top_rows = self.top_rows_from_payload(
             payload,
             symbol=symbol,
             trade_date=trade_date,
             source_url=source_url,
             available_time=available_time,
-        ):
+        )
+        for day in sorted({row["date"] for row in top_rows}):
+            _refuse_unpublished_broker_date(day)
+        for row in top_rows:
             key_payload = {
                 "symbol": row["symbol"],
                 "date": row["date"],
@@ -691,13 +1129,21 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
     ) -> tuple[SourceRecord, ...]:
         """Emit one governed ``tw_broker_branch_detail`` record per branch/symbol/date."""
         grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-        for row in _rows_from_payload(payload):
+        rows = broker_payload_rows(payload) if isinstance(payload, Mapping) else _rows_from_payload(payload)
+        if rows is None or broker_envelope_conflicts(payload):
+            raise SourceEvidenceError("FinMind broker branch envelope is unreadable or contradicts its own rows")
+        for row in rows:
             symbol = _text(_first(row, "stock_id", "data_id", "symbol", "stock_code")).upper()
             date = _text(_first(row, "date", "mdate"))
             broker = _text(_first(row, "securities_trader", "broker", "券商"))
             broker_id = _text(_first(row, "securities_trader_id", "broker_id", "券商代號"))
-            if not symbol or not date or not (broker or broker_id):
-                continue
+            day = parse_strict_finmind_broker_date(date)
+            conflicts = broker_stated_date_conflicts((row,), day) if day else []
+            if conflicts:
+                raise SourceEvidenceError(f"FinMind broker branch row of {date} also states dates {conflicts}")
+            if not symbol or not date or not (broker or broker_id) or validate_broker_row_identity(row) is None:
+                raise SourceEvidenceError(
+                    f"FinMind broker branch row does not prove one stock, date and branch: {dict(row)!r}")
             bucket = grouped.setdefault(
                 (date, symbol, broker_id, broker),
                 {"date": date, "symbol": symbol, "broker": broker, "broker_id": broker_id or None,
@@ -708,6 +1154,8 @@ class FinMindTaiwanBrokerDailyReportAdapter(SourceConnectorProvider):
             bucket["price_levels"] += 1
         stamp = available_time or _utc_now()
         records: list[SourceRecord] = []
+        for day in sorted({key[0] for key in grouped}):
+            _refuse_unpublished_broker_date(day)
         for (date, symbol, broker_id, broker), row in sorted(grouped.items()):
             row["net_qty"] = row["buy_qty"] - row["sell_qty"]
             row_hash = _stable_hash({"symbol": symbol, "date": date, "broker_id": broker_id, "broker": broker})
@@ -889,11 +1337,13 @@ class FinMindFetchError(RuntimeError):
     """A bounded, sanitized provider refusal, with safe quota metadata."""
 
     def __init__(self, message: str, *, provider_msg: str = "", quota_meta: Mapping[str, Any] | None = None,
-                 request_sent: bool = True):
+                 request_sent: bool = True, api_status: int | None = None):
         super().__init__(message)
         self.request_sent = request_sent
         self.provider_msg = provider_msg
         self.quota_meta = dict(quota_meta or {})
+        # Keep error status separate from quota metadata persisted by intraday backfill.
+        self.api_status = api_status
 
 
 class FinMindCredentialError(FinMindFetchError):
@@ -1156,6 +1606,16 @@ _FINMIND_MAX_BULK_RESPONSE_BYTES: int = 512_000_000
 _FINMIND_READ_CHUNK_BYTES: int = 1 << 20
 
 
+def _unique_finmind_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A repeated key would silently keep only its last value (another security or session)."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        names = [name for name, _ in pairs]
+        repeated = sorted({name for name in names if names.count(name) > 1})
+        raise FinMindFetchError(f"FinMind response object has duplicate keys {repeated!r}")
+    return result
+
+
 @dataclass
 class FinMindLiveFetcher:
     """Live HTTP fetcher for the FinMind Taiwan market-data API.
@@ -1264,6 +1724,7 @@ class FinMindLiveFetcher:
 
         Returns ``(payload, quota_meta)``.
         """
+        _refuse_unpublished_broker_date(date)
         token = self._require_token()
         params: dict[str, str] = {"data_id": symbol, "date": date}
         url = _finmind_url(FINMIND_BROKER_DAILY_REPORT_ENDPOINT, params)
@@ -1404,7 +1865,7 @@ class FinMindLiveFetcher:
         quota_meta: dict[str, Any],
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         try:
-            payload = json.loads(raw.decode("utf-8"))
+            payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_finmind_object)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise FinMindFetchError("FinMind response is not valid UTF-8 JSON") from exc
 
@@ -1422,7 +1883,11 @@ class FinMindLiveFetcher:
                 msg = sanitize_finmind_message(payload.get("msg") or f"FinMind API returned status {app_code}", self.resolve_token())
                 error = (FinMindCredentialError if app_code in (401, 403) or "your level is" in msg.lower()
                          else FinMindQuotaError if app_code in (402, 429) else FinMindFetchError)
-                raise error(f"FinMind API status {app_code}: {msg}", provider_msg=msg, quota_meta=quota_meta)
+                # int() also accepts floats, signs, whitespace and underscores.
+                # Preserve only explicit integer or canonical decimal status codes.
+                explicit_code = type(app_status) is int or app_status == str(app_code)
+                raise error(f"FinMind API status {app_code}: {msg}", provider_msg=msg, quota_meta=quota_meta,
+                            api_status=app_code if explicit_code and 100 <= app_code <= 599 else None)
             quota_meta["api_status"] = app_code
 
         return dict(payload), quota_meta

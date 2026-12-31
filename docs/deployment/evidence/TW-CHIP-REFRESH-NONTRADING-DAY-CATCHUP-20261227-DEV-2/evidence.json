@@ -1,0 +1,338 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
+  "development_for": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
+  "previous_delivery": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV (#9449, 8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7)",
+  "comparison_only": "PR #9427 e95ded2cbca8e9fde733e78835d723c86cde2b6f (merge-base 683b8e61733abd977bc06fa86efe31bb0d5cbf5c)",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "delivery_state": "ready_for_independent_review_not_merged_deployed_or_accepted",
+  "branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
+  "full_text_of_previous_version": {"git_blob": "1143e650daa24bd49ffd3143791a3b9f77246c49", "holds": "baseline reproduction, connector inventory, request-cap detail, rounds 1-11 narratives and their verification records"},
+  "bases": {
+    "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
+    "frozen_review_base_dev_sha": "a3f7bedd114c17b8930de976a4f147e1abeff475",
+    "previous_tests_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
+    "previous_tests_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc",
+    "r13_tests": "refresh and source batches ran on merge of dcdb8cfc44 plus the r13 code; later dev syncs (to 26b7f3d6e8) changed only acceptance/, openclaw and docs, none of the files under test",
+    "r15_tests": "the verification entries below ran on this base plus the r15 code",
+    "r22_tests": "the round_22 verification ran on 5084c458185f8ca0971694e73d4d7852a0b9be00 plus the r22 code; the later dev sync to the frozen base changed only BFF, persona and two other tasks' evidence files, none of this task's files",
+    "round_23_tests": "the verification entries ran at 8e5424251ad329f156a355f2259f991c21d274e0 (dev 856db3f157 merged); the later dev sync to the frozen base changed only docs, openclaw, BFF persona, lean_runtime, persona, research and trade_journey files, none of the files under test",
+    "round_24_tests": "refresh and source batches ran at e8b7f138a14c97898ae4289ac431d2cd46e407c2; deploy, diagnostics and workflow tests ran on the same r24 code before the dev sync, which changed none of those files or what they test; they ran with dev 71c9118ce2 merged, and the later dev sync to the frozen base changed only research, template-search probe and another task's evidence files",
+    "round_25_tests": "all round_25 verification ran on the merge of b4db13bc73 plus the round_25 code; the later dev sync to the frozen base changed no source or test file of this task (only problem-register.md overlaps, merged cleanly)",
+    "round_26_tests": "refresh and source batches ran on the round_26 code before the last dev merge, which changed none of this task's files; deploy and workflow batches ran after it",
+    "round_27_tests": "round_27 tests ran at e5856e3fa0 (dev c52066d23f plus the r27 test); later dev syncs to the frozen base changed none of this task's files; the official refresh command was rerun at 165eb9e35a: 633 passed in 403.13s"
+  },
+  "parent_card_isolation": {
+    "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
+    "parent_pr": 9427,
+    "modified": false,
+    "provider_adapters_modified": "round 23 only: FinMind broker request date check, approved by artifact contract; #9449 not reapplied",
+    "pr_9449_tests_modified": true,
+    "outbound_or_hosted_actions": false
+  },
+  "baseline_reproduction_20261225_0649_taipei": {
+    "clock": "2026-12-25T06:49:00+08:00 (2026-12-24T22:49:00Z)",
+    "before_fix": "preflight 12/23, prepare and fanout 12/24, record 12/23, no 12/24 partition",
+    "after_fix": "preflight, prepare, fanout and stored 12/23; second preflight skipped/holiday with 0 external requests; 12/26 catch-up stores 12/24"
+  },
+  "changed_files": "git diff --name-only <frozen base>...HEAD (25 files, all in task artifacts)",
+  "explicitly_unchanged": [
+    "docs/operations/storage-manifest.json",
+    "docs/deployment/evidence/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227/evidence.json",
+    ".github/workflows/dev-tw-market-refresh.yml",
+    ".github/workflows/branch-ci.yml",
+    "services/source_ingestion/market_data_storage.py (keyed_receipts came from DEV-FIX-2C1BC973DC0BDB31, PR #9472)"
+  ],
+  "connector_inventory": {
+    "catchup_chip_connectors": [
+      "tw-official-twse-margin-balances | tw_margin_short_balance | 05:40 T+1 | per run 6, two claims 12",
+      "tw-official-tpex-margin-balances | tw_margin_short_balance | 22:15 T+0 | per run 6, two claims 12",
+      "tw-official-tpex-institutional-flow | tw_institutional_flow | 20:15 T+0 | per run 6, two claims 12",
+      "tw-taifex-institutional-positions | taifex_futures_chip | 06:50 T+1 | per run 6, two claims 12",
+      "tw-taifex-put-call | taifex_options_chip | 06:50 T+1 | per run 6, two claims 12",
+      "tw-taifex-tx-daily | taifex_tx_daily | 06:50 T+1 | per run 6, two claims 12",
+      "tw-taifex-futures-options-chip | taifex_ssf_contracts | 06:50 T+1 | per run 30, two claims 60",
+      "tw-finmind-broker-daily-report | tw_broker_top | 18:00 T+0 | per run see runtime_budget_and_external_request_caps, two claims see request caps"
+    ],
+    "other_audited_tw_sources": [
+      "tw-twse-tpex-official-market",
+      "tw-tdcc-shareholding-distribution",
+      "tw-official-twse-industry-classification",
+      "tw-official-tpex-industry-classification",
+      "tw-finmind-monthly-revenue",
+      "tw-finmind-quarterly-statements",
+      "tw-finmind-valuation",
+      "tw-finmind-kbar-1m"
+    ]
+  },
+  "runtime_budget_and_external_request_caps": {
+    "new_scheduled_jobs": 0,
+    "new_persistent_writers": 0,
+    "manifest_sync_required": true,
+    "external_requests_when_complete_on_nontrading_day": 0,
+    "r12_external_requests": "0 added",
+    "retry_model": "OFFICIAL_FETCH_ATTEMPTS=3 per endpoint x IngestionScheduler.max_attempts=2 (runtime.py default); transport uses external_egress.open_external_url default max_redirects=3 (up to 4 wire HTTP requests per logical call)",
+    "seven_official_and_taifex_logical_wire": [66, 264],
+    "full_round_480s": "386 logical / 1544 wire",
+    "full_round_2400s": "1666 logical / 6664 wire",
+    "full_round_hourly": "2466 logical / 9864 wire",
+    "forced_k20_seven_sources": "1386 logical / 5544 wire",
+    "forced_k20_full_round_hourly": "3786 logical / 15144 wire",
+    "over_replay_cap": "k > 20 refused by RECOVER_DLQ_PY before any replay mutation (0 external replay requests)",
+    "broker_two_year_backfill": {
+      "scope": "historical backfill, separate from the daily full-round budget; no scheduled job or writer added",
+      "counting": "requests_made counts every storage_objects call that left the process, failed ones included; a bare OSError counts because it cannot say whether it was sent; a local quota-ledger refusal (request_sent False) does not",
+      "per_run_logical": "min(max_requests, unfinished published sessions in the window); the deploy wrapper defaults max_requests to 180; the CLI has no default, so at most every session of the window (505 for the two years ending 2026-12-30)",
+      "per_run_wire": "one call per session and no in-run retry, up to 3 redirects: 720 at the deploy default, 2020 for an uncapped two-year CLI run"
+    },
+    "r25_external_requests": "0 added; a damaged but recoverable partition now needs none"
+  },
+  "writer_runtime_budget": {
+    "manifest_sync_required": true,
+    "writers": [
+      {
+        "writer": "existing market_data_store writers: SSF snapshot fields (empty underlyings, record count, market date; tombstone symbol key)",
+        "kind": "persistent, existing writer",
+        "cadence": "each completed taifex_ssf_contracts ingest: one scheduled session per trading day, plus forced or replayed runs",
+        "measured": "offline 380 records/76 contracts: keyed partition 89273 B compressed",
+        "daily_growth": "one keyed partition per session, about 0.09 MB at 76x5; dual mode also writes raw and normalized run files per run",
+        "scale": "each record carries the snapshot contract lists, so a partition is still quadratic in contracts",
+        "hard_cap": "keyed day budget 100000 B (refused, nothing published, verifier fails); run files only TAIFEX_SSF_MAX_RECORDS=5000 records",
+        "retention_cleanup": "keyed retention_days 750 as declared; the run-file tree is registered bound_status=unbounded; this task adds no cleanup"
+      },
+      {
+        "writer": "source-ingest-scheduler stdout tick: ran_frontier_runs and ran_ingest_run_ids",
+        "kind": "emitter, existing container log",
+        "cadence": "only ticks that ran items",
+        "measured": "about 271 bytes per ran item",
+        "daily_growth": "271 bytes x ran items per day",
+        "hard_cap": "none set in docker-compose.yml",
+        "retention_cleanup": "container log lifecycle (removed with the container)"
+      },
+      {
+        "writer": "deploy verifier ${evidence_dir}/scheduler.log",
+        "kind": "temporary file",
+        "cadence": "once per bounded refresh readback",
+        "scale": "one copy of the scheduler container log",
+        "daily_growth": "0 retained",
+        "hard_cap": "bounded only by the container log size",
+        "retention_cleanup": "rm -rf of the mktemp directory on every return path of the verifier"
+      },
+      {
+        "writer": "tw_broker_top damaged-partition copy (keyed/tw_broker_top/_damaged/date=<session>)",
+        "kind": "persistent",
+        "cadence": "only when a broker writer finds a partition unreadable and not recoverable",
+        "hosted_count_and_bytes": "not measured (no hosted access); expected 0",
+        "daily_growth": "0 in normal operation",
+        "hard_cap": "one copy per session, never overwritten, at most one keyed day budget (6 MB) each",
+        "retention_cleanup": "removed when the session's replacement is complete; a session never completed keeps its copy and needs coordinator cleanup",
+        "proposed_manifest_entry": {"owner": "source-ingestion", "kind": "quarantine", "pattern": "market_data_store/keyed/tw_broker_top/_damaged/date=*/", "bound_proof": "_BrokerStore._keep_damaged / release_damaged"}
+      }
+    ],
+    "proposed_manifest_entry": {
+      "name": "Source-ingest SSF snapshot metadata and scheduler tick run bindings",
+      "owner": "source_ingestion (market-data)",
+      "kind": "runtime_budget",
+      "pattern": "market_data_store/{normalized,raw}/**/taifex_ssf_contracts/date=*/ and source-ingest-scheduler container log",
+      "bound_status": "unbounded",
+      "bound_proof": "keyed: 100000 B/day budget; run files and scheduler log: none, record cap 5000 per run only"
+    }
+  },
+  "earlier_rounds": {
+    "git_commit": "025fed5e8ca55228e1216ad57b035cb167e0493e",
+    "git_blob": "991e18b758a0a922c1c684032e94bf1bb4bb75cc",
+    "sha256": "38420d459c672842d50ef94dbbd9ec0bc9347a49dbd79c9144e853c78256dc13",
+    "holds": "round_11 to round_22 in full: reviewed heads, fixes, behaviour changes, request caps and their verification records",
+    "still_not_covered": ["a preflight cannot know which failed batch a stock came from once no record names it; the terminal refuses such a selected batch"]
+  },
+  "verification": [
+    {"command": "timeout 595s $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py", "result": "631 passed in 534.74s", "exit_code": 0, "log_sha256": "33ab28947ed4042ce08ab65d77eba390c53685559eca3d1f33c2940b5db65f96"},
+    {"command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider (ten changed test files under services/source_ingestion/tests)", "result": "1254 passed, 1 skipped in 400.19s", "exit_code": 0, "log_sha256": "b869394d78f14a9a121c8f0b15dba6a896c4358bec25e4d8b586410e04fdebf0"},
+    {"command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_deploy_nonprod_vm.py -k 'finmind or chip or preflight or transport or size or diagnostic'", "result": "83 passed, 1 skipped, 281 deselected", "exit_code": 0},
+    {"command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_source_ingest_deploy_diagnostics_contract.py", "result": "56 passed", "exit_code": 0},
+    {"command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh_workflow.py", "result": "110 passed", "exit_code": 0},
+    {"command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check; scripts/git/diff_budget.py --base b4db13bc73", "result": "exit 0; see round_25.diff_budget", "exit_code": 0}
+  ],
+  "log_retention": "log_sha256 identifies the raw logs of this run; they lived in the worker's temporary directory and are not retained",
+  "ci_runtime_budget": {"ci_timeout_seconds": 600, "ci_timeout_modified": false, "original_def_test_preserved": "126/126", "total_def_test_functions": 193},
+  "handoff_for_parent_card": {
+    "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
+    "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
+    "pr": 9453,
+    "base_dev_sha": "a3f7bedd114c17b8930de976a4f147e1abeff475",
+    "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
+    "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
+  },
+  "residual_findings": [
+    {"id": "RESIDUAL-MARGIN-STALL-AFTER-MISSING-SESSION", "summary": "After ONE unstored session, dateless TWSE margin is refused on every later run (each previous session stays unstored) until the provider gives date evidence or an operator acts; no recovery path is built. A dated (TPEx) response is unaffected. Check hosted has no open TWSE margin gap before relying on the refresh.", "disposition": "for_coordinator"},
+    {"id": "RESIDUAL-STORED-GAP-BRIDGED-ROWS", "summary": "Rows already stored as gap_bridged, or with any other chain the readback refuses, fail readback and cannot anchor the next margin session, with or without a raw date; they cannot be rewritten while the session before is missing.", "disposition": "for_coordinator"},
+    {"id": "RESIDUAL-FIRST-LOAD-DATED-BY-SCHEDULE", "summary": "A first load has no balance chain. A fetched response must now state a Last-Modified at or after the session close; old content that the source rebuilds after that close would still be dated by the publication schedule.", "disposition": "recorded_for_reviewer"},
+    {"id": "RESIDUAL-SOURCE-INGESTION-EAGER-INIT", "location": "services/source_ingestion/__init__.py", "summary": "Eager top-level imports add cold-subprocess startup overhead; refresh suite finishes well under 600s CI cap.", "disposition": "deferred_out_of_scope_record_for_coordinator"},
+    {"id": "RESIDUAL-WORKFLOW-TEST-REGEX-BACKTRACKING", "location": "scripts/test_dev_tw_market_refresh_workflow.py:1161", "summary": "Pre-existing regex exhibits catastrophic backtracking on dev-tw-market-refresh.yml (~3 min CPU per run).", "disposition": "deferred_out_of_scope_record_for_coordinator"},
+    {"id": "RESIDUAL-DIAGNOSTICS-CONTRACT-30S-SUBPROCESS-TIMEOUT", "location": "scripts/test_source_ingest_deploy_diagnostics_contract.py:192", "summary": "Pre-existing _run_root_failure hardcoded timeout=30 flaked under heavy host contention; passes solo and in CI.", "disposition": "deferred_out_of_scope_record_for_coordinator"},
+    {"id": "RESIDUAL-BROKER-RECORDS-READBACK-PROCEED", "location": "scripts/deploy_nonprod_vm.sh preflight coverage_readback_unavailable", "summary": "Unavailable FinMind source-records readback (broker coverage only) still proceeds; pre-existing behavior outside scope.", "disposition": "recorded_for_reviewer"},
+    {"id": "RESIDUAL-EXECUTION-TEST-UNMOCKED-TELEMETRY-DNS", "location": "services/execution/lean_runtime/test_paper_signal_producer.py:2485,2958,3247,3268", "summary": "Inherits PANTHEON_TELEMETRY_API_URL=http://telemetry:8083 without mocking emit_payload/urlopen, causing live DNS hangs.", "disposition": "deferred_out_of_scope_record_for_coordinator"},
+    {"id": "RESIDUAL-KEYED-SAME-HASH-REPAIR", "location": "services/source_ingestion/daily_bars_store.py (not in task artifacts)", "summary": "KeyedDatasetStore keeps a stored row whose normalized_row is unchanged. tw_broker_top is repaired by a subclass in finmind_broker_backfill.py that overrides _write_partition/_read_partition; the other keyed datasets have no such repair for a broken outer id or connector.", "disposition": "for_coordinator"},
+    {"id": "RESIDUAL-SSF-MONTH-PEERS", "summary": "SSF month completeness is judged against peer contracts: a cut that removes the same month from most contracts is not detected, and a legitimately shorter contract whose rows end the response is refused.", "disposition": "recorded_for_reviewer"},
+    {"id": "RESIDUAL-REPLAY-PAYLOAD-NO-LAST-MODIFIED", "summary": "A caller-supplied request.payload has no response headers, so the Last-Modified check applies only to fetched responses; scheduled runs fetch.", "disposition": "recorded_for_reviewer"},
+    {"id": "RESIDUAL-REWRITTEN-PARTITION-CONTRACT-SWAP", "summary": "A/B/C (3f2150e4): a partition rewritten by hand with ssf_call(23) contracts replacing listed ones passes; non-blocking by the 2026-12-30 operator decision, no guard added.", "disposition": "for_coordinator"},
+    {"id": "RESIDUAL-SSF-SHORT-PUBLISHED", "summary": "A short but well-formed SSF file (93 or 84 of 105 rows, 64 or 67 CSV lines) passes; no recorded official response shows one.", "disposition": "non_blocking_2026-12-31_clarification"},
+    {"id": "RESIDUAL-TAIFEX-CONTRACT-COVERAGE", "summary": "A short but well-formed TX or institutional file cut by line can lack MTX or some institutions and still pass; no recorded official response shows one.", "disposition": "non_blocking_2026-12-31_clarification"},
+    {"id": "RESIDUAL-SHORT-MARKET-BATCH", "summary": "A short but well-formed one-row MI_MARGN or TPEx batch passes as the whole market and can refuse the next full session on low overlap; no recorded official response shows one.", "disposition": "non_blocking_2026-12-31_clarification"},
+    {"id": "RESIDUAL-WRAPPED-RESPONSE-LAST-MODIFIED", "summary": "taiwan_official.py carries Last-Modified only for a bare array: a {\"data\":[...]} margin response is dated without it; MI_MARGN is not shown to serve that form.", "disposition": "for_coordinator"},
+    {"id": "RESIDUAL-BROKER-DAMAGED-COPY-CLEANUP", "summary": "A tw_broker_top _damaged copy of a session never completed needs coordinator cleanup.", "disposition": "for_coordinator"},
+    {"id": "RESIDUAL-LEFT-OVER-JOB-ADDED-SYMBOL", "summary": "A left-over job that lacks a newly added symbol is finished first and that run reports 'outside active scope'; the next run stores the session.", "disposition": "recorded_for_reviewer"},
+    {"id": "RESIDUAL-UNDATED-SCHEDULER-JOB", "summary": "run_scheduled_connectors (same on origin/dev) queues a job without run_date when a connector has no active frontier, e.g. after an exhausted job is failed; the guard now lets a later tick finish or fail it, so one or two runs report not fresh before the dated job runs.", "disposition": "for_coordinator"},
+    {"id": "RESIDUAL-MANIFEST-SYNC", "summary": "manifest_sync_required=true: docs/operations/storage-manifest.json is not edited here; see writer_runtime_budget.", "disposition": "for_coordinator"}
+  ],
+  "behaviour_notes": "A session stored before keyed_receipts existed has no proof, so the next preflight fetches it again; the identical rewrite records 'unchanged'. The preflight reads PANTHEON_KEYED_DATASETS_WRITE from its own process (default dual); compose sets no override. SSF snapshots and broker batches stored without the contract mapping or write evidence are judged incomplete, so the next preflight collects them once more. Test fixtures gained the fields a stored run carries (receipt timestamp, raw row date, contract mapping, broker batch manifest). One assertion in test_taiwan_official_connectors.py that required the mapping to be absent now requires it.",
+  "round_23": {
+    "reviewed_head": "05619a7562fa79f26a1d1e73ca9e5d9d5bd8da90",
+    "fixes": {
+      "1": "preflight and preparation select the session by one clock rule",
+      "2": "margin write, both previous-session lookups and readback agree on balances, identity and chain claims",
+      "3": "backfill walks governed published sessions and counts sent but failed requests, a bare OSError included",
+      "4": "chip and broker readback check writer identity and every declared date, whole-market included",
+      "5": "execute_provider_owned_adapter refuses disagreeing or unreadable trade_date/date/run_date across adapter_config, request and job before any request or replay; branch-detail rows with two dates are refused"
+    },
+    "behaviour_change": "a broker fetch config or job whose declared dates differ now fails the run, also where the job previously overrode a same-named static value",
+    "changed_existing_tests": "no assertion changed against the reviewed head; fixtures in test_deploy_nonprod_vm.py and one margin fixture now carry writer-format source ids and the balances their chain claims"
+  },
+  "verification_head": "round_30.tests_head; the later commit changes only this evidence file (exact head bound by the review handoff)",
+  "round_24": {
+    "reviewed_head": "99d237c2d7d476b9591384350e2facae52f11804",
+    "fixes": {
+      "1": "a chain claim counts rows without a previous balance against the write ratio; readback also judges the whole stored margin batch where rows are readable",
+      "2": "the tw_broker_top writers replace broken rows of the symbols being written and unreadable partitions in one new generation",
+      "3": "every symbol, side and rank alias of a stored broker record must name what its source_id names",
+      "4": "chip readback checks the keyed-writer aliases, the outer record connector/dataset/dates and the SSF empty-set key derived from its scope",
+      "5": "branch-detail records need a readable, agreeing envelope and rows that prove one stock and date",
+      "6": "backfill skips, completes and passes coverage only for a partition that reads back and agrees with its dates"
+    },
+    "behaviour_change": "records lacking a writer key (TX or SSF contract_id, SSF tombstone symbol) are judged incomplete and collected again; a branch-detail row without a stock or date now refuses the batch instead of being skipped",
+    "changed_existing_tests": "no assertion changed; fixtures gained writer keys and the previous balance their chain claims; the r23 broker repair test gained follow-up assertions",
+    "counterexamples": "the new r24 tests and the extended r23 test gave 25 failures against the reviewed source"
+  },
+  "round_25": {
+    "reviewed_head": "278f33f5ea63bd7ff354e9e315026195fc605d5c",
+    "fixes": {
+      "1": "a damaged tw_broker_top partition is recovered when its rows reproduce the content digest; otherwise its files are copied to _damaged/date=<session> until the replacement is complete. The cursor no longer proves a symbol that had rows and is not in the partition",
+      "2": "chip_receipt_storage_error ends with one read-only check of the current keyed partition and run files (chip_stored_contract_error), run inside source-ingest for both the preflight and the terminal verifier; a probe that cannot answer is not a pass. Stored margin rows also check outer dates",
+      "3": "a stored broker row needs a writer-made id and the exact keyed writer key, dataset, side and rank or 16-hex hash; official and TAIFEX ids no longer normalise symbol, suffix or blank-padded values",
+      "4": "backfill resume, completion and the coverage probe share one rule (manifest partition, readability, digest, key version, identity, licence, not less than the session receipt); an empty or smaller replacement stays retryable",
+      "5": "branch and top-N rows are all judged before aggregation; a date stated above the rows must agree with them when no date was requested",
+      "6": "backfill row and byte caps are judged on the merged partition before the manifest swap, so a refused write keeps the old generation",
+      "incidental": "the whole-day route counts a request only when it was sent"
+    },
+    "behaviour_change": "preflight and terminal verifier now run one docker compose ps and one docker exec into source-ingest, read-only, after all receipt checks pass; an image without the probe function or an unreachable container means collect again (preflight) or fail (verifier). A branch or top-N packet with one unattributable row is refused whole",
+    "test_fixture_changes": "receipt-only fixtures gained a fake for the container probe (in-process function, or a docker on PATH for child verifiers); no assertion changed",
+    "diff_budget": "against the frozen base: production net +2800, test net +8483"
+  },
+  "round_26": {
+    "reviewed_head": "a46daacdaa75684414f8fefab69b00a467fac172",
+    "fixes": {
+      "AC3": "a contract's month list is taken as given only when its single-month rows are one block that the response moved past; otherwise it must list every month at least half of its peers list",
+      "AC4": "the fetched margin response's Last-Modified is carried to session dating: earlier than the session close is refused; a first load without a valid value is refused"
+    },
+    "verification": [
+      {"command": "timeout 595 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py", "result": "631 passed in 510.56s", "exit_code": 0, "log_sha256": "ef51e43720023ab535694dcfaf77086ce9e9eb25f27d32cfa848976b48fe0f6e"},
+      {"command": "pytest test_provider_adapter_chip_session_and_bounds.py", "result": "220 passed", "exit_code": 0},
+      {"command": "pytest, nine other source_ingestion test files of this task", "result": "1044 passed, 1 skipped in 502.99s", "exit_code": 0},
+      {"command": "pytest scripts/test_deploy_nonprod_vm.py -k 'finmind or chip or preflight or transport or size or diagnostic'", "result": "83 passed, 1 skipped, 281 deselected", "exit_code": 0},
+      {"command": "pytest test_source_ingest_deploy_diagnostics_contract.py test_dev_tw_market_refresh_workflow.py", "result": "165 passed, 1 failed (30s subprocess timeout under load); the failed test passed alone", "exit_code": 1},
+      {"command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev...HEAD; scripts/git/diff_budget.py --base origin/dev", "result": "exit 0; production net +1758, test net +5622", "exit_code": 0}
+    ],
+    "not_counted": "one combined deploy/diagnostics/workflow batch ended at the 595s timeout (exit 124)",
+    "external_requests": "0 added"
+  },
+  "round_27": {
+    "reviewed_head": "8e0934fad94af18f742941b427322ec890e8b9e4",
+    "ruling": "2026-12-31 clarification (chat 90e6558d): truncation blocks only when cut at the HTTP response; the three items of the 8e0934fad9 review are residuals",
+    "change": "test only: test_r27_cut_http_response_stores_nothing_and_date_stays_due (chunked TAIFEX tx daily, Content-Length TPEx institutional flow); no new content checks, no production change",
+    "base_dev_sha": "4d9779aeb1e994136167dc8d7ebf5e4597fe514b",
+    "tests_head": "e5856e3fa0da43d2ce599d62518a40e3454774bb",
+    "diff_budget_base_to_head_net": {"base": "4d9779aeb1", "production": 2880, "test": 8696, "docs_evidence": 264, "method": "scripts/git/diff_budget.py --base <base_dev_sha>"},
+    "verification": [
+      {"command": "timeout 595 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py", "result": "633 passed in 429.03s", "exit_code": 0, "log_sha256": "4a0b0208e3d06b48c1ff8f2768e054095e7e52751eaae48292c3e1ee5354e019"},
+      {"command": "pytest, ten changed test files under services/source_ingestion/tests", "result": "1264 passed, 1 skipped in 370.39s", "exit_code": 0, "log_sha256": "7d0acd2cc9010e0c16b86166a0e14e0381ee59f1019057a0c82e7968722ddb8c"},
+      {"command": "pytest scripts/test_deploy_nonprod_vm.py -k 'finmind or chip or preflight or transport or size or diagnostic'", "result": "83 passed, 1 skipped, 281 deselected", "exit_code": 0},
+      {"command": "pytest scripts/test_source_ingest_deploy_diagnostics_contract.py", "result": "56 passed", "exit_code": 0},
+      {"command": "pytest scripts/test_dev_tw_market_refresh_workflow.py", "result": "110 passed", "exit_code": 0},
+      {"command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev...HEAD; scripts/git/diff_budget.py --base origin/dev", "result": "exit 0", "exit_code": 0}
+    ],
+    "external_requests": "0 added"
+  },
+  "round_28": {
+    "reviewed_head": "f4da778a0d2391d75085b5a4f40f44040f4979d4",
+    "fix": "AC1/2: a chip or SSF job left queued, due for retry, or running past its timeout is finished first under its own date and nothing new is enqueued; the pre-schedule guard no longer treats an expired running job as active; the broker tick count follows the selected jobs. A live running job keeps its exclusion. scheduler.py and pipeline.py unchanged",
+    "test_stub_change": "round_29: local stub servers in three test files answer the new GET /api/source-ingest/frontier with an empty list; the expected preparation URL list includes it, full URLs and dates still checked",
+    "base_dev_sha": "846e94fed71b40c9b876c7dcbbc84b269eb0868f",
+    "tests_head": "r29 (3d34aa9b81); the dev merge after it changed none of this task's files",
+    "diff_budget_base_to_head_net": {"base": "846e94fed7", "production": 2914, "test": 8952, "docs_evidence": 264, "method": "scripts/git/diff_budget.py --base <base_dev_sha>, before this evidence update"},
+    "verification": [
+      {"command": "timeout 595 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py", "result": "648 passed in 490.33s", "exit_code": 0},
+      {"command": "pytest scripts/test_dev_tw_market_refresh_workflow.py", "result": "110 passed", "exit_code": 0},
+      {"command": "pytest scripts/test_source_ingest_deploy_diagnostics_contract.py", "result": "56 passed", "exit_code": 0},
+      {"command": "pytest scripts/test_deploy_nonprod_vm.py -k 'bounded or refresh or chip or tw_ or frontier or finmind or taifex'", "result": "134 passed, 231 deselected", "exit_code": 0},
+      {"command": "pytest scripts/test_deploy_nonprod_vm.py -k 'not (the selection above)'", "result": "229 passed, 2 skipped, 134 deselected", "exit_code": 0},
+      {"command": "pytest, ten changed test files under services/source_ingestion/tests", "result": "1264 passed, 1 skipped in 421.72s", "exit_code": 0},
+      {"command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev...HEAD", "result": "exit 0", "exit_code": 0}
+    ],
+    "not_counted": "the whole services/source_ingestion/tests directory, and one third of its files, each ended at the 595s timeout (exit 124)",
+    "external_requests": "0 added to source providers; one read of the local source-ingest frontier API per chip prepare"
+  },
+  "round_30": {
+    "reviewed_head": "0b2dc2dca906d91dce5d0cae6723124105e3854a",
+    "fix": "AC1/2: the pre-schedule guard skips a job that has no run_date and is not selected (queued, retry or expired running); a live running one keeps its exclusion. Selected-job date, scope, run id and request limit checks, tick enqueue, pipeline.py, scheduler.py and catalog_controller.py unchanged",
+    "tests": "test_r30 (SSF and FinMind per batch; third run stores, third run times out, undated retry at start); the r28 harness is now shared, its assertions unchanged; one live-running undated assertion added",
+    "counterexamples": "against the reviewed controller_worker.py, 5 of the 6 r30 cases fail; SSF third_run_stores passed already",
+    "base_dev_sha": "a3f7bedd114c17b8930de976a4f147e1abeff475",
+    "tests_head": "a5b567b5a8b012f9778faa94281d24b5e8dae080",
+    "diff_budget_base_to_head_net": {
+      "base": "a3f7bedd11",
+      "production": 2920,
+      "test": 9088,
+      "docs_evidence": 284,
+      "method": "scripts/git/diff_budget.py --base <base_dev_sha>, before this evidence update"
+    },
+    "verification": [
+      {
+        "command": "timeout 590 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py",
+        "result": "654 passed in 428.90s",
+        "exit_code": 0
+      },
+      {
+        "command": "pytest, ten changed test files under services/source_ingestion/tests",
+        "result": "1264 passed, 1 skipped in 428.89s",
+        "exit_code": 0
+      },
+      {
+        "command": "pytest test_dev_tw_market_refresh_workflow.py test_source_ingest_deploy_diagnostics_contract.py",
+        "result": "166 passed in 479.47s",
+        "exit_code": 0
+      },
+      {
+        "command": "pytest scripts/test_deploy_nonprod_vm.py -k 'refresh or source or bounded or chip'",
+        "result": "114 passed, 251 deselected",
+        "exit_code": 0
+      },
+      {
+        "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev...HEAD",
+        "result": "exit 0",
+        "exit_code": 0
+      }
+    ],
+    "not_run": "the 251 deselected deploy tests; this round changes no deploy script",
+    "external_requests": "0 added"
+  },
+  "round_31": {
+    "reviewed_head": "c0228a175257 (approved); review the difference from it only",
+    "trigger": "full CI 52917814580 on c0228a1752",
+    "changes": ["two TAIFEX tests in test_features.py: dates 12-19..12-24 moved five days earlier, assertions kept, no research production change", "finmind_bare_symbol, finmind_record_run_id, finmind_batch_storage_error, finmind_selected_batch_error and finmind_coverage moved from deploy_nonprod_vm.sh to connectors/finmind_taiwan.py; only indentation and imports differ (chip_receipt_storage_error imported inside the function, a module-level import is circular)", "text anchors follow the move: def counts in test_deploy_nonprod_vm.py, slice end in test_tw_official_chip_full_market.py"],
+    "not_in_this_card": "test_trade_journey_parked_expired.py shard: TRADE-JOURNEY-PARKED-RELEASE-FIXTURE-CLOCK-20261231; merged from origin/dev 383dc342a2 before handoff (its test file and the size bounds rerun after the merge, exit 0)",
+    "verification": [{"command": "pytest scripts/test_deploy_script_size_bounds.py services/research/regime/tests/test_features.py", "result": "33 passed; transport left=26075", "exit_code": 0}, {"command": "pytest scripts/test_dev_tw_market_refresh.py", "result": "654 passed in 462.41s", "exit_code": 0}, {"command": "pytest test_tw_official_chip_full_market.py test_finmind_taiwan_connectors.py test_finmind_broker_backfill.py test_finmind_broker_whole_market_per_symbol.py", "result": "433 passed", "exit_code": 0}, {"command": "pytest scripts/test_deploy_nonprod_vm.py (two halves by test id)", "result": "187 passed, 2 skipped; 176 passed", "exit_code": 0}, {"command": "pytest test_dev_tw_market_refresh_workflow.py test_source_ingest_deploy_diagnostics_contract.py", "result": "166 passed", "exit_code": 0}, {"command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev...HEAD", "result": "exit 0", "exit_code": 0}],
+    "external_requests": "0 added"
+  },
+  "round_32": {"reviewed_head": "384a419d72 (approved); review the difference from it only", "trigger": "full CI 52929433751 on 384a419d72, three failures in Run source ingestion tests", "changes": ["_refuse_response_date_conflict raises SourceEvidenceError (valid RFC3339 timestamp) for an impossible session date; the conflict check is unchanged", "two-night re-registration test expects the five (method, path, status) calls including GET frontier; the connector schedule call is PUT; other assertions kept"], "verification": [{"command": "pytest test_refresh_connector_reregistration.py test_provider_management_coverage.py", "result": "155 passed", "exit_code": 0}, {"command": "CI source ingestion target set (services/source_ingestion/tests and test_*.py), run in resumable bounded batches; a test-fix to one file was applied between batches and that whole file group was rerun", "result": "7527 passed, 128 skipped, 7655 collected, 0 failed", "exit_code": 0}], "not_run": "scripts/ci_source_ingestion_test_shards.py did not finish within one 590s command; no PostgreSQL DSN locally, so PostgreSQL tests skip", "external_requests": "0 added"}
+}

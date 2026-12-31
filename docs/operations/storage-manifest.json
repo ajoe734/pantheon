@@ -5958,7 +5958,8 @@
     "services/control-plane/persona/persona_policy_resolver.py",
     "services/persona/tool_usage_measurements.py",
     "services/persona/tool_experience.py",
-    "services/persona/tool_lifecycle_governance.py"
+    "services/persona/tool_lifecycle_governance.py",
+    "services/persona/case_file_outcomes.py"
    ],
    "register_class": "RC3",
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
@@ -5983,6 +5984,20 @@
      "growth_per_day": "About 0.68–8.8 KB/day at 3–24 queued events before filling.",
      "cap": "40 tool_experience_queued events per persona.",
      "cleanup": "Drop oldest queued events on write. Preserve other harness history."
+    }
+   },
+   "case_file_outcomes": {
+    "task": "PERSONA-USEFULNESS-LESSON-ONLY-20261230, PERSONA-P3B-CASE-OUTCOME-20261231",
+    "writer": "OutcomeTrackingController calls CaseFileOutcomes.reconcile on metadata.case_file_outcomes.{decisions,outbox} in existing Persona rows. The case_file_usefulness emitter sends lesson marks to Memory. Only Memory writes persona and institutional marks.",
+    "cadence": "After each pass the controller waits PANTHEON_PERSONA_CYCLE_POLL_SECONDS (default 120 s, minimum 1 s). Evaluate after 10 reported trading dates or record missing data at the 30-day deadline. Neither expires history.",
+    "count_at_hosted_scale": "Three active paper personas. Per persona per pass, at most one changed reconciliation CAS and five delivery updates. Up to 15 HTTP attempts per pass or 10800/day at 720 nominal passes without restarts. Unchanged idle state skips writes. No extra rows, queues or jobs.",
+    "size": "Local compact UTF-8 sample with one decision, one target and one delivery. Mixed versus control was 5696 vs 5643 B of Persona state, 737 vs 695 B per HTTP payload and 418 vs 376 B per Memory mark. At 15 mixed sends this is about 11055 B of payload per pass. Excludes database and transport overhead.",
+    "growth_per_day": "At one daily run each and up to 20 proposals per run, budget up to 60 new decisions/day. One mixed correction per persona daily adds 159 B of Persona state, 126 B of separate Memory marks and 126 B in transit before retries versus the control. Candidate removal saves about 1.66 KB once for 11 targets. Actual history grows with decisions, payloads and receipts.",
+    "cap": "deliver selects up to five pending decisions per persona per pass by fewest attempts, once each. Memory accepts up to 100 marks/request and 100 cited IDs/mark. No verified whole-history count or byte ceiling.",
+    "cleanup": "_repair_targets removes candidate statuses from pending targets and marks and drops empty unsent intents. Recheck eligible pending mixed citations in place against available packets. Retries replace fields on the same intent. Preserve observed outcomes and delivered receipts for replay. No verified TTL or purge for decision, receipt or mark histories.",
+    "bound_proof": {
+     "file": "services/persona/case_file_outcomes.py",
+     "contains": "DELIVERY_LIMIT = 5"
     }
    }
   },
@@ -6581,8 +6596,8 @@
     "file": "services/source_ingestion/daily_bars_store.py"
    },
    "bound_status": "bounded",
-   "cap": "per-day partition bytes = section 6A budget of each dataset (declared in KEYED_DATASETS.day_budget_bytes; write refused above it); total = budget x retention_days (tw_broker_top: 6 MB x about 500 sessions in 750 calendar days <= 3.0 GB; tw_trading_suspension: 500 KB x 2555 d; tw_trading_holidays: 50 KB x 2555 d; tw_market_status_capture: 512 KB x 2555 d), plus evidence-pinned exceptions",
-   "cleanup": "retention_days declared per dataset (2555/750/250/180/365 d, macro none; tw_broker_top retention_days=750 calendar days; survivorship auxiliary datasets retention_days=2555 calendar days matching daily_bars); read by SOURCE-RETENTION-SWEEPER-20261118-R2 with existing pin protection; superseded generation file deleted after each manifest swap; inline survivorship_summary replaced atomically inside keyed/<dataset>/_manifest/date=YYYY-MM-DD.json and removed with the partition",
+   "cap": "per-day partition bytes = section 6A budget of each dataset (declared in KEYED_DATASETS.day_budget_bytes; write refused above it); for expiring datasets total = budget x retention_days (tw_broker_top: 6 MB x about 500 sessions in 750 calendar days <= 3.0 GB; tw_trading_suspension: 500 KB x 2555 d; tw_trading_holidays: 50 KB x 2555 d; tw_market_status_capture: 512 KB x 2555 d), plus evidence-pinned exceptions",
+   "cleanup": "retention_days declared per dataset (2555/750/250/180/365 d, macro and tw_market_breadth_daily none; tw_broker_top retention_days=750 calendar days; survivorship auxiliary datasets retention_days=2555 calendar days matching daily_bars); read by SOURCE-RETENTION-SWEEPER-20261118-R2 with existing pin protection; superseded generation file deleted after each manifest swap; inline survivorship_summary replaced atomically inside keyed/<dataset>/_manifest/date=YYYY-MM-DD.json and removed with the partition",
    "growth_driver": "RESEARCH-STORE-CONTENT-DIGESTS-20261217 adds 76 B per current file entry (235,600 B at 3,100 files) at generation publication or authenticated v1 summary migration under the writer lock. One digest per retained part. The keyed writer replaces one record per key per date partition. Unchanged v2 replays write zero bytes.",
    "growth_per_day": "measured on hosted-shaped rows (SOURCE-DATASETS-KEYED-WRITE-20261119, SOURCE-BROKER-TOP-KEYED-SIDE-20261127, SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204 evidence): institutional about 0.5 MB and margin about 0.44 MB per full TWSE plus TPEx day (MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225 estimates, not measured; see scoped_budgets), broker_top whole market (SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127): compact rows, 2.15 MB gzip at 2,000 symbols x 20 buy + 20 sell (80,000 rows, 51 MB uncompressed) and 2.62 MB at 2,600 symbols, <= 6 MB/day section 6A budget, key (symbol, trade_date, side, rank), broker_branch 0.175 MB, community 0.075 MB, ssf 0.012 MB, index 0.001 MB each; survivorship aux keyed datasets (official 2024-2026 fixtures + 502-session status captures): tw_trading_suspension ~0-2 KB/day steady-state (~0.58 MiB / 115 dates total; 305 B-82.2 KB gzip part, 833 B-33.7 KB manifest+summary), tw_trading_holidays ~0.17 KB/day amortized (~0.17 MiB / 74 dates total; 1.3-1.7 KB gzip part, 672-936 B manifest+summary), tw_market_status_capture ~1.3-19.9 KB/trading day (~0.61 MiB at 30 non_traded/day up to ~9.5 MiB / 502 days at 2,000 non_traded/day; 0.6-4.6 KB gzip part, 0.7-15.3 KB manifest+summary)",
    "kind": "jsonl",
@@ -6600,6 +6615,31 @@
     "services/data-plane/taiwan_reference.py"
    ],
    "scoped_budgets": [
+    {
+     "name": "keyed/tw_market_breadth_daily/date=YYYY-MM-DD/part-g*.jsonl.gz and _manifest/date=YYYY-MM-DD.json",
+     "task": "BREADTH-HISTORY-KEYED-ONLY-20261231",
+     "owner": "market data / source_ingestion",
+     "writer": "MarketDataStorageWriter.write_run via KeyedDatasetStore._write_partition",
+     "register_class": "RC2",
+     "kind": "jsonl",
+     "bound_status": "bounded",
+     "cadence": "Existing collector-tw-twse-index-breadth schedule every 86400 seconds plus one operator-approved backfill if authorized. No new job. Daily index and breadth run files follow the existing write mode.",
+     "count_at_hosted_scale": "3660 dates, one TW row per date, 3660 gzip parts, 3660 manifests and one shared lock. Overlaps reuse the same partitions.",
+     "size": "Two offline MI_INDEX replays measured 5664960 and 5665412 bytes across 7321 files each, about 6 MB. This excludes the separate scheduled panel.",
+     "growth_driver": "One new market date. Corrections retain earlier available_time versions inside the same compressed row.",
+     "growth_per_day": "About 1548 bytes and two files per new trading day at replay density. Identical replay writes zero market data bytes. Backfill creates no raw, normalized or feature run files.",
+     "cap": "10000 compressed bytes per date including revisions, enforced before commit, plus one manifest. At 3660 dates up to 36.6 MB of parts plus manifests. No aggregate date cap.",
+     "cleanup": "Atomic manifest replacement retires obsolete generations. No age expiry (retention_days=None) to protect the 2450-session training minimum, pending operator decision. No deletion of legacy run files.",
+     "readers": [
+      "services/research/regime/features.py",
+      "services/source_ingestion/pipeline.py",
+      "services/source_ingestion/research_store/publish.py"
+     ],
+     "bound_proof": {
+      "file": "services/source_ingestion/daily_bars_store.py",
+      "contains": "retention=None, budget=10_000,"
+     }
+    },
     {
      "name": "keyed/tw_trading_suspension partitions + in-place per-date survivorship_summary inside _manifest/date=YYYY-MM-DD.json",
      "task": "SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204",
@@ -6707,7 +6747,7 @@
     },
     {
      "name": "keyed/tw_margin_short_balance partitions (official TWSE + TPEx daily rows)",
-     "task": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+     "task": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225, TW-MARGIN-CHAIN-BLANK-ROWS-REFUSED-20261231",
      "owner": "market-data domain / source_ingestion",
      "writer": "services/source_ingestion/market_data_storage.py MarketDataStorageWriter.write_run via KeyedDatasetStore.write_records; scripts/backfill_keyed_aux_datasets.py --apply (operator-approved step of the original card, not run yet)",
      "register_class": "RC2",
@@ -6715,11 +6755,11 @@
      "kind": "jsonl",
      "cadence": "Existing official and collector ingest runs; one date partition per trading day. No new process, job, writer or cadence.",
      "count_at_hosted_scale": "One part file and one _manifest/date=YYYY-MM-DD.json per trading day; about 2,250 rows per full TWSE plus TPEx day (original card estimate from the 2026-12-23 normalized rows, not measured from a full keyed partition).",
-     "size": "ESTIMATE, not measured: about 440,000 B gzip per full day (original card, scaled from partial hosted keyed partitions of 2026-12-25).",
+     "size": "ESTIMATE, not measured: about 440,000 B gzip per full day (original card, scaled from partial hosted keyed partitions of 2026-12-25). TW-MARGIN-CHAIN-BLANK-ROWS-REFUSED-20261231 (#9610): each official TWSE row's session_chain gains one uncomparable_count integer, 23-26 B uncompressed per row (at most 34,346 B for one copy on 1,321 rows). Three offline TWSE-only 1,320-row parts grew 36-41 B gzip (129,237-129,320 B after). This is a local replay, not a hosted or full TWSE plus TPEx measurement; TPEx chains are unchanged.",
      "growth_per_day": "ESTIMATE, not measured: about 0.44 MB per trading day.",
      "growth_driver": "One record per (symbol, trade_date) key; unchanged re-deliveries write nothing.",
-     "cap": "day_budget_bytes=1,000,000 B gzip per date partition (the larger partition is not published; dual mode reports it in storage_refs.keyed_rejections, keyed_only mode raises). retention_days=2555 calendar days; at about 1,750 trading partitions the design total is <= 1.75 GB, excluding manifests and pin-kept partitions, and holds only when the retention sweeper runs in delete mode.",
-     "cleanup": "KeyedDatasetStore removes the superseded part-g*.jsonl.gz after each manifest swap. services/source_ingestion/retention.py plans deletion of partitions older than 2555 days with pin protection; it deletes only with SOURCE_INGEST_RETENTION_SWEEP_MODE=delete, and docker-compose.yml sets dry_run, so no date partition is expired under that setting.",
+     "cap": "day_budget_bytes=1,000,000 B gzip per date partition (the larger partition is not published; dual mode reports it in storage_refs.keyed_rejections, keyed_only mode raises). retention_days=2555 calendar days; at about 1,750 trading partitions the design total is <= 1.75 GB, excluding manifests and pin-kept partitions, and holds only when the retention sweeper applies deletions (mode enforce or delete).",
+     "cleanup": "KeyedDatasetStore removes the superseded part-g*.jsonl.gz after each manifest swap. services/source_ingestion/retention.py plans deletion of partitions older than 2555 days with pin protection and applies it in enforce or delete mode. docker-compose.yml sets SOURCE_INGEST_RETENTION_SWEEP_MODE=enforce (SOURCE-RETENTION-ENABLE-ENFORCE-20261226; hosted state not checked here). Nothing is deleted while pins are unresolved, and a run over the delete-share limit is refused without the override.",
      "readers": [
       "services/research/regime/features.py",
       "services/source_ingestion/feature_catalogue.py",
@@ -8771,22 +8811,44 @@
    "owner": "development-tooling (.orchestrator/rewrite/worker_workspace.py, .orchestrator/rewrite/host_storage.py)",
    "task": "OPS-DEV-HOST-DISK-BOUND-20261212",
    "register_class": "RC3",
-   "writer": "_archive_dirty_worktree, called by _cleanup_registered_worker_worktrees before a dirty worker worktree is removed (lifecycle cleanup every supervisor cycle, orphan prune every 600 s) and by recovery quarantine",
-   "bound_status": "bounded",
-   "cadence": "Event-driven: one archive per dirty worker worktree that is removed. A failed attempt deletes its partial copy and is not repeated while the worktree's git status is unchanged (retry after archive_failure_retry_seconds = 21600 s); before 2026-12-12 a failed attempt was kept and repeated every tick (98 copies of 358 MB on 2026-12-10)",
-   "count_at_hosted_scale": "Development host only (0 hosted product files); 3 archives (1.9 MB) on 2026-12-12 15:1x Taipei; a few per day",
-   "size": "Usually under 10 MB per archive; at most archive_max_total_bytes = 1 GiB per archive, refused before anything is copied",
-   "growth_driver": "Dirty worker worktrees removed by lifecycle or orphan cleanup",
-   "growth_per_day": "About 1 to 20 MB/day measured; at most a few GiB/day in the worst case, 0 B net once retention is reached",
-   "cap": "archive_retention_days = 14 and archive_max_total_gb = 20 for disposal archives, oldest first, archives younger than 1 hour kept; recovery quarantine archives (reason recovery_uncommitted_wip_quarantine) back a canonical recovery receipt and are not expired",
-   "cleanup": "sweep_host_storage -> host_storage.sweep_worktree_archives in prune_orphan_worktrees (host Supervisor maintenance, every orphan_prune_interval_seconds = 600 s, at most 2000 removals per pass); /tmp is also cleared on host reboot",
+   "writer": "_archive_dirty_worktree serves disposal, owner resume and recovery quarantine. _archive_review_index shares the same archive_root.",
+   "bound_status": "unbounded",
+   "cadence": "Lifecycle cleanup each supervisor cycle and orphan pruning every 600 s. One archive per dirty disposal. Unchanged failed disposal retries after archive_failure_retry_seconds = 21600. Review, resume and quarantine are event driven.",
+   "count_at_hosted_scale": "Development host only, 0 hosted files or bytes. Historical disposal sample on 2026-12-12 in Taipei was 3 archives totaling 1.9 MB. No fixed directory count.",
+   "size": "Typically under 10 MB for disposal. Defaults are archive_max_file_bytes = 20 MiB and archive_max_total_bytes = 1 GiB for planned disposal copies. Disposal patches and metadata can add bytes beyond that budget.",
+   "growth_driver": "Dirty worktrees, distinct review index incidents, interrupted owners and recovery receipts.",
+   "growth_per_day": "Historical disposal estimate 1–20 MB/day plus incident budgets below. No aggregate daily maximum. Protected archives can accumulate indefinitely.",
+   "cap": "Disposal, review index and owner resume share archive_retention_days = 14 and archive_max_total_gb = 20 GiB. The sweep excludes recovery quarantine from both age and byte accounting. No hard ceiling on the whole root.",
+   "cleanup": "sweep_host_storage calls host_storage.sweep_worktree_archives during orphan maintenance every 600 s. Remove oldest first by mtime, at most 2000 per pass. Keep entries younger than 1 hour even over budget. Incomplete dirty copies are discarded. The temporary root is not durable across host cleanup.",
    "readers": [
     ".orchestrator/rewrite/worker_workspace.py (_quarantine_recovery_worktree replays recovery archives)",
-    "operators inspecting removed worker WIP"
+    "operators inspecting removed worker WIP",
+    ".orchestrator/rewrite/worker_workspace.py (_owner_archive_matches and _archive_review_index verify reuse)"
    ],
    "bound_proof": {
     "file": ".orchestrator/rewrite/host_storage.py",
     "contains": "def sweep_worktree_archives("
+   },
+   "review_index": {
+    "task": "DEV-FIX-EE94F995ACA5847D",
+    "writer": "_restore_reused_index_split calls _archive_review_index during eligible locked review checkout recovery. Verify and reuse review-index-<sha256> for the same checkout, head, lock identity and original index digest.",
+    "size": "Three files per incident. index <= 20971520 B, empty index.lock and manifest.json <= 16384 B.",
+    "growth_per_day": "0 B without incidents. At most 20987904 B per distinct incident before the disposal sweep, excluding filesystem overhead.",
+    "cleanup": "No protected receipt. One private review-* directory per attempt in the linked Git directory holds a working index and transient Git lock. TemporaryDirectory cleans on normal exit and exceptions. Abrupt exit can leave scratch until worktree metadata removal."
+   },
+   "owner_wip_resume_preserve": {
+    "task": "DEV-FIX-51F0EDBD8F8E03ED",
+    "writer": "_preserve_owner_wip on admission of an exited owner with dirty work. Reuse an intact matching archive and refresh mtime even after refused admissions.",
+    "size": "One copy per distinct WIP while intact. Default 20 MiB per file including old blobs checked on admission. bound_patches=True shares the 1 GiB budget between copies and patches, excluding metadata.",
+    "growth_per_day": "0 B for no interruption or intact reuse. Estimate a few new archives per day, typically under 10 MB each.",
+    "cleanup": "Shared disposal sweep. A newly damaged copy can be discarded while the source still matches. Preserve it if the source also changed."
+   },
+   "recovery_uncommitted_wip_quarantine": {
+    "task": "DEV-FIX-51F0EDBD8F8E03ED",
+    "writer": "_quarantine_recovery_worktree preserves the source head under refs/pantheon/recovery/ and publishes the archive binding to the recovery receipt. Resume reuses the bound archive.",
+    "size": "One new directory per fresh quarantine. Default 20 MiB per copied regular file. This call leaves max_total_bytes=0 and bound_patches=False.",
+    "growth_per_day": "0 B without new quarantines. Add copied bytes, patches and metadata per new archive with no verified aggregate byte or count limit.",
+    "cleanup": "PROTECTED_ARCHIVE_REASONS excludes these receipt archives from disposal. No automatic expiry or verified cleanup of the preserved refs."
    }
   },
   {
@@ -8977,6 +9039,24 @@
    "readers": [
     "scripts/measure_hosted_storage.py"
    ],
+   "taifex_ssf_contracts": {
+    "task": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
+    "kind": "runtime_budget",
+    "owner": "source_ingestion (market-data)",
+    "pattern": "market_data_store/{keyed,raw/<source>,normalized}/taifex_ssf_contracts/date=*/",
+    "writer": "MarketDataStorageWriter.write_run stores snapshot_empty_underlyings, snapshot_record_count, snapshot_market_date and the ssf-empty tombstone symbol.",
+    "cadence": "One scheduled session per trading day, plus catch-up, forced and replay ingests.",
+    "count_at_hosted_scale": "Unmeasured. Model one current keyed part and manifest per session. Default dual mode also writes one raw and one normalized file per run ID and date.",
+    "size": "Offline sample from #9453 with 76 contracts x 5 rows measured 89273 B compressed for the keyed part. Repeated contract lists can grow quadratically. Hosted and run-file bytes unknown.",
+    "growth_per_day": "At sample scale about 0.09 MB plus metadata per new session. Same-date keyed rewrites replace the generation. Add the raw and normalized bytes for each new dual run, including retries with new IDs.",
+    "cap": "Keyed writer refuses and unlinks a candidate above 100000 B compressed per date before publication. Readback requires keyed proof. Dual run files can still be written. TAIFEX_SSF_MAX_RECORDS limits the provider run to 5000 records. No verified run-file byte or aggregate count cap.",
+    "cleanup": "Old parts removed after manifest swap. Keyed dates older than 750 calendar days are eligible for retention sweeping subject to pins and deletion safeguards. No verified automatic cleanup or expiry of SSF run files.",
+    "bound_status": "unbounded",
+    "bound_proof": {
+     "file": "services/source_ingestion/daily_bars_store.py",
+     "contains": "retention=750, budget=int(0.1 * _MB)"
+    }
+   },
    "taiex_replay": {
     "task": "COLLECTOR-TAIEX-BUNDLE-PROVENANCE-REPLAY-20261230",
     "pattern": "market_data_store/{raw/collector-tw-twse-taiex-history,normalized}/tw_index_daily/date=YYYY-MM-DD/<ingest_run_id>.jsonl",
@@ -9380,6 +9460,206 @@
     "file": "services/persona/pool_autonomy_cycle.py",
     "contains": "def _page_token("
    }
+  },
+  {
+   "name": "worker_worktrees.root/**/.recovery-hold-*/{source,moved}",
+   "kind": "development_host_recovery_hold_dir",
+   "owner": "development-tooling",
+   "task": "DEV-FIX-51F0EDBD8F8E03ED",
+   "register_class": "RC3",
+   "writer": "_quarantine_recovery_worktree creates a checkout sibling .recovery-hold-<path hash>-<random>. _remove_archived_source reuses it for each untracked removal.",
+   "cadence": "Only during recovery removal. A pending hold blocks further quarantine at this path (recovery_hold_pending).",
+   "count_at_hosted_scale": "Development host only, 0 hosted files or bytes. At most one directory per checkout path with two names that can refer to different files.",
+   "size": "source starts as a hard link to the archived draft (default 20 MiB per file) with no data copy. moved receives the renamed path, possibly a replacement. Either can be the only remaining copy.",
+   "growth_per_day": "Normally 0 B retained. Interruptions or concurrent changes can retain the affected file bytes indefinitely.",
+   "cap": "No byte ceiling on later writes or replacements and no global checkout count cap.",
+   "cleanup": "Restore without overwriting or retain uncertain content. Remove the empty directory on exit. At the next quarantine of this checkout, _reclaim_recovery_holds requires a write lease and another link or a matching checksum and mode in a verified archive before unlinking. Otherwise retain for operator reconciliation.",
+   "readers": [
+    ".orchestrator/rewrite/worker_workspace.py"
+   ],
+   "bound_status": "unbounded",
+   "bound_proof": {
+    "file": ".orchestrator/rewrite/worker_workspace.py",
+    "contains": "def _reclaim_recovery_holds("
+   }
+  },
+  {
+   "name": ".orchestrator/worker-runtime/state.json#delivery_health",
+   "kind": "cache",
+   "owner": "Development tooling / supervisor",
+   "task": "ORCH-REVIEW-ECD7B53BB6AE, OPS-HEALTH-AFTER-PRUNE-R2-20261230",
+   "register_class": "RC3",
+   "writer": "apply_delivery_health_observations updates the existing runtime state by identity.",
+   "cadence": "Demand driven in the 30 s supervisor cycle. Evidence TTL 300 s, retry 60 s. Immediate queue refresh and revalidated post-prune refresh share refresh_max_per_cycle = 4 distinct endpoints.",
+   "count_at_hosted_scale": "One development-host subtree, sampled with 12 endpoints and 6 accounts. 0 hosted files or bytes.",
+   "size": "3803 B (#9370) and 6698 B (#9574) in UTF-8 JSON samples. Size varies with current evidence.",
+   "growth_per_day": "At 2880 nominal cycles, up to 11520 refresh probes/day. No appended history or new files.",
+   "cap": "Configured endpoint and account identities limit count. No separate byte ceiling.",
+   "cleanup": "Replace observations by identity. reconcile_delivery_health_topology removes unconfigured identities during maintenance. TTL controls freshness. Targets and snapshots expire with the cycle.",
+   "readers": [
+    ".orchestrator/supervisor.py"
+   ],
+   "bound_status": "unbounded",
+   "bound_proof": {
+    "file": ".orchestrator/supervisor.py",
+    "contains": "if len(targets) >= limit:"
+   }
+  },
+  {
+   "name": "<status_root>/.orchestrator/worker-runtime/auto-integrator-pr-cache.json",
+   "kind": "development_host_cache_file",
+   "owner": "development-tooling (scripts/git/auto_integrator.py PrObservationCache)",
+   "task": "GITHUB-API-QUOTA-BUDGET-20261227, AUTO-INTEGRATOR-WORKFLOW-LOOKUP-QUOTA-RESILIENCE-20261230",
+   "register_class": "RC4",
+   "writer": "PrObservationCache.save writes PR observations and a single workflow ID map shared by the canonical gate and branch-ci.yml.",
+   "cadence": "At most one save per 5-minute --execute cron run when dirty, expired or over budget, including idle pruning.",
+   "count_at_hosted_scale": "One development-host file, up to 64 PR entries and 32 workflow IDs. 0 hosted files or bytes.",
+   "size": "At most 131072 B (128 KiB) plus a temporary sibling during atomic replacement.",
+   "growth_per_day": "Up to 288 scheduled rewrites/day. 0 B/day steady-state growth after filling the cache.",
+   "cap": "PR_CACHE_MAX_ENTRIES = 64, PR_CACHE_MAX_WORKFLOW_IDS = 32, PR_CACHE_MAX_BYTES = 131072 for the combined file.",
+   "cleanup": "Waiting observations are reusable for 1800 s without extension by HTTP 304. Ignore invalid cache data. Prune PRs and workflow IDs older than 21600 s on save, then evict oldest entries to meet count and byte limits. Atomic 0600 replacement cleans its temporary sibling in finally.",
+   "readers": [
+    "scripts/git/auto_integrator.py"
+   ],
+   "bound_status": "bounded",
+   "bound_proof": {
+    "file": "scripts/git/auto_integrator.py",
+    "contains": "PR_CACHE_MAX_BYTES = 131072"
+   }
+  },
+  {
+   "name": "Source-ingest scheduler tick run identities",
+   "task": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
+   "kind": "container_log",
+   "owner": "source_ingestion (market-data)",
+   "register_class": "RC3",
+   "pattern": "source-ingest-scheduler stdout",
+   "writer": "controller_worker.run_controller_loop emits ran_frontier_runs and ran_ingest_run_ids on the existing JSON tick line.",
+   "cadence": "Default interval 60 s. Successful ticks include both arrays, even when empty. Failed ticks include only populated arrays from the available schedule.",
+   "count_at_hosted_scale": "Unmeasured. One log stream per container. One binding per selected ran item and one ID per nonempty run ID. Nominal 1440 ticks/day at 60 s, subject to overrides, work duration and retries.",
+   "size": "About 271 B per ran item in #9453. Two empty fields add 47 B to a compact success line. Hosted log bytes unknown.",
+   "growth_per_day": "Estimate 271 B x daily ran items plus empty-tick overhead (67680 B for 1440 idle successes). Excludes other tick fields and log framing.",
+   "cap": "No Compose logging limit or verified aggregate byte or time limit. Tick and concurrency settings do not bound retained logs.",
+   "cleanup": "Local container logs follow container removal. No independent rotation or expiry verified.",
+   "bound_status": "unbounded",
+   "bound_proof": {
+    "file": "services/source_ingestion/controller_worker.py",
+    "contains": "\"ran_frontier_runs\": _extract_ran_frontier_runs("
+   }
+  },
+  {
+   "name": "Bounded source refresh scheduler log copy",
+   "task": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
+   "kind": "temporary_file",
+   "owner": "nonprod deployment / source_ingestion",
+   "register_class": "RC3",
+   "pattern": "${evidence_dir}/scheduler.log",
+   "writer": "verify_bounded_source_refresh_readback redirects docker logs including stderr into its mktemp directory.",
+   "cadence": "Once per bounded refresh readback reaching log capture with the scheduler profile enabled.",
+   "count_at_hosted_scale": "One temporary file per active capture. Hosted invocations and concurrency unmeasured.",
+   "size": "One full scheduler log dump per capture, possibly partial on error. Hosted bytes unknown.",
+   "growth_per_day": "Bytes written equal the sum of dump sizes. Normally 0 B retained after cleanup. Each interruption may leave one copy.",
+   "cap": "No tail or byte limit on capture. Peak bytes depend on log volume and concurrent checks.",
+   "cleanup": "Explicit removal of the evidence directory on handled failure and success. No guaranteed expiry for interrupted copies.",
+   "bound_status": "unbounded",
+   "bound_proof": {
+    "file": "scripts/deploy_nonprod_vm.sh",
+    "contains": "docker logs \"${scheduler_container_id}\" > \"${evidence_dir}/scheduler.log\" 2>&1"
+   }
+  },
+  {
+   "name": "FinMind broker first damaged generation",
+   "task": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
+   "kind": "quarantine",
+   "owner": "source_ingestion (market-data)",
+   "register_class": "RC3",
+   "pattern": "market_data_store/keyed/tw_broker_top/_damaged/date=*/",
+   "writer": "_BrokerStore._keep_damaged copies existing partition files and manifest.json before replacement.",
+   "cadence": "Only on broker writes when strict read fails and recovery cannot reproduce the committed rows and digest.",
+   "count_at_hosted_scale": "Unmeasured. Expect zero normally. One directory per affected session with available source files. An existing directory is never overwritten.",
+   "size": "Hosted bytes unknown. Estimate up to 6000000 B of normally budgeted compressed data plus manifest per session. Copying damaged files does not recheck their size.",
+   "growth_per_day": "Normally 0 B. Add actual copied bytes and metadata per newly quarantined session, less released copies.",
+   "cap": "One first generation per session until release. No enforced quarantine byte cap or total session limit. Active partition and backfill budgets cover separate data.",
+   "cleanup": "Backfill and whole-market writers call release_damaged after replacement passes completeness checks. Removal is best effort. The 750-day keyed sweep does not cover quarantine. Incomplete replacements or failed removals have no verified expiry and need coordinator follow-up.",
+   "bound_status": "unbounded",
+   "bound_proof": {
+    "file": "services/source_ingestion/finmind_broker_backfill.py",
+    "contains": "def _keep_damaged(self, manifest):"
+   }
+  },
+  {
+   "name": "Dev Taiwan refresh lease non-acquisition outcome receipt (tw-refresh-outcome artifact)",
+   "kind": "runtime_budget",
+   "pattern": "${RUNNER_TEMP}/tw-refresh-outcome.json (uploaded in the GitHub Actions artifact tw-refresh-outcome)",
+   "owner": "source_ingestion (market-data) / release lease admission",
+   "writer": "scripts/tw_refresh_outcome_summary.py write_lease_outcome(), called from the lease step of .github/workflows/dev-tw-market-refresh.yml on non-acquisition only",
+   "task": "TW-MARKET-REFRESH-LEASE-NOT-RUN-L09-20261230",
+   "register_class": "RC1",
+   "bound_status": "bounded",
+   "cadence": "At most one final receipt per unacquired run of the existing workflow: 4 GitHub crons (Mon-Fri), 5 documented dev-host refresh timer slots and 2 broker timer slots (11 windows on a weekday, 2 pre-open slots on Saturday), plus manual dispatch. No new run or schedule.",
+   "count_at_hosted_scale": "One JSON file on the ephemeral GitHub runner per unacquired run; no file on the dev VM.",
+   "size": "725-1,007 B measured offline across the closed-schema variants (#9611); 737 B for the exit-79 rate-limit variant (#9620, same writer).",
+   "growth_driver": "One unacquired workflow run.",
+   "growth_per_day": "0 persistent hosted bytes. At most 11 x 4,096 = 45,056 B of receipt data in GitHub artifacts per weekday from scheduled windows, plus at most 4,096 B per unacquired manual run or re-run attempt.",
+   "cap": "LEASE_OUTCOME_MAX_BYTES = 4096 per receipt; write_lease_outcome() raises above it. The cap covers this receipt, not the other files in the same artifact or the total of retained artifacts.",
+   "cleanup": "Atomic temp sibling is renamed over the file (removed on failure); the runner copy is discarded with the GitHub-hosted runner. The upload step sets no retention-days, so the artifact follows the repository's GitHub Actions retention setting, whose value is not checked here.",
+   "readers": [
+    "scripts/tw_refresh_outcome_summary.py",
+    ".github/workflows/dev-tw-market-refresh.yml"
+   ],
+   "bound_proof": {
+    "file": "scripts/tw_refresh_outcome_summary.py",
+    "contains": "LEASE_OUTCOME_MAX_BYTES = 4096"
+   }
+  },
+  {
+   "name": "Registry regime evaluation normalized file cache (process memory)",
+   "kind": "in_process_cache",
+   "task": "REGIME-EVALUATE-REREADS-HISTORY-20261231",
+   "owner": "Registry regime evaluator",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "writer": "services/research/regime/features.py NormalizedFileCache.read (REGISTRY_FILE_CACHE, passed only by services/registry/regime/routes.py)",
+   "pattern": "Process-local dataset and normalized file path, device, inode, size, mtime_ns and ctime_ns",
+   "cadence": "On demand for existing POST /api/registry/regime/evaluate requests, normally three daily persona requests. No new timer or persistent writer.",
+   "count_at_hosted_scale": "One cache per Registry process, shared by all datasets. Hosted file count and bytes not measured.",
+   "size": "Offline generated replay: 10,403 retained entries, 10,850,329 charged bytes, 16.62 MiB added RSS including two results and transient allocator overhead. Not a hosted measurement.",
+   "growth_driver": "New or changed normalized input files. Repeated requests do not append history.",
+   "growth_per_day": "0 persistent bytes and 0 records per day. 0 retained growth for unchanged inputs. At most 40 MiB charged and 32768 entries per process from an empty cache.",
+   "cap": "MAX_FILES = 32768 and MAX_BYTES = 40 * 1024 * 1024 charged bytes (marshal payloads, tuple slots, path and error sizes, 512 B per entry). A file that does not fit is streamed and not admitted. The limit is on retained cache accounting, not process RSS or per-request working memory.",
+   "cleanup": "A scan of a dataset drops that dataset's entries for missing files and replaces changed ones (stat identity). Process exit drops everything. No stored file is deleted.",
+   "bound_proof": {
+    "file": "services/research/regime/features.py",
+    "contains": "MAX_BYTES = 40 * 1024 * 1024"
+   },
+   "readers": [
+    "services/registry/regime/routes.py"
+   ]
+  },
+  {
+   "task": "FIX-AGORA-VIZ-V22-RELEASE-DRIFT-20261226-FE-HISTORY",
+   "owner": "RC2 WP2.3 Dev State Probes",
+   "kind": "temporary_directory",
+   "pattern": "$RUNNER_TEMP/pantheon-fe-history-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT",
+   "cadence": "Once per state-probes job attempt: weekday 11:30 UTC cron, successful manually dispatched dev Nonprod Deploy completions, and manual Dev State dispatch. No new job.",
+   "count_at_hosted_scale": "At most one bare repository per attempt on an ephemeral GitHub-hosted runner (serialized concurrency group); none on the dev VM.",
+   "growth_per_day": "0 retained bytes. Transient use scales with attempts; each repository that is used is at most 67,108,864 apparent bytes.",
+   "cap": "timeout 90s with 5s kill-after bounds preparation time. ulimit -f 65536 limits each file to 64 MiB. The whole directory is checked against 64 MiB only after the clone, before use, so 64 MiB is an admission limit and not a ceiling on peak disk use during transfer.",
+   "cleanup": "A failed or timed-out preparation publishes no repo output; the job's final always() step removes the directory, including a partial clone. The runner is discarded after the job (60 minute job timeout). No cache or upload.",
+   "bound_status": "bounded",
+   "bound_proof": {
+    "file": ".github/workflows/dev-state-probes-acceptance.yml",
+    "contains": "(( commits > 0 && bytes > 0 && bytes <= 64 * 1024 * 1024 ))"
+   },
+   "name": "Dev State Probes runner-local frontend commit history (execute-plans dev, tree:0 bare clone)",
+   "writer": ".github/workflows/dev-state-probes-acceptance.yml step 'Prepare optional frontend history for Agora'",
+   "register_class": "RC2",
+   "size": "Offline 20,000-commit fixture: 10,092,244 apparent bytes, 10,203,136 allocated. The real repository was not measured.",
+   "growth_driver": "Frontend dev commit count, once per job attempt.",
+   "readers": [
+    "scripts/verify_agora_viz_v22_hosted_acceptance.py",
+    "scripts/run_agora_viz_v23_hosted_proof.py"
+   ]
   }
  ]
 }

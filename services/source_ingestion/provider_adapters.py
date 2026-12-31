@@ -39,6 +39,7 @@ from .connectors.finmind_taiwan import (
     FINMIND_FUNDAMENTAL_CATALOG,
     finmind_fundamental_venues,
     finmind_fundamental_windows,
+    parse_strict_finmind_broker_date,
 )
 from .connectors.collector_bundle import COLLECTOR_BUNDLE_ADAPTER_TOKEN, CollectorBundleAdapter, CollectorPullResult
 from .connectors.social import AdmittedSocialMediaAdapter
@@ -143,6 +144,23 @@ def _chip_limit(*layers: Mapping[str, Any]) -> int:
     return min(limits, default=100)
 
 
+def _check_broker_request_dates(*layers: Mapping[str, Any]) -> None:
+    # The merged request keeps one value per key and the handler reads only the
+    # first alias, so every layer is compared before anything is requested.
+    dates = set()
+    for layer in layers:
+        for key in ("trade_date", "date", "run_date"):
+            value = layer.get(key)
+            if value is None or not str(value).strip():
+                continue
+            day = parse_strict_finmind_broker_date(value)
+            if day is None:
+                raise SourceEvidenceError(f"invalid FinMind broker request date in {key}")
+            dates.add(day)
+    if len(dates) > 1:
+        raise SourceEvidenceError(f"conflicting FinMind broker request dates: {sorted(dates)}")
+
+
 def execute_provider_owned_adapter(
     *,
     connector: SourceConnector,
@@ -158,6 +176,8 @@ def execute_provider_owned_adapter(
     fetch_request = _mapping(fetch.get("request"))
     job = _mapping(job_parameters)
     request = {**adapter_config, **fetch_request, **job}
+    if spec.adapter_cls is FinMindTaiwanBrokerDailyReportAdapter:
+        _check_broker_request_dates(adapter_config, fetch_request, job)
     chip = spec.adapter_cls is TaifexDerivativesChipAdapter or (
         spec.adapter_cls is TaiwanOfficialMarketDatasetAdapter
         and request.get("dataset") in _OFFICIAL_CHIP_DATASETS

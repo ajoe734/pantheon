@@ -101,10 +101,12 @@ def test_headroom_below_minimum_fails_with_numbers(tmp_path: Path, label: str) -
         sample.write_text(source[:at] + padding + source[at:], encoding="utf-8")
         return _measure(sample, tmp_path)
 
-    _assert_headroom(padded(MIN_HEADROOM_BYTES))
+    # Padding a restore function inside the REMOTE heredoc also inflates transport,
+    # so assert only the mutated bound here; test_deploy_script_keeps_size_headroom checks all four.
+    _assert_headroom({label: padded(MIN_HEADROOM_BYTES)[label]})
     with pytest.raises(AssertionError, match=f"{label}: bytes={limit - MIN_HEADROOM_BYTES + 1} "
                                              f"limit={limit} left={MIN_HEADROOM_BYTES - 1}"):
-        _assert_headroom(padded(MIN_HEADROOM_BYTES - 1))
+        _assert_headroom({label: padded(MIN_HEADROOM_BYTES - 1)[label]})
 
 
 def test_differing_transport_limits_fail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

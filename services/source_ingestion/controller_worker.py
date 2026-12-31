@@ -7,6 +7,7 @@ import fcntl
 import importlib
 import json
 import os
+import re
 import socket
 import time
 import urllib.error
@@ -33,6 +34,7 @@ from .chip_publication_schedule import (
     evaluate_chip_record_session,
     FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS,
     finmind_fundamental_publication_fresh,
+    is_company_profile_connector,
     latest_closed_trading_session,
 )
 from .connectors.collector_bundle import (
@@ -46,6 +48,7 @@ from .connectors.agora_owner import (
     load_agora_platform_source_desired_state,
 )
 from .connectors.base import SourceEvidenceError
+from .connector_definitions import TW_CHIP_REFRESH_PROFILES
 
 
 DEFAULT_DESIRED_STATE_PATH = Path(__file__).with_name("default_desired_state.json")
@@ -863,13 +866,19 @@ def _iso_date_after(run_date: str, session_date: Any) -> bool:
         return False
 
 
+from .chip_publication_schedule import (
+    CHIP_PUBLICATION_SCHEDULES,
+    governed_chip_session_day as _governed_chip_session_day,
+    latest_published_chip_session,
+)
+
 _TAIWAN_SESSION_CONNECTOR_IDS = frozenset(
-    {"tw-finmind-broker-daily-report", "tw-taifex-futures-options-chip", "tw-twse-tpex-official-market"}
+    {"tw-finmind-broker-daily-report", "tw-twse-tpex-official-market", *CHIP_PUBLICATION_SCHEDULES}
 )
 
 
 def _latest_eligible_session(connector_id: str, now: datetime | None) -> Any:
-    """Latest closed (TWSE/TAIFEX 13:30) or published (FinMind 18:00) Taipei session.
+    """Latest published chip/broker session or closed (TWSE official 13:30) Taipei session.
 
     None for connectors without governed Taiwan session eligibility: nothing is deferred."""
     if connector_id not in _TAIWAN_SESSION_CONNECTOR_IDS:
@@ -877,19 +886,16 @@ def _latest_eligible_session(connector_id: str, now: datetime | None) -> Any:
     from datetime import time as _time, timedelta
 
     from .connectors.finmind_taiwan import latest_published_broker_session
-    from .connectors.taiwan_official import governed_taiwan_calendar_evidence
-
-    def is_session_day(day: Any) -> bool:
-        evidence = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
-        return day.weekday() < 5 and (not evidence or day.isoformat() not in (evidence.get("holidays") or {}))
 
     current = now or datetime.now(timezone.utc)
     if connector_id == "tw-finmind-broker-daily-report":
-        return latest_published_broker_session(current, is_session_day=is_session_day)
+        return latest_published_broker_session(current, is_session_day=_governed_chip_session_day)
+    if connector_id in CHIP_PUBLICATION_SCHEDULES:
+        return latest_published_chip_session(connector_id, current, is_session_day=_governed_chip_session_day)
     taipei = current.astimezone(timezone(timedelta(hours=8)))
     cursor = taipei.date() if taipei.time() >= _time(13, 30) else taipei.date() - timedelta(days=1)
     for _ in range(20):
-        if is_session_day(cursor):
+        if _governed_chip_session_day(cursor):
             break
         cursor -= timedelta(days=1)
     return cursor
@@ -992,6 +998,169 @@ def _agora_pull_completed(freshness: Mapping[str, Any]) -> bool:
     )
 
 
+def _strict_iso_date(value: Any, *, field: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        raise ValueError(f"invalid {field}: {value!r}")
+    date.fromisoformat(text)
+    return text
+
+
+def _extract_ran_frontier_runs(
+    schedule: Mapping[str, Any] | None,
+    exclusive_connector_ids: Sequence[str] = (),
+) -> list[dict[str, str]]:
+    if not isinstance(schedule, Mapping):
+        return []
+    excl_filter = {str(cid).strip() for cid in exclusive_connector_ids if str(cid).strip()}
+    out: list[dict[str, str]] = []
+    for item in schedule.get("ran") or []:
+        if not isinstance(item, Mapping):
+            continue
+        cid = str(item.get("connector_id") or "").strip()
+        if excl_filter and cid not in excl_filter:
+            continue
+        fr = item.get("frontier") if isinstance(item.get("frontier"), Mapping) else {}
+        jp = fr.get("job_parameters") if isinstance(fr.get("job_parameters"), Mapping) else {}
+        run_obj = item.get("run") if isinstance(item.get("run"), Mapping) else {}
+        rcp_obj = item.get("receipt") if isinstance(item.get("receipt"), Mapping) else {}
+        run_id = str(run_obj.get("ingest_run_id") or "").strip()
+        rcp_id = str(rcp_obj.get("ingest_run_id") or "").strip()
+        out.append({
+            "connector_id": cid,
+            "frontier_id": str(fr.get("frontier_id") or "").strip(),
+            "run_date": str(jp.get("run_date") or "").strip(),
+            "ingest_run_id": run_id or rcp_id,
+        })
+    return out
+
+
+def _validate_expected_frontier_queue_head(
+    *,
+    frontier_items: Sequence[Mapping[str, Any]],
+    exclusive_connector_ids: Sequence[str],
+    expected_frontier_ids: Sequence[str],
+    expected_run_date: str,
+    max_concurrency: int,
+    now_dt: datetime,
+) -> None:
+    """Fail closed before scheduling if the next claimed frontier job does not match the prepared job."""
+    scope = {str(cid).strip() for cid in exclusive_connector_ids if str(cid).strip()}
+    exp_fids = {str(fid).strip() for fid in expected_frontier_ids if str(fid).strip()}
+    try:
+        exp_rd = _strict_iso_date(expected_run_date, field="expected_run_date")
+    except ValueError as exc:
+        raise ControllerTickError("pre_schedule_frontier", str(exc)) from exc
+    if not exp_fids and not exp_rd:
+        return
+
+    def _matches(item: Mapping[str, Any]) -> str | None:
+        fid = str(item.get("frontier_id") or "").strip()
+        jp = item.get("job_parameters") if isinstance(item.get("job_parameters"), Mapping) else {}
+        rd = str(jp.get("run_date") or "").strip()
+        if exp_fids and fid not in exp_fids:
+            return f"frontier {fid!r} not in expected {sorted(exp_fids)!r}"
+        if exp_rd and rd != exp_rd:
+            return f"frontier {fid!r} run_date {rd!r} != expected {exp_rd!r}"
+        return None
+
+    # A running item past this age is recovered by the schedule tick itself (recover_stale_running),
+    # so it is judged as the retry it becomes and no longer as an active job.
+    stale_after = max(1, int(os.getenv("SOURCE_INGEST_FRONTIER_RUNNING_TIMEOUT_SECONDS", "300")))
+    due: list[Mapping[str, Any]] = []
+    recoverable: list[Mapping[str, Any]] = []
+    for item in frontier_items:
+        if not isinstance(item, Mapping):
+            continue
+        cid = str(item.get("connector_id") or "").strip()
+        if scope and cid not in scope:
+            continue
+        status = str(item.get("status") or "").strip()
+        jp = item.get("job_parameters") if isinstance(item.get("job_parameters"), Mapping) else {}
+        # The scheduler's own job carries no run_date. Unless it was selected, the tick may finish or fail it
+        # and leave the dated job queued; only a live running one keeps its exclusion (checked below).
+        undated = not str(jp.get("run_date") or "").strip() and str(item.get("frontier_id") or "").strip() not in exp_fids
+        if status == "running":
+            updated = parse_utc(str(item.get("updated_at") or ""))
+            if updated is not None and (now_dt - updated).total_seconds() >= stale_after:
+                if undated:
+                    continue
+                attempts_left = int(item.get("attempts") or 0) < int(item.get("max_attempts") or 0)
+                # An exhausted item reaches the tick only when it is the prepared one, so the tick can fail it.
+                if attempts_left or str(item.get("frontier_id") or "").strip() in exp_fids:
+                    recoverable.append(item)
+                continue
+            err = _matches(item)
+            if err:
+                raise ControllerTickError("pre_schedule_frontier", f"running {err}")
+        elif status in {"queued", "retry"} and not undated:
+            av_raw = str(item.get("available_at") or "").strip()
+            if av_raw:
+                av_dt = parse_utc(av_raw)
+                if av_dt is not None and av_dt > now_dt:
+                    continue
+            due.append(item)
+
+    due.sort(key=lambda item: (str(item.get("available_at") or item.get("created_at") or ""), str(item.get("frontier_id") or "")))
+    next_claim = (due + recoverable)[: max(1, int(max_concurrency))]
+    if not next_claim:
+        raise ControllerTickError(
+            "pre_schedule_frontier",
+            f"no due frontier item available for expected_frontier_ids={sorted(exp_fids)!r} expected_run_date={exp_rd!r}",
+        )
+    for item in next_claim:
+        err = _matches(item)
+        if err:
+            raise ControllerTickError("pre_schedule_frontier", f"next claimable {err}")
+
+
+def _unchanged_industry_list_proven(
+    connector_id: str, item: Mapping[str, Any], record: Mapping[str, Any], *, tenant_id: str,
+) -> bool:
+    """A record of an earlier run stands for the latest run only for a proven unchanged industry list.
+
+    Source health, run status and source age are judged by the caller and are not relaxed here.
+    """
+    if not is_company_profile_connector(connector_id):
+        return False
+
+    def mapping(value: Any) -> Mapping[str, Any]:
+        return value if isinstance(value, Mapping) else {}
+
+    venue = str(TW_CHIP_REFRESH_PROFILES[connector_id]["venues"][0]).upper()
+    freshness = mapping(item.get("freshness"))
+    run_id = mapping(freshness.get("latest_run")).get("ingest_run_id")
+    receipt = mapping(freshness.get("latest_receipt"))
+    proof = mapping(item.get("retained_list_proof"))
+    health_refs = mapping(mapping(mapping(item.get("source_health")).get("metadata")).get("storage_refs"))
+    provenance = mapping(record.get("provenance"))
+    count = proof.get("retained_company_count")
+    return bool(
+        run_id
+        and receipt.get("ingest_run_id") == run_id
+        and receipt.get("connector_id") == connector_id
+        and receipt.get("status") == "completed"
+        and receipt.get("rejected_count") == 0
+        and isinstance(count, int)
+        and count > 0
+        and receipt.get("raw_count") == count
+        and receipt.get("normalized_count") == count
+        and proof.get("ingest_run_id") == run_id
+        and proof.get("unchanged_venues") == [venue]
+        and mapping(health_refs.get("summary")).get("unchanged_company_profile_venues") == [venue]
+        and proof.get("retained_record_listed") is True
+        and proof.get("retained_run_attested") is True
+        and proof.get("retained_run_id")
+        and provenance.get("source_ingest_run_id") == proof.get("retained_run_id")
+        and str(provenance.get("venue") or "").upper() == venue
+        and provenance.get("dataset") == "tw_industry_classification"
+        and tenant_id
+        and provenance.get("tenant_id") == tenant_id
+    )
+
+
 def _validate_terminal_readback(
     *,
     reconcile: Mapping[str, Any],
@@ -1005,6 +1174,8 @@ def _validate_terminal_readback(
     now: datetime | None = None,
     frontier_items: Sequence[Mapping[str, Any]] = (),
     session_selected_at: datetime | None = None,
+    expected_frontier_ids: Sequence[str] = (),
+    expected_run_date: str = "",
     pre_unresolved_dlq_by_connector: Mapping[str, int] | None = None,
 ) -> int:
     collector_ids = {str(item).strip() for item in collector_connector_ids if str(item).strip()}
@@ -1017,6 +1188,17 @@ def _validate_terminal_readback(
             actual_readback=actual,
         )
     now_dt = now or datetime.now(timezone.utc)
+    if session_selected_at is not None and (
+        session_selected_at.tzinfo is None or session_selected_at.utcoffset() is None
+    ):
+        raise ControllerTickError(
+            "actual_readback",
+            "session_selected_at must be timezone-aware",
+            reconcile=reconcile,
+            schedule=schedule,
+            actual_readback=actual,
+        )
+    chip_eval_now = min(now_dt, session_selected_at) if session_selected_at is not None else now_dt
     captured_at = parse_utc(str(actual.get("captured_at") or ""))
     if captured_at is None or (now_dt - captured_at).total_seconds() > 300:
         raise ControllerTickError(
@@ -1070,6 +1252,103 @@ def _validate_terminal_readback(
             schedule=schedule,
             actual_readback=actual,
         )
+    exp_fids_set = {str(fid).strip() for fid in expected_frontier_ids if str(fid).strip()}
+    try:
+        exp_rd_str = _strict_iso_date(expected_run_date, field="expected_run_date")
+    except ValueError as exc:
+        raise ControllerTickError(
+            "schedule_contract",
+            str(exc),
+            reconcile=reconcile,
+            schedule=schedule,
+            actual_readback=actual,
+        ) from exc
+    ran_run_ids_by_connector: dict[str, set[str]] = {}
+    if exp_fids_set or exp_rd_str:
+        excl_filter = {str(cid).strip() for cid in expected_exclusive_connector_ids if str(cid).strip()}
+        ran_items = [
+            item
+            for item in (schedule.get("ran") or [])
+            if isinstance(item, Mapping)
+            and (not excl_filter or str(item.get("connector_id") or "").strip() in excl_filter)
+        ]
+        if not ran_items:
+            raise ControllerTickError(
+                "schedule_contract",
+                "scheduled tick ran no matching frontier item for expected selection",
+                reconcile=reconcile,
+                schedule=schedule,
+                actual_readback=actual,
+            )
+        for item in ran_items:
+            cid = str(item.get("connector_id") or "").strip()
+            fr = item.get("frontier") if isinstance(item.get("frontier"), Mapping) else {}
+            fid = str(fr.get("frontier_id") or "").strip()
+            jp = fr.get("job_parameters") if isinstance(fr.get("job_parameters"), Mapping) else {}
+            rd = str(jp.get("run_date") or "").strip()
+            if not fid:
+                raise ControllerTickError(
+                    "schedule_contract",
+                    f"scheduled tick ran frontier item missing frontier_id for {cid!r}",
+                    reconcile=reconcile,
+                    schedule=schedule,
+                    actual_readback=actual,
+                )
+            if exp_fids_set and fid not in exp_fids_set:
+                raise ControllerTickError(
+                    "schedule_contract",
+                    f"scheduled tick claimed frontier {fid!r} outside expected {sorted(exp_fids_set)!r}",
+                    reconcile=reconcile,
+                    schedule=schedule,
+                    actual_readback=actual,
+                )
+            if exp_rd_str and rd != exp_rd_str:
+                raise ControllerTickError(
+                    "schedule_contract",
+                    f"scheduled tick claimed frontier {fid!r} run_date {rd!r} != expected {exp_rd_str!r}",
+                    reconcile=reconcile,
+                    schedule=schedule,
+                    actual_readback=actual,
+                )
+            run_obj = item.get("run") if isinstance(item.get("run"), Mapping) else {}
+            rcp_obj = item.get("receipt") if isinstance(item.get("receipt"), Mapping) else {}
+            run_id = str(run_obj.get("ingest_run_id") or "").strip()
+            rcp_id = str(rcp_obj.get("ingest_run_id") or "").strip()
+            if not (run_id or rcp_id):
+                raise ControllerTickError(
+                    "schedule_contract",
+                    f"scheduled tick ran frontier {fid!r} missing ingest_run_id on run/receipt",
+                    reconcile=reconcile,
+                    schedule=schedule,
+                    actual_readback=actual,
+                )
+            if run_id and rcp_id and run_id != rcp_id:
+                raise ControllerTickError(
+                    "schedule_contract",
+                    f"scheduled tick ran frontier {fid!r} run/receipt ingest_run_id mismatch ({run_id!r} != {rcp_id!r})",
+                    reconcile=reconcile,
+                    schedule=schedule,
+                    actual_readback=actual,
+                )
+            if "status" in run_obj and run_obj.get("status") != "completed":
+                raise ControllerTickError(
+                    "schedule_contract",
+                    f"scheduled tick ran frontier {fid!r} with non-completed run status {run_obj.get('status')!r}",
+                    reconcile=reconcile,
+                    schedule=schedule,
+                    actual_readback=actual,
+                )
+            if rcp_obj and ("status" in rcp_obj or "typed_failure" in rcp_obj):
+                if rcp_obj.get("status") != "completed" or rcp_obj.get("typed_failure") is not None:
+                    raise ControllerTickError(
+                        "schedule_contract",
+                        f"scheduled tick ran frontier {fid!r} with invalid receipt status={rcp_obj.get('status')!r} typed_failure={rcp_obj.get('typed_failure')!r}",
+                        reconcile=reconcile,
+                        schedule=schedule,
+                        actual_readback=actual,
+                    )
+            eff_run_id = run_id or rcp_id
+            ran_run_ids_by_connector.setdefault(cid, set()).add(eff_run_id)
     pending_dlq_count = actual.get("pending_dlq_count")
     if type(pending_dlq_count) is not int or pending_dlq_count < 0:
         raise ControllerTickError(
@@ -1352,7 +1631,45 @@ def _validate_terminal_readback(
                 else:
                     accepted_freshness.add("stale")  # Run cadence is checked below, independent of event age.
                     empty_poll = freshness["latest_receipt"]["raw_count"] == 0
-            if freshness.get("status") not in accepted_freshness and not is_collector and not collector_cover_applies:
+            freshness_status = freshness.get("status")
+            if (
+                freshness_status not in accepted_freshness
+                and not is_collector
+                and not collector_cover_applies
+                and connector_id in CHIP_PUBLICATION_SCHEDULES
+                and session_selected_at is not None
+                and freshness_status in {"stale", "provider_publication_late"}
+                and freshness.get("source_timestamp_status") == "valid"
+                and freshness.get("schedule_enabled") is not False
+                and isinstance(freshness.get("chip_publication"), Mapping)
+                and freshness["chip_publication"].get("status") in {"provider_publication_late", "provider_session_stale"}
+                and isinstance(record, Mapping)
+            ):
+                _lr_f = freshness.get("latest_run")
+                _lrcp_f = freshness.get("latest_receipt")
+                _prov_f = record.get("provenance") if isinstance(record.get("provenance"), Mapping) else {}
+                _lr_id_f = str(_lr_f.get("ingest_run_id") or "").strip() if isinstance(_lr_f, Mapping) else ""
+                _run_ok_f = (
+                    isinstance(_lr_f, Mapping)
+                    and _lr_f.get("status") == "completed"
+                    and bool(_lr_id_f)
+                    and _prov_f.get("source_ingest_run_id") == _lr_id_f
+                )
+                _rcp_ok_f = _lrcp_f is None or (
+                    isinstance(_lrcp_f, Mapping)
+                    and _lrcp_f.get("status") == "completed"
+                    and _lrcp_f.get("typed_failure") is None
+                    and _lrcp_f.get("ingest_run_id") == _lr_id_f
+                )
+                if _run_ok_f and _rcp_ok_f:
+                    _meta_f = dict(record.get("metadata")) if isinstance(record.get("metadata"), Mapping) else {}
+                    _meta_f.setdefault("trade_date", _prov_f.get("trade_date"))
+                    _sel_verdict = evaluate_chip_record_session(connector_id, record_metadata=_meta_f, now=chip_eval_now)
+                    if not _sel_verdict.is_failure:
+                        freshness_status = (
+                            "not_yet_published" if _sel_verdict.status == "not_yet_published" else "fresh"
+                        )
+            if freshness_status not in accepted_freshness and not is_collector and not collector_cover_applies:
                 invalid.append(f"{connector_id}:freshness_not_accepted")
             staleness_seconds = freshness.get("staleness_seconds")
             interval_seconds = int(schedule_readback.get("interval_seconds") or 0)
@@ -1574,7 +1891,7 @@ def _validate_terminal_readback(
                     record_meta = dict(record_meta) if isinstance(record_meta, Mapping) else {}
                     record_meta.setdefault("trade_date", provenance.get("trade_date"))
                     chip_verdict = evaluate_chip_record_session(
-                        connector_id, record_metadata=record_meta, now=now_dt,
+                        connector_id, record_metadata=record_meta, now=chip_eval_now,
                     )
                     if chip_verdict.is_failure:
                         invalid.append(f"{connector_id}:source_data_stale[{chip_verdict.reason}]")
@@ -1616,6 +1933,15 @@ def _validate_terminal_readback(
                 latest_run = freshness.get("latest_run") if isinstance(freshness.get("latest_run"), Mapping) else {}
                 if latest_run.get("status") != "completed":
                     invalid.append(f"{connector_id}:latest_run_not_completed")
+                if connector_id in ran_run_ids_by_connector:
+                    allowed_runs = ran_run_ids_by_connector[connector_id]
+                    lr_id = str(latest_run.get("ingest_run_id") or "").strip()
+                    lrcp = freshness.get("latest_receipt") if isinstance(freshness.get("latest_receipt"), Mapping) else None
+                    lrcp_id = str(lrcp.get("ingest_run_id") or "").strip() if lrcp is not None else ""
+                    if lr_id not in allowed_runs:
+                        invalid.append(f"{connector_id}:latest_run_not_in_scheduled_ran")
+                    if lrcp is not None and (lrcp_id not in allowed_runs or lrcp_id != lr_id):
+                        invalid.append(f"{connector_id}:latest_receipt_not_in_scheduled_ran")
                 if health_metadata.get("last_ingest_run_id") != latest_run.get("ingest_run_id"):
                     invalid.append(f"{connector_id}:health_run_mismatch")
                 if isinstance(record, Mapping):
@@ -1633,7 +1959,11 @@ def _validate_terminal_readback(
                                 for entry in collector_close_cover["lineage"]
                             )
                         )
-                        if not retained_close_attested and not empty_poll:
+                        unchanged_list_proven = _unchanged_industry_list_proven(
+                            connector_id, item, record,
+                            tenant_id=str(controller_state.get("tenant_id") or ""),
+                        )
+                        if not retained_close_attested and not empty_poll and not unchanged_list_proven:
                             invalid.append(f"{connector_id}:record_run_mismatch")
     if invalid:
         raise ControllerTickError(
@@ -1992,6 +2322,8 @@ class ControllerConfig:
     exclusive_connector_ids: tuple[str, ...] = ()
     frontier_recovery_connector_ids: tuple[str, ...] = ()
     session_selected_at: datetime | None = None
+    expected_frontier_ids: tuple[str, ...] = ()
+    expected_run_date: str = ""
 
 
 def _env_session_selected_at() -> datetime | None:
@@ -2069,6 +2401,11 @@ def config_from_env() -> ControllerConfig:
         exclusive_connector_ids=exclusive_connector_ids,
         frontier_recovery_connector_ids=frontier_recovery_connector_ids,
         session_selected_at=_env_session_selected_at(),
+        expected_frontier_ids=_env_csv("SOURCE_INGEST_BOUNDED_FRONTIER_IDS"),
+        expected_run_date=_strict_iso_date(
+            os.getenv("SOURCE_INGEST_BOUNDED_RUN_DATE") or "",
+            field="SOURCE_INGEST_BOUNDED_RUN_DATE",
+        ),
     )
 
 
@@ -2530,6 +2867,18 @@ def run_controller_tick(
                 if exclusive_connector_ids
                 else sorted(set(_mutated_connector_ids(reconcile)) | set(config.force_connector_ids))
             )
+            if not steady and (config.expected_frontier_ids or config.expected_run_date):
+                pre_frontier_items = read_frontier_state(
+                    api_url=config.api_url, timeout_seconds=config.timeout_seconds
+                )
+                _validate_expected_frontier_queue_head(
+                    frontier_items=pre_frontier_items,
+                    exclusive_connector_ids=exclusive_connector_ids,
+                    expected_frontier_ids=config.expected_frontier_ids,
+                    expected_run_date=config.expected_run_date,
+                    max_concurrency=config.max_concurrency,
+                    now_dt=datetime.now(timezone.utc),
+                )
             schedule = run_schedule_tick(
                 api_url=config.api_url,
                 max_concurrency=STEADY_PULLS_PER_REQUEST if steady else config.max_concurrency,
@@ -2553,6 +2902,8 @@ def run_controller_tick(
                 expected_exclusive_connector_ids=exclusive_connector_ids,
                 collector_connector_ids=steady_pull_ids if steady else (),
                 session_selected_at=None if steady else config.session_selected_at,
+                expected_frontier_ids=() if steady else config.expected_frontier_ids,
+                expected_run_date="" if steady else config.expected_run_date,
                 pre_unresolved_dlq_by_connector=pre_steady_dlq if pre_steady_dlq_trusted else None,
                 frontier_items=(
                     read_frontier_state(api_url=config.api_url, timeout_seconds=config.timeout_seconds)
@@ -2674,6 +3025,12 @@ def run_controller_tick(
             "reconcile_summary": reconcile.get("summary"),
             "frontier_recovery": frontier_recovery,
             "schedule_summary": schedule.get("summary"),
+            "ran_frontier_runs": _extract_ran_frontier_runs(schedule, exclusive_connector_ids if provider_egress_attempted else ()),
+            "ran_ingest_run_ids": [
+                entry["ingest_run_id"]
+                for entry in _extract_ran_frontier_runs(schedule, exclusive_connector_ids if provider_egress_attempted else ())
+                if entry["ingest_run_id"]
+            ],
             "actual_readback": state.actual_readback,
             "retention": retention,
         }
@@ -2788,6 +3145,8 @@ def run_controller_loop(
             context = getattr(exc, "context", None)
             schedule = context.get("schedule") if isinstance(context, Mapping) else None
             failed_connectors = summarize_schedule(schedule)["failed"] if isinstance(schedule, Mapping) else []
+            ran_frontier_runs = _extract_ran_frontier_runs(schedule, resolved_config.exclusive_connector_ids) if isinstance(schedule, Mapping) else []
+            ran_ingest_run_ids = [entry["ingest_run_id"] for entry in ran_frontier_runs if entry["ingest_run_id"]]
             print(
                 _canonical_json(
                     {
@@ -2797,6 +3156,8 @@ def run_controller_loop(
                         "error": f"{type(exc).__name__}: {exc}",
                         "state_sequence_no": state.sequence_no,
                         **({"failed_connectors": failed_connectors} if failed_connectors else {}),
+                        **({"ran_frontier_runs": ran_frontier_runs} if ran_frontier_runs else {}),
+                        **({"ran_ingest_run_ids": ran_ingest_run_ids} if ran_ingest_run_ids else {}),
                     }
                 ),
                 flush=True,

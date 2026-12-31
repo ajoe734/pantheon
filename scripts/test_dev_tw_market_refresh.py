@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import io
 import os
@@ -10,6 +12,7 @@ import sys
 import threading
 import tempfile
 import time as time_mod
+from types import SimpleNamespace
 import urllib.error
 import urllib.parse
 from contextlib import redirect_stdout
@@ -25,6 +28,90 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "dev-tw-market-refresh.yml"
 DEPLOY_SCRIPT = ROOT / "scripts" / "deploy_nonprod_vm.sh"
+
+_DEPLOY_SCRIPT_TEXT_CACHE: str | None = None
+_COMPILED_HEREDOCS: dict[tuple[str, str], Any] = {}
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _child_bytecode_cache(tmp_path_factory):
+    """Let the many child interpreters reuse bytecode, in a run-private directory.
+
+    With bytecode writing disabled in the environment, a clean checkout recompiles every imported module in
+    every embedded ``python3`` of the deploy script, which alone pushed this file past its 600s limit.
+    """
+    with patch.dict(os.environ, {"PYTHONPYCACHEPREFIX": str(tmp_path_factory.mktemp("pycache"))}):
+        os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+        yield
+
+
+def _deploy_script_text() -> str:
+    global _DEPLOY_SCRIPT_TEXT_CACHE
+    if _DEPLOY_SCRIPT_TEXT_CACHE is None:
+        _DEPLOY_SCRIPT_TEXT_CACHE = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    return _DEPLOY_SCRIPT_TEXT_CACHE
+
+
+def _exec_embedded_python(
+    code: str,
+    argv: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    label: str = "<embedded>",
+    fixed_now: str | None = None,
+) -> Any:
+    """Execute an embedded heredoc in-process with isolated env, argv, stdio, and optional fixed clock."""
+    import builtins
+    import types
+
+    key = (label, code)
+    compiled = _COMPILED_HEREDOCS.get(key)
+    if compiled is None:
+        compiled = compile(code, label, "exec")
+        _COMPILED_HEREDOCS[key] = compiled
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    globals_ns: dict[str, Any] = {"__name__": "__main__"}
+    if fixed_now is not None:
+        import datetime as _dt_mod
+
+        fixed_dt = _dt_mod.datetime.fromisoformat(fixed_now.replace("Z", "+00:00"))
+
+        class _FixedDateTime(_dt_mod.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_dt.astimezone(tz) if tz is not None else fixed_dt.replace(tzinfo=None)
+
+        dt_proxy = types.ModuleType("datetime")
+        dt_proxy.__dict__.update(_dt_mod.__dict__)
+        dt_proxy.datetime = _FixedDateTime  # type: ignore[attr-defined]
+        orig_import = builtins.__import__
+
+        def _fake_import(name, globs=None, locs=None, fromlist=(), level=0):
+            if name == "datetime" and level == 0:
+                return dt_proxy
+            return orig_import(name, globs, locs, fromlist, level)
+
+        ns_builtins = dict(builtins.__dict__)
+        ns_builtins["__import__"] = _fake_import
+        globals_ns["__builtins__"] = ns_builtins
+
+    rc = 0
+    env_ctx = patch.dict(os.environ, env, clear=False) if env is not None else patch.dict(os.environ, {}, clear=False)
+    with env_ctx, patch.object(sys, "argv", [label, *argv]), redirect_stdout(stdout_buf), patch.object(sys, "stderr", stderr_buf):
+        try:
+            exec(compiled, globals_ns)
+        except SystemExit as exc:
+            if exc.code is None:
+                rc = 0
+            elif isinstance(exc.code, bool):
+                rc = int(exc.code)
+            elif isinstance(exc.code, int):
+                rc = exc.code
+            else:
+                stderr_buf.write(str(exc.code) + "\n")
+                rc = 1
+    return types.SimpleNamespace(returncode=rc, stdout=stdout_buf.getvalue(), stderr=stderr_buf.getvalue())
 
 
 def test_workflow_file_exists_and_parses():
@@ -389,12 +476,14 @@ class _MockSourceIngestHandler(BaseHTTPRequestHandler):
                     if isinstance(m, dict) and str(m.get("symbol", "")).strip()
                 ]
                 enqueued_items.append({
+                    "frontier_id": f"fr-{len(enqueued_items) + 1}",
                     "connector_id": rule.get("connector_id"),
                     "job_parameters": {
                         "connector_id": rule.get("connector_id"),
                         "dataset": rule.get("dataset"),
                         "contracts": contracts,
                         "symbols": contracts,
+                        **({"run_date": body.get("run_date")} if body.get("run_date") else {}),
                     },
                 })
             if state_file and state_file.exists():
@@ -433,20 +522,439 @@ class _MockSourceIngestHandler(BaseHTTPRequestHandler):
         pass
 
 
-def _setup_refresh_stub_docker(tmp_path: Path, initial_state: dict[str, Any]) -> tuple[Path, Path, Path, Path, int]:
-    server = HTTPServer(("127.0.0.1", 0), _MockSourceIngestHandler)
-    port = server.server_address[1]
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+def _handle_stub_docker_call(
+    args: list[str],
+    env: dict[str, str],
+    stdin_text: str,
+    *,
+    state_file: Path,
+    events_file: Path,
+    compose_fixture: Path,
+    real_docker: str | None,
+) -> tuple[int, str, str]:
+    import time
+
+    out_buf: list[str] = []
+    err_buf: list[str] = []
+
+    def out(text: str = "") -> None:
+        out_buf.append(text + "\n")
+
+    def err(text: str = "") -> None:
+        err_buf.append(text + "\n")
+
+    def log_event(name: str, **kwargs: Any) -> None:
+        with events_file.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"event": name, "t": time.time(), **kwargs}) + "\n")
+
+    if not args:
+        return 0, "", ""
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+
+    if args[0] == "compose":
+        sub = args[5:] if len(args) > 5 else []
+        overrides: list[str] = []
+        # The deploy script may add further compose files (-f <override>), e.g. the
+        # source-ingest image pin override; skip them to reach the compose subcommand.
+        while len(sub) > 1 and sub[0] == "-f":
+            overrides.extend(sub[:2])
+            sub = sub[2:]
+        if not sub:
+            return 0, "", ""
+        if sub[0] == "run":
+            if "runtime-manager" in sub:
+                if state.get("runtime_manager_output") is not None:
+                    out(str(state["runtime_manager_output"]))
+                else:
+                    proc = subprocess.run([sys.executable, "-c", stdin_text], capture_output=True, text=True, env=env)
+                    return proc.returncode, proc.stdout, proc.stderr
+            else:
+                if "source-ingest-scheduler" in sub:
+                    changed = False
+                    if "post_run_receipts" in state:
+                        state["receipts"] = state["post_run_receipts"]
+                        changed = True
+                    if "post_run_readback_connectors" in state:
+                        state["readback_connectors"] = state["post_run_readback_connectors"]
+                        changed = True
+                    if changed:
+                        state_file.write_text(json.dumps(state), encoding="utf-8")
+                log_event(
+                    "compose_run",
+                    args=sub,
+                    active_symbols=env.get("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"),
+                    interval=env.get("SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS"),
+                )
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif sub[0] == "ps":
+            target = sub[-1]
+            custom_containers = state.get("compose_service_containers", {}).get(target)
+            if custom_containers is not None:
+                status_filter = sub[sub.index("--status") + 1] if "--status" in sub else None
+                is_all = "-a" in sub or "--all" in sub
+                for c in custom_containers:
+                    c_status = c.get("status", "running")
+                    if status_filter:
+                        if c_status == status_filter:
+                            out(c["id"])
+                    elif is_all or c_status == "running":
+                        out(c["id"])
+                return 0, "".join(out_buf), "".join(err_buf)
+            if target == "source-ingest":
+                out(state.get("source_ingest_cid", "cid-source-ingest"))
+                return 0, "".join(out_buf), "".join(err_buf)
+            out(f"cid-{target}")
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif sub[0] == "images":
+            target_service = sub[-1] if len(sub) > 1 and not sub[-1].startswith("-") else ""
+            if target_service == "source-ingest-agora-projector":
+                projector_compose_id = state.get("projector_container_compose_image_id", "")
+                if projector_compose_id:
+                    out(projector_compose_id)
+                return 0, "".join(out_buf), "".join(err_buf)
+            out(state["compose_image_id"])
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif sub[0] == "config":
+            if "compose_environment_defaults" in state:
+                model = subprocess.check_output(
+                    [real_docker, "compose", "-f", str(compose_fixture), *overrides, "config", "--format", "json"],
+                    env=env,
+                    text=True,
+                )
+                return 0, model + "\n", ""
+            out(json.dumps({"services": {"source-ingest": {"image": "pantheon-source-ingest"}}}))
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif sub[0] == "up":
+            services = sub[4:]
+            log_event(
+                "compose_up",
+                services=services,
+                env={k: env[k] for k in env if k.startswith("PANTHEON_") or k.startswith("SOURCE_INGEST_")},
+            )
+            if "source-ingest" in services:
+                if state.get("mutate_image_on_up"):
+                    state["image_id"] = state["mutate_image_on_up"]
+                # Model Compose interpolation: the recreated container carries the
+                # egress/controller-mode keys the deploy script exported for this up.
+                controlled_keys = ("PANTHEON_EXTERNAL_EGRESS", "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS", "SOURCE_INGEST_CONTROLLER_MODE")
+                # A restore is egress deny, or the steady collector-host allowlist with a steady
+                # (non-bounded) controller mode; the bounded window is allowlist + reconcile_and_pull.
+                is_restore = env.get("PANTHEON_EXTERNAL_EGRESS") == "deny" or (
+                    env.get("PANTHEON_EXTERNAL_EGRESS") == "allowlist"
+                    and env.get("SOURCE_INGEST_CONTROLLER_MODE") in ("reconcile_only", "collector_steady_pull")
+                )
+                if is_restore:
+                    kept = [e for e in state["container_env"] if e.split("=", 1)[0] not in controlled_keys]
+                    # Real compose passes SOURCE_INGEST_CONTROLLER_MODE only to the scheduler,
+                    # so the source-ingest container carries it only if it did before.
+                    had_mode = any(e.startswith("SOURCE_INGEST_CONTROLLER_MODE=") for e in state["container_env"])
+                    state["container_env"] = kept + [
+                        f"{k}={env[k]}" for k in controlled_keys if k in env and (k != "SOURCE_INGEST_CONTROLLER_MODE" or had_mode)
+                    ]
+                if env.get("PANTHEON_EXTERNAL_EGRESS") == "allowlist" and not is_restore:
+                    state["source_ingest_cid"] = state.get("recreated_source_ingest_cid", "cid-source-ingest-recreated")
+                elif is_restore:
+                    state["source_ingest_cid"] = state.get("restored_source_ingest_cid", "cid-source-ingest-restored")
+                    if "compose_environment_defaults" in state:
+                        model = json.loads(
+                            subprocess.check_output(
+                                [real_docker, "compose", "-f", str(compose_fixture), *overrides, "config", "--format", "json"],
+                                env=env,
+                                text=True,
+                            )
+                        )
+                        service = model["services"]["source-ingest"]
+                        # `config` serializes dollar signs escaped for reloading;
+                        # container creation consumes the resolved literal values.
+                        state["container_env"] = [f"{k}={v.replace('$$', '$')}" for k, v in service["environment"].items()]
+                        state["restored_image_reference"] = service["image"]
+                        state["restored_volumes"] = service["volumes"]
+                    if "mutate_env_on_restore" in state:
+                        state["container_env"] = state["mutate_env_on_restore"]
+                state_file.write_text(json.dumps(state))
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif sub[0] == "rm":
+            services = sub[4:]
+            log_event("compose_rm", services=services)
+            return 0, "".join(out_buf), "".join(err_buf)
+
+    elif args[0] == "ps":
+        filter_arg = next((arg.split("name=^")[-1].rstrip("$") for arg in args if "name=^" in arg), "")
+        out(f"cid-{filter_arg}" if filter_arg else "bounded-container-id")
+        return 0, "".join(out_buf), "".join(err_buf)
+
+    elif args[0] == "rm":
+        log_event("docker_rm", names=args[2:])
+        return 0, "", ""
+
+    elif args[0] == "stop":
+        log_event("docker_stop", names=args[1:])
+        return 0, "", ""
+
+    elif args[0] == "start":
+        log_event("docker_start", names=args[1:])
+        return 0, "", ""
+
+    elif args[0] == "image" and len(args) > 1 and args[1] == "inspect":
+        out(state.get("resolved_compose_image_id", state.get("image_id", "sha256:" + "a" * 64)))
+        return 0, "".join(out_buf), "".join(err_buf)
+
+    elif args[0] == "inspect":
+        fmt = args[2] if len(args) > 2 and args[1] == "--format" else ""
+        target = args[-1]
+        if len(target.splitlines()) > 1:
+            err("Error: No such object: " + str(target))
+            return 1, "", "".join(err_buf)
+        container_map: dict[str, Any] = {}
+        for svc_list in state.get("compose_service_containers", {}).values():
+            for c in svc_list:
+                container_map[c["id"]] = c
+                if "name" in c:
+                    container_map[c["name"].lstrip("/")] = c
+        if target in container_map:
+            c = container_map[target]
+            if "{{.Image}}" in fmt:
+                out(c.get("image", state.get("image_id", "sha256:" + "a" * 64)))
+                return 0, "".join(out_buf), "".join(err_buf)
+            elif "Config.Env" in fmt:
+                if "env" in c:
+                    out(json.dumps(c["env"]))
+                elif c.get("status") == "running":
+                    out(
+                        json.dumps(
+                            [
+                                "PANTHEON_TENANT_ID=tenant-dev",
+                                "PANTHEON_ENV=dev",
+                                "GIT_SHA=abc123",
+                                *state.get(
+                                    "steady_lease_env",
+                                    ["SOURCE_INGEST_CONTROLLER_LEASE_SECONDS=0", "SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"],
+                                ),
+                            ]
+                        )
+                    )
+                else:
+                    out(json.dumps([]))
+                return 0, "".join(out_buf), "".join(err_buf)
+            elif "State.Status" in fmt:
+                log_event("docker_inspect_status", target=target)
+                out(c.get("status", "running"))
+                return 0, "".join(out_buf), "".join(err_buf)
+        if target == "pantheon-source-ingest-agora-projector:latest":
+            if not state.get("built_projector_image_present", True):
+                err("Error: No such image: " + target)
+                return 1, "", "".join(err_buf)
+            if "{{.Id}}" in fmt:
+                out(state.get("built_projector_image_id", "sha256:" + "b" * 64))
+                return 0, "".join(out_buf), "".join(err_buf)
+        if not target:
+            err("Error: target required")
+            return 1, "", "".join(err_buf)
+        if "{{.Image}}" in fmt:
+            out(state["image_id"])
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif "org.opencontainers.image.revision" in fmt:
+            revisions = state.get("image_revisions", {})
+            if target in revisions:
+                out(revisions[target])
+            else:
+                out(state.get("projector_image_sha", "abc123"))
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif "Config.Env" in fmt and target == "cid-source-ingest-scheduler":
+            out(
+                json.dumps(
+                    [
+                        "PANTHEON_TENANT_ID=tenant-dev",
+                        "PANTHEON_ENV=dev",
+                        "GIT_SHA=abc123",
+                        *state.get(
+                            "steady_lease_env",
+                            ["SOURCE_INGEST_CONTROLLER_LEASE_SECONDS=0", "SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"],
+                        ),
+                    ]
+                )
+            )
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif "Config.Env" in fmt:
+            out(json.dumps(state["container_env"]))
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif "State.Status" in fmt:
+            log_event("docker_inspect_status", target=target)
+            out("exited")
+            return 0, "".join(out_buf), "".join(err_buf)
+        elif "State.ExitCode" in fmt:
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            dlq = state.get("dlq_entries") or []
+            unresolved = sum(1 for e in dlq if e.get("status") in ("pending", "replay_failed", "schema_rejected"))
+            if ("source-ingest-scheduler" in target or target == "bounded-container-id") and unresolved > 0:
+                out("1")
+            else:
+                out("0")
+            return 0, "".join(out_buf), "".join(err_buf)
+
+    elif args[0] == "cp":
+        dest = Path(args[2])
+        projection_data = state.get(
+            "agora_projection",
+            {
+                "row1": {
+                    "connectorId": "tw-twse-tpex-official-market",
+                    "ingestRunId": "run-1",
+                    "sourceId": "src-1",
+                    "asOf": "2026-10-06T12:00:00Z",
+                    "freshness": {
+                        "sourceTimestamp": "2026-10-06T12:00:00Z",
+                        "sourceTimeStatus": "valid",
+                        "status": "fresh",
+                        "stale": False,
+                    },
+                }
+            },
+        )
+        dest.write_text(json.dumps(projection_data))
+        return 0, "", ""
+
+    elif args[0] == "exec":
+        target_cid = args[2] if len(args) > 2 and args[1] == "-i" else args[1]
+        cmd_args = args[3:] if len(args) > 2 and args[1] == "-i" else args[2:]
+        cmd_str = " ".join(cmd_args)
+        if "posture" in cmd_args:
+            operation = cmd_args[-1]
+            payload = json.loads(stdin_text) if operation == "apply" else None
+            log_event("posture_" + operation, cid=target_cid, env=payload)
+            state["posture_cleared"] = operation == "clear"
+            state_file.write_text(json.dumps(state), encoding="utf-8")
+            return 0, "", ""
+        if "chip_stored_contract_error" in cmd_str:
+            # The data volume behind source-ingest: these fixtures hold what their receipts claim unless told not to.
+            log_event("stored_probe", cid=target_cid)
+            return 0, json.dumps(state.get("stored_contract_error")) + "\n", ""
+        log_event("docker_exec", cid=target_cid, cmd=cmd_args)
+        live_source_cid = state.get("source_ingest_cid", "cid-source-ingest")
+        if target_cid != live_source_cid:
+            err(f"Error response from daemon: No such container: {target_cid}")
+            return 1, "", "".join(err_buf)
+        if "controller_token" in cmd_str:
+            if state.get("fail_token_exec"):
+                err("failed reading controller_token")
+                return 1, "", "".join(err_buf)
+            if state.get("empty_token_exec"):
+                return 0, "", ""
+            out(state.get("controller_token", "stub-controller-token-12345"))
+            return 0, "".join(out_buf), "".join(err_buf)
+        if "desired_state.json" in cmd_str:
+            if state.get("fail_desired_state_exec"):
+                err("failed writing desired_state.json")
+                return 1, "", "".join(err_buf)
+            if not stdin_text.strip():
+                return 1, "", ""
+            state["written_desired_state"] = json.loads(stdin_text)
+            state["written_desired_state_cid"] = target_cid
+            state_file.write_text(json.dumps(state))
+            return 0, "", ""
+        if cmd_args[:2] == ["python3", "-"] and state.get("monitored_snapshot_path"):
+            run_env = dict(env)
+            run_env["SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH"] = str(state["monitored_snapshot_path"])
+            if state.get("monitored_snapshot_store_mode"):
+                run_env["SOURCE_INGEST_MARKET_SNAPSHOT_STORE_MODE"] = str(state["monitored_snapshot_store_mode"])
+            if "load_monitored_close_snapshots" in stdin_text:
+                state["monitored_close_exec_count"] = int(state.get("monitored_close_exec_count") or 0) + 1
+                state_file.write_text(json.dumps(state))
+                proc = subprocess.run([sys.executable, "-"], input=stdin_text, text=True, capture_output=True, env=run_env)
+                return proc.returncode, proc.stdout, proc.stderr
+        return 0, "", ""
+
+    elif args[0] == "logs":
+        if state.get("container_logs"):
+            return 0, str(state["container_logs"]), ""
+        return 0, "", ""
+
+    return 0, "", ""
+
+
+_STUB_TEARDOWNS: list[Any] = []
+
+
+@pytest.fixture(autouse=True)
+def _stored_data_boundary(monkeypatch):
+    """The stored-data check reads the source-ingest volume, which these tests do not have.
+
+    Synthetic receipts stand for data that is stored; a test that writes a real store gets the real check."""
+    from services.source_ingestion import chip_publication_schedule as cps
+
+    real = cps.chip_stored_contract_error
+
+    def boundary(**args):
+        root = cps._margin_store_root()
+        return real(**args) if any((root / tree).is_dir() for tree in ("keyed", "normalized")) else None
+
+    monkeypatch.setattr(cps, "chip_stored_contract_error", boundary)
+
+
+def _child_store_env(tmp_path: Path) -> dict[str, str]:
+    """For a verifier run as a child process: a ``docker`` whose stored-data probe finds the claimed rows."""
+    bin_dir = tmp_path / "fixture-docker"
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / "docker").write_text(
+        '#!/bin/sh\n[ "$1" = compose ] && { echo cid-source-ingest; exit 0; }\n[ "$1 $2" = "exec -i" ] || exit 127\necho null\n'
+    )
+    (bin_dir / "docker").chmod(0o755)
+    return {"TW_CHIP_STORE_SERVICE": "source-ingest", "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+
+
+@pytest.fixture(autouse=True)
+def _close_refresh_stubs():
+    yield
+    while _STUB_TEARDOWNS:
+        _STUB_TEARDOWNS.pop()()
+
+
+def _stub_state_with_ssf_evidence(state: dict) -> dict:
+    """Give the stub API's stored SSF runs the storage evidence a real run persists."""
+    state = dict(state)
+    for records_key, receipts_key in (("readback_connectors", "receipts"), ("post_run_readback_connectors", "post_run_receipts")):
+        if not state.get(records_key):
+            continue
+        readback, derived = _ssf_readback_evidence({"connectors": state[records_key]})
+        state[records_key] = readback["connectors"]
+        refs = {r["ingest_run_id"]: r["storage_refs"] for r in derived if "storage_refs" in r}
+        given = state.get(receipts_key) or derived
+        counts = {r["ingest_run_id"]: r["normalized_count"] for r in derived}
+        state[receipts_key] = [{**_RECEIPT_TIME, "status": "completed", "normalized_count": counts.get(r.get("ingest_run_id")), **r, **({"storage_refs": refs[r["ingest_run_id"]]} if r.get("ingest_run_id") in refs else {})} for r in given]
+    return state
+
+
+def _setup_refresh_stub_docker(
+    tmp_path: Path, initial_state: dict[str, Any], *, start_server: bool = True
+) -> tuple[Path, Path, Path, Path, int]:
+    import socket
+
+    port = 0
+    server = None
+    if start_server:
+        server = HTTPServer(("127.0.0.1", 0), _MockSourceIngestHandler)
+        port = server.server_address[1]
+        api_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        api_thread.start()
+
+        def _stop_api(server=server, thread=api_thread):
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        _STUB_TEARDOWNS.append(_stop_api)
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     state_file = tmp_path / "docker_state.json"
-    server.state_file = state_file
     events_file = tmp_path / "docker_events.jsonl"
-    server.events_file = events_file
+    if server is not None:
+        server.state_file = state_file
+        server.events_file = events_file
     output_file = tmp_path / "refresh_output.json"
 
-    state_file.write_text(json.dumps(initial_state))
+    state_file.write_text(json.dumps(_stub_state_with_ssf_evidence(initial_state)))
     # Optional real Compose config interpolation/merge, without a Docker daemon.
     # This catches a new default that a no-op mock of compose would silently miss.
     compose_fixture = tmp_path / "compose.json"
@@ -456,315 +964,112 @@ def _setup_refresh_stub_docker(tmp_path: Path, initial_state: dict[str, Any]) ->
         "volumes": ["source-ingest-data:/data/source-ingest"],
     }}, "volumes": {"source-ingest-data": {}}}))
     real_docker = shutil.which("docker")
+    calls_dir = tmp_path / ".docker_calls"
+    calls_dir.mkdir(exist_ok=True)
 
-    docker_script = f"""#!/usr/bin/env python3
-import json, os, sys, subprocess, time
-from pathlib import Path
+    docker_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    docker_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    docker_sock.bind(("127.0.0.1", 0))
+    docker_port = docker_sock.getsockname()[1]
+    docker_sock.listen(64)
 
-state_file = Path({repr(str(state_file))})
-events_file = Path({repr(str(events_file))})
+    def _serve_docker_stub() -> None:
+        while True:
+            try:
+                conn, _ = docker_sock.accept()
+            except OSError:
+                break
+            try:
+                data = b""
+                while b"\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                prefix = data.split(b"\n", 1)[0].decode("utf-8")
+                if not prefix:
+                    conn.sendall(b"1\n")
+                    continue
+                args_raw = Path(f"{prefix}.args").read_bytes()
+                parts = args_raw.split(b"\x00")
+                if parts and parts[-1] == b"":
+                    parts.pop()
+                args = [a.decode("utf-8", "replace") for a in parts]
+                env_path = Path(f"{prefix}.env")
+                if env_path.exists():
+                    call_env: dict[str, str] = {}
+                    for entry in env_path.read_bytes().split(b"\x00"):
+                        if b"=" in entry:
+                            k, v = entry.split(b"=", 1)
+                            call_env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+                else:
+                    call_env = dict(os.environ)
+                in_path = Path(f"{prefix}.in")
+                stdin_text = in_path.read_text(encoding="utf-8", errors="replace") if in_path.exists() else ""
+                rc, stdout_text, stderr_text = _handle_stub_docker_call(
+                    args,
+                    call_env,
+                    stdin_text,
+                    state_file=state_file,
+                    events_file=events_file,
+                    compose_fixture=compose_fixture,
+                    real_docker=real_docker,
+                )
+                if stdout_text:
+                    Path(f"{prefix}.out").write_text(stdout_text, encoding="utf-8")
+                if stderr_text:
+                    Path(f"{prefix}.err").write_text(stderr_text, encoding="utf-8")
+                conn.sendall(f"{rc}\n".encode("ascii"))
+            except Exception as exc:  # pragma: no cover - defensive stub guard
+                try:
+                    Path(f"{prefix}.err").write_text(f"docker stub error: {exc}\n", encoding="utf-8")
+                except Exception:
+                    pass
+                try:
+                    conn.sendall(b"1\n")
+                except OSError:
+                    pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
-def log_event(name, **kwargs):
-    with events_file.open("a", encoding="utf-8") as f:
-        f.write(json.dumps({{"event": name, "t": time.time(), **kwargs}}) + "\\n")
+    docker_thread = threading.Thread(target=_serve_docker_stub, daemon=True)
+    docker_thread.start()
 
-args = sys.argv[1:]
-if not args:
-    sys.exit(0)
+    def _stop_docker_stub():
+        docker_sock.shutdown(socket.SHUT_RDWR)  # wakes the blocked accept()
+        docker_sock.close()
+        docker_thread.join(timeout=5)
+        shutil.rmtree(calls_dir, ignore_errors=True)
 
-state = json.loads(state_file.read_text(encoding="utf-8"))
+    _STUB_TEARDOWNS.append(_stop_docker_stub)
 
-if args[0] == "compose":
-    sub = args[5:] if len(args) > 5 else []
-    overrides = []
-    # The deploy script may add further compose files (-f <override>), e.g. the
-    # source-ingest image pin override; skip them to reach the compose subcommand.
-    while len(sub) > 1 and sub[0] == "-f":
-        overrides.extend(sub[:2])
-        sub = sub[2:]
-    if not sub:
-        sys.exit(0)
-    if sub[0] == "run":
-        if "runtime-manager" in sub:
-            if state.get("runtime_manager_output") is not None:
-                print(state["runtime_manager_output"])
-            else:
-                code = sys.stdin.read()
-                proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=os.environ)
-                sys.stdout.write(proc.stdout)
-                sys.stderr.write(proc.stderr)
-                sys.exit(proc.returncode)
-        else:
-            if "source-ingest-scheduler" in sub:
-                changed = False
-                if "post_run_receipts" in state:
-                    state["receipts"] = state["post_run_receipts"]
-                    changed = True
-                if "post_run_readback_connectors" in state:
-                    state["readback_connectors"] = state["post_run_readback_connectors"]
-                    changed = True
-                if changed:
-                    state_file.write_text(json.dumps(state), encoding="utf-8")
-            log_event(
-                "compose_run",
-                args=sub,
-                active_symbols=os.environ.get("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"),
-                interval=os.environ.get("SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS"),
-            )
-        sys.exit(0)
-    elif sub[0] == "ps":
-        target = sub[-1]
-        custom_containers = state.get("compose_service_containers", {{}}).get(target)
-        if custom_containers is not None:
-            status_filter = None
-            if "--status" in sub:
-                status_filter = sub[sub.index("--status") + 1]
-            is_all = "-a" in sub or "--all" in sub
-            matching = []
-            for c in custom_containers:
-                c_status = c.get("status", "running")
-                if status_filter:
-                    if c_status == status_filter:
-                        matching.append(c["id"])
-                elif is_all:
-                    matching.append(c["id"])
-                elif c_status == "running":
-                    matching.append(c["id"])
-            for mid in matching:
-                print(mid)
-            sys.exit(0)
-        if target == "source-ingest":
-            print(state.get("source_ingest_cid", "cid-source-ingest"))
-            sys.exit(0)
-        print(f"cid-{{target}}")
-        sys.exit(0)
-    elif sub[0] == "images":
-        target_service = sub[-1] if len(sub) > 1 and not sub[-1].startswith("-") else ""
-        if target_service == "source-ingest-agora-projector":
-            projector_compose_id = state.get("projector_container_compose_image_id", "")
-            if projector_compose_id:
-                print(projector_compose_id)
-            sys.exit(0)
-        print(state["compose_image_id"])
-        sys.exit(0)
-    elif sub[0] == "config":
-        if "compose_environment_defaults" in state:
-            model = subprocess.check_output([{real_docker!r}, "compose", "-f", {str(compose_fixture)!r}, *overrides, "config", "--format", "json"], env=os.environ, text=True)
-            print(model)
-            sys.exit(0)
-        print(json.dumps({{"services": {{"source-ingest": {{"image": "pantheon-source-ingest"}}}}}}))
-        sys.exit(0)
-    elif sub[0] == "up":
-        services = sub[4:]
-        log_event("compose_up", services=services, env={{k: os.environ[k] for k in os.environ if k.startswith("PANTHEON_") or k.startswith("SOURCE_INGEST_")}})
-        if "source-ingest" in services:
-            if state.get("mutate_image_on_up"):
-                state["image_id"] = state["mutate_image_on_up"]
-            # Model Compose interpolation: the recreated container carries the
-            # egress/controller-mode keys the deploy script exported for this up.
-            controlled_keys = ("PANTHEON_EXTERNAL_EGRESS", "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS", "SOURCE_INGEST_CONTROLLER_MODE")
-            # A restore is egress deny, or the steady collector-host allowlist with a steady
-            # (non-bounded) controller mode; the bounded window is allowlist + reconcile_and_pull.
-            is_restore = os.environ.get("PANTHEON_EXTERNAL_EGRESS") == "deny" or (
-                os.environ.get("PANTHEON_EXTERNAL_EGRESS") == "allowlist"
-                and os.environ.get("SOURCE_INGEST_CONTROLLER_MODE") in ("reconcile_only", "collector_steady_pull"))
-            if is_restore:
-                kept = [e for e in state["container_env"] if e.split("=", 1)[0] not in controlled_keys]
-                # Real compose passes SOURCE_INGEST_CONTROLLER_MODE only to the scheduler,
-                # so the source-ingest container carries it only if it did before.
-                had_mode = any(e.startswith("SOURCE_INGEST_CONTROLLER_MODE=") for e in state["container_env"])
-                state["container_env"] = kept + [f"{{k}}={{os.environ[k]}}" for k in controlled_keys if k in os.environ and (k != "SOURCE_INGEST_CONTROLLER_MODE" or had_mode)]
-            if os.environ.get("PANTHEON_EXTERNAL_EGRESS") == "allowlist" and not is_restore:
-                state["source_ingest_cid"] = state.get("recreated_source_ingest_cid", "cid-source-ingest-recreated")
-            elif is_restore:
-                state["source_ingest_cid"] = state.get("restored_source_ingest_cid", "cid-source-ingest-restored")
-                if "compose_environment_defaults" in state:
-                    model = json.loads(subprocess.check_output([{real_docker!r}, "compose", "-f", {str(compose_fixture)!r}, *overrides, "config", "--format", "json"], env=os.environ, text=True))
-                    service = model["services"]["source-ingest"]
-                    # `config` serializes dollar signs escaped for reloading;
-                    # container creation consumes the resolved literal values.
-                    state["container_env"] = [f"{{k}}={{v.replace('$$', '$')}}" for k, v in service["environment"].items()]
-                    state["restored_image_reference"] = service["image"]
-                    state["restored_volumes"] = service["volumes"]
-                if "mutate_env_on_restore" in state:
-                    state["container_env"] = state["mutate_env_on_restore"]
-            state_file.write_text(json.dumps(state))
-        sys.exit(0)
-    elif sub[0] == "rm":
-        services = sub[4:]
-        log_event("compose_rm", services=services)
-        sys.exit(0)
-
-elif args[0] == "ps":
-    filter_arg = next((arg.split("name=^")[-1].rstrip("$") for arg in args if "name=^" in arg), "")
-    if filter_arg:
-        print(f"cid-{{filter_arg}}")
-    else:
-        print("bounded-container-id")
-    sys.exit(0)
-
-elif args[0] == "rm":
-    log_event("docker_rm", names=args[2:])
-    sys.exit(0)
-
-elif args[0] == "stop":
-    log_event("docker_stop", names=args[1:])
-    sys.exit(0)
-
-elif args[0] == "start":
-    log_event("docker_start", names=args[1:])
-    sys.exit(0)
-
-elif args[0] == "image" and len(args) > 1 and args[1] == "inspect":
-    print(state.get("resolved_compose_image_id", state.get("image_id", "sha256:" + "a" * 64)))
-    sys.exit(0)
-
-elif args[0] == "inspect":
-    fmt = args[2] if len(args) > 2 and args[1] == "--format" else ""
-    target = args[-1]
-    if len(target.splitlines()) > 1:
-        print("Error: No such object: " + str(target), file=sys.stderr)
-        sys.exit(1)
-    container_map = {{}}
-    for svc_list in state.get("compose_service_containers", {{}}).values():
-        for c in svc_list:
-            container_map[c["id"]] = c
-            if "name" in c:
-                container_map[c["name"].lstrip("/")] = c
-    if target in container_map:
-        c = container_map[target]
-        if "{{.Image}}" in fmt:
-            print(c.get("image", state.get("image_id", "sha256:" + "a" * 64)))
-            sys.exit(0)
-        elif "Config.Env" in fmt:
-            if "env" in c:
-                print(json.dumps(c["env"]))
-            elif c.get("status") == "running":
-                print(json.dumps(["PANTHEON_TENANT_ID=tenant-dev", "PANTHEON_ENV=dev", "GIT_SHA=abc123", *state.get("steady_lease_env", ["SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"])]))
-            else:
-                print(json.dumps([]))
-            sys.exit(0)
-        elif "State.Status" in fmt:
-            log_event("docker_inspect_status", target=target)
-            print(c.get("status", "running"))
-            sys.exit(0)
-    if target == "pantheon-source-ingest-agora-projector:latest":
-        if not state.get("built_projector_image_present", True):
-            sys.stderr.write("Error: No such image: " + target + "\\n")
-            sys.exit(1)
-        if "{{.Id}}" in fmt:
-            print(state.get("built_projector_image_id", "sha256:" + "b" * 64))
-            sys.exit(0)
-    if not target:
-        sys.stderr.write("Error: target required\\n")
-        sys.exit(1)
-    if "{{.Image}}" in fmt:
-        print(state["image_id"])
-        sys.exit(0)
-    elif "org.opencontainers.image.revision" in fmt:
-        revisions = state.get("image_revisions", {{}})
-        if target in revisions:
-            print(revisions[target])
-            sys.exit(0)
-        print(state.get("projector_image_sha", "abc123"))
-        sys.exit(0)
-    elif "Config.Env" in fmt and target == "cid-source-ingest-scheduler":
-        print(json.dumps(["PANTHEON_TENANT_ID=tenant-dev", "PANTHEON_ENV=dev", "GIT_SHA=abc123", *state.get("steady_lease_env", ["SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"])]))
-        sys.exit(0)
-    elif "Config.Env" in fmt:
-        print(json.dumps(state["container_env"]))
-        sys.exit(0)
-    elif "State.Status" in fmt:
-        log_event("docker_inspect_status", target=target)
-        print("exited")
-        sys.exit(0)
-    elif "State.ExitCode" in fmt:
-        state = json.loads(state_file.read_text(encoding="utf-8"))
-        dlq = state.get("dlq_entries") or []
-        unresolved = sum(1 for e in dlq if e.get("status") in ("pending", "replay_failed", "schema_rejected"))
-        if ("source-ingest-scheduler" in target or target == "bounded-container-id") and unresolved > 0:
-            print("1")
-        else:
-            print("0")
-        sys.exit(0)
-
-elif args[0] == "cp":
-    dest = Path(args[2])
-    projection_data = state.get("agora_projection", {{
-        "row1": {{
-            "connectorId": "tw-twse-tpex-official-market",
-            "ingestRunId": "run-1",
-            "sourceId": "src-1",
-            "asOf": "2026-10-06T12:00:00Z",
-            "freshness": {{
-                "sourceTimestamp": "2026-10-06T12:00:00Z",
-                "sourceTimeStatus": "valid",
-                "status": "fresh",
-                "stale": False
-            }}
-        }}
-    }})
-    dest.write_text(json.dumps(projection_data))
-    sys.exit(0)
-
-elif args[0] == "exec":
-    target_cid = args[2] if len(args) > 2 and args[1] == "-i" else args[1]
-    cmd_args = args[3:] if len(args) > 2 and args[1] == "-i" else args[2:]
-    cmd_str = " ".join(cmd_args)
-    if "posture" in cmd_args:
-        operation = cmd_args[-1]
-        payload = json.loads(sys.stdin.read()) if operation == "apply" else None
-        log_event("posture_" + operation, cid=target_cid, env=payload)
-        state["posture_cleared"] = operation == "clear"
-        state_file.write_text(json.dumps(state), encoding="utf-8")
-        sys.exit(0)
-    log_event("docker_exec", cid=target_cid, cmd=cmd_args)
-    live_source_cid = state.get("source_ingest_cid", "cid-source-ingest")
-    if target_cid != live_source_cid:
-        sys.stderr.write(f"Error response from daemon: No such container: {{target_cid}}\\n")
-        sys.exit(1)
-    if "controller_token" in cmd_str:
-        if state.get("fail_token_exec"):
-            sys.stderr.write("failed reading controller_token\\n")
-            sys.exit(1)
-        if state.get("empty_token_exec"):
-            sys.stdout.write("")
-            sys.exit(0)
-        print(state.get("controller_token", "stub-controller-token-12345"))
-        sys.exit(0)
-    if "desired_state.json" in cmd_str:
-        if state.get("fail_desired_state_exec"):
-            sys.stderr.write("failed writing desired_state.json\\n")
-            sys.exit(1)
-        payload_raw = sys.stdin.read()
-        if not payload_raw.strip():
-            sys.exit(1)
-        state["written_desired_state"] = json.loads(payload_raw)
-        state["written_desired_state_cid"] = target_cid
-        state_file.write_text(json.dumps(state))
-        sys.exit(0)
-    if cmd_args[:2] == ["python3", "-"] and state.get("monitored_snapshot_path"):
-        import subprocess as _sp
-        script_src = sys.stdin.read()
-        if "load_monitored_close_snapshots" in script_src:
-            state["monitored_close_exec_count"] = int(state.get("monitored_close_exec_count") or 0) + 1
-            state_file.write_text(json.dumps(state))
-            env = dict(os.environ)
-            env["SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH"] = str(state["monitored_snapshot_path"])
-            if state.get("monitored_snapshot_store_mode"):
-                env["SOURCE_INGEST_MARKET_SNAPSHOT_STORE_MODE"] = str(state["monitored_snapshot_store_mode"])
-            proc = _sp.run([sys.executable, "-"], input=script_src, text=True, capture_output=True, env=env)
-            sys.stdout.write(proc.stdout)
-            sys.stderr.write(proc.stderr)
-            sys.exit(proc.returncode)
-    sys.exit(0)
-
-elif args[0] == "logs":
-    if state.get("container_logs"):
-        sys.stdout.write(str(state["container_logs"]))
-    sys.exit(0)
-
-sys.exit(0)
+    calls_dir_sh = str(calls_dir).replace("'", "'\"'\"'")
+    docker_script = f"""#!/usr/bin/env bash
+p='{calls_dir_sh}'"/c.${{BASHPID}}.${{RANDOM}}.${{EPOCHREALTIME}}"
+if (( $# )); then printf '%s\\0' "$@" > "$p.args"; else : > "$p.args"; fi
+case "${{1:-}}" in
+  compose|exec)
+    for v in $(compgen -e); do
+      case "$v" in
+        PANTHEON_*|SOURCE_INGEST_*|COMPOSE_*|DOCKER_*|BOUNDED_*|FINMIND_*|TW_*|PYTHON*|PATH|HOME|GIT_SHA|BUILD_TIME)
+          printf '%s=%s\\0' "$v" "${{!v}}" ;;
+      esac
+    done > "$p.env" ;;
+esac
+if [[ "${{1:-}}" == "exec" && " $* " == *" -i "* ]] || [[ "${{1:-}}" == "compose" && " $* " == *" runtime-manager "* ]]; then
+  cat > "$p.in"
+fi
+exec 3<>/dev/tcp/127.0.0.1/{docker_port}
+printf '%s\\n' "$p" >&3
+IFS= read -r rc <&3 || rc=1
+exec 3<&- 3>&-
+[[ -s "$p.out" ]] && cat "$p.out"
+[[ -s "$p.err" ]] && cat "$p.err" >&2
+rm -f "$p".*
+exit "${{rc:-0}}"
 """
     (bin_dir / "docker").write_text(docker_script)
     (bin_dir / "docker").chmod(0o755)
@@ -779,7 +1084,7 @@ def _deploy_script_without_readback(tmp_path: Path) -> Path:
     for entry in DEPLOY_SCRIPT.parent.iterdir():
         if entry != DEPLOY_SCRIPT:
             (scripts / entry.name).symlink_to(entry)
-    content = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    content = _deploy_script_text()
     needle = '  verify_bounded_source_refresh_readback "${refresh_started_at}" || refresh_rc=$?\n'
     assert needle in content
     content = content.replace(needle, "")
@@ -798,7 +1103,7 @@ def _deploy_script_with_readback(tmp_path: Path) -> Path:
     for entry in DEPLOY_SCRIPT.parent.iterdir():
         if entry != DEPLOY_SCRIPT:
             (scripts / entry.name).symlink_to(entry)
-    content = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    content = _deploy_script_text()
     preflight_needle = '  preflight_output="$(check_taiwan_refresh_preflight "${force}")"'
     assert preflight_needle in content
     content = content.replace(preflight_needle, '  preflight_output=\'{"status": "proceed"}\'')
@@ -1094,10 +1399,178 @@ CHIP_PROFILES = [
 
 
 def _shared_tw_refresh_helpers_py(script: str | None = None) -> str:
-    text = script if script is not None else DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    text = script if script is not None else _deploy_script_text()
     if "<<'SHARED_TW_REFRESH_HELPERS_PY'\n" not in text:
         return ""
     return text.split("<<'SHARED_TW_REFRESH_HELPERS_PY'\n", 1)[1].split("\nSHARED_TW_REFRESH_HELPERS_PY", 1)[0]
+
+
+def _storage_refs(dataset: str, run_id: str, count, day: str) -> dict:
+    """The storage manifest a real stored run puts in its receipt (dual mode: run files and keyed proof)."""
+    def _ref(tree: str) -> dict:
+        return {"ref_type": f"{tree}_rows", "dataset": dataset, "date": day, "row_count": count,
+                "uri": f"/data/{tree}/{dataset}/date={day}/{run_id}.jsonl"}
+
+    return {"ingest_run_id": run_id, "raw_refs": [_ref("raw")], "normalized_refs": [_ref("normalized")],
+            "keyed_receipts": [{"dataset": dataset, "ingest_run_id": run_id, "status": "written",
+                                "partition": day, "run_key_count": count, "stored_row_count": count,
+                                "generation": 1, "content_digest": "sha256:fixture"}]}
+
+
+# Every persisted receipt states its provider time.
+_RECEIPT_TIME = {"source_timestamp": "2026-11-01T00:00:00Z", "source_timestamp_status": "valid"}
+
+
+def _ssf_evidence(meta: dict, run_id: str, count) -> tuple[dict, dict]:
+    """Add what a real stored SSF run carries (only where the fixture is silent); return (meta, storage_refs)."""
+    meta = dict(meta)
+    nr = dict(meta.get("normalized_row") or {})
+    day = str(nr.get("date") or meta.get("date") or nr.get("snapshot_market_date") or "")[:10]
+    scope = nr.get("snapshot_scope") or meta.get("snapshot_scope")
+    job = dict(meta.get("ingest_job") or {"run_date": day})
+    if scope:
+        job.setdefault("symbols", list(scope))  # the fanout job names its whole scope
+    meta["ingest_job"] = job
+    ids = nr.get("snapshot_contract_ids") or []
+    cid = str(nr.get("contract_id") or meta.get("contract_id") or (ids[0] if ids else ""))
+    if not (nr.get("tombstone") or meta.get("tombstone")) and cid.count(":") == 2:
+        _, contract, month = cid.split(":")
+        nr.setdefault("contract", str(meta.get("contract") or contract))
+        nr.setdefault("contract_month", month)
+        nr["raw_market_row"] = {"Date": day.replace("-", ""), "Contract": nr["contract"], "ContractMonth(Week)": month,
+                                "TradingSession": "一般",
+                                **(nr.get("raw_market_row") or {})}
+        nr.setdefault("raw_margin_row", {"Contract": nr["contract"], "UnderlyingSecurityCode": str(
+            nr.get("underlying_code") or meta.get("underlying_code") or "")})
+    # The adapter stores which underlying each contract of the snapshot is written on.
+    def stated(key):
+        return nr[key] if key in nr else meta.get(key)
+
+    if stated("snapshot_contract_underlyings") is None and stated("snapshot_contracts"):
+        own = str(nr.get("underlying_code") or meta.get("underlying_code") or "")
+        others = sorted(set(stated("snapshot_scope") or []) - set(stated("snapshot_empty_underlyings") or []) - {own})
+        own_family = cid.split(":")[1] if cid.count(":") == 2 else ""
+        nr["snapshot_contract_underlyings"] = {
+            family: own if family == own_family or not others else others.pop(0)
+            for family in sorted(stated("snapshot_contracts"), key=lambda f: f != own_family)}
+    nr.setdefault("date", day)
+    meta.setdefault("date", day)
+    # The keys the keyed writer files the row under.
+    if nr.get("tombstone") or meta.get("tombstone"):
+        if scope:
+            nr.setdefault("snapshot_scope", list(scope))
+            nr.setdefault("symbol", "ssf-empty:" + hashlib.sha256(",".join(nr["snapshot_scope"]).encode()).hexdigest()[:16])
+    elif cid:
+        nr.setdefault("contract_id", cid)
+    meta["normalized_row"] = nr
+
+    refs = _storage_refs("taifex_ssf_contracts", run_id, count, day)
+    meta.setdefault("raw_storage_refs", [dict(refs["raw_refs"][0])])
+    return meta, refs
+
+
+def _ssf_readback_evidence(readback: dict) -> tuple[dict, list[dict]]:
+    """Complete a readback fixture and build the matching /receipts body."""
+    readback = json.loads(json.dumps(readback))
+    receipts = []
+    items = readback.get("connectors")
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict) or not isinstance(item.get("freshness") or {}, dict):
+            continue
+        freshness = item.get("freshness") or {}
+        latest = freshness.get("latest_receipt") or {}
+        run_id, count = latest.get("ingest_run_id"), latest.get("normalized_count")
+        receipt = {**_RECEIPT_TIME, "connector_id": item.get("connector_id"), "ingest_run_id": run_id,
+                   "normalized_count": count}
+        record = item.get("latest_source_record") or {}
+        if item.get("connector_id") == "tw-taifex-futures-options-chip" and record.get("metadata"):
+            record["metadata"], receipt["storage_refs"] = _ssf_evidence(record["metadata"], run_id, count)
+            receipt.update(status="completed", typed_failure=None)
+            freshness.setdefault("latest_run", {"ingest_run_id": run_id, "normalized_count": count, "status": "completed"})
+        elif record.get("metadata") and item.get("connector_id") != "tw-finmind-broker-daily-report":
+            meta, provenance = record["metadata"], record.get("provenance") or {}
+            nrow = meta.get("normalized_row") or {}
+            day = str(nrow.get("date") or meta.get("date") or provenance.get("trade_date")
+                      or next(iter(re.findall(r"\d{4}-\d{2}-\d{2}$", str(record.get("source_id") or ""))), "")
+                      or meta.get("available_time") or latest.get("source_timestamp") or "")[:10]
+            fetched = str(meta.get("available_time") or "")
+            if (not (nrow.get("date") or meta.get("date") or provenance.get("trade_date"))
+                    and item.get("connector_id") == "tw-official-twse-margin-balances" and fetched.endswith("Z")):
+                from services.source_ingestion.chip_publication_schedule import latest_published_chip_session
+
+                day = latest_published_chip_session(
+                    item["connector_id"], datetime.fromisoformat(fetched.replace("Z", "+00:00"))).isoformat()
+            receipt.update(status="completed", typed_failure=None,
+                           storage_refs=_storage_refs(meta.get("dataset"), run_id, count, day))
+            # A dated source keeps the provider's own date in its raw row.
+            if (item.get("connector_id") != "tw-official-twse-margin-balances"
+                    and not any(k in holder for holder in (meta, nrow) for k in ("raw_row", "payload_raw_dates"))):
+                meta["normalized_row"] = {**nrow, "raw_row": {"Date": day.replace("-", "")}}
+            # A dateless TWSE margin row is stored with the balance chain that dated it.
+            elif (item.get("connector_id") == "tw-official-twse-margin-balances" and not any(
+                    k in holder for holder in (meta, nrow) for k in ("session_chain", "raw_row", "payload_raw_dates"))):
+                meta["normalized_row"] = {**nrow, "session_chain": {
+                    "connector_id": item["connector_id"], "session": day, "status": "chain_verified",
+                    "matched_count": 1, "mismatched_count": 0}}
+            freshness.setdefault("latest_run", {"ingest_run_id": run_id, "normalized_count": count, "status": "completed"})
+            stored = meta.get("normalized_row") or {}
+            named = str(record.get("source_id") or "").split(":")
+            if meta.get("dataset") == "taifex_tx_daily" and len(named) == 6:
+                meta["normalized_row"] = stored = {"contract_id": f"taifex:{':'.join(named[2:5])}", **stored}
+            # A chain that matched a row compared that row's previous balance.
+            if (stored.get("session_chain") or {}).get("status") == "chain_verified" and not stored.get("raw_row"):
+                meta["normalized_row"] = stored = {"margin_previous_balance": 1, "margin_balance": 1, **stored}
+            if day and (stored.get("session_chain") or meta.get("session_chain")) and not (stored.get("raw_row") or meta.get("raw_row")):
+                # A stored row without a provider date states when it was acquired: the morning after its session.
+                after = datetime.fromisoformat(f"{day}T00:00:00+00:00") + timedelta(days=1)
+                meta.setdefault("ingest_time", after.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        stamp = latest.get("finished_at") or freshness.get("last_success_at") or latest.get("source_timestamp")
+        if stamp:
+            receipt.setdefault("finished_at", stamp)
+        receipts.append(receipt)
+    return readback, receipts
+
+
+def _with_run_evidence(readback: dict, receipts: dict) -> tuple[dict, dict]:
+    """Add the run's storage manifest and latest_run to a hand-written readback and /receipts body."""
+    readback, derived = _ssf_readback_evidence(readback)
+    refs = {r["ingest_run_id"]: r["storage_refs"] for r in derived if "storage_refs" in r}
+    return readback, {"receipts": [
+        {**_RECEIPT_TIME, **r, **({"storage_refs": refs[r["ingest_run_id"]]} if r.get("ingest_run_id") in refs else {})}
+        for r in receipts["receipts"]]}
+
+
+def _finmind_batch_evidence(receipts: list[dict], records: list) -> list[dict]:
+    """What each stored broker batch receipt carries: its record count and the write of its session."""
+    days: dict[str, list[str]] = {}
+    for record in records:
+        meta, provenance = record.get("metadata") or {}, record.get("provenance") or {}
+        run_id = str(provenance.get("source_ingest_run_id") or meta.get("source_ingest_run_id") or "")
+        days.setdefault(run_id, []).append(
+            str(meta.get("trade_date") or str(record.get("source_id") or "::").split(":")[2])[:10])
+    return [
+        {**_RECEIPT_TIME, **r, "normalized_count": len(mine),
+         "storage_refs": _storage_refs("tw_broker_top", r["ingest_run_id"], len(mine), max(mine))}
+        if (mine := days.get(r.get("ingest_run_id"))) else r
+        for r in receipts
+    ]
+
+
+def _with_latest_batch_state(readback: dict, receipts: list[dict]) -> dict:
+    """The real readback states the latest batch's count and run; fill them where a fixture is silent."""
+    readback = json.loads(json.dumps(readback))
+    counts = {r.get("ingest_run_id"): r.get("normalized_count") for r in receipts}
+    items = readback.get("connectors")
+    for item in items if isinstance(items, list) else []:
+        freshness = item.get("freshness") if isinstance(item, dict) else None
+        latest = freshness.get("latest_receipt") if isinstance(freshness, dict) else None
+        if not isinstance(latest, dict) or counts.get(latest.get("ingest_run_id")) is None:
+            continue
+        run_id = latest["ingest_run_id"]
+        latest.setdefault("normalized_count", counts[run_id])
+        freshness.setdefault("latest_run", {"ingest_run_id": run_id, "status": "completed",
+                                            "normalized_count": counts[run_id]})
+    return readback
 
 
 def _run_preflight_script(
@@ -1115,16 +1588,38 @@ def _run_preflight_script(
     readback_error=None,
     script_text=None,
     seen_paths=None,
+    active_symbols="2330.TW,2317.TW",
+    receipts=None,
 ) -> dict[str, Any]:
     """Execute the maintained shell heredoc; only I/O and the test clock are injected.
 
     script_text permits a local old/new comparison against a git blob, without
     copying or rewriting the preflight decision logic.
     """
-    content = script_text if script_text is not None else DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    content = script_text if script_text is not None else _deploy_script_text()
     code = content.split("<<'PREFLIGHT_PY'\n", 1)[1].split("\nPREFLIGHT_PY", 1)[0]
     shared_helpers = _shared_tw_refresh_helpers_py(content)
     connector, dataset = profile
+    stored_receipts = receipts
+    if receipts is None and readback is not None:
+        readback, stored_receipts = _ssf_readback_evidence(readback)
+    if receipts is None and connector == "tw-finmind-broker-daily-report" and source_records:
+        # A stored broker record always names its batch run; fixtures silent about it get one.
+        source_records = json.loads(json.dumps(source_records))
+        connectors = (readback or {}).get("connectors")
+        freshness = connectors[0].get("freshness") if isinstance(connectors, list) and connectors else None
+        silent_run = ((freshness or {}).get("latest_receipt") or {}).get("ingest_run_id") or "run-pf-fm"
+        for record in source_records:
+            holders = (record.get("provenance") or {}, record.get("metadata") or {})
+            if not any(h.get("source_ingest_run_id") for h in holders):
+                record["provenance"] = {**holders[0], "source_ingest_run_id": silent_run}
+        run_ids = {str(h.get("source_ingest_run_id")) for r in source_records
+                   for h in (r.get("provenance") or {}, r.get("metadata") or {}) if h.get("source_ingest_run_id")}
+        stored_receipts = _finmind_batch_evidence([
+            {"connector_id": connector, "ingest_run_id": run_id, "status": "completed", "typed_failure": None,
+             "finished_at": now_dt.isoformat()} for run_id in sorted(run_ids)], source_records)
+        if readback is not None:
+            readback = _with_latest_batch_state(readback, stored_receipts)
 
     def urlopen(request, *, timeout):
         parsed = urllib.parse.urlparse(request.full_url)
@@ -1150,6 +1645,9 @@ def _run_preflight_script(
                         payload = {"frontier": [it for it in all_items if isinstance(it, dict) and it.get("status") == wanted_status]}
                 else:
                     status, payload = 200, {"frontier": all_items}
+        elif parsed.path == "/api/source-ingest/receipts":
+            assert urllib.parse.parse_qs(parsed.query) == {"connector_id": [connector]}
+            status, payload = 200, {"receipts": stored_receipts or []}
         else:
             assert parsed.path == "/api/source-ingest/controller/readback"
             assert urllib.parse.parse_qs(parsed.query) == {"connector_id": [connector], "dataset": [dataset]}
@@ -1167,7 +1665,7 @@ def _run_preflight_script(
         records_file.flush()
         env = {
             "SOURCE_INGEST_API_URL": "http://preflight.test",
-            "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS": "2330.TW,2317.TW",
+            "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS": active_symbols,
             "SOURCE_INGEST_BOUNDED_CONNECTOR_ID": connector,
             "SOURCE_INGEST_BOUNDED_DATASET": dataset,
             "PANTHEON_REFRESH_PREFLIGHT_NOW": now_dt.isoformat(),
@@ -1199,25 +1697,56 @@ def _preflight_snapshot(session="2026-11-12", *, calendar_day="2026-11-13"):
 
 def _preflight_readback(profile, session="2026-11-12", *, observed_at=None):
     connector, dataset = profile
+    ssf_meta = (
+        {
+            "underlying_code": "2330",
+            "contract_id": "ssf:CDF:202611",
+            "normalized_row": {
+                "date": session, "underlying_code": "2330", "contract_id": "ssf:CDF:202611",
+                "snapshot_scope_mode": "scoped", "snapshot_scope": ["2317", "2330"],
+                "snapshot_observed_underlyings": ["2317", "2330"], "snapshot_empty_underlyings": [],
+                "snapshot_contract_ids": ["ssf:CDF:202611", "ssf:DHF:202611"],
+                "snapshot_contracts": ["CDF", "DHF"],
+                "snapshot_contract_underlyings": {"CDF": "2330", "DHF": "2317"},
+                "snapshot_record_count": 2, "snapshot_market_date": session,
+            },
+        }
+        if profile == CHIP_PROFILES[0]
+        else {}
+    )
     return {"connectors": [{
         "connector_id": connector,
         "latest_source_record": {
-            "source_id": f"tw-taifex:{dataset}:test" if profile == CHIP_PROFILES[0] else "finmind:test",
+            "source_id": (f"tw-taifex:{dataset}:CDF:202611:test" if profile == CHIP_PROFILES[0]
+                          else f"finmind-broker-top:2330:{session}:buy:pf"),
             "status": "normalized",
-            "provenance": {"dataset": dataset, "trade_date": session},
-            "metadata": {"date": session},
+            "provenance": {"source_ingest_run_id": "run-pf-1", "dataset": dataset, "trade_date": session,
+                           **({"schema_hash": "tw_taifex_ssf_contracts.v1"} if profile == CHIP_PROFILES[0] else {})},
+            "metadata": {"date": session, **ssf_meta},
         },
-        "freshness": {"last_success_at": observed_at or f"{session}T11:00:00Z"},
+        "freshness": {
+            "last_success_at": observed_at or f"{session}T11:00:00Z",
+            "latest_receipt": {"ingest_run_id": "run-pf-1", "normalized_count": 2},
+            "source_timestamp_status": "valid",
+        },
     }]}
 
 
 def _preflight_broker_coverage(session="2026-11-12", covered=("2330", "2317"), missing=()):
-    return [{
-        "connector_id": CHIP_PROFILES[1][0],
-        "metadata": {"refresh_coverage": {
-            "trade_date": session, "covered_symbols": list(covered), "missing_symbols": list(missing),
-        }},
-    }]
+    return [
+        {
+            "connector_id": CHIP_PROFILES[1][0],
+            "source_id": f"finmind-broker-top:{sym}:{session}:buy:pf",
+            "metadata": {
+                "symbol": sym,
+                "trade_date": session,
+                "refresh_coverage": {
+                    "trade_date": session, "covered_symbols": list(covered), "missing_symbols": list(missing),
+                },
+            },
+        }
+        for sym in covered
+    ]
 
 
 @pytest.mark.parametrize("profile", CHIP_PROFILES)
@@ -1257,15 +1786,36 @@ def test_preflight_morning_calendar_boundaries(profile, now, session):
 
 
 @pytest.mark.parametrize("profile", CHIP_PROFILES)
-@pytest.mark.parametrize("now,reason", [
-    ("2026-11-14T00:30:00+00:00", "weekend"),
-    ("2026-10-26T00:30:00+00:00", "holiday"),
+@pytest.mark.parametrize("now,session,reason", [
+    ("2026-11-14T00:30:00+00:00", "2026-11-13", "weekend"),
+    ("2026-10-26T00:30:00+00:00", "2026-10-22", "holiday"),
 ])
-def test_preflight_chip_nontrading_day_safety(profile, now, reason):
+def test_preflight_chip_nontrading_day_safety(profile, now, session, reason):
     dt = datetime.fromisoformat(now)
     cal_day = dt.astimezone(timezone(timedelta(hours=8))).date().isoformat()
-    res = _run_preflight_script(False, dt, _preflight_snapshot(calendar_day=cal_day), profile=profile)
-    assert (res["status"], res["reason"]) == ("skipped", reason)
+    # When already complete for the latest published session -> skipped with zero external fetches.
+    complete_res = _run_preflight_script(
+        False,
+        dt,
+        _preflight_snapshot(session, calendar_day=cal_day),
+        profile=profile,
+        readback=_preflight_readback(profile, session),
+        source_records=_preflight_broker_coverage(session),
+    )
+    assert (complete_res["status"], complete_res["reason"]) == ("skipped", reason)
+    # When missing -> proceeds to catch up that published session.
+    missing_res = _run_preflight_script(
+        False,
+        dt,
+        _preflight_snapshot(session, calendar_day=cal_day),
+        profile=profile,
+        readback=None,
+    )
+    assert (missing_res["status"], missing_res["reason"], missing_res["session_date"]) == (
+        "proceed",
+        "dataset_missing",
+        session,
+    )
 
 
 @pytest.mark.parametrize("now,taifex_session,broker_session", [
@@ -1332,8 +1882,17 @@ def test_preflight_calendar_pin_and_equity_admission_stay_enforced():
     now = datetime.fromisoformat("2026-11-13T00:39:00+00:00")
     snap = _preflight_snapshot()
     snap["calendar_evidence"]["checksum"] = "0" * 64
+    # An unusable snapshot calendar is never a pass: the pinned governed calendar decides instead.
     res = _run_preflight_script(False, now, snap, profile=CHIP_PROFILES[0])
+    assert (res["status"], res["reason"], res["session_date"]) == ("proceed", "dataset_missing", "2026-11-12")
+    # The refresh-needed contract still applies where no published-session catch-up exists (the official market).
+    res = _run_preflight_script(False, now, snap)
     assert (res["status"], res["reason"]) == ("proceed", "calendar_evidence_refresh_needed")
+    uncovered = datetime.fromisoformat("2028-06-15T08:25:00+08:00")
+    for forced in (False, True):
+        for evidence in (snap, None):
+            res = _run_preflight_script(forced, uncovered, evidence, profile=CHIP_PROFILES[0])
+            assert (res["status"], res["reason"]) == ("error", "calendar_evidence_missing")
     snap = _preflight_snapshot()
     snap["lineage"] = {"connector_ids": ["unofficial"]}
     res = _run_preflight_script(False, now, snap)
@@ -1508,7 +2067,9 @@ def test_refresh_lease_wait_defaults_to_twice_steady_interval(tmp_path: Path):
 
 
 def test_bounded_refresh_one_shot_uses_ten_second_controller_interval(tmp_path: Path):
-    proc, events = _run_refresh_with_steady_lease_env(tmp_path, ["SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"])
+    proc, events = _run_refresh_with_steady_lease_env(
+        tmp_path, ["SOURCE_INGEST_CONTROLLER_LEASE_SECONDS=0", "SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"]
+    )
     assert proc.returncode == 0, f"Refresh failed: {proc.stderr}\n{proc.stdout}"
     runs = [e for e in events if e["event"] == "compose_run"]
     assert len(runs) == 2
@@ -1558,7 +2119,9 @@ def test_bounded_refresh_controller_writes_the_authoritative_readback_state(tmp_
     from services.source_ingestion.controller_state import read_controller_state
 
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
-    proc, events = _run_refresh_with_steady_lease_env(tmp_path, ["SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"])
+    proc, events = _run_refresh_with_steady_lease_env(
+        tmp_path, ["SOURCE_INGEST_CONTROLLER_LEASE_SECONDS=0", "SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1"]
+    )
     assert proc.returncode == 0, f"Refresh failed: {proc.stderr}\n{proc.stdout}"
     all_runs = [e for e in events if e["event"] == "compose_run"]
     assert len(all_runs) == 2
@@ -2839,6 +3402,9 @@ def test_refresh_entrypoint_taifex_non_force_proceeds_when_twse_fresh_and_enforc
         "snapshots": {"2330.TW": fresh_twse_snapshot},
         "receipts": [],
         "readback_connectors": [],
+        "container_logs": json.dumps({"tick": 1, "ran_frontier_runs": [{
+            "connector_id": "tw-taifex-futures-options-chip", "frontier_id": "fr-1",
+            "run_date": "2026-11-05", "ingest_run_id": "run-taifex-ssf-1"}]}),
         "post_run_receipts": [{
             "connector_id": "tw-taifex-futures-options-chip",
             "status": "completed",
@@ -2848,12 +3414,13 @@ def test_refresh_entrypoint_taifex_non_force_proceeds_when_twse_fresh_and_enforc
             "created_at": "2030-01-01T00:00:00Z",
             "finished_at": "2030-01-01T00:00:00Z",
             "ingest_run_id": "run-taifex-ssf-1",
+            "normalized_count": 1,
         }],
         "post_run_readback_connectors": [{
             "connector_id": "tw-taifex-futures-options-chip",
             "desired_state": {"dataset": "taifex_ssf_contracts"},
             "freshness": {
-                "latest_receipt": {"ingest_run_id": "run-taifex-ssf-1"},
+                "latest_receipt": {"ingest_run_id": "run-taifex-ssf-1", "normalized_count": 1},
                 "source_timestamp_status": "valid",
                 "last_success_at": "2030-01-01T00:00:00Z",
             },
@@ -2861,11 +3428,26 @@ def test_refresh_entrypoint_taifex_non_force_proceeds_when_twse_fresh_and_enforc
                 "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc123",
                 "status": "normalized",
                 "metadata": {
-                    # Verifier binds to the latest closed session at deploy start (real clock).
-                    "date": _latest_closed_taipei_session(datetime.now(timezone.utc)),
+                    # Verifier binds to the same pinned preflight clock (2026-11-06T08:00:00Z -> published 2026-11-05).
+                    "date": (ssf_day := "2026-11-05"),
+                    "price_date": ssf_day,
                     "underlying_code": "2330",
+                    "contract": "QFF",
+                    "contract_month": "202611",
+                    "contract_id": "ssf:QFF:202611",
                     "dataset": "taifex_ssf_contracts",
                     "schema_hash": "tw_taifex_ssf_contracts.v1",
+                    "normalized_row": {
+                        "date": ssf_day, "price_date": ssf_day, "underlying_code": "2330",
+                        "contract": "QFF", "contract_month": "202611", "contract_id": "ssf:QFF:202611",
+                        "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"],
+                        "snapshot_observed_underlyings": ["2330"], "snapshot_empty_underlyings": [],
+                        "snapshot_contract_ids": ["ssf:QFF:202611"],
+                        "snapshot_contracts": ["QFF"],
+                        "snapshot_contract_underlyings": {"QFF": "2330"},
+                        "snapshot_record_count": 1, "snapshot_market_date": ssf_day,
+                        "raw_market_row": {"Date": ssf_day.replace("-", "")},
+                    },
                 },
                 "provenance": {
                     "source_ingest_run_id": "run-taifex-ssf-1",
@@ -3029,7 +3611,41 @@ def test_refresh_entrypoint_taifex_weekend_skip_records_outcome_without_containe
         "compose_image_id": "a" * 64,
         "container_env": ["PANTHEON_EXTERNAL_EGRESS=deny"],
         "snapshots": {"2330.TW": fresh_twse_snapshot},
-        "readback_connectors": [],
+        "readback_connectors": [
+            {
+                "connector_id": "tw-taifex-futures-options-chip",
+                "freshness": {
+                    "last_success_at": "2026-11-07T00:30:00Z",
+                    "latest_receipt": {"ingest_run_id": "run-ssf-20261106", "normalized_count": 1},
+                    "source_timestamp_status": "valid",
+                    "status": "fresh",
+                },
+                "latest_source_record": {
+                    "source_id": "tw-taifex:taifex_ssf_contracts:CDF:202611:20261106",
+                    "status": "normalized",
+                    "metadata": {
+                        "dataset": "taifex_ssf_contracts",
+                        "schema_hash": "tw_taifex_ssf_contracts.v1",
+                        "date": "2026-11-06",
+                        "underlying_code": "2330",
+                        "normalized_row": {
+                            "date": "2026-11-06", "underlying_code": "2330",
+                            "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"],
+                            "snapshot_observed_underlyings": ["2330"], "snapshot_empty_underlyings": [],
+                            "snapshot_contract_ids": ["ssf:CDF:202611"], "snapshot_contracts": ["CDF"],
+                            "snapshot_contract_underlyings": {"CDF": "2330"}, "snapshot_record_count": 1,
+                            "snapshot_market_date": "2026-11-06",
+                        },
+                    },
+                    "provenance": {
+                        "source_ingest_run_id": "run-ssf-20261106",
+                        "dataset": "taifex_ssf_contracts",
+                        "schema_hash": "tw_taifex_ssf_contracts.v1",
+                        "trade_date": "2026-11-06",
+                    },
+                },
+            }
+        ],
     }
     bin_dir, _state_file, events_file, output_file, port = _setup_refresh_stub_docker(tmp_path, initial_state)
 
@@ -3341,7 +3957,7 @@ def test_bounded_refresh_terminating_signal_restores_and_exits_nonzero(tmp_path:
         "container_env": ["PANTHEON_EXTERNAL_EGRESS=deny"],
         "steady_lease_env": [
             "SOURCE_INGEST_CONTROLLER_MODE=collector_steady_pull",
-            "SOURCE_INGEST_CONTROLLER_LEASE_SECONDS=1",
+            "SOURCE_INGEST_CONTROLLER_LEASE_SECONDS=0",
             "SOURCE_INGEST_CONTROLLER_INTERVAL_SECONDS=1",
         ],
     }
@@ -3384,9 +4000,9 @@ def test_bounded_refresh_terminating_signal_restores_and_exits_nonzero(tmp_path:
 @pytest.mark.parametrize(
     "now,expected",
     [
-        ("2026-11-13T02:48:00Z", "2026-11-12"),  # actual 10:48 Taipei Nov13: Nov13 not yet closed
-        ("2026-11-13T05:29:00Z", "2026-11-12"),  # 13:29 Taipei, still open
-        ("2026-11-13T05:30:00Z", "2026-11-13"),  # 13:30 close
+        ("2026-11-13T05:30:00Z", "2026-11-12"),  # 13:30 Taipei Nov13: SSF publishes 06:50 T+1
+        ("2026-11-13T22:49:59Z", "2026-11-12"),  # 06:49:59 Taipei Nov14: still unpublished
+        ("2026-11-13T22:50:00Z", "2026-11-13"),  # 06:50:00 Taipei Nov14: published
         ("2026-11-16T02:00:00Z", "2026-11-13"),  # Monday morning -> Friday
     ],
 )
@@ -3395,24 +4011,38 @@ def test_taifex_bounded_prepare_targets_latest_closed_session(now: str, expected
 
 
 def test_taifex_bounded_prepare_keeps_session_selected_at_refresh_start_across_cutoff() -> None:
-    # Started 13:29:59 Taipei (open Nov13 -> Nov12); preparation runs after 13:30.
-    _run_taifex_prepare("2026-11-13T05:31:00Z", "2026-11-13T05:29:59Z", "2026-11-12")
+    # Started 06:49:59 Taipei Nov14 (Nov13 unpublished -> Nov12); preparation runs after 06:50.
+    _run_taifex_prepare("2026-11-13T22:51:00Z", "2026-11-13T22:49:59Z", "2026-11-12")
     # Without the carried selection the later wall clock selects Nov13.
-    _run_taifex_prepare("2026-11-13T05:31:00Z", None, "2026-11-13")
+    _run_taifex_prepare("2026-11-13T22:51:00Z", None, "2026-11-13")
 
 
 def _run_taifex_prepare(now: str, selected_at: str | None, expected: str) -> None:
     import http.server
     import threading
 
-    script = (ROOT / "scripts/deploy_nonprod_vm.sh").read_text(encoding="utf-8")
+    script = _deploy_script_text()
     body = script.split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
     posted: list[dict] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self) -> None:
-            posted.append({"path": self.path, **json.loads(self.rfile.read(int(self.headers["Content-Length"])))})
-            raw = b"{}"
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            posted.append({"path": self.path, **body})
+            if self.path.endswith("/active-universe/schedule"):
+                raw = json.dumps({
+                    "enqueued_items": [{
+                        "frontier_id": f"fr-{body.get('run_date', '')}",
+                        "connector_id": "tw-taifex-futures-options-chip",
+                        "job_parameters": {
+                            "dataset": "taifex_ssf_contracts",
+                            "contracts": [m["symbol"] for m in (body.get("members") or [])],
+                            "run_date": body.get("run_date"),
+                        },
+                    }]
+                }).encode("utf-8")
+            else:
+                raw = b"{}"
             self.send_response(200)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
@@ -3420,31 +4050,33 @@ def _run_taifex_prepare(now: str, selected_at: str | None, expected: str) -> Non
 
         do_PUT = do_POST
 
+        def do_GET(self) -> None:
+            raw = b'{"frontier": []}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
         def log_message(self, *args) -> None:
             pass
 
-    # Isolated test clock inside the child process only; production has no override.
-    clock = (
-        "import datetime as _dt\n_REAL = _dt.datetime\n"
-        f"_FIX = _dt.datetime.fromisoformat({now!r}.replace('Z', '+00:00'))\n"
-        "class _D(_dt.datetime):\n    @classmethod\n    def now(cls, tz=None):\n"
-        "        return _FIX.astimezone(tz) if tz else _FIX.replace(tzinfo=None)\n"
-        "_dt.datetime = _D\n"
-    )
     server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        proc = subprocess.run(
-            ["python3", "-c", f"import sys\n{clock}exec(compile({body!r}, 'prepare', 'exec'))\n",
-             "tw-taifex-futures-options-chip", "taifex_ssf_contracts", "2330.TW,0050.TW,2317.TW"],
-            cwd=ROOT,
-            env={**os.environ, "PYTHONPATH": str(ROOT), "SOURCE_INGEST_API_URL": f"http://127.0.0.1:{server.server_port}",
-                 "SOURCE_INGEST_CONTROLLER_TOKEN": "t",
-                 **({"SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT": selected_at} if selected_at else {})},
-            capture_output=True, text=True, check=False,
+        proc = _exec_embedded_python(
+            body,
+            ["tw-taifex-futures-options-chip", "taifex_ssf_contracts", "2330.TW,0050.TW,2317.TW"],
+            env={
+                "SOURCE_INGEST_API_URL": f"http://127.0.0.1:{server.server_port}",
+                "SOURCE_INGEST_CONTROLLER_TOKEN": "t",
+                **({"SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT": selected_at} if selected_at else {}),
+            },
+            label="prepare",
+            fixed_now=now,
         )
     finally:
         server.shutdown()
+        server.server_close()
     assert proc.returncode == 0, proc.stderr
     schedule = next(item for item in posted if item["path"].endswith("/active-universe/schedule"))
     assert schedule["run_date"] == expected
@@ -3456,35 +4088,91 @@ def _latest_closed_taipei_session(now: datetime) -> str:
     return _latest_eligible_session("tw-taifex-futures-options-chip", now).isoformat()
 
 
-def _run_embedded_readback_verifier(tmp_path: Path, *, started: str, record_meta: dict, symbols: str = "2330.TW", freshness_payload: dict | None = None) -> subprocess.CompletedProcess:
-    script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+def _run_embedded_readback_verifier(
+    tmp_path: Path,
+    *,
+    started: str,
+    record_meta: dict,
+    symbols: str = "2330.TW",
+    freshness_payload: dict | None = None,
+    normalized_count: int | None = None,
+    selected_at: str | None = None,
+    receipt_at_override: str | None = None,
+    source_id: str | None = None,
+    extra_env: dict[str, str] | None = None,
+    storage_refs: dict | None = None,
+) -> Any:
+    script = _deploy_script_text()
     start = script.index("<<'PY'\nimport json\nimport math\n", script.index("verify_bounded_source_refresh_readback() {"))
     body = script[start + len("<<'PY'\n"):].split("\nPY\n", 1)[0]
     shared_helpers = _shared_tw_refresh_helpers_py(script)
     run = "run-ssf-1"
-    receipt_at = (datetime.fromisoformat(started.replace("Z", "+00:00")) + timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    meta = dict(record_meta)
+    nr = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), dict) else {}
+    has_snap = any(k.startswith("snapshot_") for k in (*meta.keys(), *nr.keys()))
+    if not has_snap:
+        u = str(meta.get("underlying_code") or nr.get("underlying_code") or "").strip()
+        d = str(meta.get("date") or nr.get("date") or "").strip()[:10]
+        meta["normalized_row"] = {
+            **nr,
+            **({"date": d} if d else {}),
+            **({"underlying_code": u} if u else {}),
+            **({"contract_id": "ssf:QFF:202611"} if u else {}),
+            "snapshot_scope_mode": "scoped",
+            "snapshot_scope": [u] if u else [],
+            "snapshot_observed_underlyings": [u] if u else [],
+            "snapshot_empty_underlyings": [],
+            "snapshot_contract_ids": ["ssf:QFF:202611"] if u else [],
+            "snapshot_contracts": ["QFF"] if u else [],
+            "snapshot_contract_underlyings": {"QFF": u} if u else {},
+            "snapshot_record_count": 1,
+            "snapshot_market_date": d,
+        }
+    rec_count = normalized_count if normalized_count is not None else (
+        int(nr["snapshot_record_count"]) if isinstance(nr.get("snapshot_record_count"), int) else 1
+    )
+    receipt_at = receipt_at_override or (datetime.fromisoformat(started.replace("Z", "+00:00")) + timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    meta, fixture_refs = _ssf_evidence(meta, run, rec_count)
+    if storage_refs is None:
+        storage_refs = fixture_refs
+    else:
+        meta["raw_storage_refs"] = list(storage_refs["raw_refs"])  # the writer's own refs, nothing filled in
     receipts = {"receipts": [{
         "connector_id": "tw-taifex-futures-options-chip", "status": "completed", "typed_failure": None,
         "source_timestamp": "2026-11-12T07:15:00Z", "source_timestamp_status": "valid",
         "created_at": receipt_at, "finished_at": receipt_at, "ingest_run_id": run,
+        "normalized_count": rec_count, "storage_refs": storage_refs,
     }]}
+    eff_sid = source_id or ("tw-taifex:taifex_ssf_contracts:QFF:202611:abc" if not has_snap else "tw-taifex:taifex_ssf_contracts:AAF:202701:abc")
     readback = {"connectors": [{
         "connector_id": "tw-taifex-futures-options-chip",
-        "freshness": {**(freshness_payload or {}), "latest_receipt": {"ingest_run_id": run}, "source_timestamp_status": "valid"},
+        "freshness": {**(freshness_payload or {}), "latest_receipt": {"ingest_run_id": run, "normalized_count": rec_count}, "source_timestamp_status": "valid",
+                      "latest_run": {"ingest_run_id": run, "normalized_count": rec_count, "status": "completed"}},
         "latest_source_record": {
-            "source_id": "tw-taifex:taifex_ssf_contracts:CDF:202611:abc", "status": "normalized",
-            "metadata": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1", **record_meta},
+            "source_id": eff_sid, "status": "normalized",
+            "metadata": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1", **meta},
             "provenance": {"source_ingest_run_id": run, "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
         },
     }]}
     for name, payload in (("receipts", receipts), ("readback", readback), ("projection", {})):
+        tmp_path.mkdir(parents=True, exist_ok=True)
         (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
-    return subprocess.run(
-        ["python3", "-I", "-c", f"import sys\nsys.path.insert(0, {str(ROOT)!r})\nexec(compile({body!r}, 'verify', 'exec'))",
-         "tw-taifex-futures-options-chip", started, str(tmp_path / "receipts.json"), str(tmp_path / "readback.json"),
-         str(tmp_path / "projection.json"), symbols, "taifex_ssf_contracts"],
-        env={**os.environ, "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
-        capture_output=True, text=True, check=False,
+    env = {"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers, **(extra_env or {})}
+    if selected_at is not None:
+        env["SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT"] = selected_at
+    return _exec_embedded_python(
+        body,
+        [
+            "tw-taifex-futures-options-chip",
+            started,
+            str(tmp_path / "receipts.json"),
+            str(tmp_path / "readback.json"),
+            str(tmp_path / "projection.json"),
+            symbols,
+            "taifex_ssf_contracts",
+        ],
+        env=env,
+        label="verify",
     )
 
 
@@ -3511,7 +4199,7 @@ def test_taifex_terminal_verifier_binds_requested_session_and_scope(tmp_path: Pa
 
 def test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_session(tmp_path):
     from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
-    script_text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    script_text = _deploy_script_text()
     body = script_text.split('verify_bounded_source_refresh_readback() {', 1)[1].split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
     shared_helpers = _shared_tw_refresh_helpers_py(script_text)
     for cid, profile in TW_CHIP_REFRESH_PROFILES.items():
@@ -3523,6 +4211,7 @@ def test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_sessio
         default_date = (
             '2026-10-31' if dataset == 'tw_monthly_revenue'
             else '2026-09-30' if dataset == 'tw_financial_statement'
+            else '2026-11-12' if cid == 'tw-official-twse-margin-balances'
             else '2026-11-13'
         )
         stale_date = (
@@ -3531,10 +4220,13 @@ def test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_sessio
             else '2026-11-12' if dataset == 'tw_valuation_bwibbu'
             else '2026-11-11'
         )
-        record = {'source_id': f'{prefix}:{dataset}:recorded',
+        venue = profile.get('venues', ['TAIFEX'])[0]
+        identity = ('TX:202701:regular' if dataset == 'taifex_tx_daily'
+                    else 'MARKET:ALL' if prefix == 'tw-taifex' else f'{venue}:market')
+        record = {'source_id': f'{prefix}:{dataset}:{identity}:recorded',
                   'metadata': {'dataset': dataset, 'schema_hash': profile['schema_hash'],
                                'date': default_date, 'venue': profile.get('venues', ['TAIFEX'])[0],
-                               'provider_listed_count': 1000},
+                               'provider_listed_count': 1000, 'ingest_time': '2026-11-13T11:00:30Z'},
                   'provenance': {'dataset': dataset, 'source_ingest_run_id': 'chip-run'}}
         receipts = {'receipts': [{'connector_id': cid, 'status': 'completed', 'typed_failure': None,
                                  'source_timestamp': '2026-11-13T10:00:00Z', 'source_timestamp_status': 'valid',
@@ -3564,14 +4256,31 @@ def test_chip_terminal_verifier_binds_dataset_schema_venue_run_and_source_sessio
             if 'dataset' in meta_patch:
                 latest['provenance']['dataset'] = meta_patch['dataset']
             readback = {'connectors': [{'connector_id': cid, 'freshness': {
-                'latest_receipt': {'ingest_run_id': 'chip-run'}, 'source_timestamp_status': 'valid', 'status': 'fresh'},
+                'latest_receipt': {'ingest_run_id': 'chip-run', 'normalized_count': 1000},
+                'source_timestamp_status': 'valid', 'status': 'fresh'},
                 'latest_source_record': latest}]}
+            day = str(latest['metadata'].get('date') or default_date)
+            if cid not in ('tw-official-twse-margin-balances', 'tw-taifex-futures-options-chip'):
+                latest['metadata'] = {**latest['metadata'],
+                                      'normalized_row': {'raw_row': {'Date': day.replace('-', '')}}}
+                if dataset == 'taifex_tx_daily':
+                    latest['metadata']['normalized_row']['contract_id'] = f'taifex:{identity}'
+            elif cid == 'tw-official-twse-margin-balances':
+                # A dateless TWSE margin row is stored with the balance chain that dated it.
+                latest['metadata'] = {**latest['metadata'], 'normalized_row': {'session_chain': _r10_chain(cid, day),
+                                                                              'margin_previous_balance': 1}}
+            readback['connectors'][0]['freshness']['latest_run'] = {
+                'ingest_run_id': 'chip-run', 'normalized_count': 1000, 'status': 'completed'}
+            receipts['receipts'][0]['storage_refs'] = _storage_refs(dataset, 'chip-run', 1000, day)
+            (tmp_path / 'receipts.json').write_text(json.dumps(receipts))
             (tmp_path / 'readback.json').write_text(json.dumps(readback))
-            proc = subprocess.run([sys.executable, '-c', body, cid, '2026-11-13T11:00:00Z',
-                                   str(tmp_path / 'receipts.json'), str(tmp_path / 'readback.json'),
-                                   str(tmp_path / 'projection.json'), '', dataset],
-                                  cwd=ROOT, env={**os.environ, "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
-                                  text=True, capture_output=True, timeout=20)
+            proc = _exec_embedded_python(
+                body,
+                [cid, '2026-11-13T11:00:00Z', str(tmp_path / 'receipts.json'),
+                 str(tmp_path / 'readback.json'), str(tmp_path / 'projection.json'), '', dataset],
+                env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+                label="verify_chip",
+            )
             assert (proc.returncode == 0) is accepted, (cid, meta_patch, proc.stderr)
 
 
@@ -3613,7 +4322,7 @@ def test_company_profile_preflight_is_one_fetch_per_venue_and_taipei_day(cid, ve
 
 
 def test_company_profile_terminal_verifier_accepts_unchanged_venue_and_binds_the_run(tmp_path):
-    script_text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    script_text = _deploy_script_text()
     body = script_text.split('verify_bounded_source_refresh_readback() {', 1)[1].split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
     shared_helpers = _shared_tw_refresh_helpers_py(script_text)
     cid, ds = "tw-official-tpex-industry-classification", "tw_industry_classification"
@@ -3632,10 +4341,13 @@ def test_company_profile_terminal_verifier_accepts_unchanged_venue_and_binds_the
         (tmp_path / 'readback.json').write_text(json.dumps({'connectors': [{'connector_id': cid, 'freshness': {
             'latest_receipt': {'ingest_run_id': receipt_run}, 'source_timestamp_status': 'valid', 'status': 'fresh'},
             'latest_source_record': record}]}))
-        return subprocess.run([sys.executable, '-c', body, cid, '2026-12-10T02:00:00Z', str(tmp_path / 'receipts.json'),
-                               str(tmp_path / 'readback.json'), str(tmp_path / 'projection.json'), '', ds],
-                              cwd=ROOT, env={**os.environ, "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
-                              text=True, capture_output=True, timeout=20).returncode
+        return _exec_embedded_python(
+            body,
+            [cid, '2026-12-10T02:00:00Z', str(tmp_path / 'receipts.json'),
+             str(tmp_path / 'readback.json'), str(tmp_path / 'projection.json'), '', ds],
+            env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+            label="verify_company_profile",
+        ).returncode
 
     assert verify('run-new', 'run-new') == 0                 # a changed venue: the record of this run
     assert verify('run-old', 'run-new') == 0                 # unchanged venue: stored record of an earlier run, session date is not judged
@@ -3772,6 +4484,7 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
                         "source_timestamp": "2026-11-18T23:53:58Z",
                         "source_timestamp_status": "valid",
                         "finished_at": "2026-11-18T23:53:58Z",
+                        "normalized_count": 1310,
                     },
                 },
                 "latest_source_record": {
@@ -3809,6 +4522,10 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
             }
         ]
     }
+    twse_receipts["receipts"][0]["storage_refs"] = _storage_refs(
+        "tw_margin_short_balance", "ingest-2f56b4efe47f", 1310, "2026-11-18")
+    twse_readback["connectors"][0]["freshness"]["latest_run"] = {
+        "ingest_run_id": "ingest-2f56b4efe47f", "normalized_count": 1310, "status": "completed"}
     (tmp_path / "twse_receipts.json").write_text(json.dumps(twse_receipts), encoding="utf-8")
     (tmp_path / "twse_readback.json").write_text(json.dumps(twse_readback), encoding="utf-8")
     (tmp_path / "projection.json").write_text("{}", encoding="utf-8")
@@ -3826,11 +4543,9 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
         "2026-11-18",
     )
 
-    proc_twse = subprocess.run(
+    proc_twse = _exec_embedded_python(
+        body,
         [
-            sys.executable,
-            "-c",
-            body,
             "tw-official-twse-margin-balances",
             "2026-11-18T23:53:00Z",
             str(tmp_path / "twse_receipts.json"),
@@ -3839,11 +4554,8 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
             "2330.TW,2317.TWSE,0050.TWSE",
             "tw_margin_short_balance",
         ],
-        cwd=ROOT,
-        env={**os.environ, "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
-        text=True,
-        capture_output=True,
-        timeout=20,
+        env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+        label="verify_twse_margin",
     )
     assert proc_twse.returncode == 0, proc_twse.stderr
 
@@ -3854,11 +4566,9 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
     missing_twse["connectors"][0]["freshness"]["source_timestamp"] = ""
     missing_twse["connectors"][0]["freshness"]["latest_receipt"]["source_timestamp"] = ""
     (tmp_path / "twse_missing.json").write_text(json.dumps(missing_twse), encoding="utf-8")
-    proc_missing = subprocess.run(
+    proc_missing = _exec_embedded_python(
+        body,
         [
-            sys.executable,
-            "-c",
-            body,
             "tw-official-twse-margin-balances",
             "2026-11-18T23:53:00Z",
             str(tmp_path / "twse_receipts.json"),
@@ -3867,11 +4577,8 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
             "2330.TW,2317.TWSE,0050.TWSE",
             "tw_margin_short_balance",
         ],
-        cwd=ROOT,
-        env={**os.environ, "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
-        text=True,
-        capture_output=True,
-        timeout=20,
+        env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+        label="verify_twse_missing",
     )
     assert proc_missing.returncode != 0
     assert "metadata.date" in proc_missing.stderr and "provenance.event_time" in proc_missing.stderr
@@ -3922,17 +4629,17 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
     fm_records = {
         "source_records": [
             {
-                "source_id": "finmind-broker-top:0050:2026-11-18:sell:f2fb94ce10285c6c",
+                "source_id": f"finmind-broker-top:{sym}:2026-11-18:sell:f2fb94ce10285c6c",
                 "connector_id": "tw-finmind-broker-daily-report",
                 "source_type": "market",
-                "title": "FinMind broker top sell 0050 2026-11-18 #3 群益",
-                "content_ref": "finmind://broker-top/0050/2026-11-18/sell/3",
+                "title": f"FinMind broker top sell {sym} 2026-11-18 #3 群益",
+                "content_ref": f"finmind://broker-top/{sym}/2026-11-18/sell/3",
                 "status": "normalized",
                 "trace_id": "active-universe-tw-finmind-broker-daily-report-2026-11-18",
                 "created_at": "2026-11-18T23:41:43Z",
                 "metadata": {
                     "dataset": "tw_broker_top",
-                    "symbol": "0050",
+                    "symbol": sym,
                     "trade_date": "2026-11-18",
                     "source_ingest_run_id": "ingest-78b81ff0f04d",
                     "refresh_coverage": {
@@ -3944,17 +4651,18 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
                     },
                 },
             }
+            for sym in ("2330", "2317", "0050")
         ]
     }
+    fm_receipts = {"receipts": _finmind_batch_evidence(fm_receipts["receipts"], fm_records["source_records"])}
+    fm_readback = _with_latest_batch_state(fm_readback, fm_receipts["receipts"])
     (tmp_path / "fm_receipts.json").write_text(json.dumps(fm_receipts), encoding="utf-8")
     (tmp_path / "fm_readback.json").write_text(json.dumps(fm_readback), encoding="utf-8")
     (tmp_path / "fm_records.json").write_text(json.dumps(fm_records), encoding="utf-8")
 
-    proc_fm = subprocess.run(
+    proc_fm = _exec_embedded_python(
+        body,
         [
-            sys.executable,
-            "-c",
-            body,
             "tw-finmind-broker-daily-report",
             "2026-11-18T23:38:00Z",
             str(tmp_path / "fm_receipts.json"),
@@ -3963,15 +4671,11 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
             "2330.TW,2317.TWSE,0050.TWSE",
             "tw_broker_top",
         ],
-        cwd=ROOT,
         env={
-            **os.environ,
             "FINMIND_SOURCE_RECORDS_PATH": str(tmp_path / "fm_records.json"),
             "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers,
         },
-        text=True,
-        capture_output=True,
-        timeout=20,
+        label="verify_fm_broker",
     )
     assert proc_fm.returncode == 0, proc_fm.stderr
 
@@ -4058,7 +4762,7 @@ def test_twse_margin_stored_empty_date_and_finmind_broker_stored_shape_readback(
                     ds,
                 ],
                 cwd=workdir,
-                env={**os.environ, "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers, **extra_env},
+                env={**os.environ, **_child_store_env(tmp_path), "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers, **extra_env},
                 text=True,
                 capture_output=True,
                 timeout=20,
@@ -5352,6 +6056,1579 @@ def test_summary_cli_requires_explicit_broker_completion_proof_for_skipped_lease
         assert "trade_date=2026-12-18" in ok_rendered
 
 
+def test_lease_outcome_receipt_schema_sanitization_cap_and_evaluate(tmp_path: Path):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    sentinel = "secret_token_sentinel_xyz"
+    now = datetime(2026, 12, 30, 16, 7, 56, tzinfo=timezone.utc)
+    base_run = summary._build_current_run_identity(
+        repository="ajoe734/pantheon",
+        run_id="52782647346",
+        run_attempt="1",
+        run_url="https://github.com/ajoe734/pantheon/actions/runs/52782647346",
+        lease_owner="pantheon:ajoe734/pantheon:52782647346:1",
+    )
+
+    # 1. All 6 closed-schema receipt variants validate and stay well within LEASE_OUTCOME_MAX_BYTES (4096).
+    variants = [
+        (
+            "active_deploy",
+            "not_run",
+            "lease_blocked_by_active_deploy",
+            75,
+            summary._build_active_deploy_blocker(
+                {
+                    "id": "52780879579",
+                    "status": "in_progress",
+                    "html_url": "https://github.com/ajoe734/pantheon/actions/runs/52780879579",
+                },
+                repository="ajoe734/pantheon",
+                workflow="nonprod-deploy.yml",
+            ),
+        ),
+        (
+            "busy_verified",
+            "not_run",
+            "lease_busy",
+            75,
+            summary._parse_lease_busy_holder(
+                "environment lease busy: dev environment is leased by "
+                "pantheon:ajoe734/pantheon:52780879579:1 (deployment) until 2026-12-30T16:30:00Z"
+            ),
+        ),
+        (
+            "busy_cas_owner",
+            "not_run",
+            "lease_busy",
+            75,
+            summary._parse_lease_busy_holder(
+                "environment lease busy: dev environment lease CAS remained contended; "
+                "last owner=pantheon:ajoe734/pantheon:52780879579:2"
+            ),
+        ),
+        (
+            "busy_cas_no_owner",
+            "not_run",
+            "lease_busy",
+            75,
+            summary._parse_lease_busy_holder(
+                f"dev environment lease CAS remained contended {sentinel}"
+            ),
+        ),
+        (
+            "busy_unparsed_redacted",
+            "not_run",
+            "lease_busy",
+            75,
+            summary._parse_lease_busy_holder(
+                f"weird stderr FINMIND_API_TOKEN={sentinel}"
+            ),
+        ),
+        (
+            "wait_budget",
+            "not_run",
+            "lease_wait_budget_exceeded",
+            75,
+            {"kind": "wait_budget_exceeded"},
+        ),
+        (
+            "broker_window_closed",
+            "not_run",
+            "broker_window_closed",
+            75,
+            {"kind": "broker_window_closed"},
+        ),
+        (
+            "deploy_read_error",
+            "failed",
+            "deploy_run_state_read_failed",
+            75,
+            {"kind": "deploy_run_state_read_error", "error_kind": "http_status", "http_status": 500, "deploy_workflow": "nonprod-deploy.yml"},
+        ),
+        (
+            "lease_cli_error",
+            "failed",
+            "lease_cli_error",
+            2,
+            {"kind": "lease_cli_error", "cli_exit_code": 2},
+        ),
+    ]
+    for name, status, reason, exit_code, blocker in variants:
+        payload = summary.build_lease_outcome_payload(
+            status=status,
+            reason=reason,
+            exit_code=exit_code,
+            recorded_at=now,
+            schedule="0 8 * * 1-5",
+            wait_seconds_budget=1800,
+            poll_seconds=60,
+            elapsed_wait_seconds=1800 if status == "not_run" else 0,
+            poll_count=31 if status == "not_run" else 1,
+            sleep_count=30 if status == "not_run" else 0,
+            acquire_attempts=31 if name.startswith("busy") else 0,
+            current_run=base_run,
+            blocker=blocker,
+        )
+        out_path = tmp_path / f"{name}.json"
+        written = summary.write_lease_outcome(out_path, payload)
+        assert written <= summary.LEASE_OUTCOME_MAX_BYTES
+        text = out_path.read_text(encoding="utf-8")
+        assert sentinel not in text
+        validated = summary.validate_lease_outcome_payload(json.loads(text))
+        assert validated is not None
+        assert validated["status"] == status
+        assert validated["reason"] == reason
+        if name == "busy_cas_owner":
+            assert validated["blocker"]["holder_verified"] is True
+            assert validated["blocker"]["cas_contended"] is True
+            assert validated["blocker"]["holder_run_id"] == "52780879579"
+        if name in ("busy_cas_no_owner", "busy_unparsed_redacted"):
+            assert validated["blocker"]["holder_verified"] is False
+
+    # 2. Oversized receipt is rejected by write_lease_outcome.
+    oversized = summary.build_lease_outcome_payload(
+        status="not_run",
+        reason="lease_wait_budget_exceeded",
+        exit_code=75,
+        recorded_at=now,
+        schedule="",
+        wait_seconds_budget=1800,
+        poll_seconds=60,
+        elapsed_wait_seconds=1800,
+        poll_count=31,
+        sleep_count=30,
+        acquire_attempts=0,
+        current_run=base_run,
+        blocker={"kind": "wait_budget_exceeded", "pad": "x" * 5000},
+    )
+    with pytest.raises(ValueError, match="lease_outcome_exceeds_max_bytes"):
+        summary.write_lease_outcome(tmp_path / "too-big.json", oversized)
+
+    # 3. evaluate() honors valid not_run/failed lease receipts and rejects forged completed receipts.
+    eval_dir = tmp_path / "eval_not_run"
+    eval_dir.mkdir()
+    not_run_payload = json.loads((tmp_path / "active_deploy.json").read_text(encoding="utf-8"))
+    summary.write_lease_outcome(eval_dir / "tw-refresh-outcome.json", not_run_payload)
+    rows_nr, fail_nr = summary.evaluate(
+        {"lease": "failure", "refresh": "skipped", "steady_check": "skipped"},
+        eval_dir,
+    )
+    assert fail_nr
+    assert any(
+        r["name"] == "Acquire shared dev environment lease"
+        and r["reason"] == "lease not acquired (exit 75)"
+        for r in rows_nr
+    )
+    assert any(r["name"] == "refresh_execution" and r["status"] == "not_run" and "52780879579" in r["reason"] for r in rows_nr)
+    rendered_nr = summary.render(rows_nr, fail_nr)
+    assert rendered_nr.count("lease_blocked_by_active_deploy") == 2
+
+    eval_fail_dir = tmp_path / "eval_failed"
+    eval_fail_dir.mkdir()
+    read_fail_payload = json.loads((tmp_path / "deploy_read_error.json").read_text(encoding="utf-8"))
+    summary.write_lease_outcome(eval_fail_dir / "tw-refresh-outcome.json", read_fail_payload)
+    rows_rf, fail_rf = summary.evaluate(
+        {"lease": "failure", "refresh": "skipped", "steady_check": "skipped"},
+        eval_fail_dir,
+    )
+    assert fail_rf
+    assert any(
+        r["name"] == "Acquire shared dev environment lease"
+        and r["reason"] == "lease not acquired (exit 75)"
+        for r in rows_rf
+    )
+    assert any(r["name"] == "refresh_execution" and r["status"] == "failed" and "http_status=500" in r["reason"] for r in rows_rf)
+    rendered_rf = summary.render(rows_rf, fail_rf)
+    assert rendered_rf.count("deploy_run_state_read_failed") == 2
+
+    eval_forged_dir = tmp_path / "eval_forged"
+    eval_forged_dir.mkdir()
+    (eval_forged_dir / "tw-refresh-outcome.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+    rows_fg, fail_fg = summary.evaluate(
+        {"lease": "failure", "refresh": "skipped", "steady_check": "skipped"},
+        eval_forged_dir,
+    )
+    assert fail_fg
+    assert any(r["name"] == "Acquire shared dev environment lease" and "lease not acquired" in r["reason"] for r in rows_fg)
+    assert any(r["name"] == "refresh_execution" and r["status"] == "not_run" for r in rows_fg)
+
+
+def test_lease_identity_verification_and_redacted_formatters(tmp_path: Path):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    sentinel = "review_leak_sentinel_20261231"
+    allowed = {"ajoe734/pantheon", "ajoe734/execute-plans"}
+
+    # 1. Known lease owners and valid modes verify; arbitrary owners/modes/repos stay unverified and un-echoed.
+    for owner, mode in (
+        ("pantheon:ajoe734/pantheon:52780879579:1", "deployment"),
+        ("pantheon:ajoe734/pantheon:52780879579:2:rollback", "deployment"),
+        ("execute-plans:ajoe734/execute-plans:99001:1", "qualification"),
+    ):
+        parsed = summary._parse_lease_busy_holder(
+            f"dev environment is leased by {owner} ({mode}) until 2026-12-30T16:30:00Z",
+            allowed_repositories=allowed,
+        )
+        assert parsed["holder_verified"] is True
+        assert parsed["holder_owner"] == owner
+        assert parsed["holder_mode"] == mode
+
+    for bad_stderr in (
+        "dev environment is leased by review_fixture_20261231 (deployment) until 2026-12-30T16:30:00Z",
+        "dev environment is leased by execute-plans:ajoe734/pantheon:123:1 (deployment) until 2026-12-30T16:30:00Z",
+        "dev environment is leased by pantheon:ajoe734/execute-plans:123:1 (deployment) until 2026-12-30T16:30:00Z",
+        "dev environment is leased by pantheon:unrelated/pantheon:123:1 (deployment) until 2026-12-30T16:30:00Z",
+        "dev environment is leased by pantheon:ajoe734/pantheon:52780879579:1 (bogus_mode) until 2026-12-30T16:30:00Z",
+        "dev environment is leased by pantheon:evil/other:123:1 (deployment) until 2026-12-30T16:30:00Z",
+        f"dev environment lease CAS remained contended; last owner=unknown_{sentinel}",
+        f"unexpected cli error {sentinel}",
+    ):
+        parsed = summary._parse_lease_busy_holder(bad_stderr, allowed_repositories=allowed)
+        assert parsed["holder_verified"] is False
+        assert "holder_owner" not in parsed
+        rendered = summary.format_lease_busy_summary(bad_stderr, schedule="0 8 * * 1-5", wait_seconds=1800)
+        assert "review_fixture_20261231" not in rendered
+        assert "execute-plans:ajoe734/pantheon:123:1" not in rendered
+        assert "pantheon:ajoe734/execute-plans:123:1" not in rendered
+        assert "unrelated/pantheon" not in rendered
+        assert "evil/other" not in rendered
+        assert "bogus_mode" not in rendered
+        assert sentinel not in rendered
+        assert "holder unverified" in rendered
+        # Default allowlist (allowed_repositories=None) must reject the same untrusted/mismatched owners.
+        assert summary._parse_lease_busy_holder(bad_stderr)["holder_verified"] is False
+
+    # 2. Deploy run parser & blocker reject contradictory id/url, wrong repo, and wrong origin; rebuild canonical URL.
+    with pytest.raises(summary.DeployRunReadError, match="contradictory"):
+        summary.parse_active_dev_deploy_run(
+            {"workflow_runs": [{"id": 123, "status": "in_progress", "html_url": "https://github.com/ajoe734/pantheon/actions/runs/456"}]},
+            repository="ajoe734/pantheon",
+        )
+    with pytest.raises(summary.DeployRunReadError, match="invalid deploy run identity"):
+        summary.parse_active_dev_deploy_run(
+            {"workflow_runs": [{"id": 123, "status": "in_progress", "html_url": "https://github.com/evil/other/actions/runs/123"}]},
+            repository="ajoe734/pantheon",
+        )
+    with pytest.raises(summary.DeployRunReadError, match="invalid deploy run identity"):
+        summary.parse_active_dev_deploy_run(
+            {"workflow_runs": [{"id": 123, "status": "in_progress", "html_url": "https://evil.example/ajoe734/pantheon/actions/runs/123"}]},
+            repository="ajoe734/pantheon",
+        )
+    rebuilt = summary.parse_active_dev_deploy_run(
+        {"workflow_runs": [{"id": 123, "status": "in_progress"}]},
+        repository="ajoe734/pantheon",
+    )
+    assert rebuilt == {"id": "123", "status": "in_progress", "html_url": "https://github.com/ajoe734/pantheon/actions/runs/123"}
+    with pytest.raises(summary.DeployRunReadError, match="contradictory"):
+        summary._build_active_deploy_blocker(
+            {"id": "123", "status": "in_progress", "html_url": "https://github.com/ajoe734/pantheon/actions/runs/456"},
+            repository="ajoe734/pantheon",
+            workflow="nonprod-deploy.yml",
+        )
+
+    # 3. fetch_active_dev_deploy_run and format_deploy_read_failure_summary never echo HTTP body or network exception text.
+    def _http_500_opener(req, timeout=30):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            500,
+            "Internal Server Error",
+            {},
+            io.BytesIO(f'{{"message":"leak {sentinel}"}}'.encode("utf-8")),
+        )
+
+    with pytest.raises(summary.DeployRunReadError) as exc_http:
+        summary.fetch_active_dev_deploy_run(repository="ajoe734/pantheon", token="ghs_test", opener=_http_500_opener)
+    assert sentinel not in str(exc_http.value)
+    assert sentinel not in summary.format_deploy_read_failure_summary(str(exc_http.value), schedule="0 7 * * 1-5")
+
+    def _net_err_opener(req, timeout=30):
+        raise urllib.error.URLError(f"boom {sentinel}")
+
+    with pytest.raises(summary.DeployRunReadError) as exc_net:
+        summary.fetch_active_dev_deploy_run(repository="ajoe734/pantheon", token="ghs_test", opener=_net_err_opener)
+    assert sentinel not in str(exc_net.value)
+    assert "network error" in summary.format_deploy_read_failure_summary(str(exc_net.value), schedule="0 7 * * 1-5")
+    assert sentinel not in summary.format_deploy_read_failure_summary(f"raw error {sentinel}", schedule="0 7 * * 1-5")
+
+    # 4. validate_lease_outcome_payload rejects contradictory identities and unverified holders with owner strings.
+    now = datetime(2026, 12, 30, 16, 7, 56, tzinfo=timezone.utc)
+    base_run = summary._build_current_run_identity(
+        repository="ajoe734/pantheon",
+        run_id="52782647346",
+        run_attempt="1",
+        run_url="https://github.com/ajoe734/pantheon/actions/runs/52782647346",
+        lease_owner="pantheon:ajoe734/pantheon:52782647346:1",
+    )
+    for bad_blocker in (
+        {"kind": "active_deploy", "deploy_run_id": "123", "deploy_run_status": "in_progress", "deploy_run_url": "https://github.com/ajoe734/pantheon/actions/runs/456"},
+        {"kind": "active_deploy", "deploy_run_id": "123", "deploy_run_status": "in_progress", "deploy_run_url": "https://github.com/evil/other/actions/runs/123"},
+        {"kind": "active_deploy", "deploy_run_id": "123", "deploy_run_status": "in_progress", "deploy_run_url": "https://example.invalid/ajoe734/pantheon/actions/runs/123"},
+        {"kind": "active_deploy", "deploy_run_id": "123", "deploy_run_status": "in_progress", "deploy_run_url": "https://github.com/unrelated/pantheon/actions/runs/123"},
+    ):
+        payload = summary.build_lease_outcome_payload(
+            status="not_run", reason="lease_blocked_by_active_deploy", exit_code=75, recorded_at=now,
+            schedule="0 8 * * 1-5", wait_seconds_budget=1800, poll_seconds=60, elapsed_wait_seconds=1800,
+            poll_count=31, sleep_count=30, acquire_attempts=0, current_run=base_run, blocker=bad_blocker,
+        )
+        assert summary.validate_lease_outcome_payload(payload) is None
+        # Even with empty current_run, untrusted origin or untrusted repo must fail validation.
+        empty_run_payload = {**payload, "current_run": {}}
+        assert summary.validate_lease_outcome_payload(empty_run_payload) is None
+        eval_dir = tmp_path / f"tamper_deploy_{hash(bad_blocker['deploy_run_url']) & 0xffff}"
+        eval_dir.mkdir(exist_ok=True)
+        summary.write_lease_outcome(eval_dir / "tw-refresh-outcome.json", payload)
+        rows_t, fails_t = summary.evaluate({"lease": "failure", "refresh": "skipped", "steady_check": "skipped"}, eval_dir)
+        assert fails_t
+        rendered_t = summary.render(rows_t, fails_t)
+        assert "example.invalid" not in rendered_t
+        assert "unrelated/pantheon" not in rendered_t
+        assert "evil/other" not in rendered_t
+
+    bad_url_run_payload = summary.build_lease_outcome_payload(
+        status="not_run", reason="lease_wait_budget_exceeded", exit_code=75, recorded_at=now,
+        schedule="0 8 * * 1-5", wait_seconds_budget=1800, poll_seconds=60, elapsed_wait_seconds=1800,
+        poll_count=31, sleep_count=30, acquire_attempts=0,
+        current_run={**base_run, "run_url": "https://example.invalid/ajoe734/pantheon/actions/runs/52782647346"},
+        blocker={"kind": "wait_budget_exceeded"},
+    )
+    assert summary.validate_lease_outcome_payload(bad_url_run_payload) is None
+
+    for bad_holder in (
+        {"kind": "lease_holder", "holder_verified": True, "holder_owner": "review_fixture_20261231", "holder_mode": "deployment", "holder_expires_at": "2026-12-30T16:30:00Z"},
+        {"kind": "lease_holder", "holder_verified": True, "holder_owner": "execute-plans:ajoe734/pantheon:123:1", "holder_mode": "deployment", "holder_expires_at": "2026-12-30T16:30:00Z"},
+        {"kind": "lease_holder", "holder_verified": True, "holder_owner": "pantheon:ajoe734/execute-plans:123:1", "holder_mode": "deployment", "holder_expires_at": "2026-12-30T16:30:00Z"},
+        {"kind": "lease_holder", "holder_verified": True, "holder_owner": "pantheon:unrelated/pantheon:123:1", "holder_mode": "deployment", "holder_expires_at": "2026-12-30T16:30:00Z"},
+        {"kind": "lease_holder", "holder_verified": True, "holder_owner": "pantheon:ajoe734/pantheon:52780879579:1", "holder_mode": "bogus", "holder_expires_at": "2026-12-30T16:30:00Z"},
+        {"kind": "lease_holder", "holder_verified": True, "holder_owner": "pantheon:ajoe734/pantheon:52780879579:1", "holder_run_id": "999999", "holder_mode": "deployment", "holder_expires_at": "2026-12-30T16:30:00Z"},
+    ):
+        payload = summary.build_lease_outcome_payload(
+            status="not_run", reason="lease_busy", exit_code=75, recorded_at=now,
+            schedule="0 8 * * 1-5", wait_seconds_budget=1800, poll_seconds=60, elapsed_wait_seconds=1800,
+            poll_count=31, sleep_count=30, acquire_attempts=31, current_run=base_run, blocker=bad_holder,
+        )
+        assert summary.validate_lease_outcome_payload(payload) is None
+        eval_dir = tmp_path / f"tamper_holder_{hash(bad_holder['holder_owner']) & 0xffff}"
+        eval_dir.mkdir(exist_ok=True)
+        summary.write_lease_outcome(eval_dir / "tw-refresh-outcome.json", payload)
+        rows_h, fails_h = summary.evaluate({"lease": "failure", "refresh": "skipped", "steady_check": "skipped"}, eval_dir)
+        assert fails_h
+        rendered_h = summary.render(rows_h, fails_h)
+        assert bad_holder["holder_owner"] not in rendered_h
+        assert "holder_verified" not in rendered_h
+
+    # HTTP protocol errors (IncompleteRead / BadStatusLine) map to restricted DeployRunReadError in both layers.
+    import http.client
+
+    for proto_name, proto_exc in (
+        ("incomplete_read", http.client.IncompleteRead(b'{"workflow_runs":offline_marker', 83)),
+        ("bad_status_line", http.client.BadStatusLine("offline_marker")),
+    ):
+        def _proto_opener(req, timeout=30, exc=proto_exc):
+            raise exc
+
+        with pytest.raises(summary.DeployRunReadError) as exc_proto:
+            summary.fetch_active_dev_deploy_run(repository="ajoe734/pantheon", token="ghs_test", opener=_proto_opener)
+        assert exc_proto.value.error_kind == "network_error"
+        assert "offline_marker" not in str(exc_proto.value)
+        assert '{"workflow_runs":' not in str(exc_proto.value)
+
+        proto_out = tmp_path / f"proto_{proto_name}.json"
+        proto_acquires: list[list[str]] = []
+        p_rc, p_line = summary.acquire_refresh_lease(
+            schedule="0 7 * * 1-5",
+            lease_cli=tmp_path / "dev_environment_lease.py",
+            lease_repository="ajoe734/execute-plans",
+            lease_branch="environment-coordination",
+            lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+            lease_resource="pantheon-dev-environment",
+            lease_mode="deployment",
+            lease_owner="pantheon:ajoe734/pantheon:52782647346:1",
+            lease_ttl_seconds=300,
+            lease_state_file=tmp_path / "state.json",
+            lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52782647346",
+            deploy_repository="ajoe734/pantheon",
+            now_fn=lambda: now,
+            monotonic_fn=lambda: 0.0,
+            sleep_fn=lambda _s: pytest.fail("must not sleep"),
+            check_deploy_fn=lambda exc=proto_exc: (_ for _ in ()).throw(exc),
+            acquire_cli_fn=lambda cmd: (proto_acquires.append(cmd) or (0, "")),
+            outcome_out=proto_out,
+            run_id="52782647346",
+            run_attempt="1",
+        )
+        assert p_rc == 75
+        assert proto_acquires == []
+        assert "offline_marker" not in p_line
+        assert '{"workflow_runs":' not in p_line
+        assert "network error" in p_line
+        proto_raw = proto_out.read_text(encoding="utf-8")
+        assert "offline_marker" not in proto_raw
+        assert '{"workflow_runs":' not in proto_raw
+        proto_rec = json.loads(proto_raw)
+        assert proto_rec["status"] == "failed"
+        assert proto_rec["reason"] == "deploy_run_state_read_failed"
+        assert proto_rec["blocker"]["error_kind"] == "network_error"
+        eval_proto_dir = tmp_path / f"eval_proto_{proto_name}"
+        eval_proto_dir.mkdir()
+        summary.write_lease_outcome(eval_proto_dir / "tw-refresh-outcome.json", proto_rec)
+        p_rows, p_fails = summary.evaluate({"lease": "failure", "refresh": "skipped", "steady_check": "skipped"}, eval_proto_dir)
+        assert p_fails
+        p_rendered = summary.render(p_rows, p_fails)
+        assert "offline_marker" not in p_rendered
+        assert '{"workflow_runs":' not in p_rendered
+        assert "error_kind=network_error" in p_rendered
+
+    stripped_payload = summary.build_lease_outcome_payload(
+        status="not_run", reason="lease_busy", exit_code=75, recorded_at=now,
+        schedule="0 8 * * 1-5", wait_seconds_budget=1800, poll_seconds=60, elapsed_wait_seconds=1800,
+        poll_count=31, sleep_count=30, acquire_attempts=31, current_run=base_run,
+        blocker={"kind": "lease_holder", "holder_verified": False, "holder_owner": "review_fixture_20261231"},
+    )
+    validated_stripped = summary.validate_lease_outcome_payload(stripped_payload)
+    assert validated_stripped is not None
+    assert validated_stripped["blocker"] == {"kind": "lease_holder", "holder_verified": False}
+
+    # 5. acquire_refresh_lease rejects contradictory injected check_deploy_fn identity as read failure (rc=75, 0 acquires).
+    out_file = tmp_path / "contradictory.json"
+    acquires: list[list[str]] = []
+    rc, line = summary.acquire_refresh_lease(
+        schedule="0 7 * * 1-5",
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner="pantheon:ajoe734/pantheon:52782647346:1",
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52782647346",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: now,
+        monotonic_fn=lambda: 0.0,
+        sleep_fn=lambda _s: pytest.fail("must not sleep"),
+        check_deploy_fn=lambda: {"id": "123", "status": "in_progress", "html_url": "https://github.com/ajoe734/pantheon/actions/runs/456"},
+        acquire_cli_fn=lambda cmd: (acquires.append(cmd) or (0, "")),
+        outcome_out=out_file,
+        run_id="52782647346",
+        run_attempt="1",
+    )
+    assert rc == 75
+    assert acquires == []
+    assert "456" not in line
+    assert "invalid deploy run identity" in line
+    rec = json.loads(out_file.read_text(encoding="utf-8"))
+    assert rec["status"] == "failed"
+    assert rec["reason"] == "deploy_run_state_read_failed"
+    assert rec["blocker"]["error_kind"] == "malformed_response"
+    assert rec["blocker"]["detail_code"] == "invalid_deploy_identity"
+
+
+def _rate_limit_79_stderr(
+    *,
+    owner: str,
+    reset_desc: str = "2026-12-31T11:56:56Z",
+    wait_seconds: str = "42.7",
+    remaining_budget: str = "0.0",
+    phase: str = "acquire",
+    http_status: str = "403",
+    message: str = "API rate limit exceeded",
+) -> str:
+    return (
+        "environment lease rate_limited_rollback_pending: "
+        "rate_limited_rollback_pending: "
+        f"GitHub API rate limit reset ({reset_desc}, wait {wait_seconds}s) "
+        f"exceeds remaining lease budget ({remaining_budget}s) "
+        f"during {phase} for {owner}: "
+        f"GitHub API {http_status}: {message}\n"
+    )
+
+
+def _rate_limit_79_owner(run_id: str, run_attempt: str = "1") -> str:
+    return f"pantheon:ajoe734/pantheon:{run_id}:{run_attempt}"
+
+
+def _rate_limit_79_lease_kwargs(
+    tmp_path: Path,
+    run_id: str,
+    *,
+    schedule: str,
+    lease_cli: Path | None = None,
+    lease_state_file: Path | None = None,
+    run_attempt: str = "1",
+    **overrides: Any,
+) -> dict[str, Any]:
+    """Shared fixed inputs for offline rate-limit-79 acquire_refresh_lease tests."""
+    return {
+        "schedule": schedule,
+        "lease_cli": lease_cli if lease_cli is not None else tmp_path / "dev_environment_lease.py",
+        "lease_repository": "ajoe734/execute-plans",
+        "lease_branch": "environment-coordination",
+        "lease_path": ".pantheon/environment-leases/pantheon-dev-environment.json",
+        "lease_resource": "pantheon-dev-environment",
+        "lease_mode": "deployment",
+        "lease_owner": _rate_limit_79_owner(run_id, run_attempt),
+        "lease_ttl_seconds": 300,
+        "lease_state_file": lease_state_file if lease_state_file is not None else tmp_path / "state.json",
+        "lease_run_url": f"https://github.com/ajoe734/pantheon/actions/runs/{run_id}",
+        "deploy_repository": "ajoe734/pantheon",
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+        **overrides,
+    }
+
+
+def test_acquire_refresh_lease_rate_limit_79_recovers_52956638799_in_broker_window(tmp_path: Path, capsys):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    run_id = "52956638799"
+    owner = _rate_limit_79_owner(run_id)
+    clock = [datetime(2026, 12, 31, 11, 30, 0, tzinfo=timezone.utc)]
+    mono = [0.0]
+    sleeps: list[float] = []
+    events: list[str] = []
+    deploys = [0]
+    acquire_cmds: list[list[str]] = []
+    out_file = tmp_path / "tw-refresh-outcome.json"
+
+    def sleep_fn(sec: float) -> None:
+        sleeps.append(sec)
+        events.append(f"sleep:{sec:.1f}")
+        mono[0] += sec
+        clock[0] += timedelta(seconds=sec)
+
+    def check_deploy():
+        events.append("deploy")
+        deploys[0] += 1
+        if deploys[0] <= 25:
+            return {
+                "id": "52950934142",
+                "status": "in_progress",
+                "html_url": "https://github.com/ajoe734/pantheon/actions/runs/52950934142",
+            }
+        return None
+
+    def run_acquire(cmd: list[str]) -> tuple[int, str]:
+        events.append("acquire")
+        acquire_cmds.append(cmd)
+        if len(acquire_cmds) == 1:
+            reset_iso = (clock[0] + timedelta(seconds=42)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return 79, _rate_limit_79_stderr(owner=owner, reset_desc=reset_iso, wait_seconds="42.7")
+        return 0, ""
+
+    rc, line = summary.acquire_refresh_lease(
+        **_rate_limit_79_lease_kwargs(tmp_path, run_id, schedule=summary.BROKER_WINDOW_SLOT),
+        now_fn=lambda: clock[0],
+        monotonic_fn=lambda: mono[0],
+        sleep_fn=sleep_fn,
+        check_deploy_fn=check_deploy,
+        acquire_cli_fn=run_acquire,
+        outcome_out=out_file,
+    )
+    assert rc == 0 and line == ""
+    assert not out_file.exists()
+    assert deploys[0] == 27
+    assert sleeps == [60.0] * 26
+    assert len(acquire_cmds) == 2
+    assert all(cmd[cmd.index("--wait-seconds") + 1] == "0" for cmd in acquire_cmds)
+    assert events[-5:] == ["deploy", "acquire", "sleep:60.0", "deploy", "acquire"]
+    err = capsys.readouterr().err
+    assert "rate-limited" in err and "HTTP 403" in err and "next poll 60.0s" in err
+    assert "rollback" not in err.lower()
+
+
+@pytest.mark.parametrize("slot", ["", "0 7 * * 1-5"])
+@pytest.mark.parametrize(
+    ("http_status", "wait_seconds", "expected_sleep"),
+    [
+        ("403", "42.7", 60.0),
+        ("429", "95.3", 95.3),
+    ],
+)
+def test_acquire_refresh_lease_rate_limit_79_non_broker_recovers_respecting_wait_and_poll(
+    tmp_path: Path, slot: str, http_status: str, wait_seconds: str, expected_sleep: float
+):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    run_id = "52960000001"
+    owner = _rate_limit_79_owner(run_id)
+    clock = [datetime(2026, 12, 31, 7, 0, 0, tzinfo=timezone.utc)]
+    mono = [0.0]
+    sleeps: list[float] = []
+    events: list[str] = []
+    acquires: list[list[str]] = []
+    out_file = tmp_path / "tw-refresh-outcome.json"
+
+    def sleep_fn(sec: float) -> None:
+        sleeps.append(sec)
+        events.append(f"sleep:{sec:.1f}")
+        mono[0] += sec
+        clock[0] += timedelta(seconds=sec)
+
+    def check_deploy():
+        events.append("deploy")
+        return None
+
+    def run_acquire(cmd: list[str]) -> tuple[int, str]:
+        events.append("acquire")
+        acquires.append(cmd)
+        if len(acquires) == 1:
+            if http_status == "429":
+                reset_desc = f"{wait_seconds}s"
+            else:
+                reset_desc = (clock[0] + timedelta(seconds=42)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return 79, _rate_limit_79_stderr(
+                owner=owner,
+                reset_desc=reset_desc,
+                wait_seconds=wait_seconds,
+                http_status=http_status,
+            )
+        return 0, ""
+
+    rc, line = summary.acquire_refresh_lease(
+        **_rate_limit_79_lease_kwargs(tmp_path, run_id, schedule=slot),
+        now_fn=lambda: clock[0],
+        monotonic_fn=lambda: mono[0],
+        sleep_fn=sleep_fn,
+        check_deploy_fn=check_deploy,
+        acquire_cli_fn=run_acquire,
+        outcome_out=out_file,
+    )
+    assert rc == 0 and line == ""
+    assert not out_file.exists()
+    assert sleeps == [expected_sleep]
+    assert events == ["deploy", "acquire", f"sleep:{expected_sleep:.1f}", "deploy", "acquire"]
+    assert all(cmd[cmd.index("--wait-seconds") + 1] == "0" for cmd in acquires)
+
+
+def test_acquire_refresh_lease_rate_limit_79_enforces_wait_ceilings_and_poll_caps(tmp_path: Path):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    def _run_case(
+        name: str,
+        *,
+        schedule: str,
+        start_iso: str,
+        max_wait_seconds: int | None,
+        wait_seq: list[str],
+    ) -> tuple[int, str, list[float], int, dict[str, Any]]:
+        run_id = "52960000002"
+        owner = _rate_limit_79_owner(run_id)
+        clock = [datetime.fromisoformat(start_iso.replace("Z", "+00:00"))]
+        mono = [0.0]
+        sleeps: list[float] = []
+        acquires = [0]
+        out_file = tmp_path / f"{name}.json"
+
+        def sleep_fn(sec: float) -> None:
+            sleeps.append(sec)
+            mono[0] += sec
+            clock[0] += timedelta(seconds=sec)
+
+        def run_acquire(_cmd: list[str]) -> tuple[int, str]:
+            acquires[0] += 1
+            idx = min(acquires[0] - 1, len(wait_seq) - 1)
+            w = wait_seq[idx]
+            return 79, _rate_limit_79_stderr(owner=owner, reset_desc=f"{w}s", wait_seconds=w, http_status="429")
+
+        rc, line = summary.acquire_refresh_lease(
+            **_rate_limit_79_lease_kwargs(
+                tmp_path,
+                run_id,
+                schedule=schedule,
+                lease_state_file=tmp_path / f"missing-{name}.json",
+            ),
+            max_wait_seconds=max_wait_seconds,
+            now_fn=lambda: clock[0],
+            monotonic_fn=lambda: mono[0],
+            sleep_fn=sleep_fn,
+            check_deploy_fn=lambda: None,
+            acquire_cli_fn=run_acquire,
+            outcome_out=out_file,
+        )
+        raw = out_file.read_text(encoding="utf-8")
+        assert len(raw.encode("utf-8")) <= summary.LEASE_OUTCOME_MAX_BYTES
+        rec = json.loads(raw)
+        assert rec["status"] == "failed"
+        assert rec["reason"] == "lease_cli_error"
+        assert rec["exit_code"] == 79
+        assert rec["lease_acquired"] is False
+        assert rec["data_written"] is False
+        assert rec["source_freshness_verified"] is False
+        assert rec["blocker"] == {"kind": "lease_cli_error", "cli_exit_code": 79}
+        assert "rollback" not in line.lower()
+        return rc, line, sleeps, acquires[0], rec
+
+    # 1. After 29 sleeps (1740s), wait 90.0s would cross 1800s -> no sleep past ceiling.
+    rc1, _, sleeps1, acq1, rec1 = _run_case(
+        "non_broker_tail_overflow",
+        schedule="",
+        start_iso="2026-12-31T07:00:00Z",
+        max_wait_seconds=None,
+        wait_seq=["42.7"] * 29 + ["90.0"],
+    )
+    assert rc1 == 79 and acq1 == 30 and sleeps1 == [60.0] * 29 and rec1["poll_count"] == 30
+
+    # 2. Wait 1801.0s at t=0 exceeds 1800s -> zero sleeps, immediate 79 receipt.
+    rc2, _, sleeps2, acq2, _ = _run_case(
+        "non_broker_immediate_overflow",
+        schedule="0 7 * * 1-5",
+        start_iso="2026-12-31T07:00:00Z",
+        max_wait_seconds=None,
+        wait_seq=["1801.0"],
+    )
+    assert rc2 == 79 and acq2 == 1 and sleeps2 == []
+
+    # 3. Huge wait value must not trigger timedelta OverflowError.
+    rc3, _, sleeps3, acq3, _ = _run_case(
+        "non_broker_huge_wait",
+        schedule="",
+        start_iso="2026-12-31T07:00:00Z",
+        max_wait_seconds=None,
+        wait_seq=["99999999999999999999.0"],
+    )
+    assert rc3 == 79 and acq3 == 1 and sleeps3 == []
+
+    # 4. Explicit zero-wait budget refuses sleep and returns 79 receipt.
+    rc4, _, sleeps4, acq4, _ = _run_case(
+        "non_broker_zero_wait",
+        schedule="",
+        start_iso="2026-12-31T07:00:00Z",
+        max_wait_seconds=0,
+        wait_seq=["42.7"],
+    )
+    assert rc4 == 79 and acq4 == 1 and sleeps4 == []
+
+    # 5. Repeated 79s to exhaustion respect poll caps: non-broker <= 31 polls / 30 sleeps.
+    rc5, _, sleeps5, acq5, rec5 = _run_case(
+        "non_broker_repeated_79",
+        schedule="",
+        start_iso="2026-12-31T07:00:00Z",
+        max_wait_seconds=None,
+        wait_seq=["42.7"],
+    )
+    assert rc5 == 79 and acq5 == 31 and sleeps5 == [60.0] * 30 and rec5["poll_count"] == 31
+
+    # 6. Repeated 79s to exhaustion in broker window: <= 61 polls / 60 sleeps.
+    rc6, _, sleeps6, acq6, rec6 = _run_case(
+        "broker_repeated_79",
+        schedule=summary.BROKER_WINDOW_SLOT,
+        start_iso="2026-12-31T11:30:00Z",
+        max_wait_seconds=None,
+        wait_seq=["42.7"],
+    )
+    assert rc6 == 79 and acq6 == 61 and sleeps6 == [60.0] * 60 and rec6["poll_count"] == 61
+
+    # 7. Dedicated broker quiet cutoff refuses sleep when next poll or reset wait crosses 22:20:00Z.
+    rc7, _, sleeps7, acq7, _ = _run_case(
+        "broker_quiet_cutoff_60s",
+        schedule=summary.BROKER_WINDOW_SLOT,
+        start_iso="2026-12-31T22:19:10Z",
+        max_wait_seconds=None,
+        wait_seq=["42.7"],
+    )
+    assert rc7 == 79 and acq7 == 1 and sleeps7 == []
+
+    rc8, _, sleeps8, acq8, _ = _run_case(
+        "broker_quiet_cutoff_150s",
+        schedule=summary.BROKER_WINDOW_SLOT,
+        start_iso="2026-12-31T22:18:00Z",
+        max_wait_seconds=None,
+        wait_seq=["150.0"],
+    )
+    assert rc8 == 79 and acq8 == 1 and sleeps8 == []
+
+
+def test_acquire_refresh_lease_rate_limit_79_new_active_deploy_blocks_retry_and_oversleep(tmp_path: Path):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    run_id = "52960000003"
+    owner = _rate_limit_79_owner(run_id)
+    new_deploy = {
+        "id": "52960000999",
+        "status": "in_progress",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/52960000999",
+    }
+
+    # Subcase A: after 79 wait, poll #2 sees a new deploy (must NOT acquire); poll #3 clears -> acquires.
+    clock_a = [datetime(2026, 12, 31, 11, 30, 0, tzinfo=timezone.utc)]
+    mono_a = [0.0]
+    sleeps_a: list[float] = []
+    events_a: list[str] = []
+    deploys_a = [0]
+    acquires_a = [0]
+
+    def sleep_a(sec: float) -> None:
+        sleeps_a.append(sec)
+        events_a.append(f"sleep:{sec:.1f}")
+        mono_a[0] += sec
+        clock_a[0] += timedelta(seconds=sec)
+
+    def check_a():
+        events_a.append("deploy")
+        deploys_a[0] += 1
+        return new_deploy if deploys_a[0] == 2 else None
+
+    def acq_a(_cmd: list[str]) -> tuple[int, str]:
+        events_a.append("acquire")
+        acquires_a[0] += 1
+        if acquires_a[0] == 1:
+            return 79, _rate_limit_79_stderr(owner=owner, reset_desc="42.7s", wait_seconds="42.7", http_status="429")
+        return 0, ""
+
+    rc_a, line_a = summary.acquire_refresh_lease(
+        **_rate_limit_79_lease_kwargs(
+            tmp_path,
+            run_id,
+            schedule=summary.BROKER_WINDOW_SLOT,
+            lease_state_file=tmp_path / "state-a.json",
+        ),
+        now_fn=lambda: clock_a[0],
+        monotonic_fn=lambda: mono_a[0],
+        sleep_fn=sleep_a,
+        check_deploy_fn=check_a,
+        acquire_cli_fn=acq_a,
+    )
+    assert rc_a == 0 and line_a == ""
+    assert sleeps_a == [60.0, 60.0]
+    assert acquires_a[0] == 2
+    assert events_a == ["deploy", "acquire", "sleep:60.0", "deploy", "sleep:60.0", "deploy", "acquire"]
+
+    # Subcase B: new deploy stays active until budget expires -> exit 75 not_run/active_deploy, no retry acquire.
+    clock_b = [datetime(2026, 12, 31, 7, 0, 0, tzinfo=timezone.utc)]
+    mono_b = [0.0]
+    sleeps_b: list[float] = []
+    deploys_b = [0]
+    acquires_b = [0]
+    out_b = tmp_path / "b.json"
+
+    def sleep_b(sec: float) -> None:
+        sleeps_b.append(sec)
+        mono_b[0] += sec
+        clock_b[0] += timedelta(seconds=sec)
+
+    def check_b():
+        deploys_b[0] += 1
+        return None if deploys_b[0] == 1 else new_deploy
+
+    def acq_b(_cmd: list[str]) -> tuple[int, str]:
+        acquires_b[0] += 1
+        return 79, _rate_limit_79_stderr(owner=owner, reset_desc="42.7s", wait_seconds="42.7", http_status="429")
+
+    rc_b, line_b = summary.acquire_refresh_lease(
+        **_rate_limit_79_lease_kwargs(
+            tmp_path,
+            run_id,
+            schedule="",
+            lease_state_file=tmp_path / "state-b.json",
+        ),
+        now_fn=lambda: clock_b[0],
+        monotonic_fn=lambda: mono_b[0],
+        sleep_fn=sleep_b,
+        check_deploy_fn=check_b,
+        acquire_cli_fn=acq_b,
+        outcome_out=out_b,
+    )
+    assert rc_b == 75 and acquires_b[0] == 1 and sleeps_b == [60.0] * 30
+    assert "52960000999" in line_b
+    rec_b = json.loads(out_b.read_text(encoding="utf-8"))
+    assert rec_b["status"] == "not_run" and rec_b["reason"] == "lease_blocked_by_active_deploy"
+
+    # Subcase C: slow check_deploy I/O overshoot after a 79 wait still returns exit 79 failed/lease_cli_error.
+    clock_c = [datetime(2026, 12, 31, 7, 0, 0, tzinfo=timezone.utc)]
+    mono_c = [0.0]
+    sleeps_c: list[float] = []
+    deploys_c = [0]
+    acquires_c = [0]
+    out_c = tmp_path / "c.json"
+
+    def sleep_c(sec: float) -> None:
+        sleeps_c.append(sec)
+        mono_c[0] += sec
+        clock_c[0] += timedelta(seconds=sec)
+
+    def check_c():
+        deploys_c[0] += 1
+        if deploys_c[0] == 2:
+            mono_c[0] += 120.0
+            clock_c[0] += timedelta(seconds=120.0)
+        return None
+
+    rc_c, _ = summary.acquire_refresh_lease(
+        **_rate_limit_79_lease_kwargs(
+            tmp_path,
+            run_id,
+            schedule="",
+            lease_state_file=tmp_path / "state-c.json",
+        ),
+        max_wait_seconds=120,
+        now_fn=lambda: clock_c[0],
+        monotonic_fn=lambda: mono_c[0],
+        sleep_fn=sleep_c,
+        check_deploy_fn=check_c,
+        acquire_cli_fn=lambda _cmd: (
+            acquires_c.__setitem__(0, acquires_c[0] + 1)
+            or (79, _rate_limit_79_stderr(owner=owner, reset_desc="42.7s", wait_seconds="42.7", http_status="429"))
+        ),
+        outcome_out=out_c,
+    )
+    assert rc_c == 79 and acquires_c[0] == 1 and sleeps_c == [60.0]
+    rec_c = json.loads(out_c.read_text(encoding="utf-8"))
+    assert rec_c["status"] == "failed" and rec_c["reason"] == "lease_cli_error" and rec_c["exit_code"] == 79
+
+
+@pytest.mark.parametrize(
+    "state_kind",
+    ["regular_file", "empty_file", "dangling_symlink"],
+)
+def test_acquire_refresh_lease_rate_limit_79_refuses_preexisting_state_file(tmp_path: Path, state_kind: str):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    run_id = "52960000004"
+    owner = _rate_limit_79_owner(run_id)
+    state_file = tmp_path / f"state-{state_kind}.json"
+    if state_kind == "regular_file":
+        state_file.write_text('{"leaseId":"existing"}\n', encoding="utf-8")
+    elif state_kind == "empty_file":
+        state_file.write_text("", encoding="utf-8")
+    else:
+        state_file.symlink_to(tmp_path / "does-not-exist.json")
+
+    sleeps: list[float] = []
+    acquires = [0]
+    out_file = tmp_path / f"{state_kind}.json"
+    rc, line = summary.acquire_refresh_lease(
+        **_rate_limit_79_lease_kwargs(
+            tmp_path,
+            run_id,
+            schedule=summary.BROKER_WINDOW_SLOT,
+            lease_state_file=state_file,
+        ),
+        now_fn=lambda: datetime(2026, 12, 31, 11, 30, 0, tzinfo=timezone.utc),
+        monotonic_fn=lambda: 0.0,
+        sleep_fn=sleeps.append,
+        check_deploy_fn=lambda: None,
+        acquire_cli_fn=lambda _cmd: (
+            acquires.__setitem__(0, acquires[0] + 1)
+            or (79, _rate_limit_79_stderr(owner=owner, reset_desc="42.7s", wait_seconds="42.7", http_status="429"))
+        ),
+        outcome_out=out_file,
+    )
+    assert rc == 79 and acquires[0] == 1 and sleeps == []
+    assert "rollback" not in line.lower()
+    rec = json.loads(out_file.read_text(encoding="utf-8"))
+    assert rec["status"] == "failed" and rec["reason"] == "lease_cli_error" and rec["blocker"]["cli_exit_code"] == 79
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "created_during_sleep",
+        "created_during_second_deploy_check",
+        "intermediate_deploy_then_created_during_sleep",
+        "intermediate_deploy_then_created_during_third_deploy_check",
+        "unverifiable_stat_not_a_dir_on_first_79",
+        "unverifiable_stat_permission_error_before_retry",
+    ],
+)
+def test_acquire_refresh_lease_rate_limit_79_refuses_post_79_or_unverifiable_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    run_id = "52960000008"
+    owner = _rate_limit_79_owner(run_id)
+    active_deploy = {
+        "id": "52960000888",
+        "status": "in_progress",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/52960000888",
+    }
+    if scenario == "unverifiable_stat_not_a_dir_on_first_79":
+        blocker_file = tmp_path / "not-a-dir"
+        blocker_file.write_text("file\n", encoding="utf-8")
+        state_file = blocker_file / "state.json"
+    else:
+        state_file = tmp_path / f"state-{scenario}.json"
+
+    clock = [datetime(2026, 12, 31, 11, 56, 15, tzinfo=timezone.utc)]
+    mono = [0.0]
+    sleeps: list[float] = []
+    deploys = [0]
+    acquires = [0]
+    out_file = tmp_path / f"outcome-{scenario}.json"
+
+    if scenario == "unverifiable_stat_permission_error_before_retry":
+        real_lstat = os.lstat
+
+        def _fake_lstat(path, *args, **kwargs):
+            if str(path) == str(state_file):
+                if sleeps:
+                    raise PermissionError(13, "Permission denied", str(path))
+                raise FileNotFoundError(2, "No such file or directory", str(path))
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", _fake_lstat)
+
+    def sleep_fn(sec: float) -> None:
+        sleeps.append(sec)
+        mono[0] += sec
+        clock[0] += timedelta(seconds=sec)
+        if scenario == "created_during_sleep" and len(sleeps) == 1:
+            state_file.write_text('{"leaseId":"late"}\n', encoding="utf-8")
+        elif scenario == "intermediate_deploy_then_created_during_sleep" and len(sleeps) == 2:
+            state_file.write_text('{"leaseId":"late-after-deploy"}\n', encoding="utf-8")
+
+    def check_deploy():
+        deploys[0] += 1
+        if scenario == "created_during_second_deploy_check" and deploys[0] == 2:
+            state_file.write_text('{"leaseId":"created-in-deploy-2"}\n', encoding="utf-8")
+            return None
+        if scenario in {
+            "intermediate_deploy_then_created_during_sleep",
+            "intermediate_deploy_then_created_during_third_deploy_check",
+        }:
+            if deploys[0] == 2:
+                return active_deploy
+            if scenario == "intermediate_deploy_then_created_during_third_deploy_check" and deploys[0] == 3:
+                state_file.write_text('{"leaseId":"created-in-deploy-3"}\n', encoding="utf-8")
+                return None
+        return None
+
+    def run_acquire(_cmd: list[str]) -> tuple[int, str]:
+        acquires[0] += 1
+        return 79, _rate_limit_79_stderr(owner=owner, reset_desc="42.7s", wait_seconds="42.7", http_status="429")
+
+    rc, line = summary.acquire_refresh_lease(
+        **_rate_limit_79_lease_kwargs(
+            tmp_path,
+            run_id,
+            schedule=summary.BROKER_WINDOW_SLOT,
+            lease_state_file=state_file,
+        ),
+        now_fn=lambda: clock[0],
+        monotonic_fn=lambda: mono[0],
+        sleep_fn=sleep_fn,
+        check_deploy_fn=check_deploy,
+        acquire_cli_fn=run_acquire,
+        outcome_out=out_file,
+    )
+    assert rc == 79
+    assert acquires[0] == 1
+    assert "rollback" not in line.lower()
+    if scenario == "unverifiable_stat_not_a_dir_on_first_79":
+        assert sleeps == []
+    elif scenario in {
+        "created_during_sleep",
+        "created_during_second_deploy_check",
+        "unverifiable_stat_permission_error_before_retry",
+    }:
+        assert len(sleeps) == 1
+    else:
+        assert len(sleeps) == 2
+    raw = out_file.read_bytes()
+    assert len(raw) <= summary.LEASE_OUTCOME_MAX_BYTES
+    rec = json.loads(raw.decode("utf-8"))
+    assert rec["status"] == "failed"
+    assert rec["reason"] == "lease_cli_error"
+    assert rec["exit_code"] == 79
+    assert rec["lease_acquired"] is False
+    assert rec["data_written"] is False
+    assert rec["source_freshness_verified"] is False
+    assert rec["blocker"] == {"kind": "lease_cli_error", "cli_exit_code": 79}
+
+
+@pytest.mark.parametrize(
+    ("case_name", "bad_stderr"),
+    [
+        ("empty", ""),
+        ("wrong_phase_verify", _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", phase="verify")),
+        (
+            "predecessor_handoff",
+            "environment lease rate_limited_rollback_pending: rate_limited_rollback_pending: "
+            "predecessor heartbeat lost due to rate_limited and reset (2026-12-31T11:56:56Z, wait 42.7s) "
+            "exceeds remaining rollback lease budget (0.0s) for pantheon:ajoe734/pantheon:52960000005:1\n",
+        ),
+        (
+            "no_budget_rollback",
+            "environment lease rate_limited_rollback_pending: rate_limited_rollback_pending: "
+            "no budget for fresh rollback lease\n",
+        ),
+        ("owner_rollback_suffix", _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1:rollback")),
+        ("owner_wrong_run", _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:99999999999:1")),
+        ("nonzero_inner_budget", _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", remaining_budget="5.0")),
+        ("http_500", _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", http_status="500")),
+        ("malformed_reset_desc", _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", reset_desc="soon")),
+        (
+            "contradictory_duration",
+            _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", reset_desc="10.0s", wait_seconds="42.7"),
+        ),
+        (
+            "stale_reset_year",
+            _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", reset_desc="2020-01-01T00:00:00Z"),
+        ),
+        (
+            "multiline_second_lease",
+            _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", reset_desc="42.7s", http_status="429")
+            + "environment lease failed: ambiguous\n",
+        ),
+        (
+            "multiline_traceback",
+            _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", reset_desc="42.7s", http_status="429")
+            + "Traceback (most recent call last):\n",
+        ),
+        (
+            "multiline_json_leaseid",
+            _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", reset_desc="42.7s", http_status="429")
+            + '{"leaseId": "abc"}\n',
+        ),
+        (
+            "epoch_min_year_0001",
+            _rate_limit_79_stderr(
+                owner="pantheon:ajoe734/pantheon:52960000005:1",
+                reset_desc="0001-01-01T00:00:00Z",
+                wait_seconds="42.7",
+                http_status="429",
+            ),
+        ),
+        (
+            "overflow_year_9999_offset",
+            _rate_limit_79_stderr(
+                owner="pantheon:ajoe734/pantheon:52960000005:1",
+                reset_desc="9999-12-31T23:59:59-01:00",
+                wait_seconds="42.7",
+                http_status="429",
+            ),
+        ),
+        (
+            "underflow_year_0001_offset",
+            _rate_limit_79_stderr(
+                owner="pantheon:ajoe734/pantheon:52960000005:1",
+                reset_desc="0001-01-01T00:00:00+01:00",
+                wait_seconds="42.7",
+                http_status="429",
+            ),
+        ),
+        (
+            "far_future_contradiction",
+            _rate_limit_79_stderr(
+                owner="pantheon:ajoe734/pantheon:52960000005:1",
+                reset_desc="9999-12-31T23:59:59Z",
+                wait_seconds="42.7",
+                http_status="403",
+            ),
+        ),
+        (
+            "invalid_calendar_date",
+            _rate_limit_79_stderr(
+                owner="pantheon:ajoe734/pantheon:52960000005:1",
+                reset_desc="2026-02-30T00:00:00Z",
+                wait_seconds="42.7",
+                http_status="403",
+            ),
+        ),
+        (
+            "multiline_leased_by_other",
+            _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", reset_desc="42.7s", http_status="429")
+            + "dev environment is leased by other (deployment) until 2026-12-31T12:05:00Z\n",
+        ),
+    ],
+)
+def test_acquire_refresh_lease_rate_limit_79_refuses_ambiguous_stderr(tmp_path: Path, case_name: str, bad_stderr: str):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    assert summary._sanitize_utc_iso("0001-01-01T00:00:00Z") == "0001-01-01T00:00:00Z"
+    assert summary._sanitize_utc_iso("9999-12-31T23:59:59-01:00") is None
+    assert summary._sanitize_utc_iso("0001-01-01T00:00:00+01:00") is None
+
+    run_id = "52960000005"
+    sleeps: list[float] = []
+    acquires = [0]
+    out_file = tmp_path / f"{case_name}.json"
+    rc, line = summary.acquire_refresh_lease(
+        **_rate_limit_79_lease_kwargs(
+            tmp_path,
+            run_id,
+            schedule=summary.BROKER_WINDOW_SLOT,
+            lease_state_file=tmp_path / f"missing-{case_name}.json",
+        ),
+        now_fn=lambda: datetime(2026, 12, 31, 11, 56, 15, tzinfo=timezone.utc),
+        monotonic_fn=lambda: 0.0,
+        sleep_fn=sleeps.append,
+        check_deploy_fn=lambda: None,
+        acquire_cli_fn=lambda _cmd: (acquires.__setitem__(0, acquires[0] + 1) or (79, bad_stderr)),
+        outcome_out=out_file,
+    )
+    assert rc == 79 and acquires[0] == 1 and sleeps == []
+    assert "rollback" not in line.lower()
+    raw = out_file.read_bytes()
+    assert len(raw) <= summary.LEASE_OUTCOME_MAX_BYTES
+    rec = json.loads(raw.decode("utf-8"))
+    assert rec["status"] == "failed"
+    assert rec["reason"] == "lease_cli_error"
+    assert rec["exit_code"] == 79
+    assert rec["lease_acquired"] is False
+    assert rec["data_written"] is False
+    assert rec["source_freshness_verified"] is False
+    assert rec["blocker"] == {"kind": "lease_cli_error", "cli_exit_code": 79}
+
+
+def test_acquire_refresh_lease_rate_limit_79_redacts_secrets_and_preserves_other_errors(tmp_path: Path, capsys):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    sentinel = "FINMIND_API_TOKEN=secret_rl79_sentinel"
+    run_id = "52960000006"
+    owner = _rate_limit_79_owner(run_id)
+
+    # 1. Recoverable 79 with sentinel in trailing message never leaks sentinel anywhere.
+    rec_attempts = [0]
+    rc_ok, line_ok = summary.acquire_refresh_lease(
+        **_rate_limit_79_lease_kwargs(
+            tmp_path,
+            run_id,
+            schedule=summary.BROKER_WINDOW_SLOT,
+            lease_state_file=tmp_path / "state-ok.json",
+        ),
+        now_fn=lambda: datetime(2026, 12, 31, 11, 30, 0, tzinfo=timezone.utc),
+        monotonic_fn=lambda: 0.0,
+        sleep_fn=lambda _s: None,
+        check_deploy_fn=lambda: None,
+        acquire_cli_fn=lambda _cmd: (
+            rec_attempts.__setitem__(0, rec_attempts[0] + 1)
+            or (
+                (79, _rate_limit_79_stderr(owner=owner, reset_desc="42.7s", http_status="429", message=sentinel))
+                if rec_attempts[0] == 1
+                else (0, "")
+            )
+        ),
+    )
+    err_ok = capsys.readouterr().err
+    assert rc_ok == 0 and line_ok == ""
+    assert sentinel not in err_ok and "secret_rl79_sentinel" not in err_ok
+
+    # 2. Unrecoverable 79 with sentinel keeps receipt <= 4096 B, redacts everywhere, and evaluate() fails cleanly.
+    eval_dir = tmp_path / "eval_rl79"
+    eval_dir.mkdir()
+    out_fail = eval_dir / "tw-refresh-outcome.json"
+    rc_fail, line_fail = summary.acquire_refresh_lease(
+        **_rate_limit_79_lease_kwargs(
+            tmp_path,
+            run_id,
+            schedule="",
+            lease_state_file=tmp_path / "state-fail.json",
+        ),
+        max_wait_seconds=0,
+        now_fn=lambda: datetime(2026, 12, 31, 7, 0, 0, tzinfo=timezone.utc),
+        monotonic_fn=lambda: 0.0,
+        sleep_fn=lambda _s: pytest.fail("zero wait must not sleep"),
+        check_deploy_fn=lambda: None,
+        acquire_cli_fn=lambda _cmd: (
+            79,
+            _rate_limit_79_stderr(owner=owner, reset_desc="42.7s", http_status="429", message=sentinel),
+        ),
+        outcome_out=out_fail,
+    )
+    err_fail = capsys.readouterr().err
+    raw_fail = out_fail.read_text(encoding="utf-8")
+    assert rc_fail == 79
+    assert len(raw_fail.encode("utf-8")) <= summary.LEASE_OUTCOME_MAX_BYTES
+    rows, failures = summary.evaluate(
+        {"lease": "failure", "refresh": "skipped", "steady_check": "skipped"},
+        eval_dir,
+    )
+    rendered = summary.render(rows, failures)
+    for text in (err_fail, line_fail, raw_fail, rendered):
+        assert sentinel not in text and "secret_rl79_sentinel" not in text
+        assert "rollback" not in text.lower()
+    assert failures
+    assert "**Result: all statuses passing**" not in rendered
+    assert "| refresh_execution | check | failed | lease_cli_error: cli_exit_code=79" in rendered
+
+    # 3. Other non-75/non-79 CLI errors (exit 2, 78) still fail immediately with 0 sleeps.
+    for other_rc in (2, 78):
+        sleeps_other: list[float] = []
+        acquires_other = [0]
+        out_other = tmp_path / f"other-{other_rc}.json"
+        rc_o, _ = summary.acquire_refresh_lease(
+            **_rate_limit_79_lease_kwargs(
+                tmp_path,
+                run_id,
+                schedule="",
+                lease_state_file=tmp_path / f"state-{other_rc}.json",
+            ),
+            now_fn=lambda: datetime(2026, 12, 31, 7, 0, 0, tzinfo=timezone.utc),
+            monotonic_fn=lambda: 0.0,
+            sleep_fn=sleeps_other.append,
+            check_deploy_fn=lambda: None,
+            acquire_cli_fn=lambda _cmd, r=other_rc: (acquires_other.__setitem__(0, acquires_other[0] + 1) or (r, "boom\n")),
+            outcome_out=out_other,
+        )
+        assert rc_o == other_rc and acquires_other[0] == 1 and sleeps_other == []
+        rec_o = json.loads(out_other.read_text(encoding="utf-8"))
+        assert rec_o["status"] == "failed" and rec_o["reason"] == "lease_cli_error"
+        assert rec_o["blocker"] == {"kind": "lease_cli_error", "cli_exit_code": other_rc}
+
+    # 4. Standard exit-75 busy holder still waits on 60s cadence and acquires once cleared.
+    busy_attempts = [0]
+    busy_sleeps: list[float] = []
+    busy_mono = [0.0]
+    rc_b, line_b = summary.acquire_refresh_lease(
+        **_rate_limit_79_lease_kwargs(
+            tmp_path,
+            run_id,
+            schedule="",
+            lease_state_file=tmp_path / "state-busy.json",
+        ),
+        now_fn=lambda: datetime(2026, 12, 31, 7, 0, 0, tzinfo=timezone.utc),
+        monotonic_fn=lambda: busy_mono[0],
+        sleep_fn=lambda s: (busy_sleeps.append(s) or busy_mono.__setitem__(0, busy_mono[0] + s)),
+        check_deploy_fn=lambda: None,
+        acquire_cli_fn=lambda _cmd: (
+            busy_attempts.__setitem__(0, busy_attempts[0] + 1)
+            or (
+                (75, "environment lease busy: dev environment is leased by pantheon:ajoe734/pantheon:52960000009:1 (deployment) until 2026-12-31T07:05:00Z\n")
+                if busy_attempts[0] == 1
+                else (0, "")
+            )
+        ),
+    )
+    assert rc_b == 0 and line_b == "" and busy_attempts[0] == 2 and busy_sleeps == [60.0]
+
+
+@pytest.mark.parametrize("limit_kind", ["primary_403", "secondary_429"])
+def test_acquire_refresh_lease_rate_limit_79_real_pinned_cli_loopback(tmp_path: Path, limit_kind: str):
+    """Exercise the real scripts/dev_environment_lease.py CLI against an offline loopback GitHub stub."""
+    import email.utils
+    from scripts import tw_refresh_outcome_summary as summary
+
+    pinned_cli = ROOT / "scripts" / "dev_environment_lease.py"
+    run_id = "52960000007"
+    owner = _rate_limit_79_owner(run_id)
+    state_file = tmp_path / f"real-state-{limit_kind}.json"
+    out_file = tmp_path / f"real-outcome-{limit_kind}.json"
+    base_now = datetime(2026, 12, 31, 11, 56, 15, tzinfo=timezone.utc)
+    clock = [base_now]
+    mono = [0.0]
+    sleeps: list[float] = []
+    events: list[str] = []
+    state = {"contents_calls": 0}
+
+    class _StubGitHub(BaseHTTPRequestHandler):
+        def _send(self, code: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Date", email.utils.format_datetime(clock[0], usegmt=True))
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if "/git/ref/" in self.path:
+                self._send(200, {"object": {"sha": "a" * 40}})
+                return
+            if "/contents/" in self.path:
+                state["contents_calls"] += 1
+                if state["contents_calls"] == 1:
+                    if limit_kind == "primary_403":
+                        reset_epoch = int((clock[0] + timedelta(seconds=41)).timestamp())
+                        self._send(
+                            403,
+                            {"message": "API rate limit exceeded"},
+                            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(reset_epoch)},
+                        )
+                    else:
+                        self._send(
+                            429,
+                            {"message": "You have exceeded a secondary rate limit"},
+                            {"Retry-After": "90"},
+                        )
+                    return
+                self._send(404, {"message": "Not Found"})
+                return
+            self._send(404, {"message": "Not Found"})
+
+        def do_PUT(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            self._send(201, {"content": {"sha": "b" * 40}})
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), _StubGitHub)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        def sleep_fn(sec: float) -> None:
+            sleeps.append(sec)
+            events.append(f"sleep:{sec:.1f}")
+            mono[0] += sec
+            clock[0] += timedelta(seconds=sec)
+
+        def check_deploy():
+            events.append("deploy")
+            return None
+
+        def run_real_cli(cmd: list[str]) -> tuple[int, str]:
+            events.append("acquire")
+            assert cmd[cmd.index("--wait-seconds") + 1] == "0"
+            child_env = dict(os.environ)
+            child_env.pop("GITHUB_TOKEN", None)
+            child_env["PANTHEON_ENVIRONMENT_LEASE_TOKEN"] = "offline-dummy-lease-token"
+            proc = subprocess.run(
+                [*cmd, "--api-url", f"http://127.0.0.1:{port}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=child_env,
+                timeout=20,
+            )
+            return proc.returncode, proc.stderr
+
+        rc, line = summary.acquire_refresh_lease(
+            **_rate_limit_79_lease_kwargs(
+                tmp_path,
+                run_id,
+                schedule=summary.BROKER_WINDOW_SLOT,
+                lease_cli=pinned_cli,
+                lease_state_file=state_file,
+            ),
+            now_fn=lambda: clock[0],
+            monotonic_fn=lambda: mono[0],
+            sleep_fn=sleep_fn,
+            check_deploy_fn=check_deploy,
+            acquire_cli_fn=run_real_cli,
+            outcome_out=out_file,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert rc == 0 and line == ""
+    assert not out_file.exists()
+    assert state_file.is_file()
+    persisted = json.loads(state_file.read_text(encoding="utf-8"))
+    assert persisted["owner"] == owner
+    assert len(sleeps) == 1
+    if limit_kind == "primary_403":
+        assert sleeps[0] == 60.0
+    else:
+        assert 90.0 <= sleeps[0] <= 93.0
+    assert events[0:2] == ["deploy", "acquire"]
+    assert events[2].startswith("sleep:")
+    assert events[3:] == ["deploy", "acquire"]
+
+
+def test_acquire_refresh_lease_rate_limit_79_real_pinned_cli_loopback_min_year_reset(tmp_path: Path):
+    """Real pinned CLI 429 with X-RateLimit-Reset=-62135596800 and Retry-After=42 fails closed with exit-79 receipt."""
+    import email.utils
+    from scripts import tw_refresh_outcome_summary as summary
+
+    pinned_cli = ROOT / "scripts" / "dev_environment_lease.py"
+    run_id = "52960000009"
+    state_file = tmp_path / "real-state-min-year.json"
+    out_file = tmp_path / "real-outcome-min-year.json"
+    base_now = datetime(2026, 12, 31, 11, 56, 15, tzinfo=timezone.utc)
+    sleeps: list[float] = []
+    acquires = [0]
+    captured_stderr: list[str] = []
+
+    class _StubGitHubMinYear(BaseHTTPRequestHandler):
+        def _send(self, code: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Date", email.utils.format_datetime(base_now, usegmt=True))
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if "/git/ref/" in self.path:
+                self._send(200, {"object": {"sha": "a" * 40}})
+                return
+            if "/contents/" in self.path:
+                self._send(
+                    429,
+                    {"message": "You have exceeded a secondary rate limit"},
+                    {"X-RateLimit-Reset": "-62135596800", "Retry-After": "42"},
+                )
+                return
+            self._send(404, {"message": "Not Found"})
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), _StubGitHubMinYear)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        def run_real_cli(cmd: list[str]) -> tuple[int, str]:
+            acquires[0] += 1
+            assert cmd[cmd.index("--wait-seconds") + 1] == "0"
+            child_env = dict(os.environ)
+            child_env.pop("GITHUB_TOKEN", None)
+            child_env["PANTHEON_ENVIRONMENT_LEASE_TOKEN"] = "offline-dummy-lease-token"
+            proc = subprocess.run(
+                [*cmd, "--api-url", f"http://127.0.0.1:{port}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=child_env,
+                timeout=20,
+            )
+            captured_stderr.append(proc.stderr)
+            return proc.returncode, proc.stderr
+
+        rc, line = summary.acquire_refresh_lease(
+            **_rate_limit_79_lease_kwargs(
+                tmp_path,
+                run_id,
+                schedule=summary.BROKER_WINDOW_SLOT,
+                lease_cli=pinned_cli,
+                lease_state_file=state_file,
+            ),
+            now_fn=lambda: base_now,
+            monotonic_fn=lambda: 0.0,
+            sleep_fn=sleeps.append,
+            check_deploy_fn=lambda: None,
+            acquire_cli_fn=run_real_cli,
+            outcome_out=out_file,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert len(captured_stderr) == 1
+    assert "0001-01-01T00:00:00Z" in captured_stderr[0]
+    assert rc == 79
+    assert acquires[0] == 1
+    assert sleeps == []
+    assert not state_file.exists()
+    assert "rollback" not in line.lower()
+    raw = out_file.read_bytes()
+    assert len(raw) <= summary.LEASE_OUTCOME_MAX_BYTES
+    rec = json.loads(raw.decode("utf-8"))
+    assert rec["status"] == "failed"
+    assert rec["reason"] == "lease_cli_error"
+    assert rec["exit_code"] == 79
+    assert rec["lease_acquired"] is False
+    assert rec["data_written"] is False
+    assert rec["source_freshness_verified"] is False
+    assert rec["blocker"] == {"kind": "lease_cli_error", "cli_exit_code": 79}
+
+
 def _deploy_script_real_preflight_without_readback(tmp_path: Path) -> Path:
     """Copy of deploy_nonprod_vm.sh keeping REAL preflight & binding, skipping only post-run readback."""
     scripts = tmp_path / "scripts-real-preflight"
@@ -5359,7 +7636,7 @@ def _deploy_script_real_preflight_without_readback(tmp_path: Path) -> Path:
     for entry in DEPLOY_SCRIPT.parent.iterdir():
         if entry != DEPLOY_SCRIPT:
             (scripts / entry.name).symlink_to(entry)
-    content = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    content = _deploy_script_text()
     needle = '  verify_bounded_source_refresh_readback "${refresh_started_at}" || refresh_rc=$?\n'
     assert needle in content
     content = content.replace(needle, "")
@@ -5679,7 +7956,8 @@ def test_non_cash_profile_does_not_read_monitored_cash_snapshots_or_bind_cash_sy
     test_env["SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"] = "2330.TWSE"
     test_env["PANTHEON_REMOTE_DIR"] = str(ROOT)
     test_env["PYTHONPATH"] = str(ROOT)
-    test_env["PANTHEON_REFRESH_PREFLIGHT_NOW"] = "2026-06-23T23:30:00Z"
+    # After the pinned governed calendar was fetched; catch-up connectors refuse an unattested day.
+    test_env["PANTHEON_REFRESH_PREFLIGHT_NOW"] = "2026-11-12T23:30:00Z"
 
     proc = subprocess.run(
         ["bash", str(patched_script), "--refresh-only", "--output", str(output_file)],
@@ -6540,7 +8818,7 @@ def test_finmind_prepare_handles_pending_frontier_exists_safely(
 ) -> None:
     import http.server
 
-    script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    script = _deploy_script_text()
     body = script.split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
     cid, ds = "tw-finmind-monthly-revenue", "tw_monthly_revenue"
     meta_file = tmp_path / "schedule_meta.json"
@@ -6576,34 +8854,24 @@ def test_finmind_prepare_handles_pending_frontier_exists_safely(
         def log_message(self, *args) -> None:
             pass
 
-    clock = (
-        "import datetime as _dt\n"
-        f"_FIX = _dt.datetime.fromisoformat({now!r}.replace('Z', '+00:00'))\n"
-        "class _D(_dt.datetime):\n"
-        "    @classmethod\n"
-        "    def now(cls, tz=None):\n"
-        "        return _FIX.astimezone(tz) if tz else _FIX.replace(tzinfo=None)\n"
-        "_dt.datetime = _D\n"
-    )
     server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        proc = subprocess.run(
-            ["python3", "-c", f"import sys\n{clock}exec(compile({body!r}, 'prepare', 'exec'))\n", cid, ds, "2330.TW"],
-            cwd=ROOT,
+        proc = _exec_embedded_python(
+            body,
+            [cid, ds, "2330.TW"],
             env={
-                **os.environ,
-                "PYTHONPATH": str(ROOT),
                 "SOURCE_INGEST_API_URL": f"http://127.0.0.1:{server.server_port}",
                 "SOURCE_INGEST_CONTROLLER_TOKEN": "t",
                 "BOUNDED_PREPARE_SCHEDULE_META_PATH": str(meta_file),
+                "SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT": "",
             },
-            capture_output=True,
-            text=True,
-            check=False,
+            label="prepare",
+            fixed_now=now,
         )
     finally:
         server.shutdown()
+        server.server_close()
 
     if expect_rc == 0:
         assert proc.returncode == 0, proc.stderr
@@ -6787,8 +9055,14 @@ def test_execute_bounded_refresh_drains_pending_page_within_single_tick_cap(
             }
         ],
         "post_run_frontier_backlog_by_connector": post_backlog_map,
+        # The scheduler's own tick line: the run evidence for the selected frontier.
+        "container_logs": json.dumps({"tick": 1, "ran_frontier_runs": [{
+            "connector_id": cid, "frontier_id": "fr-pending-1", "run_date": existing_run_date,
+            "ingest_run_id": run_id}], "ran_ingest_run_ids": [run_id]}),
     }
-    bin_dir, state_file, events_file, output_file, _old_port = _setup_refresh_stub_docker(tmp_path, initial_state)
+    bin_dir, state_file, events_file, output_file, _old_port = _setup_refresh_stub_docker(
+        tmp_path, initial_state, start_server=False
+    )
     sched_calls = {"n": 0}
 
     class DrainMockHandler(_MockSourceIngestHandler):
@@ -6990,3 +9264,4190 @@ def test_execute_bounded_refresh_drains_pending_page_within_single_tick_cap(
         elif case == "older_session_preflight_missing_source_id":
             assert outcome["pending_page_drained"] is True, outcome
             assert outcome["current_period_already_fresh"] is False, outcome
+
+
+# --- TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 -------------------------------------------
+
+_ALL_CATCHUP_CHIP_PROFILES = (
+    ("tw-official-twse-margin-balances", "tw_margin_short_balance", "tw-official", "tw_margin_short_balance.v1", "TWSE"),
+    ("tw-official-tpex-margin-balances", "tw_margin_short_balance", "tw-official", "tw_margin_short_balance.v1", "TPEx"),
+    ("tw-official-tpex-institutional-flow", "tw_institutional_flow", "tw-official", "tw_institutional_flow.v1", "TPEx"),
+    ("tw-taifex-institutional-positions", "taifex_futures_chip", "tw-taifex", "tw_taifex_futures_chip.v1", "TAIFEX"),
+    ("tw-taifex-put-call", "taifex_options_chip", "tw-taifex", "tw_taifex_options_chip.v1", "TAIFEX"),
+    ("tw-taifex-tx-daily", "taifex_tx_daily", "tw-taifex", "tw_taifex_tx_daily.v1", "TAIFEX"),
+    ("tw-taifex-futures-options-chip", "taifex_ssf_contracts", "tw-taifex", "tw_taifex_ssf_contracts.v1", "TAIFEX"),
+    ("tw-finmind-broker-daily-report", "tw_broker_top", "finmind", "", "TWSE"),
+)
+
+
+def _chip_readback_record(
+    cid: str,
+    ds: str,
+    prefix: str,
+    schema_hash: str,
+    venue: str,
+    session: str,
+    *,
+    observed_at: str,
+    meta_extra: dict[str, Any] | None = None,
+    prov_extra: dict[str, Any] | None = None,
+    freshness_extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "dataset": ds,
+        "schema_hash": schema_hash,
+        "venue": venue,
+        "date": session,
+        "provider_listed_count": 1321 if cid == "tw-official-twse-margin-balances" else 931,
+    }
+    if cid == "tw-taifex-futures-options-chip":
+        is_tomb = bool((meta_extra or {}).get("tombstone"))
+        meta["provider_listed_count"] = 1 if is_tomb else 2
+        meta["underlying_code"] = "" if is_tomb else "2330"
+        if not is_tomb:
+            meta["contract_id"] = "ssf:CDF:202611"
+        meta["snapshot_scope_mode"] = "scoped"
+        meta["snapshot_scope"] = ["2317", "2330"]
+        meta["snapshot_observed_underlyings"] = [] if is_tomb else ["2317", "2330"]
+        meta["snapshot_empty_underlyings"] = ["2317", "2330"] if is_tomb else []
+        meta["snapshot_contract_ids"] = [] if is_tomb else ["ssf:CDF:202611", "ssf:DHF:202611"]
+        meta["snapshot_contracts"] = [] if is_tomb else ["CDF", "DHF"]
+        meta["snapshot_contract_underlyings"] = {} if is_tomb else {"CDF": "2330", "DHF": "2317"}
+        meta["snapshot_record_count"] = 1 if is_tomb else 2
+        meta["snapshot_market_date"] = session
+    if meta_extra:
+        meta.update(meta_extra)
+    prov: dict[str, Any] = {
+        "dataset": ds,
+        "schema_hash": schema_hash,
+        "trade_date": session,
+        "source_ingest_run_id": f"run-{session}",
+    }
+    if prov_extra:
+        prov.update(prov_extra)
+    freshness: dict[str, Any] = {
+        "last_success_at": observed_at,
+        "latest_receipt": {"ingest_run_id": f"run-{session}", "finished_at": observed_at,
+                           # The broker batch stores one record per covered symbol of _preflight_broker_coverage.
+                           "normalized_count": 2 if cid == "tw-finmind-broker-daily-report" else meta["provider_listed_count"]},
+        "source_timestamp_status": "valid",
+        "status": "fresh",
+    }
+    if freshness_extra:
+        freshness.update(freshness_extra)
+    sid = (
+        f"{prefix}:{ds}:::{session}" if cid == "tw-taifex-futures-options-chip" and (meta_extra or {}).get("tombstone")
+        else f"{prefix}:{ds}:CDF:202611:{session}" if cid == "tw-taifex-futures-options-chip"
+        else f"finmind-broker-top:2330:{session}:buy:rb" if cid == "tw-finmind-broker-daily-report"
+        else f"{prefix}:{ds}:TX:202701:regular:{session}" if ds == "taifex_tx_daily"
+        else f"{prefix}:{ds}:TX:ALL:{session}" if ds in ("taifex_futures_chip", "taifex_options_chip")
+        else f"{prefix}:{ds}:{venue}:{meta.get('symbol') or '2330'}:{session}"
+    )
+    return {
+        "connectors": [
+            {
+                "connector_id": cid,
+                "freshness": freshness,
+                "latest_source_record": {
+                    "source_id": sid,
+                    "status": "normalized",
+                    "metadata": meta,
+                    "provenance": prov,
+                },
+            }
+        ]
+    }
+
+
+def _make_synthetic_calendar_snapshot(
+    session: str,
+    *,
+    coverage_start: str,
+    coverage_end: str,
+    holidays: dict[str, dict[str, str]],
+    trading_days: list[str],
+) -> tuple[dict[str, Any], str]:
+    import hashlib
+
+    payload = {
+        "authority": "Taiwan Stock Exchange synthetic test calendar",
+        "coverage_end": coverage_end,
+        "coverage_start": coverage_start,
+        "holidays": holidays,
+        "market": "TW",
+        "source_url": "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",
+        "timezone": "Asia/Taipei",
+        "trading_days": trading_days,
+        "venue": "TWSE",
+        "version": "twse-synthetic-makeup-v1",
+    }
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    cal = {**payload, "fetched_at": f"{coverage_start}T00:00:00Z", "checksum": digest}
+    snap = {
+        "snapshot_id": "snap-synth-makeup",
+        "event_time": f"{session}T05:30:00Z",
+        "observed_at": f"{session}T11:00:00Z",
+        "calendar_evidence": cal,
+        "lineage": {"connector_ids": ["tw-twse-tpex-official-market"], "calendar_evidence": cal},
+    }
+    return snap, digest
+
+
+@pytest.mark.parametrize("cid,ds,prefix,schema_hash,venue", _ALL_CATCHUP_CHIP_PROFILES)
+@pytest.mark.parametrize(
+    ("now_taipei", "expected_skip"),
+    [
+        ("2026-12-25T07:30:00+08:00", "holiday"),  # run 51686593317 shape
+        ("2026-12-25T08:25:00+08:00", "holiday"),  # run 51693663095 shape
+        ("2026-12-26T07:30:00+08:00", "weekend"),  # run 51864458333 shape
+        ("2026-12-26T08:25:00+08:00", "weekend"),  # run 51870530754 shape
+        ("2026-12-27T08:25:00+08:00", "weekend"),
+    ],
+)
+def test_chip_nontrading_day_catchup_dec24_through_weekend_all_profiles(
+    cid: str, ds: str, prefix: str, schema_hash: str, venue: str, now_taipei: str, expected_skip: str
+) -> None:
+    dt = datetime.fromisoformat(now_taipei)
+    snap = _preflight_snapshot("2026-12-24", calendar_day=dt.date().isoformat())
+    profile = (cid, ds)
+    broker_cov = _preflight_broker_coverage("2026-12-24") if cid == "tw-finmind-broker-daily-report" else None
+
+    # 1. Missing dataset -> proceed for 2026-12-24 catchup.
+    missing = _run_preflight_script(False, dt, snap, profile=profile, readback=None, source_records=broker_cov)
+    assert (missing["status"], missing["reason"], missing["session_date"]) == ("proceed", "dataset_missing", "2026-12-24")
+
+    # 2. Stale 2026-12-23 record -> proceed for 2026-12-24 catchup.
+    stale_rb = _chip_readback_record(cid, ds, prefix, schema_hash, venue, "2026-12-23", observed_at="2026-12-24T00:25:00Z")
+    stale = _run_preflight_script(False, dt, snap, profile=profile, readback=stale_rb, source_records=broker_cov)
+    assert (stale["status"], stale["reason"], stale["session_date"]) == ("proceed", "closed_session_missing", "2026-12-24")
+
+    # 3. Complete 2026-12-24 record -> skip with exact holiday/weekend reason (zero external calls).
+    fresh_rb = _chip_readback_record(cid, ds, prefix, schema_hash, venue, "2026-12-24", observed_at="2026-12-25T00:25:00Z")
+    complete = _run_preflight_script(False, dt, snap, profile=profile, readback=fresh_rb, source_records=broker_cov)
+    assert (complete["status"], complete["reason"], complete["session_date"]) == ("skipped", expected_skip, "2026-12-24")
+
+
+@pytest.mark.parametrize(
+    ("cid", "ds", "prefix", "schema_hash", "venue", "now_taipei"),
+    [
+        ("tw-official-twse-margin-balances", "tw_margin_short_balance", "tw-official", "tw_margin_short_balance.v1", "TWSE", "2026-12-25T05:00:00+08:00"),
+        ("tw-taifex-tx-daily", "taifex_tx_daily", "tw-taifex", "tw_taifex_tx_daily.v1", "TAIFEX", "2026-12-25T06:40:00+08:00"),
+        ("tw-taifex-futures-options-chip", "taifex_ssf_contracts", "tw-taifex", "tw_taifex_ssf_contracts.v1", "TAIFEX", "2026-12-25T06:49:00+08:00"),
+    ],
+)
+def test_chip_nontrading_day_prepublication_cutoff_skips_without_fetch(
+    cid: str, ds: str, prefix: str, schema_hash: str, venue: str, now_taipei: str
+) -> None:
+    dt = datetime.fromisoformat(now_taipei)
+    snap = _preflight_snapshot("2026-12-24", calendar_day="2026-12-25")
+    rb_1223 = _chip_readback_record(cid, ds, prefix, schema_hash, venue, "2026-12-23", observed_at="2026-12-24T00:25:00Z")
+    res = _run_preflight_script(False, dt, snap, profile=(cid, ds), readback=rb_1223)
+    assert (res["status"], res["reason"], res["session_date"]) == ("skipped", "holiday", "2026-12-23")
+
+
+_FULL_MARKET_PROFILES = [p for p in _ALL_CATCHUP_CHIP_PROFILES if p[0] in {
+    "tw-official-twse-margin-balances", "tw-official-tpex-margin-balances", "tw-official-tpex-institutional-flow"}]
+
+
+@pytest.mark.parametrize("cid,ds,prefix,schema_hash,venue", _FULL_MARKET_PROFILES)
+@pytest.mark.parametrize(
+    ("receipt_extra", "listed", "complete"),
+    [
+        ({"normalized_count": 1}, 1321, False),
+        ({"normalized_count": 1320}, 1321, False),
+        ({"normalized_count": 1321}, 1321, True),
+        ({"normalized_count": None}, 1321, False),
+        ({"normalized_count": 1321}, None, False),
+        ({"normalized_count": 1321, "ingest_run_id": "run-other"}, 1321, False),
+    ],
+)
+def test_full_market_skip_requires_same_run_complete_coverage(
+    cid: str, ds: str, prefix: str, schema_hash: str, venue: str,
+    receipt_extra: dict[str, Any], listed: int | None, complete: bool,
+) -> None:
+    observed = "2026-12-25T00:25:00Z"
+    receipt = {"ingest_run_id": "run-2026-12-24", "finished_at": observed, **receipt_extra}
+    rb = _chip_readback_record(
+        cid, ds, prefix, schema_hash, venue, "2026-12-24", observed_at=observed,
+        meta_extra={"provider_listed_count": listed}, freshness_extra={"latest_receipt": receipt},
+    )
+    res = _run_preflight_script(
+        False, datetime.fromisoformat("2026-12-25T08:25:00+08:00"),
+        _preflight_snapshot("2026-12-24", calendar_day="2026-12-25"), profile=(cid, ds), readback=rb,
+    )
+    expected = ("skipped", "holiday") if complete else ("proceed", "coverage_incomplete")
+    assert (res["status"], res["reason"], res["session_date"]) == (*expected, "2026-12-24")
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize(("clock", "outcome"), [
+    ("05:23:15", ("proceed", "2026-12-23")),
+    ("05:23:16", ("skipped", None)),
+    ("05:30:00", ("skipped", None)),
+    ("05:39:59", ("skipped", None)),
+    ("05:40:00", ("proceed", "2026-12-24")),
+])
+def test_dateless_margin_rebuild_window_never_fetches(force: bool, clock: str, outcome: tuple[str, str | None]) -> None:
+    res = _run_preflight_script(
+        force, datetime.fromisoformat(f"2026-12-25T{clock}+08:00"),
+        _preflight_snapshot("2026-12-24", calendar_day="2026-12-25"),
+        profile=("tw-official-twse-margin-balances", "tw_margin_short_balance"),
+    )
+    assert (res["status"], res.get("session_date")) == outcome
+    if outcome[0] == "skipped":
+        assert res["reason"] == "provider_rebuild_window"
+
+
+def test_chip_multiday_holiday_and_makeup_workday_preflight() -> None:
+    from services.execution import market_snapshot_admission as msa
+
+    profile = ("tw-official-twse-margin-balances", "tw_margin_short_balance")
+    # 1. Multi-day holidays: 2026-10-23..26 (fetched_at 2026-10-23) and 2027 Lunar New Year (fetched_at 2026-12-10).
+    for now_taipei, expected_session in (
+        ("2026-10-26T08:25:00+08:00", "2026-10-22"),
+        ("2027-02-05T08:25:00+08:00", "2027-02-01"),
+    ):
+        dt = datetime.fromisoformat(now_taipei)
+        snap = _preflight_snapshot(expected_session, calendar_day=dt.date().isoformat())
+        res_missing = _run_preflight_script(False, dt, snap, profile=profile, readback=None)
+        assert (res_missing["status"], res_missing["session_date"]) == ("proceed", expected_session)
+        rb_ok = _chip_readback_record(
+            profile[0], profile[1], "tw-official", "tw_margin_short_balance.v1", "TWSE",
+            expected_session, observed_at=f"{expected_session}T23:50:00Z",
+        )
+        res_ok = _run_preflight_script(False, dt, snap, profile=profile, readback=rb_ok)
+        assert (res_ok["status"], res_ok["reason"], res_ok["session_date"]) == ("skipped", "holiday", expected_session)
+
+    # 2/3. 10/03 makeup Saturday: the governed calendar alone decides, identically for preflight, scheduler and writer.
+    from datetime import date
+
+    from services.source_ingestion import controller_worker
+    from services.source_ingestion.chip_publication_schedule import governed_chip_session_day
+    from services.source_ingestion.connectors import taiwan_official
+    from services.source_ingestion.connectors.finmind_taiwan import latest_published_broker_session
+
+    sunday = datetime.fromisoformat("2026-10-04T08:25:00+08:00")
+    original = taiwan_official.governed_taiwan_calendar_evidence
+    for trading_days, expected in (
+        (["2026-10-01", "2026-10-02", "2026-10-05"], "2026-10-02"),
+        (["2026-10-01", "2026-10-02", "2026-10-03", "2026-10-05"], "2026-10-03"),
+    ):
+        snap, digest = _make_synthetic_calendar_snapshot(
+            "2026-10-02", coverage_start="2026-10-01", coverage_end="2026-10-05", holidays={}, trading_days=trading_days
+        )
+
+        def calendar(*, venue: str, trade_date: str, _cal=snap["calendar_evidence"]):
+            covered = "2026-10-01" <= trade_date <= "2026-10-05"
+            return _cal if covered else original(venue=venue, trade_date=trade_date)
+
+        rb_fri = _chip_readback_record(
+            profile[0], profile[1], "tw-official", "tw_margin_short_balance.v1", "TWSE",
+            "2026-10-02", observed_at="2026-10-03T00:25:00Z",
+        )
+        with patch.dict(msa.TW_GOVERNED_CALENDAR_PINS, {"twse-synthetic-makeup-v1": digest}), \
+             patch.object(taiwan_official, "governed_taiwan_calendar_evidence", calendar):
+            res = _run_preflight_script(False, sunday, snap, profile=profile, readback=rb_fri)
+            assert res["session_date"] == expected
+            assert res["status"] == ("skipped" if expected == "2026-10-02" else "proceed")
+            assert controller_worker._latest_eligible_session("tw-taifex-futures-options-chip", sunday) == date.fromisoformat(expected)
+            assert latest_published_broker_session(sunday, is_session_day=governed_chip_session_day) == date.fromisoformat(expected)
+            rows = taiwan_official.TaiwanOfficialMarketDatasetAdapter(
+                connector_id=profile[0]
+            )._stamp_full_market_sessions(profile[1], [{"symbol": "2330"}], sunday)
+            assert [row["date"] for row in rows] == [expected]
+
+
+@pytest.mark.parametrize("cid,ds,prefix,schema_hash,venue", _ALL_CATCHUP_CHIP_PROFILES[:1])
+def test_emergency_closure_is_not_shadowed_by_older_snapshot_calendar(
+    cid: str, ds: str, prefix: str, schema_hash: str, venue: str
+) -> None:
+    # 10/26 08:25 with a 10/21 year-calendar snapshot: the 10/23 typhoon closure still applies.
+    snap = _preflight_snapshot("2026-10-21", calendar_day="2026-10-21")
+    for target in ((cid, ds), ("tw-official-twse-margin-balances", "tw_margin_short_balance")):
+        res = _run_preflight_script(False, datetime.fromisoformat("2026-10-26T08:25:00+08:00"), snap, profile=target)
+        assert (res["status"], res["session_date"]) == ("proceed", "2026-10-22")
+
+
+@pytest.mark.parametrize(
+    ("meta", "remove_keys", "complete"),
+    [
+        ({"snapshot_scope": ["2317", "2330"]}, (), True),
+        ({"tombstone": True, "underlying_code": "", "snapshot_scope_mode": "scoped", "snapshot_scope": ["2317", "2330"]}, (), True),
+        ({"underlying_code": "2330"}, ("snapshot_scope", "snapshot_scope_mode"), False),
+        ({"snapshot_scope_mode": "scoped"}, ("snapshot_scope",), False),
+        ({"snapshot_scope_mode": "scoped", "snapshot_scope": []}, (), False),
+        ({"snapshot_scope": []}, ("snapshot_scope_mode",), False),
+        ({"snapshot_scope": ["9999"]}, (), False),
+        ({"snapshot_scope": ["2330"]}, (), False),
+        ({"underlying_code": "9999"}, (), False),
+        ({"normalized_row": {"date": "2026-12-23"}}, (), False),
+    ],
+)
+def test_ssf_skip_requires_active_scope_and_consistent_dates(
+    meta: dict[str, Any], remove_keys: tuple[str, ...], complete: bool
+) -> None:
+    cid, ds, prefix, schema_hash, venue = next(p for p in _ALL_CATCHUP_CHIP_PROFILES if p[0] == "tw-taifex-futures-options-chip")
+    rb = _chip_readback_record(
+        cid, ds, prefix, schema_hash, venue, "2026-12-24", observed_at="2026-12-25T00:25:00Z", meta_extra=meta
+    )
+    for key in remove_keys:
+        rb["connectors"][0]["latest_source_record"]["metadata"].pop(key, None)
+    res = _run_preflight_script(
+        False, datetime.fromisoformat("2026-12-25T08:25:00+08:00"),
+        _preflight_snapshot("2026-12-24", calendar_day="2026-12-25"), profile=(cid, ds), readback=rb,
+    )
+    assert (res["status"], res["session_date"]) == ("skipped" if complete else "proceed", "2026-12-24")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [TimeoutError("readback timed out"), urllib.error.URLError("reset"), {"connectors": "garbled"}],
+    ids=["timeout", "connection", "unparseable"],
+)
+def test_unknown_readback_state_is_an_error_not_a_missing_dataset(failure: Any) -> None:
+    res = _run_preflight_script(
+        False, datetime.fromisoformat("2026-12-25T08:25:00+08:00"),
+        _preflight_snapshot("2026-12-24", calendar_day="2026-12-25"), profile=CHIP_PROFILES[0],
+        **({"readback": failure} if isinstance(failure, dict) else {"readback_error": failure}),
+    )
+    assert (res["status"], res["reason"]) == ("error", "readback_lookup_failed")
+
+
+@pytest.mark.parametrize(
+    ("meta", "complete"),
+    [
+        ({"ingest_time": "2026-12-25T00:25:00Z"}, True),
+        ({"ingest_time": "2026-12-24T12:00:00Z"}, False),  # 12/24 20:00 Taipei: 12/24 not yet published
+        ({"ingest_time": "2026-12-24T21:30:00Z"}, False),  # 12/25 05:30 Taipei: provider rebuilding
+        ({"ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "1151224"}}, True),  # provider-dated early release
+        ({"ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "1151223"}}, False),  # mismatched raw ROC date
+        ({"ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "invalid"}}, False),  # invalid raw date
+        ({"ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "1151232"}}, False),  # invalid calendar date
+        ({"ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "1151223"},
+          "normalized_row": {"date": "2026-12-24", "raw_row": {"Date": "1151224"}}}, False),  # conflicting raw dates
+        ({"session_chain": {"connector_id": "tw-official-twse-margin-balances", "session": "2026-12-24",
+                            "status": "chain_verified", "matched_count": 1321, "mismatched_count": 0},
+          "normalized_row": {"margin_previous_balance": 10, "margin_balance": 10}}, True),
+        ({"session_chain": {"connector_id": "tw-official-tpex-margin-balances", "session": "2026-12-24",
+                            "status": "chain_verified", "matched_count": 1321, "mismatched_count": 0}}, False),
+        ({"session_chain": {"connector_id": "tw-official-twse-margin-balances", "session": "2026-12-24",
+                            "status": "chain_verified", "matched_count": 0, "mismatched_count": 1321}}, False),
+    ],
+)
+def test_dateless_margin_date_needs_matching_acquisition_time_and_chain(meta: dict[str, Any], complete: bool) -> None:
+    cid, ds = "tw-official-twse-margin-balances", "tw_margin_short_balance"
+    rb = _chip_readback_record(
+        cid, ds, "tw-official", "tw_margin_short_balance.v1", "TWSE", "2026-12-24",
+        observed_at="2026-12-25T00:25:00Z", meta_extra=meta,
+    )
+    res = _run_preflight_script(
+        False, datetime.fromisoformat("2026-12-25T08:25:00+08:00"),
+        _preflight_snapshot("2026-12-24", calendar_day="2026-12-25"), profile=(cid, ds), readback=rb,
+    )
+    assert (res["status"], res["session_date"]) == ("skipped" if complete else "proceed", "2026-12-24")
+
+
+@pytest.mark.parametrize(
+    ("cid", "ds"),
+    [
+        ("tw-official-twse-industry-classification", "tw_industry_classification"),
+        ("tw-official-tpex-industry-classification", "tw_industry_classification"),
+        ("tw-finmind-valuation", "tw_valuation_bwibbu"),
+    ],
+)
+def test_non_chip_profiles_keep_nontrading_day_skip(cid: str, ds: str) -> None:
+    for now_taipei, expected_reason in (
+        ("2026-12-25T08:25:00+08:00", "holiday"),
+        ("2026-12-26T08:25:00+08:00", "weekend"),
+    ):
+        dt = datetime.fromisoformat(now_taipei)
+        snap = _preflight_snapshot("2026-12-24", calendar_day=dt.date().isoformat())
+        res = _run_preflight_script(False, dt, snap, profile=(cid, ds), readback=None)
+        assert (res["status"], res["reason"]) == ("skipped", expected_reason)
+
+
+def test_dateless_twse_margin_rejects_unreliable_session_basis(tmp_path: Path) -> None:
+    cid, ds = "tw-official-twse-margin-balances", "tw_margin_short_balance"
+    script_text = _deploy_script_text()
+    body = script_text.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    shared_helpers = _shared_tw_refresh_helpers_py(script_text)
+
+    bad_cases = [
+        ("date_only", {"date": "", "available_time": "2026-12-25", "normalized_row": {"date": ""}}, {"trade_date": "", "event_time": "", "available_time": "2026-12-25"}, {"source_timestamp": "2026-12-25"}, "date-only"),
+        ("naive_ts", {"date": "", "available_time": "2026-12-25T07:30:00", "normalized_row": {"date": ""}}, {"trade_date": "", "event_time": "", "available_time": "2026-12-25T07:30:00"}, {"source_timestamp": "2026-12-25T07:30:00"}, "timezone-naive"),
+        ("rebuild_window", {"date": "", "available_time": "2026-12-24T21:30:00Z", "normalized_row": {"date": ""}}, {"trade_date": "", "event_time": "", "available_time": "2026-12-24T21:30:00Z"}, {"source_timestamp": "2026-12-24T21:30:00Z"}, "ambiguous provider rebuild window"),
+        ("holiday_date", {"date": "2026-12-25"}, {"trade_date": "2026-12-25"}, {}, "non-session date"),
+        ("weekend_date", {"date": "2026-12-26"}, {"trade_date": "2026-12-26"}, {}, "non-session date"),
+        ("bad_chain_status", {"date": "2026-12-24", "session_chain": {"status": "unverified", "session": "2026-12-24"}}, {"trade_date": "2026-12-24"}, {}, "invalid session_chain"),
+        ("mismatched_chain_session", {"date": "2026-12-24", "session_chain": {"status": "chain_verified", "session": "2026-12-23"}}, {"trade_date": "2026-12-24"}, {}, "invalid session_chain"),
+        ("inferred_bad_chain", {"date": "", "normalized_row": {"date": "", "session_chain": {"status": "unverified", "session": "2026-12-23"}}}, {"trade_date": "", "event_time": "2026-12-25T00:25:00Z"}, {}, "invalid session_chain"),
+        ("inferred_mismatched_chain", {"date": "", "session_chain": {"status": "chain_verified", "session": "2026-12-23"}}, {"trade_date": "", "event_time": "2026-12-25T00:25:00Z"}, {}, "invalid session_chain"),
+        ("contradictory_dates", {"date": "2026-12-24", "normalized_row": {"date": "2026-12-23"}}, {"trade_date": "2026-12-23"}, {}, "conflicting explicit dates"),
+        ("contradictory_provenance", {"date": "2026-12-24"}, {"trade_date": "2026-12-23"}, {}, "conflicting explicit dates"),
+        ("raw_date_mismatch", {"date": "2026-12-24", "ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "1151223"}}, {"trade_date": "2026-12-24"}, {}, "conflicts with session"),
+        ("raw_date_invalid", {"date": "2026-12-24", "ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "invalid"}}, {"trade_date": "2026-12-24"}, {}, "invalid raw date"),
+        ("inferred_rebuild_ingest_time", {"date": "", "normalized_row": {"date": ""}, "ingest_time": "2026-12-24T21:30:00Z"}, {"trade_date": "", "event_time": "2026-12-25T00:25:00Z"}, {}, "acquisition time"),
+        ("inferred_prepub_ingest_time", {"date": "", "normalized_row": {"date": ""}, "ingest_time": "2026-12-24T12:00:00Z"}, {"trade_date": "", "event_time": "2026-12-25T00:25:00Z"}, {}, "acquisition time"),
+        ("inferred_naive_ingest_time", {"date": "", "normalized_row": {"date": ""}, "ingest_time": "2026-12-25T08:25:00"}, {"trade_date": "", "event_time": "2026-12-25T00:25:00Z"}, {}, "acquisition time"),
+    ]
+    snap_1224 = _preflight_snapshot("2026-12-24", calendar_day="2026-12-25")
+    dt_1225 = datetime.fromisoformat("2026-12-25T08:25:00+08:00")
+    receipts = {
+        "receipts": [
+            {
+                "connector_id": cid,
+                "status": "completed",
+                "typed_failure": None,
+                "source_timestamp": "2026-12-25T00:25:00Z",
+                "source_timestamp_status": "valid",
+                "finished_at": "2026-12-25T00:26:00Z",
+                "ingest_run_id": "run-2026-12-24",
+                "normalized_count": 1321,
+            }
+        ]
+    }
+    (tmp_path / "receipts.json").write_text(json.dumps(receipts), encoding="utf-8")
+    (tmp_path / "projection.json").write_text("{}", encoding="utf-8")
+
+    for label, meta_extra, prov_extra, fresh_extra, expected_err in bad_cases:
+        rb = _chip_readback_record(
+            cid, ds, "tw-official", "tw_margin_short_balance.v1", "TWSE", "2026-12-24",
+            observed_at="2026-12-25T00:25:00Z", meta_extra=meta_extra, prov_extra=prov_extra, freshness_extra=fresh_extra,
+        )
+        # Preflight must never noop/skip on unreliable session basis.
+        pf = _run_preflight_script(False, dt_1225, snap_1224, profile=(cid, ds), readback=rb)
+        assert pf["status"] == "proceed", (label, pf)
+        # Readback verifier must reject with specific error message.
+        (tmp_path / "readback.json").write_text(json.dumps(rb), encoding="utf-8")
+        proc = _exec_embedded_python(
+            body,
+            [cid, "2026-12-25T00:25:00Z", str(tmp_path / "receipts.json"),
+             str(tmp_path / "readback.json"), str(tmp_path / "projection.json"), "", ds],
+            env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+            label=f"verify_dateless_{label}",
+        )
+        assert proc.returncode != 0 and expected_err in proc.stderr, (label, proc.returncode, proc.stderr)
+
+    # Legitimate positives must pass both preflight (skipped/holiday) and terminal verifier (rc=0).
+    for label, meta_extra, prov_extra in (
+        ("early_release_valid_raw_date", {"date": "2026-12-24", "ingest_time": "2026-12-24T12:00:00Z", "raw_row": {"Date": "1151224"}}, {"trade_date": "2026-12-24"}),
+        ("inferred_consistent_ingest_time", {"date": "", "normalized_row": {"date": ""}, "ingest_time": "2026-12-25T00:25:00Z"}, {"trade_date": "", "event_time": "2026-12-25T00:25:00Z"}),
+    ):
+        rb_ok = _chip_readback_record(
+            cid, ds, "tw-official", "tw_margin_short_balance.v1", "TWSE", "2026-12-24",
+            observed_at="2026-12-25T00:25:00Z", meta_extra=meta_extra, prov_extra=prov_extra,
+        )
+        pf_ok = _run_preflight_script(False, dt_1225, snap_1224, profile=(cid, ds), readback=rb_ok)
+        assert (pf_ok["status"], pf_ok["reason"], pf_ok["session_date"]) == ("skipped", "holiday", "2026-12-24"), (label, pf_ok)
+        rb_stored, rc_stored = _with_run_evidence(rb_ok, receipts)
+        (tmp_path / "receipts.json").write_text(json.dumps(rc_stored), encoding="utf-8")
+        (tmp_path / "readback.json").write_text(json.dumps(rb_stored), encoding="utf-8")
+        proc_ok = _exec_embedded_python(
+            body,
+            [cid, "2026-12-25T00:25:00Z", str(tmp_path / "receipts.json"),
+             str(tmp_path / "readback.json"), str(tmp_path / "projection.json"), "", ds],
+            env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+            label=f"verify_dateless_{label}",
+        )
+        assert proc_ok.returncode == 0, (label, proc_ok.returncode, proc_ok.stderr)
+
+    # Outside governed calendar coverage (2028-06-15): both preflight and readback fail closed.
+    pf_uncov = _run_preflight_script(False, datetime.fromisoformat("2028-06-15T08:25:00+08:00"), None, profile=(cid, ds))
+    assert (pf_uncov["status"], pf_uncov["reason"]) == ("error", "calendar_evidence_missing_for_dateless_chip")
+    rb_uncov = _chip_readback_record(
+        cid, ds, "tw-official", "tw_margin_short_balance.v1", "TWSE", "2028-06-14", observed_at="2028-06-15T00:25:00Z"
+    )
+    receipts_uncov = {
+        "receipts": [
+            {
+                **receipts["receipts"][0],
+                "source_timestamp": "2028-06-15T00:25:00Z",
+                "finished_at": "2028-06-15T00:26:00Z",
+                "ingest_run_id": "run-2028-06-14",
+            }
+        ]
+    }
+    (tmp_path / "receipts_uncov.json").write_text(json.dumps(receipts_uncov), encoding="utf-8")
+    (tmp_path / "readback.json").write_text(json.dumps(rb_uncov), encoding="utf-8")
+    proc_uncov = _exec_embedded_python(
+        body,
+        [cid, "2028-06-15T00:25:00Z", str(tmp_path / "receipts_uncov.json"),
+         str(tmp_path / "readback.json"), str(tmp_path / "projection.json"), "", ds],
+        env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+        label="verify_dateless_uncovered",
+    )
+    assert proc_uncov.returncode != 0 and "lacks governed calendar evidence" in proc_uncov.stderr
+
+
+def test_refresh_entrypoint_taifex_weekend_missing_session_proceeds_to_catchup(tmp_path: Path) -> None:
+    from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+
+    fresh_twse_snapshot = {
+        "snapshot_id": "snap-2026-11-06",
+        "event_time": "2026-11-06T06:30:00Z",
+        "observed_at": "2026-11-06T07:05:00Z",
+        "calendar_evidence": governed_taiwan_calendar_evidence(venue="TWSE", trade_date="2026-11-06"),
+        "lineage": {
+            "source_ids": ["tw-official:tw_price_daily:TWSE:2330:receipt-2026-11-06"],
+            "connector_ids": ["tw-twse-tpex-official-market"],
+        },
+    }
+    initial_state = {
+        "image_id": "sha256:" + "a" * 64,
+        "compose_image_id": "a" * 64,
+        "container_env": ["PANTHEON_EXTERNAL_EGRESS=deny"],
+        "snapshots": {"2330.TW": fresh_twse_snapshot},
+        "readback_connectors": [],
+    }
+    bin_dir, _state_file, events_file, output_file, port = _setup_refresh_stub_docker(tmp_path, initial_state)
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for entry in DEPLOY_SCRIPT.parent.iterdir():
+        if entry != DEPLOY_SCRIPT:
+            (scripts / entry.name).symlink_to(entry)
+    content = _deploy_script_text()
+    needle = '  verify_bounded_source_refresh_readback "${refresh_started_at}" || refresh_rc=$?\n'
+    assert needle in content
+    patched = scripts / DEPLOY_SCRIPT.name
+    patched.write_text(content.replace(needle, ""), encoding="utf-8")
+
+    test_env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_INGEST_API_URL": f"http://127.0.0.1:{port}",
+        "SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS": "30",
+        "PANTHEON_REMOTE_DIR": str(ROOT),
+        "PANTHEON_REFRESH_PREFLIGHT_NOW": "2026-11-08T14:21:20Z",  # Sunday 22:21 Taipei
+    }
+    proc = subprocess.run(
+        [
+            "bash",
+            str(patched),
+            "--refresh-only",
+            "--non-blocking",
+            "--connector-id",
+            "tw-taifex-futures-options-chip",
+            "--allowed-hosts",
+            "openapi.taifex.com.tw,www.taifex.com.tw",
+            "--dataset",
+            "taifex_ssf_contracts",
+            "--output",
+            str(output_file),
+        ],
+        env=test_env,
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+    )
+    assert proc.returncode == 0, f"Expected weekend TAIFEX catchup to succeed, got:\n{proc.stderr}\n{proc.stdout}"
+    out_data = json.loads(output_file.read_text(encoding="utf-8"))
+    assert out_data["status"] == "completed"
+    events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
+    assert any(e.get("event") == "compose_run" for e in events)
+    assert any(e.get("event") == "posture_clear" for e in events)
+
+
+def test_full_market_batch_falsy_and_payload_date_end_to_end_roundtrip(tmp_path: Path) -> None:
+    from services.source_ingestion.connectors import SourceEvidenceError
+    from services.source_ingestion.connectors.taiwan_official import TaiwanOfficialMarketDatasetAdapter
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+
+    script_text = _deploy_script_text()
+    body = script_text.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    shared_helpers = _shared_tw_refresh_helpers_py(script_text)
+    snap_1224 = _preflight_snapshot("2026-12-24", calendar_day="2026-12-25")
+    dt_1225 = datetime.fromisoformat("2026-12-25T08:25:00+08:00")
+    dt_1224_early = datetime.fromisoformat("2026-12-24T20:00:00+08:00")
+    (tmp_path / "projection.json").write_text("{}", encoding="utf-8")
+
+    def _wrap_readback(cid: str, rec_rb: dict[str, Any], *, run_id: str, observed_at: str, count: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        rb = {
+            "connectors": [
+                {
+                    "connector_id": cid,
+                    "freshness": {
+                        "last_success_at": observed_at,
+                        "latest_receipt": {
+                            "ingest_run_id": run_id,
+                            "finished_at": observed_at,
+                            "normalized_count": count,
+                        },
+                        "source_timestamp_status": "valid",
+                        "status": "fresh",
+                    },
+                    "latest_source_record": rec_rb,
+                }
+            ]
+        }
+        receipts = {
+            "receipts": [
+                {
+                    "connector_id": cid,
+                    "status": "completed",
+                    "typed_failure": None,
+                    "source_timestamp": observed_at,
+                    "source_timestamp_status": "valid",
+                    "finished_at": observed_at,
+                    "ingest_run_id": run_id,
+                    "normalized_count": count,
+                }
+            ]
+        }
+        return rb, receipts
+
+    # 1. All 3 full-market connectors: same-day 2-row batch passes preflight skip + terminal complete 2/2;
+    #    cross-session 2-row batch fails closed before producing records.
+    specs = (
+        ("tw-official-twse-margin-balances", "tw_margin_short_balance", "TWSE"),
+        ("tw-official-tpex-margin-balances", "tw_margin_short_balance", "TPEx"),
+        ("tw-official-tpex-institutional-flow", "tw_institutional_flow", "TPEx"),
+    )
+    for cid, ds, venue in specs:
+        adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=cid)
+        with pytest.raises(SourceEvidenceError, match="mixed session dates"):
+            adapter.records_from_payload(
+                ds, venue, [{"Code": "2330", "Date": "1151224"}, {"Code": "2317", "Date": "1151223"}],
+                fetch_time=dt_1225, trace_id="t",
+            )
+        recs = adapter.records_from_payload(
+            ds, venue, [{"Code": "2330", "Date": "1151224"}, {"Code": "2317", "Date": "1151224"}],
+            fetch_time=dt_1225, trace_id="t",
+        )
+        run_id = f"run-1224-{cid}"
+        for rec in recs:
+            rec.metadata["source_ingest_run_id"] = run_id
+        winner = max(recs, key=lambda r: SourceIngestionRuntime._source_record_rank_key(r, run_id, {"2330", "2317"}))
+        rec_rb = SourceIngestionRuntime._source_record_readback(None, winner)
+        assert rec_rb is not None
+        rb, receipts = _wrap_readback(cid, rec_rb, run_id=run_id, observed_at="2026-12-25T00:25:00Z", count=2)
+        pf = _run_preflight_script(False, dt_1225, snap_1224, profile=(cid, ds), readback=rb)
+        assert (pf["status"], pf["reason"], pf["session_date"]) == ("skipped", "holiday", "2026-12-24"), (cid, pf)
+        rb_path, rc_path = tmp_path / f"rb_{cid}.json", tmp_path / f"rc_{cid}.json"
+        rb_stored, rc_stored = _with_run_evidence(rb, receipts)
+        rb_path.write_text(json.dumps(rb_stored), encoding="utf-8")
+        rc_path.write_text(json.dumps(rc_stored), encoding="utf-8")
+        proc = _exec_embedded_python(
+            body,
+            [cid, "2026-12-25T00:25:00Z", str(rc_path), str(rb_path), str(tmp_path / "projection.json"), "", ds],
+            env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+            label=f"verify_same_day_{cid}",
+        )
+        assert proc.returncode == 0, (cid, proc.stderr, proc.stdout)
+        cov_line = next(line for line in proc.stdout.splitlines() if line.startswith("chip_coverage "))
+        cov = json.loads(cov_line.removeprefix("chip_coverage "))
+        assert (cov["status"], cov["stored_count"], cov["provider_listed_count"]) == ("complete", 2, 2), (cid, cov)
+
+        # 2. Falsy non-absent Date=0 / False in readback makes preflight proceed and verifier reject.
+        for bad_date in (0, False):
+            for meta_patch in ({"raw_row": {"Date": bad_date}}, {"date": bad_date}):
+                bad_rb = _chip_readback_record(
+                    cid, ds, "tw-official", f"{ds}.v1", venue, "2026-12-24",
+                    observed_at="2026-12-25T00:25:00Z",
+                    meta_extra={"provider_listed_count": 2, "ingest_time": "2026-12-25T00:25:00Z", **meta_patch},
+                    freshness_extra={"latest_receipt": {"ingest_run_id": "run-2026-12-24", "finished_at": "2026-12-25T00:25:00Z", "normalized_count": 2}},
+                )
+                pf_bad = _run_preflight_script(False, dt_1225, snap_1224, profile=(cid, ds), readback=bad_rb)
+                assert pf_bad["status"] == "proceed", (cid, bad_date, meta_patch, pf_bad)
+                rb_path.write_text(json.dumps(bad_rb), encoding="utf-8")
+                bad_rc = {
+                    "receipts": [
+                        {
+                            "connector_id": cid, "status": "completed", "typed_failure": None,
+                            "source_timestamp": "2026-12-25T00:25:00Z", "source_timestamp_status": "valid",
+                            "finished_at": "2026-12-25T00:25:00Z", "ingest_run_id": "run-2026-12-24", "normalized_count": 2,
+                        }
+                    ]
+                }
+                rc_path.write_text(json.dumps(bad_rc), encoding="utf-8")
+                proc_bad = _exec_embedded_python(
+                    body,
+                    [cid, "2026-12-25T00:25:00Z", str(rc_path), str(rb_path), str(tmp_path / "projection.json"), "", ds],
+                    env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+                    label=f"verify_falsy_{cid}_{bad_date}",
+                )
+                assert proc_bad.returncode != 0, (cid, bad_date, meta_patch, proc_bad.stdout)
+
+    # 3. TWSE_MARGIN top-level payload Date round-trips through readback, terminal verifier, and 12/25 preflight.
+    twse_cid, twse_ds = "tw-official-twse-margin-balances", "tw_margin_short_balance"
+    early_recs = TaiwanOfficialMarketDatasetAdapter(connector_id=twse_cid).records_from_payload(
+        twse_ds, "TWSE", {"Date": "1151224", "data": [{"Code": "2330"}]},
+        fetch_time=dt_1224_early, trace_id="t",
+    )
+    early_run_id = "run-1224-early"
+    early_recs[0].metadata["source_ingest_run_id"] = early_run_id
+    early_rb_rec = SourceIngestionRuntime._source_record_readback(None, early_recs[0])
+    assert early_rb_rec is not None
+    assert early_rb_rec["metadata"]["payload_raw_dates"] == {"Date": "1151224"}
+    early_rb, early_rc = _with_run_evidence(*_wrap_readback(
+        twse_cid, early_rb_rec, run_id=early_run_id, observed_at="2026-12-24T12:00:00Z", count=1))
+    rb_e, rc_e = tmp_path / "rb_early.json", tmp_path / "rc_early.json"
+    rb_e.write_text(json.dumps(early_rb), encoding="utf-8")
+    rc_e.write_text(json.dumps(early_rc), encoding="utf-8")
+    proc_e = _exec_embedded_python(
+        body,
+        [twse_cid, "2026-12-24T12:00:00Z", str(rc_e), str(rb_e), str(tmp_path / "projection.json"), "", twse_ds],
+        env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+        label="verify_top_level_date_2026-12-24T12:00:00Z",
+    )
+    assert proc_e.returncode == 0, (proc_e.stderr, proc_e.stdout)
+    pf_e = _run_preflight_script(False, dt_1225, snap_1224, profile=(twse_cid, twse_ds), readback=early_rb)
+    assert (pf_e["status"], pf_e["reason"], pf_e["session_date"]) == ("skipped", "holiday", "2026-12-24"), pf_e
+
+    for tampered in ({"Date": "1151223"}, {"Date": 0}, {"Date": False}, "1151224"):
+        bad_early = json.loads(json.dumps(early_rb))
+        bad_early["connectors"][0]["latest_source_record"]["metadata"]["payload_raw_dates"] = tampered
+        pf_t = _run_preflight_script(False, dt_1225, snap_1224, profile=(twse_cid, twse_ds), readback=bad_early)
+        assert pf_t["status"] == "proceed", (tampered, pf_t)
+        rb_e.write_text(json.dumps(bad_early), encoding="utf-8")
+        proc_t = _exec_embedded_python(
+            body,
+            [twse_cid, "2026-12-24T12:00:00Z", str(rc_e), str(rb_e), str(tmp_path / "projection.json"), "", twse_ds],
+            env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers},
+            label="verify_top_level_tampered",
+        )
+        assert proc_t.returncode != 0, (tampered, proc_t.stdout)
+
+
+def test_margin_chain_none_replay_keeps_weekend_preflight_proceeding(tmp_path: Path) -> None:
+    from services.source_ingestion.chip_publication_schedule import TAIPEI_TZ, margin_chain_wiring
+    from services.source_ingestion.connectors import SourceEvidenceError
+    from services.source_ingestion.connectors.taiwan_official import TaiwanOfficialMarketDatasetAdapter
+
+    cid, ds = "tw-official-twse-margin-balances", "tw_margin_short_balance"
+    dt_1224 = datetime(2026, 12, 24, 8, 25, tzinfo=TAIPEI_TZ)
+    dt_1225 = datetime(2026, 12, 25, 8, 25, tzinfo=TAIPEI_TZ)
+    dt_1226 = datetime(2026, 12, 26, 8, 25, tzinfo=TAIPEI_TZ)
+
+    def _write_part(root: Path, session: str, records: Any) -> None:
+        part = root / "normalized" / ds / f"date={session}"
+        part.mkdir(parents=True, exist_ok=True)
+        with (part / "run.jsonl").open("w", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(json.dumps({"connector_id": rec.connector_id, "metadata": rec.metadata}) + "\n")
+
+    # 1. Replaying 9 missing-balance + 1 numeric rows on 12/25 must be refused; stored latest stays 12/23,
+    #    so the 12/26 weekend preflight must proceed for 2026-12-24 instead of skipping as weekend.
+    root_bad = tmp_path / "missing"
+    payload_bad = [{"股票代號": f"{1000 + i}", "股票名稱": f"S{i}"} for i in range(10)]
+    payload_bad[0].update({"融資前日餘額": "50", "融資今日餘額": "100", "融券前日餘額": "10", "融券今日餘額": "20"})
+    adapter_bad = TaiwanOfficialMarketDatasetAdapter(connector_id=cid, **margin_chain_wiring(cid, root=root_bad))
+    with pytest.raises(SourceEvidenceError, match="balances on only 1 of 10"):
+        adapter_bad.records_from_payload(ds, "TWSE", payload_bad, fetch_time=dt_1224, trace_id="r0")
+    payload_first = [{**row, "融資前日餘額": "50", "融資今日餘額": "100", "融券前日餘額": "10", "融券今日餘額": "20"}
+                     for row in payload_bad]
+    recs_1223 = adapter_bad.records_from_payload(ds, "TWSE", payload_first, fetch_time=dt_1224, trace_id="r1")
+    assert {r.metadata["date"] for r in recs_1223} == {"2026-12-23"}
+    _write_part(root_bad, "2026-12-23", recs_1223)
+    with pytest.raises(SourceEvidenceError, match="uncomparable 9"):
+        adapter_bad.records_from_payload(ds, "TWSE", payload_bad, fetch_time=dt_1225, trace_id="r2")
+    rb_1223 = _chip_readback_record(
+        cid, ds, "tw-official", f"{ds}.v1", "TWSE", "2026-12-23",
+        observed_at="2026-12-24T00:25:00Z", meta_extra=dict(recs_1223[0].metadata),
+    )
+    snap_1224 = _preflight_snapshot("2026-12-24", calendar_day="2026-12-26")
+    pf_bad = _run_preflight_script(False, dt_1226, snap_1224, profile=(cid, ds), readback=rb_1223)
+    assert (pf_bad["status"], pf_bad["session_date"]) == ("proceed", "2026-12-24"), pf_bad
+
+    # 2. Valid 12/24 batch (9/10 matched including legitimate zeros + 1 mismatched) passes chain_verified
+    #    and lets the 12/26 weekend preflight return skipped/weekend for 2026-12-24.
+    root_ok = tmp_path / "valid_zeros"
+    payload_1223_ok = [
+        {"股票代號": f"{1000 + i}", "股票名稱": f"S{i}",
+         "融資前日餘額": "0", "融資今日餘額": "0" if i < 4 else str(100 + i),
+         "融券前日餘額": "0", "融券今日餘額": "0" if i < 6 else str(10 + i)}
+        for i in range(10)
+    ]
+    adapter_ok = TaiwanOfficialMarketDatasetAdapter(connector_id=cid, **margin_chain_wiring(cid, root=root_ok))
+    ok_1223 = adapter_ok.records_from_payload(ds, "TWSE", payload_1223_ok, fetch_time=dt_1224, trace_id="v1")
+    _write_part(root_ok, "2026-12-23", ok_1223)
+    payload_1224_ok = [
+        {"股票代號": f"{1000 + i}", "股票名稱": f"S{i}",
+         "融資前日餘額": "999" if i == 9 else ("0" if i < 4 else str(100 + i)),
+         "融資今日餘額": str(200 + i),
+         "融券前日餘額": "0" if i < 6 else str(10 + i),
+         "融券今日餘額": str(20 + i)}
+        for i in range(10)
+    ]
+    ok_1224 = adapter_ok.records_from_payload(ds, "TWSE", payload_1224_ok, fetch_time=dt_1225, trace_id="v2")
+    chain_ok = ok_1224[0].metadata["normalized_row"]["session_chain"]
+    assert chain_ok["status"] == "chain_verified" and chain_ok["matched_count"] == 9 and chain_ok["mismatched_count"] == 1
+    rb_1224 = _chip_readback_record(
+        cid, ds, "tw-official", f"{ds}.v1", "TWSE", "2026-12-24",
+        observed_at="2026-12-25T00:25:00Z", meta_extra=dict(ok_1224[0].metadata),
+        freshness_extra={"latest_receipt": {"ingest_run_id": "run-2026-12-24", "finished_at": "2026-12-25T00:25:00Z", "normalized_count": 10}},
+    )
+    pf_ok = _run_preflight_script(False, dt_1226, snap_1224, profile=(cid, ds), readback=rb_1224)
+    assert (pf_ok["status"], pf_ok["reason"], pf_ok["session_date"]) == ("skipped", "weekend", "2026-12-24"), pf_ok
+
+
+def test_ssf_roundtrip_full_scope_single_job_and_no_truncation(tmp_path: Path) -> None:
+    """Offline 2026-12-26 08:25 Taipei (trading day 12/24): PREPARE -> adapter -> verifier -> PREFLIGHT."""
+    from services.source_ingestion.active_universe import (
+        ActiveUniverseMember,
+        SourceUpdateRule,
+        build_active_universe_job_fanout,
+    )
+    from services.source_ingestion.connectors.base import SourceConnector, SourceEvidenceError
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    cid, ds = "tw-taifex-futures-options-chip", "taifex_ssf_contracts"
+    now_tpe = datetime.fromisoformat("2026-12-26T08:25:00+08:00")
+    started_iso = now_tpe.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    finished_iso = (now_tpe + timedelta(minutes=2)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    snap_1224 = _preflight_snapshot("2026-12-24", calendar_day="2026-12-26")
+    prepare_body = _deploy_script_text().split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
+
+    def _ssf_payload(underlyings: list[str], months: list[str], *, include_contracts: bool = True) -> dict[str, Any]:
+        margins, market, units = [], [], {}
+        for idx, u in enumerate(underlyings):
+            code = f"{chr(65 + idx // 26)}{chr(65 + idx % 26)}F"
+            units[code[:2]] = {"underlying_code": u, "unit": 2000, "is_etf": False}
+            if not include_contracts:
+                continue
+            margins.append({
+                "Date": "20261224", "Contract": code, "ContractName": f"S-{u}",
+                "UnderlyingSecurityCode": u, "GroupLevel": "級距1",
+                "ClearingMarginRate": "10.00%", "MaintenanceMarginRate": "10.35%", "InitialMarginRate": "13.50%",
+            })
+            for month in months:
+                market.append({
+                    "Date": "20261224", "Contract": code, "ContractMonth(Week)": month,
+                    "TradingSession": "一般", "SettlementPrice": str(100 + idx), "Volume": "10", "OpenInterest": "5",
+                })
+        return {
+            "SingleStockFuturesMargining": margins,
+            "SingleStockFuturesETFMargining": [],
+            "DailyMarketReportFut": market or [{"Date": "20261224", "Contract": "AAF", "ContractMonth(Week)": months[0], "TradingSession": "一般", "SettlementPrice": "100", "Volume": "1", "OpenInterest": "1"}],
+            "FinalSettlementPriceSSF": [],
+            "stockLists": units,
+        }
+
+    def _prepare(symbols_csv: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        posted: list[dict[str, Any]] = []
+
+        def _urlopen(req, *, timeout=30.0):
+            body = json.loads(req.data.decode("utf-8")) if req.data else {}
+            posted.append({"path": urllib.parse.urlparse(req.full_url).path, "body": body})
+            resp = MagicMock()
+            if req.full_url.endswith("/frontier"):
+                resp.__enter__.return_value.read.return_value = b'{"frontier":[]}'
+            elif req.full_url.endswith("/active-universe/schedule"):
+                cs = [str(m["symbol"]) for m in (body.get("members") or [])]
+                resp.__enter__.return_value.read.return_value = json.dumps({"enqueued_items": [{"frontier_id": "fr-ssf-1", "connector_id": cid, "job_parameters": {"dataset": ds, "contracts": cs, "run_date": body.get("run_date")}}]}).encode("utf-8")
+            else:
+                resp.__enter__.return_value.read.return_value = b"{}"
+            return resp
+
+        with patch("urllib.request.urlopen", side_effect=_urlopen):
+            proc = _exec_embedded_python(
+                prepare_body, [cid, ds, symbols_csv],
+                env={"SOURCE_INGEST_API_URL": "http://prepare.test", "SOURCE_INGEST_CONTROLLER_TOKEN": "t"},
+                label="ssf-prepare", fixed_now=started_iso,
+            )
+        assert proc.returncode == 0, proc.stderr
+        conn_post = next(p["body"] for p in posted if p["path"].endswith("/connectors"))
+        sched_post = next(p["body"] for p in posted if p["path"].endswith("/active-universe/schedule"))
+        return conn_post, sched_post
+
+    def _verify_and_preflight(label: str, symbols_csv: str, rec_meta: dict[str, Any], *, expect_ok: bool, normalized_count: int = 1, source_id: str | None = None) -> None:
+        case_dir = tmp_path / label
+        case_dir.mkdir()
+        eff_sid = source_id or (
+            f"tw-taifex:{ds}:::tomb"
+            if (rec_meta.get("normalized_row") or {}).get("tombstone")
+            else f"tw-taifex:{ds}:AAF:202701:abc"
+        )
+        proc = _run_embedded_readback_verifier(
+            case_dir, started=started_iso, record_meta=rec_meta, symbols=symbols_csv,
+            freshness_payload={"last_success_at": finished_iso},
+            normalized_count=normalized_count,
+            source_id=eff_sid,
+        )
+        rb = {"connectors": [{
+            "connector_id": cid,
+            "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-ssf-1", "finished_at": finished_iso, "normalized_count": normalized_count}, "source_timestamp_status": "valid", "status": "fresh"},
+            "latest_source_record": {
+                "source_id": eff_sid, "status": "normalized",
+                "metadata": {"dataset": ds, "schema_hash": "tw_taifex_ssf_contracts.v1", **rec_meta},
+                "provenance": {"source_ingest_run_id": "run-ssf-1", "dataset": ds, "schema_hash": "tw_taifex_ssf_contracts.v1"},
+            },
+        }]}
+        pf = _run_preflight_script(False, now_tpe, snap_1224, profile=(cid, ds), readback=rb, active_symbols=symbols_csv)
+        if expect_ok:
+            assert proc.returncode == 0, proc.stderr
+            assert (pf["status"], pf["reason"], pf["session_date"]) == ("skipped", "weekend", "2026-12-24"), pf
+        else:
+            assert proc.returncode != 0 and "outside active scope" in proc.stderr, proc.stderr
+            assert (pf["status"], pf["reason"], pf["session_date"]) == ("proceed", "coverage_incomplete", "2026-12-24"), pf
+
+    def _check_case(label: str, count: int, months: list[str], *, include_contracts: bool = True) -> list[Any]:
+        syms = [f"{2300 + i}.TW" for i in range(count)]
+        bare = [f"{2300 + i}" for i in range(count)]
+        symbols_csv = ",".join(syms)
+        conn_post, sched_post = _prepare(symbols_csv)
+        assert conn_post["fetch"]["max_records"] == 5000
+        assert conn_post["fetch"]["adapter_config"]["contracts"] == bare
+        assert [m["symbol"] for m in sched_post["members"]] == bare
+        fanout = build_active_universe_job_fanout(
+            [ActiveUniverseMember(**{k: v for k, v in m.items() if k != "venue"}) for m in sched_post["members"]],
+            rules=[SourceUpdateRule(**r) for r in sched_post["rules"]],
+            run_date=sched_post["run_date"],
+            default_max_symbols_per_job=sched_post["default_max_symbols_per_job"],
+        )
+        assert len(fanout["jobs"]) == 1 and fanout["jobs"][0]["batch_count"] == 1
+        assert fanout["jobs"][0]["contracts"] == bare
+        payload = _ssf_payload(bare, months, include_contracts=include_contracts)
+        fetch = {**conn_post["fetch"], "request": {**conn_post["fetch"]["request"], "payload": payload}}
+        recs = execute_provider_owned_adapter(
+            connector=SourceConnector.from_dict(conn_post["connector"]),
+            fetch=fetch, trace_id=f"ssf-{label}",
+            job_parameters=fanout["jobs"][0],
+        )
+        _verify_and_preflight(label, symbols_csv, dict(recs[0].metadata), expect_ok=True, normalized_count=len(recs))
+        return list(recs)
+
+    # Case 1: 21 underlyings x 5 months = 105 rows (plus 20x5=100 control & capped refusal).
+    recs_105 = _check_case("ssf_21x5", 21, ["202701", "202702", "202703", "202704", "202705"])
+    assert len(recs_105) == 105 and {r.metadata["underlying_code"] for r in recs_105} == {f"{2300 + i}" for i in range(21)}
+    recs_100 = _check_case("ssf_20x5", 20, ["202701", "202702", "202703", "202704", "202705"])
+    assert len(recs_100) == 100
+    conn_21, _ = _prepare(",".join(f"{2300 + i}.TW" for i in range(21)))
+    with pytest.raises(SourceEvidenceError, match="refusing to truncate"):
+        execute_provider_owned_adapter(
+            connector=SourceConnector.from_dict(conn_21["connector"]),
+            fetch={
+                **conn_21["fetch"],
+                "max_records": 100,
+                "adapter_config": {**conn_21["fetch"]["adapter_config"], "max_records": 100},
+                "request": {**conn_21["fetch"]["request"], "payload": _ssf_payload([f"{2300 + i}" for i in range(21)], ["202701", "202702", "202703", "202704", "202705"])},
+            },
+            trace_id="ssf-21x5-capped",
+        )
+
+    # Case 2: 51 underlyings x 1 month = 51 rows in 1 single job (never split 50+1).
+    recs_51 = _check_case("ssf_51x1", 51, ["202701"])
+    assert len(recs_51) == 51 and {r.metadata["underlying_code"] for r in recs_51} == {f"{2300 + i}" for i in range(51)}
+
+    # Case 3: Legitimate 2-underlying no-contract tombstone.
+    recs_tomb = _check_case("ssf_tombstone", 2, ["202701"], include_contracts=False)
+    assert len(recs_tomb) == 1 and recs_tomb[0].metadata["normalized_row"]["tombstone"] is True
+
+    # Case 4: Multi-symbol negative proofs (no snapshot_scope, missing/empty scoped snapshot_scope).
+    for neg_label, neg_meta in (
+        ("neg_single_no_scope", {"date": "2026-12-24", "underlying_code": "2330"}),
+        ("neg_scoped_missing", {"date": "2026-12-24", "underlying_code": "2330", "snapshot_scope_mode": "scoped"}),
+        ("neg_scoped_empty", {"date": "2026-12-24", "underlying_code": "2330", "snapshot_scope_mode": "scoped", "snapshot_scope": []}),
+    ):
+        _verify_and_preflight(neg_label, "2330.TW,2317.TW", neg_meta, expect_ok=False)
+
+
+def test_ssf_full_job_1225_0649_delayed_and_catchup_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Full-job replay across 12/25 06:49 pre-pub, delayed (in/past tolerance), and 12/26 catchup."""
+    from types import SimpleNamespace
+    from services.source_ingestion.active_universe import build_active_universe_job_fanout
+    from services.source_ingestion.api_models import ActiveUniverseScheduleRequest
+    from services.source_ingestion.connectors import taiwan_official
+    from services.source_ingestion.connectors.base import SourceConnector
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter, _iter_normalized_rows
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    cid, ds = "tw-taifex-futures-options-chip", "taifex_ssf_contracts"
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    monkeypatch.setattr(taiwan_official, "open_external_url", lambda *a, **kw: pytest.fail("unexpected external fetch"))
+    prepare_body = _deploy_script_text().split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
+
+    def _payload(trade_date: str) -> dict[str, Any]:
+        d = trade_date.replace("-", "")
+        return {
+            "SingleStockFuturesMargining": [{"Contract": "AAF", "UnderlyingSecurityCode": "2330", "Date": d}],
+            "SingleStockFuturesETFMargining": [],
+            "DailyMarketReportFut": [{
+                "Date": d, "Contract": "AAF", "ContractMonth(Week)": "202701",
+                "TradingSession": "一般", "SettlementPrice": "1000", "Volume": "10", "OpenInterest": "5",
+            }],
+            "FinalSettlementPriceSSF": [],
+            "stockLists": {"AA": {"unit": 2000, "underlying_code": "2330"}},
+        }
+
+    def _prepare(now_utc_iso: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        posted: list[dict[str, Any]] = []
+
+        def _urlopen(req, *, timeout=30.0):
+            body = json.loads(req.data.decode("utf-8")) if req.data else {}
+            posted.append({"path": urllib.parse.urlparse(req.full_url).path, "body": body})
+            resp = MagicMock()
+            if req.full_url.endswith("/frontier"):
+                resp.__enter__.return_value.read.return_value = b'{"frontier":[]}'
+            elif req.full_url.endswith("/active-universe/schedule"):
+                cs = [str(m["symbol"]) for m in (body.get("members") or [])]
+                resp.__enter__.return_value.read.return_value = json.dumps({"enqueued_items": [{"frontier_id": "fr-ssf-1", "connector_id": cid, "job_parameters": {"dataset": ds, "contracts": cs, "run_date": body.get("run_date")}}]}).encode("utf-8")
+            else:
+                resp.__enter__.return_value.read.return_value = b"{}"
+            return resp
+
+        with patch("urllib.request.urlopen", side_effect=_urlopen):
+            proc = _exec_embedded_python(
+                prepare_body, [cid, ds, "2330.TW"],
+                env={"SOURCE_INGEST_API_URL": "http://prepare.test", "SOURCE_INGEST_CONTROLLER_TOKEN": "t"},
+                label="ssf-full-job-prepare", fixed_now=now_utc_iso,
+            )
+        assert proc.returncode == 0, proc.stderr
+        return (
+            next(p["body"] for p in posted if p["path"].endswith("/connectors")),
+            next(p["body"] for p in posted if p["path"].endswith("/active-universe/schedule")),
+        )
+
+    cases = [
+        ("prepub_1225_0649", "2026-12-25T06:49:00+08:00", "2026-12-23", "2026-12-23", True, ("skipped", "holiday")),
+        ("delayed_in_tol_1225_0655", "2026-12-25T06:55:00+08:00", "2026-12-24", "2026-12-23", True, None),
+        ("delayed_late_1226_0825", "2026-12-26T08:25:00+08:00", "2026-12-24", "2026-12-23", False, None),
+        ("catchup_1226_0825", "2026-12-26T08:25:00+08:00", "2026-12-24", "2026-12-24", True, ("skipped", "weekend")),
+    ]
+    for label, now_str, expected_req, prov_date, verify_ok, second_pf in cases:
+        case_dir = tmp_path / label
+        store_root = case_dir / "store"
+        store_root.mkdir(parents=True)
+        monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(store_root))
+        now_tpe = datetime.fromisoformat(now_str)
+        started_iso = now_tpe.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        finished_iso = (now_tpe + timedelta(minutes=2)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        snap = _preflight_snapshot("2026-12-24", calendar_day=now_tpe.date().isoformat())
+
+        pf1 = _run_preflight_script(False, now_tpe, snap, profile=(cid, ds), readback={"connectors": []}, active_symbols="2330.TW")
+        assert (pf1["status"], pf1["reason"], pf1["session_date"]) == ("proceed", "dataset_missing", expected_req), (label, pf1)
+
+        conn_post, sched_post = _prepare(started_iso)
+        assert sched_post["run_date"] == expected_req, (label, sched_post["run_date"])
+        req = ActiveUniverseScheduleRequest(
+            members=sched_post["members"], rules=sched_post["rules"],
+            run_date=sched_post["run_date"], default_max_symbols_per_job=sched_post["default_max_symbols_per_job"],
+            enqueue=True,
+        )
+        job, = build_active_universe_job_fanout(
+            [m.to_domain() for m in req.members], rules=[r.to_domain() for r in req.rules],
+            run_date=req.run_date, default_max_symbols_per_job=req.default_max_symbols_per_job,
+        )["jobs"]
+        assert job["run_date"] == expected_req
+
+        connector = SourceConnector.from_dict(conn_post["connector"])
+        fetch = {**conn_post["fetch"], "request": {**conn_post["fetch"]["request"], "payload": _payload(prov_date)}}
+        recs = execute_provider_owned_adapter(connector=connector, fetch=fetch, trace_id=label, job_parameters=job)
+        manifest = MarketDataStorageWriter(store_root).write_run(
+            result=SimpleNamespace(records=recs, run=SimpleNamespace(ingest_run_id="run-ssf-1")),
+            connector=connector,
+        )
+        for refs in (manifest.raw_refs, manifest.normalized_refs):
+            ref, = refs
+            assert ref["date"] == prov_date and Path(ref["uri"]).parent.name == f"date={prov_date}"
+            row, = list(_iter_normalized_rows(Path(ref["uri"])))
+            assert row["metadata"]["ingest_job"]["run_date"] == expected_req
+            assert row["metadata"]["date"] == row["metadata"]["normalized_row"]["date"] == prov_date
+            assert "as_of_date" not in row["metadata"]
+        kstore = keyed_dataset_store(store_root, ds)
+        assert kstore is not None and kstore.read_manifest(prov_date) is not None
+        if prov_date != expected_req:
+            assert kstore.read_manifest(expected_req) is None
+
+        vdir = case_dir / "verify"
+        vdir.mkdir()
+        verdict_path = case_dir / "verdict.json"
+        monkeypatch.setenv("BOUNDED_REFRESH_VERDICT_PATH", str(verdict_path))
+        proc = _run_embedded_readback_verifier(
+            vdir, started=started_iso, record_meta=dict(recs[0].metadata), symbols="2330.TW",
+            freshness_payload={"last_success_at": finished_iso}, normalized_count=len(recs),
+            storage_refs=manifest.to_dict(),
+        )
+        assert (proc.returncode == 0) is verify_ok, (label, proc.stderr, proc.stdout)
+        if label == "delayed_in_tol_1225_0655":
+            assert json.loads(verdict_path.read_text(encoding="utf-8"))["status"] == "not_yet_published"
+        elif label == "delayed_late_1226_0825":
+            assert "provider_publication_late" in proc.stderr
+        if second_pf is not None:
+            rb = {"connectors": [{
+                "connector_id": cid,
+                "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-ssf-1", "finished_at": finished_iso, "normalized_count": len(recs)}, "source_timestamp_status": "valid", "status": "fresh"},
+                "latest_source_record": {
+                    "source_id": f"tw-taifex:{ds}:AAF:202701:abc", "status": "normalized",
+                    "metadata": {"dataset": ds, "schema_hash": "tw_taifex_ssf_contracts.v1",
+                                 "raw_storage_refs": list(manifest.raw_refs), **dict(recs[0].metadata)},
+                    "provenance": {"source_ingest_run_id": "run-ssf-1", "dataset": ds, "schema_hash": "tw_taifex_ssf_contracts.v1"},
+                },
+            }]}
+            rb["connectors"][0]["freshness"]["latest_run"] = {
+                "ingest_run_id": "run-ssf-1", "normalized_count": len(recs), "status": "completed"}
+            stored_receipts = [{"connector_id": cid, "ingest_run_id": "run-ssf-1", "status": "completed",
+                                "typed_failure": None, "normalized_count": len(recs), "storage_refs": manifest.to_dict(),
+                                **_RECEIPT_TIME, "finished_at": finished_iso}]
+            pf2 = _run_preflight_script(False, now_tpe, snap, profile=(cid, ds), readback=rb, receipts=stored_receipts,
+                                        active_symbols="2330.TW")
+            assert (pf2["status"], pf2["reason"], pf2["session_date"]) == (*second_pf, expected_req), (label, pf2)
+
+
+def test_ssf_completeness_truncation_tombstone_and_date_conflicts(tmp_path: Path) -> None:
+    """Reject frozen-base 100/105, sliced counts, invalid tombstones, and date conflicts; accept valid shapes."""
+    cid, ds = "tw-taifex-futures-options-chip", "taifex_ssf_contracts"
+    now_tpe = datetime.fromisoformat("2026-12-26T08:25:00+08:00")
+    started_iso = now_tpe.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    finished_iso = (now_tpe + timedelta(minutes=2)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    snap_1224 = _preflight_snapshot("2026-12-24", calendar_day="2026-12-26")
+
+    def _check(label: str, symbols_csv: str, nr: dict[str, Any], stored: int, *, expect_ok: bool, top_date: str = "2026-12-24", sid_override: str | None = None) -> None:
+        meta = {"date": top_date, "underlying_code": nr.get("underlying_code", ""), "normalized_row": nr}
+        vdir = tmp_path / label
+        vdir.mkdir()
+        sid = sid_override if sid_override is not None else (
+            f"tw-taifex:{ds}:::tomb" if nr.get("tombstone") else f"tw-taifex:{ds}:QFF:202701:abc"
+        )
+        proc = _run_embedded_readback_verifier(
+            vdir, started=started_iso, record_meta=meta, symbols=symbols_csv,
+            freshness_payload={"last_success_at": finished_iso}, normalized_count=stored, source_id=sid,
+        )
+        rb = {"connectors": [{
+            "connector_id": cid,
+            "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-ssf-1", "finished_at": finished_iso, "normalized_count": stored}, "source_timestamp_status": "valid", "status": "fresh"},
+            "latest_source_record": {
+                "source_id": sid, "status": "normalized",
+                "metadata": {"dataset": ds, "schema_hash": "tw_taifex_ssf_contracts.v1", **meta},
+                "provenance": {"source_ingest_run_id": "run-ssf-1", "dataset": ds, "schema_hash": "tw_taifex_ssf_contracts.v1"},
+            },
+        }]}
+        pf = _run_preflight_script(False, now_tpe, snap_1224, profile=(cid, ds), readback=rb, active_symbols=symbols_csv)
+        if expect_ok:
+            assert proc.returncode == 0, (label, proc.stderr)
+            assert (pf["status"], pf["reason"], pf["session_date"]) == ("skipped", "weekend", "2026-12-24"), (label, pf)
+        else:
+            assert proc.returncode != 0, (label, proc.stdout, proc.stderr)
+            assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), (label, pf)
+
+    s21 = [f"{2300 + i}" for i in range(21)]
+    csv21 = ",".join(f"{s}.TW" for s in s21)
+    # Frozen-base 100/105 (scope=21, cids=100, missing observed/record_count) must proceed & fail verifier.
+    _check("frozen_100_of_105", csv21, {
+        "date": "2026-12-24", "underlying_code": "2300", "snapshot_scope_mode": "scoped",
+        "snapshot_scope": s21, "snapshot_contract_ids": [f"ssf:A{i}:202701" for i in range(100)],
+    }, 100, expect_ok=False)
+    # Sliced 100/105 (record_count=105, cids=105, stored=100) must proceed & fail verifier.
+    _check("sliced_100_of_105", csv21, {
+        "date": "2026-12-24", "underlying_code": "2300", "snapshot_scope_mode": "scoped",
+        "snapshot_scope": s21, "snapshot_observed_underlyings": s21, "snapshot_empty_underlyings": [],
+        "snapshot_contract_ids": [f"ssf:A{i}:202701" for i in range(105)],
+        "snapshot_record_count": 105, "snapshot_market_date": "2026-12-24",
+    }, 100, expect_ok=False)
+    # Valid mixed coverage (2330 has 1 contract, 2317 legitimately empty).
+    _check("mixed_ok", "2330.TW,2317.TW", {
+        "date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701",
+        "snapshot_scope_mode": "scoped",
+        "snapshot_scope": ["2317", "2330"], "snapshot_observed_underlyings": ["2330"],
+        "snapshot_empty_underlyings": ["2317"], "snapshot_contract_ids": ["ssf:QFF:202701"],
+        "snapshot_contracts": ["QFF"], "snapshot_contract_underlyings": {"QFF": "2330"},
+        "snapshot_record_count": 1, "snapshot_market_date": "2026-12-24",
+    }, 1, expect_ok=True)
+    # Valid 2-symbol tombstone.
+    valid_tomb = {
+        "date": "2026-12-24", "underlying_code": "", "tombstone": True, "kind": "stock_future_tombstone",
+        "snapshot_scope_mode": "scoped", "snapshot_scope": ["2317", "2330"],
+        "snapshot_observed_underlyings": [], "snapshot_empty_underlyings": ["2317", "2330"],
+        "snapshot_contract_ids": [], "snapshot_contracts": [], "snapshot_contract_underlyings": {},
+        "snapshot_record_count": 1, "snapshot_market_date": "2026-12-24",
+    }
+    _check("tomb_ok", "2330.TW,2317.TW", valid_tomb, 1, expect_ok=True)
+    # Invalid tombstones & date conflict.
+    for label, patch_nr, stored in (
+        ("tomb_no_mdate", {k: v for k, v in valid_tomb.items() if k != "snapshot_market_date"}, 1),
+        ("tomb_bad_mdate", {**valid_tomb, "snapshot_market_date": "2026-12-23"}, 1),
+        ("tomb_nonempty_cids", {**valid_tomb, "snapshot_contract_ids": ["ssf:QFF:202701"]}, 1),
+        ("tomb_wrong_count", valid_tomb, 2),
+        ("tomb_missing_emp", {**valid_tomb, "snapshot_empty_underlyings": ["2330"]}, 1),
+        ("tomb_bad_kind", {**valid_tomb, "kind": "stock_future"}, 1),
+    ):
+        _check(label, "2330.TW,2317.TW", patch_nr, stored, expect_ok=False)
+    _check("mdate_conflict", "2330.TW,2317.TW", {
+        "date": "2026-12-24", "underlying_code": "2330", "snapshot_scope_mode": "scoped",
+        "snapshot_scope": ["2317", "2330"], "snapshot_observed_underlyings": ["2330"],
+        "snapshot_empty_underlyings": ["2317"], "snapshot_contract_ids": ["ssf:QFF:202701"],
+        "snapshot_record_count": 1, "snapshot_market_date": "2026-12-23",
+    }, 1, expect_ok=False)
+
+
+def test_offline_worst_case_external_request_ceilings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Count exact worst-case external requests routed through SourceProvisioningReconciler._fetch_for_requirement."""
+    from collections import Counter
+    from types import SimpleNamespace
+    from services.foundation import DeadLetterQueue
+    from services.source_ingestion import finmind_broker_backfill as fbb
+    from services.source_ingestion.configured import ConfiguredConnectorFetcher, JsonlConfiguredConnectorStore, JsonlConnectorScheduleStore
+    from services.source_ingestion.connectors import finmind_taiwan, taiwan_official
+    from services.source_ingestion.ingest_manager import IngestManager
+    from services.source_ingestion.persona_source_reconciler import SourceProvisioningReconciler, chip_profile_provider
+    from services.source_ingestion.scheduler import IngestionScheduler, JsonlIngestScheduleStore
+
+    monkeypatch.setattr(taiwan_official.time, "sleep", lambda _: None)
+
+    def _run_scheduler_count(label: str, connector, fetch_cfg: dict[str, Any], job_params: dict[str, Any]) -> None:
+        sdir = tmp_path / label
+        sdir.mkdir()
+        manager = IngestManager()
+        manager.register_connector(connector)
+        sched_store = JsonlIngestScheduleStore(sdir / "sched.jsonl")
+        conn_store = JsonlConfiguredConnectorStore(sdir / "connectors.jsonl")
+        conn_store.upsert_config(connector, fetch_cfg)
+        scheduler = IngestionScheduler(
+            manager=manager, store=sched_store, dead_letter_queue=DeadLetterQueue(sdir / "dlq.jsonl"),
+        )
+        assert scheduler.max_attempts == 2
+        fetcher = ConfiguredConnectorFetcher(conn_store)
+        res = scheduler.run_once(
+            connector_id=connector.connector_id,
+            fetch_batch=lambda wm: fetcher.fetch_batch(connector.connector_id, wm, trace_id=label, job_parameters=job_params),
+            trace_id=label,
+        )
+        assert res.run.status == "failed", (label, res.run.status)
+
+    rec_dir = tmp_path / "reconciler"
+    rec_dir.mkdir()
+    reconciler = SourceProvisioningReconciler(
+        manager=IngestManager(),
+        connector_store=JsonlConfiguredConnectorStore(rec_dir / "c.jsonl"),
+        schedule_store=JsonlConnectorScheduleStore(rec_dir / "s.jsonl"),
+    )
+
+    # 1. All 6 single-endpoint catch-up profiles routed through _fetch_for_requirement: 6 x (1 x 3 x 2) = 36.
+    single_profiles = (
+        ("tw-official-twse-margin-balances", "tw_margin_short_balance"),
+        ("tw-official-tpex-margin-balances", "tw_margin_short_balance"),
+        ("tw-official-tpex-institutional-flow", "tw_institutional_flow"),
+        ("tw-taifex-institutional-positions", "taifex_futures_chip"),
+        ("tw-taifex-put-call", "taifex_options_chip"),
+        ("tw-taifex-tx-daily", "taifex_tx_daily"),
+    )
+    single_total = 0
+    for cid, ds in single_profiles:
+        calls = Counter()
+
+        def _timeout(req, **kw):
+            calls[req.full_url.rsplit("/", 1)[-1]] += 1
+            raise TimeoutError("offline timeout")
+
+        monkeypatch.setattr(taiwan_official, "open_external_url", _timeout)
+        prov = chip_profile_provider(cid)
+        routed_fetch = reconciler._fetch_for_requirement(
+            prov.fetch_config(), connector_id=cid, requirement=SimpleNamespace(dataset=ds),
+        )
+        _run_scheduler_count(cid, prov.connector(), routed_fetch, {"dataset": ds})
+        assert sum(calls.values()) == 6 and len(calls) == 1, (cid, dict(calls))
+        single_total += sum(calls.values())
+    assert single_total == 36
+
+    # 2. TAIFEX SSF routed through _fetch_for_requirement: 5 endpoints x 3 official x 2 scheduler = 30 (combined 66).
+    ssf_calls = Counter()
+    ok_ssf_body = {
+        "SingleStockFuturesMargining": b'[{"Contract":"AAF","UnderlyingSecurityCode":"2330","Date":"20261224"}]',
+        "SingleStockFuturesETFMargining": b"[]",
+        "DailyMarketReportFut": b'[{"Date":"20261224","Contract":"AAF","ContractMonth(Week)":"202701","TradingSession":"\\u4e00\\u822c","SettlementPrice":"1000"}]',
+        "FinalSettlementPriceSSF": b"[]",
+    }
+
+    def _ssf_net(req, **kw):
+        import io
+        name = req.full_url.rsplit("/", 1)[-1]
+        ssf_calls[name] += 1
+        if name == "stockLists" or ssf_calls[name] % 3:
+            raise TimeoutError("offline timeout")
+        return io.BytesIO(ok_ssf_body[name])
+
+    monkeypatch.setattr(taiwan_official, "open_external_url", _ssf_net)
+    ssf_prov = taiwan_official.TaifexDerivativesChipAdapter(
+        connector_id="tw-taifex-futures-options-chip", dataset="taifex_ssf_contracts", contracts=("2330",), max_records=5000,
+    )
+    ssf_fetch = reconciler._fetch_for_requirement(
+        ssf_prov.fetch_config(), connector_id="tw-taifex-futures-options-chip",
+        requirement=SimpleNamespace(dataset="taifex_ssf_contracts"),
+    )
+    _run_scheduler_count("ssf", ssf_prov.connector(), ssf_fetch, {"dataset": "taifex_ssf_contracts", "contracts": ["2330"]})
+    assert len(ssf_calls) == 5 and set(ssf_calls.values()) == {6} and sum(ssf_calls.values()) == 30, dict(ssf_calls)
+    assert single_total + sum(ssf_calls.values()) == 66
+
+    # 3. FinMind broker general scheduler path: 25 symbols x 1 x 2 scheduler attempts = 50.
+    fm_calls: list[str] = []
+
+    def _empty_broker(self, symbol: str, date: str):
+        fm_calls.append(symbol)
+        return {"msg": "success", "status": 200, "data": []}, {}
+
+    monkeypatch.setenv("FINMIND_API_TOKEN", "offline-test-token")
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "finmind_data"))
+    monkeypatch.setattr(finmind_taiwan.FinMindLiveFetcher, "fetch_broker_report", _empty_broker)
+    fm_prov = finmind_taiwan.FinMindTaiwanBrokerDailyReportAdapter(connector_id="tw-finmind-broker-daily-report")
+    fm_syms = [f"{2300 + i}" for i in range(25)]
+    _run_scheduler_count(
+        "finmind_25", fm_prov.connector(),
+        {**fm_prov.fetch_config(), "max_records": 500, "request": {"dataset": "tw_broker_top", "symbols": fm_syms}},
+        {"dataset": "tw_broker_top", "symbols": fm_syms, "run_date": "2026-12-24"},
+    )
+    assert len(fm_calls) == 50, len(fm_calls)
+
+    # 4. FinMind broker whole-market per-symbol offline simulation (fake clock): 480s->297<=320, 2400s->1577<=1600.
+    class _FakeClock:
+        def __init__(self):
+            self.t = 0.0
+        def now(self):
+            return datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc) + timedelta(seconds=self.t)
+        def monotonic(self):
+            return self.t
+        def sleep(self, s):
+            self.t += s
+
+    class _CountingFetcher(finmind_taiwan.FinMindLiveFetcher):
+        def __init__(self):
+            super().__init__()
+            self.count = 0
+        def resolve_token(self):
+            return "offline-test-token"
+        def fetch_broker_report(self, symbol: str, day: str):
+            self.count += 1
+            return {"status": 200, "data": [
+                {"stock_id": symbol, "date": day, "securities_trader": "甲", "buy": 1000, "sell": 0},
+                {"stock_id": symbol, "date": day, "securities_trader": "乙", "buy": 0, "sell": 1000},
+            ]}, {"http_status": 200}
+
+    universe = {f"{1101 + i}" for i in range(2000)}
+    for wall, ceiling in ((480.0, 320), (2400.0, 1600)):
+        clk = _FakeClock()
+        f = _CountingFetcher()
+        monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / f"wm_budget_{int(wall)}"))
+        res = fbb.run_whole_market_session(
+            market_data_root=tmp_path / f"wm_{int(wall)}", trade_date="2026-12-24", fetcher=f,
+            expected_symbols=universe, now=clk.now, monotonic=clk.monotonic, sleep=clk.sleep,
+            max_wall_seconds=wall,
+        )
+        assert res["requests_made"] == f.count <= ceiling, (wall, res["requests_made"], ceiling)
+
+
+def test_r1_cross_boundary_session_selection_clock_propagation(tmp_path: Path) -> None:
+    """Codex2 R1 Finding 1: preflight at 12/25 06:49:59 vs refresh_started_at 06:50:00 keeps 2026-12-23."""
+    script = _deploy_script_text()
+    prepare_body = script.split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
+    selected_at = "2026-12-24T22:49:59Z"  # 2026-12-25 06:49:59+08:00
+    started_at = "2026-12-24T22:50:00Z"   # 2026-12-25 06:50:00+08:00 (past 06:50 boundary!)
+    snap = _preflight_snapshot("2026-12-24", calendar_day="2026-12-25")
+    pf = _run_preflight_script(
+        False, datetime.fromisoformat(selected_at), snap,
+        profile=("tw-taifex-futures-options-chip", "taifex_ssf_contracts"), readback={"connectors": []}, active_symbols="2330.TW",
+    )
+    assert (pf["status"], pf["session_date"]) == ("proceed", "2026-12-23"), pf
+
+    for server_run_date, expect_ok in (("2026-12-23", True), ("2026-12-24", False)):
+        posted = []
+        def _urlopen(req, *, timeout=30.0, _rd=server_run_date):
+            body = json.loads(req.data.decode("utf-8")) if req.data else {}
+            posted.append({"path": urllib.parse.urlparse(req.full_url).path, "body": body})
+            resp = MagicMock()
+            if req.full_url.endswith("/frontier"):
+                resp.__enter__.return_value.read.return_value = b'{"frontier":[]}'
+            elif req.full_url.endswith("/active-universe/schedule"):
+                payload = {"enqueued_items": [{"frontier_id": "fr-ssf-cross", "connector_id": "tw-taifex-futures-options-chip", "job_parameters": {"dataset": "taifex_ssf_contracts", "contracts": ["2330"], "run_date": _rd}}]}
+                resp.__enter__.return_value.read.return_value = json.dumps(payload).encode("utf-8")
+            else:
+                resp.__enter__.return_value.read.return_value = b"{}"
+            return resp
+        with patch("urllib.request.urlopen", side_effect=_urlopen):
+            proc = _exec_embedded_python(
+                prepare_body, ["tw-taifex-futures-options-chip", "taifex_ssf_contracts", "2330.TW"],
+                env={"SOURCE_INGEST_API_URL": "http://prepare.test", "SOURCE_INGEST_CONTROLLER_TOKEN": "t", "SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT": selected_at},
+                label="r1-prepare-cross", fixed_now=started_at,
+            )
+        sched_post = next(p["body"] for p in posted if p["path"].endswith("/active-universe/schedule"))
+        assert sched_post["run_date"] == "2026-12-23"
+        assert (proc.returncode == 0) is expect_ok, (server_run_date, proc.stderr)
+
+    # Shell wiring check: run extracted bounded-refresh clock flow with stub date advancing 06:49:59 -> 06:50:00.
+    assert 'local bounded_session_selected_at="${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-${PANTHEON_REFRESH_PREFLIGHT_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}}"' in script
+    assert '-e SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${bounded_session_selected_at}"' in script
+    fn_start = script.index("execute_bounded_source_refresh_entrypoint() {")
+    fn_end = script.index("\nassert_bff_source_sha() {", fn_start)
+    shell_log = tmp_path / "clock_trace.log"
+    clock_state = tmp_path / "clock_count"
+    clock_state.write_text("0", encoding="utf-8")
+    harness = f"""set -euo pipefail
+export SOURCE_INGEST_BOUNDED_CONNECTOR_ID="tw-taifex-futures-options-chip"
+export SOURCE_INGEST_BOUNDED_DATASET="taifex_ssf_contracts"
+export SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS="30"
+export SOURCE_INGEST_API_URL="http://127.0.0.1:18097"
+export PANTHEON_DEV_COMPOSE_PROFILES="source-ingest-scheduler"
+export GIT_SHA="gitsha1"
+LOG="{shell_log}"
+CFILE="{clock_state}"
+date() {{
+  if [[ "${{1:-}}" == "-u" ]]; then
+    n="$(cat "$CFILE")"; echo $((n + 1)) > "$CFILE"
+    if (( n == 0 )); then echo "{selected_at}"; else echo "{started_at}"; fi
+  else command date "$@"; fi
+}}
+info() {{ :; }}
+error() {{ echo "$*" >&2; exit 1; }}
+sleep() {{ :; }}
+validate_source_refresh_profile() {{ :; }}
+curl_with_retry() {{ :; }}
+resolve_bounded_source_refresh_active_symbols() {{ SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS="2330.TW"; }}
+check_taiwan_refresh_preflight() {{ echo "PREFLIGHT=$bounded_session_selected_at" >> "$LOG"; echo '{{"status":"proceed","reason":"dataset_missing","session_date":"2026-12-23"}}'; }}
+recover_bounded_source_refresh_dlq() {{ :; }}
+prepare_bounded_source_refresh_dataset() {{ echo "PREPARE=$bounded_session_selected_at" >> "$LOG"; }}
+manage_source_ingest_refresh_runtime() {{ :; }}
+remove_source_ingest_compose_leftovers() {{ :; }}
+verify_source_ingest_container_counts() {{ :; }}
+wait_for_bounded_source_refresh_service() {{ :; }}
+verify_bounded_source_refresh_readback() {{ echo "VERIFY_ARG=$1 SELECTED=$bounded_session_selected_at" >> "$LOG"; }}
+docker() {{
+  case "$*" in
+    "compose -p pantheon -f docker-compose.yml ps -q source-ingest") echo cid-src ;;
+    "inspect --format {{{{.Image}}}} cid-src") echo sha256:{'a' * 64} ;;
+    "compose -p pantheon -f docker-compose.yml images -q source-ingest") echo {'a' * 64} ;;
+    "inspect --format {{{{json .Config.Env}}}} cid-src") echo '["A=1"]' ;;
+    "compose -p pantheon -f docker-compose.yml ps --status running -q "*) echo steady-1 ;;
+    "inspect --format {{{{json .Config.Env}}}} steady-1") echo '["PANTHEON_TENANT_ID=t","PANTHEON_ENV=dev","GIT_SHA=gitsha1","SOURCE_INGEST_CONTROLLER_MODE=reconcile_only"]' ;;
+    "compose -p pantheon -f docker-compose.yml build "*) : ;;
+    "inspect --format {{{{.Id}}}} pantheon-source-ingest-agora-projector:latest") echo img-p ;;
+    "inspect --format "*image.revision*" img-p") echo gitsha1 ;;
+    *" run -d --no-deps "*) echo "CONTROLLER=$*" >> "$LOG" ;;
+  esac
+}}
+{script[fn_start:fn_end]}
+execute_bounded_source_refresh_entrypoint "false" "" "false"
+"""
+    sh_proc = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, timeout=30, check=False)
+    assert sh_proc.returncode == 0, sh_proc.stderr + sh_proc.stdout
+    trace = shell_log.read_text(encoding="utf-8")
+    assert f"PREFLIGHT={selected_at}" in trace, trace
+    assert f"PREPARE={selected_at}" in trace, trace
+    assert f"SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT={selected_at}" in trace, trace
+    assert f"VERIFY_ARG={started_at} SELECTED={selected_at}" in trace, trace
+
+    # Terminal verifier accepts 12/23 with fresh receipt (>=06:50:00) and rejects stale receipt (<06:50:00).
+    meta_1223 = {"date": "2026-12-23", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "normalized_row": {
+        "date": "2026-12-23", "price_date": "2026-12-23", "underlying_code": "2330", "contract_id": "ssf:QFF:202701",
+        "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"], "snapshot_observed_underlyings": ["2330"],
+        "snapshot_empty_underlyings": [], "snapshot_contract_ids": ["ssf:QFF:202701"],
+        "snapshot_contracts": ["QFF"], "snapshot_contract_underlyings": {"QFF": "2330"},
+        "snapshot_record_count": 1, "snapshot_market_date": "2026-12-23", "raw_market_row": {"Date": "20261223"},
+    }}
+    ok = _run_embedded_readback_verifier(
+        tmp_path / "ok", started=started_at, selected_at=selected_at, record_meta=meta_1223,
+        receipt_at_override="2026-12-24T22:50:05Z", source_id="tw-taifex:taifex_ssf_contracts:QFF:202701:abc",
+    )
+    assert ok.returncode == 0, ok.stderr
+    stale = _run_embedded_readback_verifier(
+        tmp_path / "stale", started=started_at, selected_at=selected_at, record_meta=meta_1223,
+        receipt_at_override="2026-12-24T22:49:59Z", source_id="tw-taifex:taifex_ssf_contracts:QFF:202701:abc",
+    )
+    assert stale.returncode != 0
+
+
+def test_r1_ssf_and_taifex_readback_tampering_rejected(tmp_path: Path) -> None:
+    """Codex2 R1 Finding 3: raw/price/as_of date mismatch, replaced contract_id, inflated obs, and 3 TAIFEX profiles."""
+    script = _deploy_script_text()
+    body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    shared_helpers = _shared_tw_refresh_helpers_py(script)
+    now_tpe = datetime.fromisoformat("2026-12-26T08:25:00+08:00")
+    started_iso = "2026-12-26T00:25:00Z"
+    finished_iso = "2026-12-26T00:27:00Z"
+    snap = _preflight_snapshot("2026-12-24", calendar_day="2026-12-26")
+
+    base_nr = {
+        "date": "2026-12-24", "price_date": "2026-12-24", "underlying_code": "2330",
+        "contract_id": "ssf:QFF:202701", "snapshot_scope_mode": "scoped",
+        "snapshot_scope": ["2330"], "snapshot_observed_underlyings": ["2330"],
+        "snapshot_empty_underlyings": [], "snapshot_contract_ids": ["ssf:QFF:202701"],
+        "snapshot_contracts": ["QFF"], "snapshot_contract_underlyings": {"QFF": "2330"},
+        "snapshot_record_count": 1, "snapshot_market_date": "2026-12-24",
+        "raw_market_row": {"Date": "20261224"},
+    }
+    cases = [
+        ("raw_date_stale", "2330.TW", {"date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "normalized_row": {**base_nr, "raw_market_row": {"Date": "20261223"}}}, 1),
+        ("price_date_stale", "2330.TW", {"date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "price_date": "2026-12-23", "normalized_row": {**base_nr, "price_date": "2026-12-23"}}, 1),
+        ("as_of_date_stale", "2330.TW", {"date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "as_of_date": "2026-12-23", "normalized_row": base_nr}, 1),
+        ("replaced_cid", "2330.TW", {"date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "normalized_row": {**base_nr, "snapshot_contract_ids": ["ssf:OTHER:202701"]}}, 1),
+        ("one_cid_two_obs", "2330.TW,2317.TW", {"date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "normalized_row": {**base_nr, "snapshot_scope": ["2317", "2330"], "snapshot_observed_underlyings": ["2317", "2330"]}}, 1),
+        ("two_months_one_contract_two_obs", "2330.TW,2317.TW", {"date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "normalized_row": {**base_nr, "snapshot_scope": ["2317", "2330"], "snapshot_observed_underlyings": ["2317", "2330"], "snapshot_contract_ids": ["ssf:QFF:202701", "ssf:QFF:202702"], "snapshot_record_count": 2}}, 2),
+    ]
+    for label, syms, meta, cnt in cases:
+        vdir = tmp_path / label
+        vdir.mkdir()
+        proc = _run_embedded_readback_verifier(
+            vdir, started=started_iso, record_meta=meta, symbols=syms, normalized_count=cnt,
+            source_id="tw-taifex:taifex_ssf_contracts:QFF:202701:abc",
+        )
+        assert proc.returncode != 0, (label, proc.stdout)
+        rb = {"connectors": [{
+            "connector_id": "tw-taifex-futures-options-chip",
+            "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-ssf-1", "finished_at": finished_iso, "normalized_count": cnt}, "source_timestamp_status": "valid", "status": "fresh"},
+            "latest_source_record": {
+                "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202701:abc", "status": "normalized",
+                "metadata": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1", **meta},
+                "provenance": {"source_ingest_run_id": "run-ssf-1", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+            },
+        }]}
+        pf = _run_preflight_script(False, now_tpe, snap, profile=("tw-taifex-futures-options-chip", "taifex_ssf_contracts"), readback=rb, active_symbols=syms)
+        assert pf["status"] == "proceed", (label, pf)
+
+    # Independent ingest_job.run_date=2026-12-24 with stored/raw 2026-12-23 stays accepted for 2026-12-23.
+    ok_indep = _run_embedded_readback_verifier(
+        tmp_path / "indep_run_date", started="2026-12-24T22:49:59Z", selected_at="2026-12-24T22:49:59Z",
+        record_meta={"date": "2026-12-23", "underlying_code": "2330", "contract_id": "ssf:QFF:202701", "ingest_job": {"run_date": "2026-12-24"}, "normalized_row": {
+            **base_nr, "date": "2026-12-23", "price_date": "2026-12-23", "snapshot_market_date": "2026-12-23", "raw_market_row": {"Date": "20261223"},
+        }},
+        source_id="tw-taifex:taifex_ssf_contracts:QFF:202701:abc",
+    )
+    assert ok_indep.returncode == 0, ok_indep.stderr
+
+    # Other 3 TAIFEX profiles: raw_row.Date mismatch, mismatched run, normalized_count=0 must all be rejected.
+    for cid, ds, sh in (
+        ("tw-taifex-institutional-positions", "taifex_futures_chip", "tw_taifex_futures_chip.v1"),
+        ("tw-taifex-put-call", "taifex_options_chip", "tw_taifex_options_chip.v1"),
+        ("tw-taifex-tx-daily", "taifex_tx_daily", "tw_taifex_tx_daily.v1"),
+    ):
+        for mut, meta_ov, prov_ov, cnt in (
+            ("raw_stale", {"normalized_row": {"date": "2026-12-24", "raw_row": {"Date": "20261223"}}}, {}, 1),
+            ("diff_run", {"normalized_row": {"date": "2026-12-24", "raw_row": {"Date": "20261224"}}}, {"source_ingest_run_id": "other-run"}, 1),
+            ("zero_cnt", {"normalized_row": {"date": "2026-12-24", "raw_row": {"Date": "20261224"}}}, {}, 0),
+        ):
+            rb = _chip_readback_record(cid, ds, "tw-taifex", sh, "TAIFEX", "2026-12-24", observed_at=finished_iso,
+                                       meta_extra=meta_ov, prov_extra=prov_ov,
+                                       freshness_extra={"latest_receipt": {"ingest_run_id": "run-2026-12-24", "finished_at": finished_iso, "normalized_count": cnt}})
+            pf = _run_preflight_script(False, now_tpe, snap, profile=(cid, ds), readback=rb)
+            assert pf["status"] == "proceed", (cid, mut, pf)
+            tdir = tmp_path / f"{cid}_{mut}"
+            tdir.mkdir()
+            (tdir / "receipts.json").write_text(json.dumps({"receipts": [{
+                "connector_id": cid, "status": "completed", "typed_failure": None,
+                "source_timestamp": finished_iso, "source_timestamp_status": "valid",
+                "finished_at": finished_iso, "ingest_run_id": "run-2026-12-24", "normalized_count": cnt,
+            }]}))
+            (tdir / "readback.json").write_text(json.dumps(rb))
+            (tdir / "projection.json").write_text("{}")
+            proc = _exec_embedded_python(
+                body, [cid, started_iso, str(tdir / "receipts.json"), str(tdir / "readback.json"), str(tdir / "projection.json"), "2330.TW", ds],
+                env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers}, label=f"v_{cid}_{mut}",
+            )
+            assert proc.returncode != 0, (cid, mut, proc.stdout)
+
+
+def test_r1_full_market_published_early_and_missing_listed_coverage(tmp_path: Path) -> None:
+    """Codex2 R1 Finding 4: published_early 1/1321 and missing provider_listed_count must fail closed."""
+    script = _deploy_script_text()
+    body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    shared_helpers = _shared_tw_refresh_helpers_py(script)
+    cid, ds = "tw-official-twse-margin-balances", "tw_margin_short_balance"
+    early_now = datetime.fromisoformat("2026-12-24T20:00:00+08:00")
+    started_iso = early_now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    finished_iso = (early_now + timedelta(minutes=1)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    snap = _preflight_snapshot("2026-12-24", calendar_day="2026-12-24")
+
+    for label, listed, stored, expect_ok in (
+        ("early_1_of_1321", 1321, 1, False),
+        ("early_no_listed", None, 1321, False),
+        ("early_1321_of_1321", 1321, 1321, True),
+    ):
+        meta: dict[str, Any] = {"dataset": ds, "schema_hash": "tw_margin_short_balance.v1", "venue": "TWSE", "date": "2026-12-24",
+                                "normalized_row": {"date": "2026-12-24", "payload_raw_dates": {"Date": "1151224"}}}
+        if listed is not None:
+            meta["provider_listed_count"] = listed
+        rb = {"connectors": [{"connector_id": cid,
+            "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-e", "finished_at": finished_iso, "normalized_count": stored}, "source_timestamp_status": "valid", "status": "fresh"},
+            "latest_source_record": {"source_id": f"tw-official:{ds}:TWSE:2330:1", "status": "normalized", "metadata": meta,
+                                     "provenance": {"source_ingest_run_id": "run-e", "dataset": ds, "schema_hash": "tw_margin_short_balance.v1"}}}]}
+        tdir = tmp_path / label
+        tdir.mkdir()
+        rb, rc = _with_run_evidence(rb, {"receipts": [{
+            "connector_id": cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso,
+            "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-e", "normalized_count": stored,
+        }]})
+        (tdir / "receipts.json").write_text(json.dumps(rc))
+        (tdir / "readback.json").write_text(json.dumps(rb))
+        (tdir / "projection.json").write_text("{}")
+        proc = _exec_embedded_python(
+            body, [cid, started_iso, str(tdir / "receipts.json"), str(tdir / "readback.json"), str(tdir / "projection.json"), "2330.TW", ds],
+            env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers}, label=label,
+        )
+        assert (proc.returncode == 0) is expect_ok, (label, proc.stdout, proc.stderr)
+        pf = _run_preflight_script(False, early_now, snap, profile=(cid, ds), readback=rb)
+        assert (pf["status"] == "noop") is expect_ok, (label, pf)
+
+
+def test_r1_finmind_broker_per_record_symbol_and_date_validation(tmp_path: Path) -> None:
+    """Codex2 R1 Finding 5: stale 2317 record cannot pass via tampered batch refresh_coverage claiming both 12/24."""
+    script = _deploy_script_text()
+    body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    shared_helpers = _shared_tw_refresh_helpers_py(script)
+    cid, ds = "tw-finmind-broker-daily-report", "tw_broker_top"
+    now_tpe = datetime.fromisoformat("2026-12-26T08:25:00+08:00")
+    started_iso = "2026-12-26T00:25:00Z"
+    finished_iso = "2026-12-26T00:26:00Z"
+    tampered_cov = {"status": "complete", "trade_date": "2026-12-24", "covered_symbols": ["2330", "2317"], "missing_symbols": []}
+    records = [
+        {"connector_id": cid, "source_id": "finmind-broker-top:2330:2026-12-24:buy:a",
+         "metadata": {"symbol": "2330", "trade_date": "2026-12-24", "source_ingest_run_id": "run-fm", "refresh_coverage": tampered_cov}},
+        {"connector_id": cid, "source_id": "finmind-broker-top:2317:2026-12-23:buy:b",
+         "metadata": {"symbol": "2317", "trade_date": "2026-12-23", "source_ingest_run_id": "run-fm", "refresh_coverage": tampered_cov}},
+    ]
+    rb = {"connectors": [{"connector_id": cid,
+        "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-fm", "finished_at": finished_iso}, "source_timestamp_status": "valid", "status": "fresh"},
+        "latest_source_record": {"source_id": "finmind-broker-top:2330:2026-12-24:buy:a", "status": "normalized",
+            "metadata": {"dataset": ds, "date": "2026-12-24", "trade_date": "2026-12-24", "source_ingest_run_id": "run-fm"},
+            "provenance": {"dataset": ds, "trade_date": "2026-12-24", "source_ingest_run_id": "run-fm"}}}]}
+    pf = _run_preflight_script(
+        False, now_tpe, _preflight_snapshot("2026-12-24", calendar_day="2026-12-26"),
+        profile=(cid, ds), readback=rb, source_records=records, active_symbols="2330.TW,2317.TW",
+    )
+    assert (pf["status"], pf["reason"], pf["missing_symbols"]) == ("proceed", "coverage_incomplete", ["2317"]), pf
+
+    (tmp_path / "receipts.json").write_text(json.dumps({"receipts": [{
+        "connector_id": cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso,
+        "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-fm",
+    }]} | {"receipts": _finmind_batch_evidence([{
+        "connector_id": cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso,
+        "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-fm",
+    }], records)}))
+    (tmp_path / "readback.json").write_text(json.dumps(_with_latest_batch_state(
+        rb, json.loads((tmp_path / "receipts.json").read_text())["receipts"])))
+    (tmp_path / "projection.json").write_text("{}")
+    (tmp_path / "records.json").write_text(json.dumps({"source_records": records}))
+    proc = _exec_embedded_python(
+        body, [cid, started_iso, str(tmp_path / "receipts.json"), str(tmp_path / "readback.json"), str(tmp_path / "projection.json"), "2330.TW,2317.TW", ds],
+        env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers, "FINMIND_SOURCE_RECORDS_PATH": str(tmp_path / "records.json")},
+        label="r1-fm-verify",
+    )
+    assert proc.returncode != 0 and "2317" in proc.stderr, proc.stderr
+
+
+def test_r2_tombstone_contract_evidence_non_ssf_missing_date_event_conflict_and_failed_receipt(tmp_path: Path) -> None:
+    """Codex2 R2 Finding 2: reject tombstone contract evidence, available_time-only body-dated profiles, event_time conflicts, and failed latest_receipt."""
+    from services.source_ingestion.chip_publication_schedule import CHIP_PUBLICATION_SCHEDULES
+
+    script = _deploy_script_text()
+    body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    shared_helpers = _shared_tw_refresh_helpers_py(script)
+    now_tpe = datetime.fromisoformat("2026-12-26T08:25:00+08:00")
+    started_iso = "2026-12-26T00:25:00Z"
+    finished_iso = "2026-12-26T00:26:00Z"
+    snap = _preflight_snapshot("2026-12-24", calendar_day="2026-12-26")
+
+    # 1. Real tombstone mutated with AAF:202701 contract evidence must fail both verifier and preflight.
+    tomb_bad = {
+        "date": "2026-12-24", "underlying_code": "", "contract_id": "ssf:AAF:202701",
+        "normalized_row": {
+            "date": "2026-12-24", "underlying_code": "", "tombstone": True, "kind": "stock_future_tombstone",
+            "contract_id": "ssf:AAF:202701", "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"],
+            "snapshot_observed_underlyings": [], "snapshot_empty_underlyings": ["2330"],
+            "snapshot_contract_ids": [], "snapshot_contracts": ["AAF"],
+            "snapshot_contract_underlyings": {"AAF": "2330"},
+            "snapshot_record_count": 1, "snapshot_market_date": "2026-12-24",
+        },
+    }
+    v_tomb = tmp_path / "tomb_bad"
+    v_tomb.mkdir()
+    sid_bad = "tw-taifex:taifex_ssf_contracts:AAF:202701:abc"
+    p_tomb = _run_embedded_readback_verifier(
+        v_tomb, started=started_iso, record_meta=tomb_bad, symbols="2330.TW",
+        freshness_payload={"last_success_at": finished_iso}, normalized_count=1, source_id=sid_bad,
+    )
+    assert p_tomb.returncode != 0, p_tomb.stdout
+    rb_tomb = {"connectors": [{
+        "connector_id": "tw-taifex-futures-options-chip",
+        "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-t", "finished_at": finished_iso, "normalized_count": 1}, "source_timestamp_status": "valid", "status": "fresh"},
+        "latest_source_record": {
+            "source_id": sid_bad, "status": "normalized",
+            "metadata": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1", **tomb_bad},
+            "provenance": {"source_ingest_run_id": "run-t", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+        },
+    }]}
+    pf_tomb = _run_preflight_script(False, now_tpe, snap, profile=("tw-taifex-futures-options-chip", "taifex_ssf_contracts"), readback=rb_tomb, active_symbols="2330.TW")
+    assert pf_tomb["status"] == "proceed", pf_tomb
+
+    # 2. Body-dated non-SSF profiles (2 TPEx + 3 TAIFEX) with ONLY available_time=2026-12-26T00:26Z must fail both.
+    body_dated_non_ssf = [cid for cid, sch in CHIP_PUBLICATION_SCHEDULES.items() if sch.body_date_field is not None and cid != "tw-taifex-futures-options-chip"]
+    assert len(body_dated_non_ssf) == 5
+    for cid in body_dated_non_ssf:
+        sch = CHIP_PUBLICATION_SCHEDULES[cid]
+        ds = sch.dataset
+        prof = __import__("services.source_ingestion.connector_definitions", fromlist=["TW_CHIP_REFRESH_PROFILES"]).TW_CHIP_REFRESH_PROFILES[cid]
+        prefix = "tw-taifex" if prof["base"] == "tw-taifex-futures-options-chip" else "tw-official"
+        venue = (prof.get("venues") or ["TAIFEX"])[0]
+        rb_only_at = {"connectors": [{
+            "connector_id": cid,
+            "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-at", "finished_at": finished_iso, "normalized_count": 10}, "source_timestamp_status": "valid", "status": "fresh"},
+            "latest_source_record": {
+                "source_id": f"{prefix}:{ds}:{venue}:2330:h1", "status": "normalized",
+                "metadata": {"dataset": ds, "schema_hash": prof["schema_hash"], "venue": venue, "available_time": finished_iso, "provider_listed_count": 10, "normalized_row": {}},
+                "provenance": {"dataset": ds, "schema_hash": prof["schema_hash"], "source_ingest_run_id": "run-at", "available_time": finished_iso},
+            },
+        }]}
+        pf_at = _run_preflight_script(False, now_tpe, snap, profile=(cid, ds), readback=rb_only_at, active_symbols="2330.TW")
+        assert pf_at["status"] == "proceed", (cid, pf_at)
+        vd = tmp_path / f"only_at_{cid}"
+        vd.mkdir()
+        (vd / "receipts.json").write_text(json.dumps({"receipts": [{"connector_id": cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso, "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-at", "normalized_count": 10}]}))
+        (vd / "readback.json").write_text(json.dumps(rb_only_at))
+        (vd / "projection.json").write_text("{}")
+        pr_at = _exec_embedded_python(body, [cid, started_iso, str(vd / "receipts.json"), str(vd / "readback.json"), str(vd / "projection.json"), "2330.TW", ds], env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers}, label=f"r2-at-{cid}")
+        assert pr_at.returncode != 0, (cid, pr_at.stdout)
+
+    # 3. All 7 chip profiles with 2026-12-24 date + conflicting event_time=2026-12-23 must fail both.
+    profiles = __import__("services.source_ingestion.chip_publication_schedule", fromlist=["OFFICIAL_CHIP_REFRESH_PROFILES"]).OFFICIAL_CHIP_REFRESH_PROFILES
+    for cid, sch in CHIP_PUBLICATION_SCHEDULES.items():
+        ds = sch.dataset
+        prof = profiles[cid]
+        prefix = "tw-taifex" if prof["base"] == "tw-taifex-futures-options-chip" else "tw-official"
+        venue = (prof.get("venues") or ["TAIFEX"])[0]
+        extra_meta = (
+            {"underlying_code": "2330", "contract_id": "ssf:QFF:202701", "normalized_row": {
+                "date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701",
+                "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"], "snapshot_observed_underlyings": ["2330"],
+                "snapshot_empty_underlyings": [], "snapshot_contract_ids": ["ssf:QFF:202701"],
+                "snapshot_contracts": ["QFF"], "snapshot_contract_underlyings": {"QFF": "2330"},
+                "snapshot_record_count": 1, "snapshot_market_date": "2026-12-24",
+            }}
+            if cid == "tw-taifex-futures-options-chip"
+            else {"normalized_row": {"date": "2026-12-24"}}
+        )
+        sid = f"{prefix}:{ds}:QFF:202701:h1" if cid == "tw-taifex-futures-options-chip" else f"{prefix}:{ds}:{venue}:2330:h1"
+        rb_ev = {"connectors": [{
+            "connector_id": cid,
+            "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-ev", "finished_at": finished_iso, "normalized_count": 1}, "source_timestamp_status": "valid", "status": "fresh"},
+            "latest_source_record": {
+                "source_id": sid, "status": "normalized",
+                "metadata": {"dataset": ds, "schema_hash": prof["schema_hash"], "venue": venue, "date": "2026-12-24", "event_time": "2026-12-23T00:00:00Z", "provider_listed_count": 1, **extra_meta},
+                "provenance": {"dataset": ds, "schema_hash": prof["schema_hash"], "source_ingest_run_id": "run-ev", "trade_date": "2026-12-24", "event_time": "2026-12-23T00:00:00Z"},
+            },
+        }]}
+        pf_ev = _run_preflight_script(False, now_tpe, snap, profile=(cid, ds), readback=rb_ev, active_symbols="2330.TW")
+        assert pf_ev["status"] == "proceed", (cid, pf_ev)
+        vd = tmp_path / f"ev_conflict_{cid}"
+        vd.mkdir()
+        (vd / "receipts.json").write_text(json.dumps({"receipts": [{"connector_id": cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso, "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-ev", "normalized_count": 1}]}))
+        (vd / "readback.json").write_text(json.dumps(rb_ev))
+        (vd / "projection.json").write_text("{}")
+        pr_ev = _exec_embedded_python(body, [cid, started_iso, str(vd / "receipts.json"), str(vd / "readback.json"), str(vd / "projection.json"), "2330.TW", ds], env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers}, label=f"r2-ev-{cid}")
+        assert pr_ev.returncode != 0, (cid, pr_ev.stdout)
+
+    # 4. latest_receipt.status="failed" with positive same-run normalized_count must proceed in preflight.
+    rb_failed = {"connectors": [{
+        "connector_id": "tw-taifex-put-call",
+        "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-f", "status": "failed", "finished_at": finished_iso, "normalized_count": 5}, "source_timestamp_status": "valid", "status": "fresh"},
+        "latest_source_record": {
+            "source_id": "tw-taifex:taifex_options_chip:TXO:ALL:h1", "status": "normalized",
+            "metadata": {"dataset": "taifex_options_chip", "schema_hash": "tw_taifex_options_chip.v1", "date": "2026-12-24"},
+            "provenance": {"dataset": "taifex_options_chip", "schema_hash": "tw_taifex_options_chip.v1", "source_ingest_run_id": "run-f", "trade_date": "2026-12-24"},
+        },
+    }]}
+    pf_failed = _run_preflight_script(False, now_tpe, snap, profile=("tw-taifex-put-call", "taifex_options_chip"), readback=rb_failed, active_symbols="2330.TW")
+    assert (pf_failed["status"], pf_failed["reason"]) == ("proceed", "coverage_incomplete"), pf_failed
+
+
+def test_r2_prepare_rejects_empty_enqueued_and_real_queue_claim_order(tmp_path: Path) -> None:
+    """Codex2 R2 Finding 3: empty enqueued+skipped fails; real JsonlIngestScheduleStore 12/24-before-12/23 blocked."""
+    from services.source_ingestion.scheduler import JsonlIngestScheduleStore
+    from services.source_ingestion import controller_worker as cw
+
+    prepare_body = _deploy_script_text().split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
+    cid, ds = "tw-taifex-futures-options-chip", "taifex_ssf_contracts"
+
+    # Empty enqueued + skipped connector-disabled must fail closed.
+    def _urlopen_disabled(req, *, timeout=30.0):
+        resp = MagicMock()
+        if req.full_url.endswith("/active-universe/schedule"):
+            resp.__enter__.return_value.read.return_value = json.dumps({"enqueued": [], "skipped": [{"connector_id": cid, "reason": "connector-disabled"}]}).encode("utf-8")
+        else:
+            resp.__enter__.return_value.read.return_value = b"{}"
+        return resp
+
+    with patch("urllib.request.urlopen", side_effect=_urlopen_disabled):
+        proc = _exec_embedded_python(
+            prepare_body, [cid, ds, "2330.TW"],
+            env={"SOURCE_INGEST_API_URL": "http://prepare.test", "SOURCE_INGEST_CONTROLLER_TOKEN": "t", "SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT": "2026-12-24T22:49:30Z"},
+            label="r2-prepare-disabled", fixed_now="2026-12-24T22:49:30Z",
+        )
+    assert proc.returncode != 0 and "skipped" in proc.stderr, proc.stderr
+
+    # Real JsonlIngestScheduleStore: enqueue 12/24 (strictly earlier available_at) then 12/23 at 06:49:30 Taipei.
+    store = JsonlIngestScheduleStore(tmp_path / "sched.jsonl")
+    f24 = store.enqueue_frontier(connector_id=cid, available_at="2026-12-24T22:49:29Z", job_parameters={"dataset": ds, "contracts": ["2330"], "run_date": "2026-12-24"})
+    f23 = store.enqueue_frontier(connector_id=cid, available_at="2026-12-24T22:49:30Z", job_parameters={"dataset": ds, "contracts": ["2330"], "run_date": "2026-12-23"})
+    frontier_payload = {"frontier": [f.to_dict() for f in store.list_frontier()]}
+    assert [f.frontier_id for f in store.list_frontier()][0] == f24.frontier_id
+
+    # Pre-schedule frontier guard blocks wrong-day queue head before run_schedule_tick claims anything.
+    with pytest.raises(cw.ControllerTickError, match="next claimable"):
+        cw._validate_expected_frontier_queue_head(
+            frontier_items=frontier_payload["frontier"],
+            exclusive_connector_ids=[cid],
+            expected_frontier_ids=[f23.frontier_id],
+            expected_run_date="2026-12-23",
+            max_concurrency=1,
+            now_dt=datetime.fromisoformat("2026-12-24T22:49:35+00:00"),
+        )
+    assert f24.frontier_id != f23.frontier_id
+
+    # Clean real store with only 2026-12-23 claims the exact selected job.
+    clean_store = JsonlIngestScheduleStore(tmp_path / "clean_sched.jsonl")
+    sel = clean_store.enqueue_frontier(connector_id=cid, available_at="2026-12-24T22:49:30Z", job_parameters={"dataset": ds, "contracts": ["2330"], "run_date": "2026-12-23"})
+    cw._validate_expected_frontier_queue_head(
+        frontier_items=[f.to_dict() for f in clean_store.list_frontier()],
+        exclusive_connector_ids=[cid],
+        expected_frontier_ids=[sel.frontier_id],
+        expected_run_date="2026-12-23",
+        max_concurrency=1,
+        now_dt=datetime.fromisoformat("2026-12-24T22:49:35+00:00"),
+    )
+    claimed = clean_store.claim_due_frontier(limit=1, now="2026-12-24T22:49:35Z", connector_ids=[cid])
+    assert [c.frontier_id for c in claimed] == [sel.frontier_id]
+
+
+def test_r2_force_dlq_replay_exact_request_count_and_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex2 R2 Finding 5: offline RECOVER_DLQ_PY + replay_source_event + real scheduler counts 6 replay + 6 scheduled = 12."""
+    import http.server
+    import threading
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from services.foundation import EnvironmentScope, EventEnvelope, TraceContext
+    from services.source_ingestion.connectors import taiwan_official
+    from services.source_ingestion.routers.ingest_operations import create_ingest_operations_router
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+
+    script = _deploy_script_text()
+    recover_body = script.split("<<'RECOVER_DLQ_PY'\n", 1)[1].split("\nRECOVER_DLQ_PY", 1)[0]
+
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "rt"))
+    monkeypatch.setattr(taiwan_official.time, "sleep", lambda _s: None)
+    runtime = SourceIngestionRuntime()
+    cid = "tw-taifex-put-call"
+    provider = taiwan_official.TaifexDerivativesChipAdapter(connector_id=cid, dataset="taifex_options_chip")
+    fetch_cfg = {**provider.fetch_config(), "request": {"dataset": "taifex_options_chip"}}
+    runtime.connector_store.upsert_config(provider.connector(), fetch_cfg)
+    runtime.schedule_config_store.upsert_schedule(cid, interval_seconds=86400, enabled=True)
+
+    attempts: list[str] = []
+
+    def _always_fail(req, *, caller="", timeout=20.0):
+        attempts.append(req.full_url)
+        raise TimeoutError("offline_test_error")
+
+    monkeypatch.setattr(taiwan_official, "open_external_url", _always_fail)
+    fr = runtime.store.enqueue_frontier(connector_id=cid, available_at="2026-12-24T22:00:00Z", max_attempts=2)
+    runtime.store.claim_frontier(fr.frontier_id)
+    runtime.store.fail_frontier(fr.frontier_id, error="external egress denied: host_not_allowlisted", backoff_seconds=0)
+    runtime.store.claim_frontier(fr.frontier_id)
+    runtime.store.fail_frontier(fr.frontier_id, error="external egress denied: host_not_allowlisted", backoff_seconds=0)
+    assert runtime.store.get_frontier(fr.frontier_id).status == "failed"
+
+    ev = EventEnvelope.new(
+        event_type="source_ingestion.scheduled_run_failed",
+        aggregate_type="source_ingest_run",
+        aggregate_id=f"run-{cid}-1",
+        sequence_no=1,
+        trace=TraceContext.new(environment=EnvironmentScope(name="dev")),
+        producer_service="source-ingestion",
+        payload={"connector_id": cid, "frontier_id": fr.frontier_id, "error": "external egress denied: host_not_allowlisted"},
+    )
+    runtime.dead_letter_queue.reject(
+        ev, reason="external egress denied: host_not_allowlisted",
+        tags=("source_ingestion", "scheduled_ingest", "retry_exhausted"),
+    )
+
+    app = FastAPI()
+    app.include_router(create_ingest_operations_router(runtime))
+    client = TestClient(app)
+
+    # First: 1 eligible DLQ replay -> 3 transport attempts x 2 scheduler attempts = 6 external requests.
+    attempts.clear()
+    class _BridgeHandler(http.server.BaseHTTPRequestHandler):
+        def _proxy(self, method: str) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else None
+            r = client.request(method, self.path, content=body, headers={"Content-Type": "application/json"})
+            raw = r.content
+            self.send_response(r.status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            self._proxy("GET")
+
+        def do_POST(self) -> None:
+            self._proxy("POST")
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _BridgeHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        # 1. Replay 1 eligible DLQ entry: 5 TimeoutErrors + 1 valid PutCallRatio response = 6 external requests, rc=0.
+        import io as _io
+        class _OkResp:
+            status = 200
+            headers = {"Content-Type": "application/json"}
+            def __init__(self, body: bytes): self._b = _io.BytesIO(body)
+            def read(self, n=-1): return self._b.read(n)
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        ok_body = (ROOT / "services/source_ingestion/tests/fixtures/taifex_openapi_forms/put_call_ratio_json_recorded.json").read_bytes()
+        def _fail_5_then_ok_then_fail(req, *, caller="", timeout=20.0):
+            attempts.append(req.full_url)
+            if len(attempts) == 6:
+                return _OkResp(ok_body)
+            raise TimeoutError("offline_transient")
+
+        monkeypatch.setattr(taiwan_official, "open_external_url", _fail_5_then_ok_then_fail)
+        proc = subprocess.run(
+            [sys.executable, "-c", recover_body, f"http://127.0.0.1:{srv.server_port}", cid, "30"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        replay_count = len(attempts)
+        assert replay_count == 6 and proc.returncode == 0, (replay_count, proc.stdout, proc.stderr)
+
+        # Next ordinary scheduled run with force_connector_ids=[cid] makes 6 more attempts = 12 total.
+        runtime.pipeline.run_scheduled_connectors(
+            __import__("services.source_ingestion.api_models", fromlist=["RunScheduledRequest"]).RunScheduledRequest(
+                max_concurrency=1, force_connector_ids=[cid], exclusive_connector_ids=[cid],
+            )
+        )
+        assert len(attempts) == 12, len(attempts)
+
+        # 2. 21 eligible DLQ entries must be refused by MAX_REPLAY_COUNT=20 before any replay mutation.
+        for i in range(21):
+            fi = runtime.store.enqueue_frontier(connector_id=cid, available_at="2026-12-24T22:00:00Z", max_attempts=2, job_parameters={"k": i})
+            runtime.store.claim_frontier(fi.frontier_id)
+            runtime.store.fail_frontier(fi.frontier_id, error="external egress denied: host_not_allowlisted", backoff_seconds=0)
+            runtime.store.claim_frontier(fi.frontier_id)
+            runtime.store.fail_frontier(fi.frontier_id, error="external egress denied: host_not_allowlisted", backoff_seconds=0)
+            runtime.dead_letter_queue.reject(
+                EventEnvelope.new(
+                    event_type="source_ingestion.scheduled_run_failed",
+                    aggregate_type="source_ingest_run",
+                    aggregate_id=f"run-cap-{i}",
+                    sequence_no=1,
+                    trace=TraceContext.new(environment=EnvironmentScope(name="dev")),
+                    producer_service="source-ingestion",
+                    payload={"connector_id": cid, "frontier_id": fi.frontier_id, "error": "external egress denied: host_not_allowlisted"},
+                ),
+                reason="external egress denied: host_not_allowlisted",
+                tags=("source_ingestion", "scheduled_ingest", "retry_exhausted"),
+            )
+        before_cap = len(attempts)
+        proc_cap = subprocess.run(
+            [sys.executable, "-c", recover_body, f"http://127.0.0.1:{srv.server_port}", cid, "30"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert proc_cap.returncode != 0 and "exceeds maximum limit 20" in proc_cap.stderr, proc_cap.stderr
+        assert len(attempts) == before_cap
+    finally:
+        srv.shutdown()
+
+
+def test_r3_redirect_transport_external_request_ceilings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex2 R3 Finding 6: count logical open_external_url vs wire HTTP hops with real max_redirects=3."""
+    import email.message
+    import io as _io
+    import socket as _socket
+    import urllib.response as _uresp
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import http.server
+    import threading
+    from services import external_egress as ee
+    from services.foundation import DeadLetterQueue, EnvironmentScope, EventEnvelope, TraceContext
+    from services.source_ingestion.configured import ConfiguredConnectorFetcher, JsonlConfiguredConnectorStore, JsonlConnectorScheduleStore
+    from services.source_ingestion.connectors import finmind_taiwan, taiwan_official
+    from services.source_ingestion.ingest_manager import IngestManager
+    from services.source_ingestion.persona_source_reconciler import SourceProvisioningReconciler, chip_profile_provider
+    from services.source_ingestion.routers.ingest_operations import create_ingest_operations_router
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+    from services.source_ingestion.scheduler import IngestionScheduler, JsonlIngestScheduleStore
+
+    monkeypatch.setenv("PANTHEON_EXTERNAL_EGRESS", "allowlist")
+    monkeypatch.setenv("PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS", "openapi.taifex.com.tw,www.taifex.com.tw,api.finmindtrade.com")
+    monkeypatch.setattr(taiwan_official.time, "sleep", lambda _s: None)
+    fake_addr = [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+    def _offline_resolver(*_a, **_kw):
+        return fake_addr
+
+    # ``open_external_url`` bound its default resolver at import: every wrapper passes this one explicitly.
+
+    counts = {"logical": 0, "wire": 0}
+    hop_state: dict[int, int] = {}
+    real_open = ee.open_external_url
+
+    def _counting_open(req, **kw):
+        hop_state.clear()
+        counts["logical"] += 1
+        return real_open(req, resolver=_offline_resolver, **kw)
+
+    def _fake_https_open(self, req):
+        counts["wire"] += 1
+        key = id(self.policy)
+        hop = hop_state.get(key, 0) + 1
+        hop_state[key] = hop
+        if hop <= 3:
+            hdrs = email.message.Message()
+            base = req.full_url.split("?", 1)[0]
+            hdrs["Location"] = f"{base}?hop={hop}"
+            resp = _uresp.addinfourl(_io.BytesIO(b""), hdrs, req.full_url, code=302)
+            resp.msg = "Found"
+            return resp
+        raise TimeoutError("offline_redirect_terminal_timeout")
+
+    monkeypatch.setattr(ee._PinnedHTTPSHandler, "https_open", _fake_https_open)
+    monkeypatch.setattr(taiwan_official, "open_external_url", _counting_open)
+    monkeypatch.setattr(finmind_taiwan, "open_external_url", _counting_open)
+
+    rec_dir = tmp_path / "rec"
+    rec_dir.mkdir()
+    reconciler = SourceProvisioningReconciler(
+        manager=IngestManager(),
+        connector_store=JsonlConfiguredConnectorStore(rec_dir / "c.jsonl"),
+        schedule_store=JsonlConnectorScheduleStore(rec_dir / "s.jsonl"),
+    )
+
+    def _run_sched(label: str, connector, fetch_cfg: dict[str, Any], job_params: dict[str, Any]) -> None:
+        sdir = tmp_path / label
+        sdir.mkdir()
+        mgr = IngestManager()
+        mgr.register_connector(connector)
+        cs = JsonlConfiguredConnectorStore(sdir / "conn.jsonl")
+        cs.upsert_config(connector, fetch_cfg)
+        sched = IngestionScheduler(manager=mgr, store=JsonlIngestScheduleStore(sdir / "sch.jsonl"), dead_letter_queue=DeadLetterQueue(sdir / "dlq.jsonl"))
+        ft = ConfiguredConnectorFetcher(cs)
+        sched.run_once(connector_id=connector.connector_id, fetch_batch=lambda wm: ft.fetch_batch(connector.connector_id, wm, trace_id=label, job_parameters=job_params), trace_id=label)
+
+    # 1. Put-call: 6 logical open_external_url -> 24 wire HTTP requests (3 redirects + terminal timeout per call).
+    counts["logical"] = counts["wire"] = 0
+    pc = chip_profile_provider("tw-taifex-put-call")
+    pc_fetch = reconciler._fetch_for_requirement(pc.fetch_config(), connector_id="tw-taifex-put-call", requirement=type("R", (), {"dataset": "taifex_options_chip"})())
+    _run_sched("pc_redir", pc.connector(), pc_fetch, {"dataset": "taifex_options_chip"})
+    assert (counts["logical"], counts["wire"]) == (6, 24), counts
+
+    # 2. SSF (with first 4 endpoints succeeding on attempt 3 hop 4, 5th failing all attempts): 30 logical / 120 wire.
+    ok_ssf_body = {
+        "SingleStockFuturesMargining": b'[{"Contract":"AAF","UnderlyingSecurityCode":"2330","Date":"20261224"}]',
+        "SingleStockFuturesETFMargining": b"[]",
+        "DailyMarketReportFut": b'[{"Date":"20261224","Contract":"AAF","ContractMonth(Week)":"202701","TradingSession":"\\u4e00\\u822c","SettlementPrice":"1000"}]',
+        "FinalSettlementPriceSSF": b"[]",
+    }
+    ssf_logical_by_name: dict[str, int] = {}
+
+    def _ssf_open(req, **kw):
+        hop_state.clear()
+        name = req.full_url.rsplit("/", 1)[-1].split("?", 1)[0]
+        ssf_logical_by_name[name] = ssf_logical_by_name.get(name, 0) + 1
+        counts["logical"] += 1
+        return real_open(req, resolver=_offline_resolver, **kw)
+
+    def _ssf_https_open(self, req):
+        counts["wire"] += 1
+        key = id(self.policy)
+        hop = hop_state.get(key, 0) + 1
+        hop_state[key] = hop
+        base = req.full_url.split("?", 1)[0]
+        if hop <= 3:
+            hdrs = email.message.Message()
+            hdrs["Location"] = f"{base}?hop={hop}"
+            resp = _uresp.addinfourl(_io.BytesIO(b""), hdrs, req.full_url, code=302)
+            resp.msg = "Found"
+            return resp
+        name = base.rsplit("/", 1)[-1]
+        if name != "stockLists" and ssf_logical_by_name.get(name, 0) % 3 == 0:
+            hdrs = email.message.Message()
+            hdrs["Content-Type"] = "application/json"
+            resp = _uresp.addinfourl(_io.BytesIO(ok_ssf_body[name]), hdrs, req.full_url, code=200)
+            resp.msg = "OK"
+            return resp
+        raise TimeoutError("offline_ssf_redirect_timeout")
+
+    monkeypatch.setattr(ee._PinnedHTTPSHandler, "https_open", _ssf_https_open)
+    monkeypatch.setattr(taiwan_official, "open_external_url", _ssf_open)
+    counts["logical"] = counts["wire"] = 0
+    ssf_prov = taiwan_official.TaifexDerivativesChipAdapter(connector_id="tw-taifex-futures-options-chip", dataset="taifex_ssf_contracts", contracts=("2330",), max_records=5000)
+    ssf_fetch = reconciler._fetch_for_requirement(ssf_prov.fetch_config(), connector_id="tw-taifex-futures-options-chip", requirement=type("R", (), {"dataset": "taifex_ssf_contracts"})())
+    _run_sched("ssf_redir", ssf_prov.connector(), ssf_fetch, {"dataset": "taifex_ssf_contracts", "contracts": ["2330"]})
+    assert (counts["logical"], counts["wire"]) == (30, 120), (counts, ssf_logical_by_name)
+
+    # 3. Force/DLQ replay (k=1 put-call): 12 logical / 48 wire HTTP.
+    monkeypatch.setattr(ee._PinnedHTTPSHandler, "https_open", _fake_https_open)
+    monkeypatch.setattr(taiwan_official, "open_external_url", _counting_open)
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "dlq_redir_rt"))
+    recover_body = _deploy_script_text().split("<<'RECOVER_DLQ_PY'\n", 1)[1].split("\nRECOVER_DLQ_PY", 1)[0]
+    rt = SourceIngestionRuntime()
+    rt.connector_store.upsert_config(pc.connector(), {**pc.fetch_config(), "request": {"dataset": "taifex_options_chip"}})
+    rt.schedule_config_store.upsert_schedule("tw-taifex-put-call", interval_seconds=86400, enabled=True)
+    fr = rt.store.enqueue_frontier(connector_id="tw-taifex-put-call", available_at="2026-12-24T22:00:00Z", max_attempts=2)
+    for _ in range(2):
+        rt.store.claim_frontier(fr.frontier_id)
+        rt.store.fail_frontier(fr.frontier_id, error="external egress denied: host_not_allowlisted", backoff_seconds=0)
+    rt.dead_letter_queue.reject(
+        EventEnvelope.new(
+            event_type="source_ingestion.scheduled_run_failed", aggregate_type="source_ingest_run",
+            aggregate_id="run-redir-1", sequence_no=1, trace=TraceContext.new(environment=EnvironmentScope(name="dev")),
+            producer_service="source-ingestion",
+            payload={"connector_id": "tw-taifex-put-call", "frontier_id": fr.frontier_id, "error": "external egress denied: host_not_allowlisted"},
+        ),
+        reason="external egress denied: host_not_allowlisted",
+        tags=("source_ingestion", "scheduled_ingest", "retry_exhausted"),
+    )
+    app = FastAPI()
+    app.include_router(create_ingest_operations_router(rt))
+    client = TestClient(app)
+    class _BH(http.server.BaseHTTPRequestHandler):
+        def _p(self, m):
+            ln = int(self.headers.get("Content-Length") or 0)
+            b = self.rfile.read(ln) if ln else None
+            r = client.request(m, self.path, content=b, headers={"Content-Type": "application/json"})
+            self.send_response(r.status_code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(r.content))); self.end_headers(); self.wfile.write(r.content)
+        def do_GET(self): self._p("GET")
+        def do_POST(self): self._p("POST")
+        def log_message(self, *a): pass
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _BH)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        counts["logical"] = counts["wire"] = 0
+        ok_pc = (ROOT / "services/source_ingestion/tests/fixtures/taifex_openapi_forms/put_call_ratio_json_recorded.json").read_bytes()
+        pc_log = {"n": 0}
+        def _pc_replay_open(req, **kw):
+            hop_state.clear(); pc_log["n"] += 1; counts["logical"] += 1
+            return real_open(req, resolver=_offline_resolver, **kw)
+        def _pc_replay_https(self, req):
+            counts["wire"] += 1; key = id(self.policy); hop = hop_state.get(key, 0) + 1; hop_state[key] = hop
+            if hop <= 3:
+                hdrs = email.message.Message(); hdrs["Location"] = req.full_url.split("?", 1)[0] + f"?hop={hop}"
+                resp = _uresp.addinfourl(_io.BytesIO(b""), hdrs, req.full_url, code=302); resp.msg = "Found"; return resp
+            if pc_log["n"] == 6:
+                hdrs = email.message.Message(); hdrs["Content-Type"] = "application/json"
+                resp = _uresp.addinfourl(_io.BytesIO(ok_pc), hdrs, req.full_url, code=200); resp.msg = "OK"; return resp
+            raise TimeoutError("offline_replay_timeout")
+        monkeypatch.setattr(ee._PinnedHTTPSHandler, "https_open", _pc_replay_https)
+        monkeypatch.setattr(taiwan_official, "open_external_url", _pc_replay_open)
+        proc = subprocess.run([sys.executable, "-c", recover_body, f"http://127.0.0.1:{srv.server_port}", "tw-taifex-put-call", "30"], capture_output=True, text=True, timeout=30, check=False)
+        assert proc.returncode == 0, proc.stderr
+        rt.pipeline.run_scheduled_connectors(
+            __import__("services.source_ingestion.api_models", fromlist=["RunScheduledRequest"]).RunScheduledRequest(
+                max_concurrency=1, force_connector_ids=["tw-taifex-put-call"], exclusive_connector_ids=["tw-taifex-put-call"],
+            )
+        )
+        assert (counts["logical"], counts["wire"]) == (12, 48), counts
+    finally:
+        srv.shutdown()
+
+    # 4. FinMind broker general 25-symbol job through real open_external_url: 50 logical / 200 wire HTTP.
+    fm_ok = b'{"msg":"success","status":200,"data":[]}'
+    def _fm_https(self, req):
+        counts["wire"] += 1; key = id(self.policy); hop = hop_state.get(key, 0) + 1; hop_state[key] = hop
+        if hop <= 3:
+            hdrs = email.message.Message(); hdrs["Location"] = req.full_url.split("?", 1)[0] + f"?hop={hop}"
+            resp = _uresp.addinfourl(_io.BytesIO(b""), hdrs, req.full_url, code=302); resp.msg = "Found"; return resp
+        hdrs = email.message.Message(); hdrs["Content-Type"] = "application/json"
+        resp = _uresp.addinfourl(_io.BytesIO(fm_ok), hdrs, req.full_url, code=200); resp.msg = "OK"; return resp
+    monkeypatch.setattr(ee._PinnedHTTPSHandler, "https_open", _fm_https)
+    monkeypatch.setattr(finmind_taiwan, "open_external_url", _counting_open)
+    monkeypatch.setenv("FINMIND_API_TOKEN", "offline-test-token")
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "fm_redir_data"))
+    counts["logical"] = counts["wire"] = 0
+    fm_prov = finmind_taiwan.FinMindTaiwanBrokerDailyReportAdapter(connector_id="tw-finmind-broker-daily-report")
+    fm_syms = [f"{2300 + i}" for i in range(25)]
+    _run_sched("fm_redir", fm_prov.connector(), {**fm_prov.fetch_config(), "max_records": 500, "request": {"dataset": "tw_broker_top", "symbols": fm_syms}}, {"dataset": "tw_broker_top", "symbols": fm_syms, "run_date": "2026-12-24"})
+    assert (counts["logical"], counts["wire"]) == (50, 200), counts
+
+
+def test_r3_pending_frontier_prepare_ssf_guards_and_raw_market_row_and_finmind_conflicts(tmp_path: Path) -> None:
+    """Codex2 R3 Findings 1, 4, 5: end-to-end pending_frontier_exists, SSF prepare guards, metadata.raw_market_row, and FinMind conflicts."""
+    from services.source_ingestion import controller_worker as cw
+    script = _deploy_script_text()
+    prepare_body = script.split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
+    verify_body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    shared_helpers = _shared_tw_refresh_helpers_py(script)
+    now_tpe = datetime.fromisoformat("2026-12-26T08:25:00+08:00")
+    started_iso, finished_iso = "2026-12-26T00:25:00Z", "2026-12-26T00:26:00Z"
+    snap = _preflight_snapshot("2026-12-24", calendar_day="2026-12-26")
+
+    # 1. metadata.raw_market_row.Date=20261223 conflicts with 2026-12-24 -> rejected in BOTH preflight & verifier.
+    meta_rmr_bad = {
+        "date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701",
+        "raw_market_row": {"Date": "20261223"},
+        "normalized_row": {
+            "date": "2026-12-24", "price_date": "2026-12-24", "underlying_code": "2330",
+            "contract_id": "ssf:QFF:202701", "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"],
+            "snapshot_observed_underlyings": ["2330"], "snapshot_empty_underlyings": [],
+            "snapshot_contract_ids": ["ssf:QFF:202701"], "snapshot_contracts": ["QFF"],
+            "snapshot_contract_underlyings": {"QFF": "2330"}, "snapshot_record_count": 1,
+            "snapshot_market_date": "2026-12-24",
+        },
+    }
+    vd_rmr = tmp_path / "rmr_bad"; vd_rmr.mkdir()
+    assert _run_embedded_readback_verifier(
+        vd_rmr, started=started_iso, record_meta=meta_rmr_bad, symbols="2330.TW",
+        source_id="tw-taifex:taifex_ssf_contracts:QFF:202701:abc",
+    ).returncode != 0
+    rb_rmr = {"connectors": [{
+        "connector_id": "tw-taifex-futures-options-chip",
+        "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "r1", "finished_at": finished_iso, "normalized_count": 1}, "source_timestamp_status": "valid", "status": "fresh"},
+        "latest_source_record": {
+            "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202701:abc", "status": "normalized",
+            "metadata": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1", **meta_rmr_bad},
+            "provenance": {"source_ingest_run_id": "r1", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+        },
+    }]}
+    assert _run_preflight_script(False, now_tpe, snap, profile=("tw-taifex-futures-options-chip", "taifex_ssf_contracts"), readback=rb_rmr, active_symbols="2330.TW")["status"] == "proceed"
+
+    # 2. Monthly revenue & quarterly statements pending_frontier_exists (requested 12/23, existing 12/22) bind existing ID/date.
+    for cid, ds in (("tw-finmind-monthly-revenue", "tw_monthly_revenue"), ("tw-finmind-quarterly-statements", "tw_financial_statement")):
+        mf = tmp_path / f"meta_{ds}.json"
+        def _urlopen_pf(req, *, timeout=30.0, _cid=cid, _ds=ds):
+            r = MagicMock()
+            if req.full_url.endswith("/active-universe/schedule"):
+                payload = {"enqueue_status": "pending_frontier_exists", "enqueued": [], "pending_frontier": [
+                    {"frontier_id": "fr-old-1222", "connector_id": _cid, "status": "queued", "available_at": "2026-12-22T10:00:00Z", "job_parameters": {"dataset": _ds, "run_date": "2026-12-22"}}
+                ]}
+                r.__enter__.return_value.read.return_value = json.dumps(payload).encode("utf-8")
+            else:
+                r.__enter__.return_value.read.return_value = b"{}"
+            return r
+        with patch("urllib.request.urlopen", side_effect=_urlopen_pf):
+            proc = _exec_embedded_python(
+                prepare_body, [cid, ds, "2330.TW"],
+                env={"SOURCE_INGEST_API_URL": "http://prepare.test", "SOURCE_INGEST_CONTROLLER_TOKEN": "t", "BOUNDED_PREPARE_SCHEDULE_META_PATH": str(mf)},
+                label=f"r3-pending-{ds}", fixed_now="2026-12-23T12:00:00Z",
+            )
+        assert proc.returncode == 0, proc.stderr
+        meta = json.loads(mf.read_text(encoding="utf-8"))
+        assert meta["selected_frontier_ids"] == ["fr-old-1222"]
+        assert meta["selected_run_date"] == meta["existing_run_date"] == "2026-12-22"
+        assert meta["requested_run_date"] == "2026-12-23"
+        assert meta["deferred_older_session"] is True
+        # Pre-schedule head guard now accepts the real 12/22 pending frontier!
+        cw._validate_expected_frontier_queue_head(
+            frontier_items=[{"frontier_id": "fr-old-1222", "connector_id": cid, "status": "queued", "available_at": "2026-12-22T10:00:00Z", "job_parameters": {"run_date": "2026-12-22"}}],
+            exclusive_connector_ids=[cid], expected_frontier_ids=meta["selected_frontier_ids"],
+            expected_run_date=meta["selected_run_date"], max_concurrency=1,
+            now_dt=datetime.fromisoformat("2026-12-23T12:00:00+00:00"),
+        )
+
+    # 3. SSF prepare rejects missing frontier_id and run_date="2026-12-24garbage".
+    for label, item in (
+        ("missing_fid", {"connector_id": "tw-taifex-futures-options-chip", "job_parameters": {"dataset": "taifex_ssf_contracts", "contracts": ["2330"], "run_date": "2026-12-24"}}),
+        ("garbage_rd", {"frontier_id": "fr-1", "connector_id": "tw-taifex-futures-options-chip", "job_parameters": {"dataset": "taifex_ssf_contracts", "contracts": ["2330"], "run_date": "2026-12-24garbage"}}),
+    ):
+        def _urlopen_bad(req, *, timeout=30.0, _it=item):
+            r = MagicMock()
+            if req.full_url.endswith("/active-universe/schedule"):
+                r.__enter__.return_value.read.return_value = json.dumps({"enqueued_items": [_it]}).encode("utf-8")
+            else:
+                r.__enter__.return_value.read.return_value = b"{}"
+            return r
+        with patch("urllib.request.urlopen", side_effect=_urlopen_bad):
+            proc = _exec_embedded_python(
+                prepare_body, ["tw-taifex-futures-options-chip", "taifex_ssf_contracts", "2330.TW"],
+                env={"SOURCE_INGEST_API_URL": "http://prepare.test", "SOURCE_INGEST_CONTROLLER_TOKEN": "t", "SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT": "2026-12-26T00:25:00Z"},
+                label=f"r3-ssf-{label}", fixed_now="2026-12-26T00:25:00Z",
+            )
+        assert proc.returncode != 0, (label, proc.stdout)
+
+    # 4. Verifier chains scheduler.log ran_frontier_runs ingest_run_id (rejects wrong receipt run_id).
+    slog_bad = tmp_path / "sched_mismatch.log"
+    slog_bad.write_text(json.dumps({"ran_frontier_runs": [{"connector_id": "tw-taifex-futures-options-chip", "frontier_id": "fr-ssf-1", "run_date": "2026-12-24", "ingest_run_id": "ran-actual-1"}], "ran_ingest_run_ids": ["ran-actual-1"]}) + "\n", encoding="utf-8")
+    meta_ok = {
+        "date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701",
+        "ingest_job": {"run_date": "2026-12-24"},
+        "normalized_row": {**meta_rmr_bad["normalized_row"], "raw_market_row": {"Date": "20261224"}},
+    }
+    vd_sl = tmp_path / "sl_bad"; vd_sl.mkdir()
+    assert _run_embedded_readback_verifier(
+        vd_sl, started=started_iso, record_meta=meta_ok, symbols="2330.TW",
+        source_id="tw-taifex:taifex_ssf_contracts:QFF:202701:abc",
+        extra_env={"BOUNDED_REFRESH_SELECTED_FRONTIER_IDS": "fr-ssf-1", "BOUNDED_REFRESH_SELECTED_RUN_DATE": "2026-12-24", "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(slog_bad)},
+    ).returncode != 0
+
+    # 5. FinMind 2317 on 12/24 with normalized_row.event_time/as_of_date, provenance.event_time=12/23, or source_id 2026-12-23junk -> rejected in BOTH preflight and verifier.
+    fm_cid, fm_ds = "tw-finmind-broker-daily-report", "tw_broker_top"
+    fm_rb = {"connectors": [{
+        "connector_id": fm_cid,
+        "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "run-fm", "finished_at": finished_iso}, "source_timestamp_status": "valid", "status": "fresh"},
+        "latest_source_record": {"source_id": "finmind-broker-top:2330:2026-12-24:buy:a", "status": "normalized",
+            "metadata": {"dataset": fm_ds, "date": "2026-12-24", "trade_date": "2026-12-24", "source_ingest_run_id": "run-fm"},
+            "provenance": {"dataset": fm_ds, "trade_date": "2026-12-24", "source_ingest_run_id": "run-fm"}}}]}
+    base_2330 = {"connector_id": fm_cid, "source_id": "finmind-broker-top:2330:2026-12-24:buy:a", "metadata": {"symbol": "2330", "trade_date": "2026-12-24", "source_ingest_run_id": "run-fm"}}
+    fm_bad_cases = (
+        ("nrow_event_time", {"connector_id": fm_cid, "source_id": "finmind-broker-top:2317:2026-12-24:buy:b", "metadata": {"symbol": "2317", "trade_date": "2026-12-24", "source_ingest_run_id": "run-fm", "normalized_row": {"symbol": "2317", "event_time": "2026-12-23T00:00:00Z"}}}),
+        ("nrow_as_of_date", {"connector_id": fm_cid, "source_id": "finmind-broker-top:2317:2026-12-24:buy:b", "metadata": {"symbol": "2317", "trade_date": "2026-12-24", "source_ingest_run_id": "run-fm", "normalized_row": {"symbol": "2317", "as_of_date": "2026-12-23"}}}),
+        ("prov_event_time", {"connector_id": fm_cid, "source_id": "finmind-broker-top:2317:2026-12-24:buy:b", "metadata": {"symbol": "2317", "trade_date": "2026-12-24", "source_ingest_run_id": "run-fm"}, "provenance": {"event_time": "2026-12-23T00:00:00Z"}}),
+        ("sid_junk_date", {"connector_id": fm_cid, "source_id": "finmind-broker-top:2317:2026-12-23junk:buy:b", "metadata": {"symbol": "2317", "trade_date": "2026-12-24", "source_ingest_run_id": "run-fm"}}),
+    )
+    for label, bad_2317 in fm_bad_cases:
+        recs = [base_2330, bad_2317]
+        pf = _run_preflight_script(False, now_tpe, snap, profile=(fm_cid, fm_ds), readback=fm_rb, source_records=recs, active_symbols="2330.TW,2317.TW")
+        assert (pf["status"], pf["missing_symbols"]) == ("proceed", ["2317"]), (label, pf)
+        fdir = tmp_path / f"fm_{label}"; fdir.mkdir()
+        (fdir / "receipts.json").write_text(json.dumps({"receipts": [{"connector_id": fm_cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso, "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-fm"}]} | {"receipts": _finmind_batch_evidence([{"connector_id": fm_cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso, "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-fm"}], recs)}))
+        (fdir / "readback.json").write_text(json.dumps(_with_latest_batch_state(fm_rb, json.loads((fdir / "receipts.json").read_text())["receipts"])))
+        (fdir / "projection.json").write_text("{}")
+        (fdir / "records.json").write_text(json.dumps({"source_records": recs}))
+        vp = _exec_embedded_python(verify_body, [fm_cid, started_iso, str(fdir / "receipts.json"), str(fdir / "readback.json"), str(fdir / "projection.json"), "2330.TW,2317.TW", fm_ds], env={"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers, "FINMIND_SOURCE_RECORDS_PATH": str(fdir / "records.json")}, label=f"r3-fm-{label}")
+        assert vp.returncode != 0 and "2317" in vp.stderr, (label, vp.stderr)
+
+    # 6. Multi-batch 2-tick FinMind scheduler.log chaining (fr-b1 -> ran-b1, fr-b2 -> ran-b2).
+    mb_dir = tmp_path / "fm_multibatch"; mb_dir.mkdir()
+    mb_recs = [
+        {"connector_id": fm_cid, "source_id": "finmind-broker-top:2330:2026-12-24:buy:1", "metadata": {"symbol": "2330", "trade_date": "2026-12-24", "source_ingest_run_id": "ran-b1"}},
+        {"connector_id": fm_cid, "source_id": "finmind-broker-top:2317:2026-12-24:buy:2", "metadata": {"symbol": "2317", "trade_date": "2026-12-24", "source_ingest_run_id": "ran-b2"}},
+    ]
+    mb_rb = {"connectors": [{
+        "connector_id": fm_cid,
+        "freshness": {"last_success_at": finished_iso, "latest_receipt": {"ingest_run_id": "ran-b2", "finished_at": finished_iso}, "source_timestamp_status": "valid", "status": "fresh"},
+        "latest_source_record": {"source_id": "finmind-broker-top:2317:2026-12-24:buy:2", "status": "normalized",
+            "metadata": {"dataset": fm_ds, "date": "2026-12-24", "trade_date": "2026-12-24", "source_ingest_run_id": "ran-b2"},
+            "provenance": {"dataset": fm_ds, "trade_date": "2026-12-24", "source_ingest_run_id": "ran-b2"}}}]}
+    mb_rcpts = {"receipts": [
+        {"connector_id": fm_cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso, "source_timestamp_status": "valid", "finished_at": started_iso, "ingest_run_id": "ran-b1"},
+        {"connector_id": fm_cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso, "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "ran-b2"},
+    ]}
+    mb_log_ok = mb_dir / "sched_ok.log"
+    mb_log_ok.write_text(
+        json.dumps({"tick": 1, "ran_frontier_runs": [{"connector_id": fm_cid, "frontier_id": "fr-b1", "run_date": "2026-12-24", "ingest_run_id": "ran-b1"}], "ran_ingest_run_ids": ["ran-b1"]}) + "\n"
+        + json.dumps({"tick": 2, "ran_frontier_runs": [{"connector_id": fm_cid, "frontier_id": "fr-b2", "run_date": "2026-12-24", "ingest_run_id": "ran-b2"}], "ran_ingest_run_ids": ["ran-b2"]}) + "\n",
+        encoding="utf-8",
+    )
+    mb_log_miss = mb_dir / "sched_miss.log"
+    mb_log_miss.write_text(
+        json.dumps({"tick": 1, "ran_frontier_runs": [{"connector_id": fm_cid, "frontier_id": "fr-b1", "run_date": "2026-12-24", "ingest_run_id": "ran-b1"}], "ran_ingest_run_ids": ["ran-b1"]}) + "\n",
+        encoding="utf-8",
+    )
+    mb_rcpts = {"receipts": _finmind_batch_evidence(mb_rcpts["receipts"], mb_recs)}
+    (mb_dir / "receipts.json").write_text(json.dumps(mb_rcpts))
+    (mb_dir / "readback.json").write_text(json.dumps(_with_latest_batch_state(mb_rb, mb_rcpts["receipts"])))
+    (mb_dir / "projection.json").write_text("{}")
+    (mb_dir / "records.json").write_text(json.dumps({"source_records": mb_recs}))
+    mb_env = {"TW_REFRESH_SHARED_HELPERS_PY": shared_helpers, "FINMIND_SOURCE_RECORDS_PATH": str(mb_dir / "records.json"), "BOUNDED_REFRESH_SELECTED_FRONTIER_IDS": "fr-b1,fr-b2", "BOUNDED_REFRESH_SELECTED_RUN_DATE": "2026-12-24"}
+    p_mb_ok = _exec_embedded_python(verify_body, [fm_cid, started_iso, str(mb_dir / "receipts.json"), str(mb_dir / "readback.json"), str(mb_dir / "projection.json"), "2330.TW,2317.TW", fm_ds], env={**mb_env, "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(mb_log_ok)}, label="r3-mb-ok")
+    assert p_mb_ok.returncode == 0, p_mb_ok.stderr
+    p_mb_miss = _exec_embedded_python(verify_body, [fm_cid, started_iso, str(mb_dir / "receipts.json"), str(mb_dir / "readback.json"), str(mb_dir / "projection.json"), "2330.TW,2317.TW", fm_ds], env={**mb_env, "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(mb_log_miss)}, label="r3-mb-miss")
+    assert p_mb_miss.returncode != 0 and "fr-b2" in p_mb_miss.stderr, p_mb_miss.stderr
+    # 2317 present only under unscheduled run-stale must fail closed even if run-stale is in receipts.json.
+    mb_recs_stale = [mb_recs[0], {**mb_recs[1], "metadata": {**mb_recs[1]["metadata"], "source_ingest_run_id": "run-stale"}}]
+    mb_rcpts_stale = {"receipts": [*mb_rcpts["receipts"], {"connector_id": fm_cid, "status": "completed", "typed_failure": None, "source_timestamp": finished_iso, "source_timestamp_status": "valid", "finished_at": finished_iso, "ingest_run_id": "run-stale"}]}
+    (mb_dir / "records_stale.json").write_text(json.dumps({"source_records": mb_recs_stale}))
+    mb_rcpts_stale = {"receipts": _finmind_batch_evidence(mb_rcpts_stale["receipts"], mb_recs_stale)}
+    (mb_dir / "receipts_stale.json").write_text(json.dumps(mb_rcpts_stale))
+    p_mb_stale = _exec_embedded_python(verify_body, [fm_cid, started_iso, str(mb_dir / "receipts_stale.json"), str(mb_dir / "readback.json"), str(mb_dir / "projection.json"), "2330.TW,2317.TW", fm_ds], env={**mb_env, "FINMIND_SOURCE_RECORDS_PATH": str(mb_dir / "records_stale.json"), "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(mb_log_ok)}, label="r3-mb-stale")
+    assert p_mb_stale.returncode != 0 and "2317" in p_mb_stale.stderr, p_mb_stale.stderr
+
+    # R5: each selected frontier is bound to its own run; borrowed or merely listed run ids are no evidence.
+    for label, second_run in (("shared", "ran-b1"), ("unbound", "ran-other")):
+        log = mb_dir / f"sched_{label}.log"
+        log.write_text(json.dumps({"ran_frontier_runs": [
+            {"connector_id": fm_cid, "frontier_id": fid, "run_date": "2026-12-24", "ingest_run_id": rid}
+            for fid, rid in (("fr-b1", "ran-b1"), ("fr-b2", second_run))], "ran_ingest_run_ids": ["ran-b1", "ran-b2"]}) + "\n")
+        proc = _exec_embedded_python(verify_body, [fm_cid, started_iso, str(mb_dir / "receipts.json"), str(mb_dir / "readback.json"), str(mb_dir / "projection.json"), "2330.TW,2317.TW", fm_ds], env={**mb_env, "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(log)}, label=f"r5-{label}")
+        assert proc.returncode != 0, (label, proc.stdout)
+
+    # R4: a selected frontier needs run evidence; a blank, corrupt or startup-only log is refused.
+    stale_args = [fm_cid, started_iso, str(mb_dir / "receipts_stale.json"), str(mb_dir / "readback.json"), str(mb_dir / "projection.json"), "2330.TW,2317.TW", fm_ds]
+    for label, text in (("empty", ""), ("corrupt", "{not json}\n"), ("startup", '{"status": "starting"}\n')):
+        log = mb_dir / f"sched_{label}.log"; log.write_text(text)
+        proc = _exec_embedded_python(verify_body, stale_args, env={**mb_env, "FINMIND_SOURCE_RECORDS_PATH": str(mb_dir / "records_stale.json"), "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(log)}, label=f"r4-log-{label}")
+        assert proc.returncode != 0 and "ran_frontier_runs" in proc.stderr, (label, proc.stderr)
+
+    # R4: conflicting symbol, date or run aliases are refused by preflight and verifier alike.
+    for label, meta_extra, extra in (
+        ("stock_id", {"stock_id": "9999"}, {}),
+        ("mdate", {"mdate": "2026-12-23"}, {}),
+        ("run_id", {"source_ingest_run_id": "stale"}, {"provenance": {"source_ingest_run_id": "ran-b1"}}),
+    ):
+        recs = [{**mb_recs[0], **extra, "metadata": {**mb_recs[0]["metadata"], **meta_extra}}, mb_recs[1]]
+        path = mb_dir / f"records_{label}.json"; path.write_text(json.dumps({"source_records": recs}))
+        proc = _exec_embedded_python(verify_body, [fm_cid, started_iso, str(mb_dir / "receipts.json"), *stale_args[3:]], env={**mb_env, "FINMIND_SOURCE_RECORDS_PATH": str(path), "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(mb_log_ok)}, label=f"r4-alias-{label}")
+        assert proc.returncode != 0 and "2330" in proc.stderr, (label, proc.stderr)
+        pf = _run_preflight_script(False, now_tpe, snap, profile=(fm_cid, fm_ds), readback=fm_rb, source_records=recs, active_symbols="2330.TW,2317.TW")
+        assert (pf["status"], pf["missing_symbols"]) == ("proceed", ["2330"]), (label, pf)
+
+
+@pytest.mark.parametrize("mode", ["dual", "keyed_only"])
+def test_r7_preserved_keyed_partition_is_not_proof_of_this_run(tmp_path: Path, monkeypatch, mode: str) -> None:
+    """A partition under another key version keeps its old rows: no refusal, but nothing of this run is stored."""
+    from datetime import date
+    from types import SimpleNamespace
+
+    from services.source_ingestion.connectors.taiwan_official import TaiwanOfficialMarketDatasetAdapter
+    from services.source_ingestion.chip_publication_schedule import chip_receipt_storage_error
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+    cid, ds = "tw-official-twse-margin-balances", "tw_margin_short_balance"
+    adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=cid)
+
+    def write(run_id: str, symbols: int) -> dict:
+        rows = [{"Code": str(1101 + i), "Date": "1151224", "MarginPurchaseBalance": "10"} for i in range(symbols)]
+        records = adapter.records_from_payload(ds, "TWSE", rows, trace_id=run_id,
+                                               fetch_time=datetime.fromisoformat("2026-12-25T08:25:00+08:00"))
+        manifest = MarketDataStorageWriter(tmp_path).write_run(
+            result=SimpleNamespace(records=records, run=SimpleNamespace(ingest_run_id=run_id)),
+            connector=adapter.connector()).to_dict()
+        receipt = {**_RECEIPT_TIME, "connector_id": cid, "ingest_run_id": run_id, "status": "completed",
+                   "typed_failure": None, "finished_at": "2026-12-25T00:27:00Z", "normalized_count": symbols, "storage_refs": manifest}
+        meta = {"ingest_job": {"run_date": "2026-12-24"}, "raw_row": {"Date": "1151224"}}
+        latest_run = {"ingest_run_id": run_id, "normalized_count": symbols, "status": "completed"}
+        return chip_receipt_storage_error(cid, ds, [receipt], run_id, date(2026, 12, 24), symbols, meta, latest_run)
+
+    assert write("run-1", 2) is None
+    for manifest_path in (tmp_path / "keyed" / ds).rglob("*.json"):
+        stored = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if "key_version" in stored:
+            manifest_path.write_text(json.dumps({**stored, "key_version": "test-prior-version"}), encoding="utf-8")
+    assert "keyed store does not prove 3 rows" in write("run-2", 3)
+
+
+@pytest.mark.parametrize("tamper", [
+    "none", "keyed_rejection", "raw_count", "raw_date", "normalized_count", "normalized_date", "record_raw_ref",
+    "latest_run_count", "record_run_id", "no_ingest_job", "raw_contract", "no_manifest",
+    "no_keyed_proof", "keyed_error", "short_raw_row", "margin_underlying", "snapshot_underlyings",
+    "other_dataset_uri", "failed_receipt",
+])
+def test_r6_ssf_success_and_skip_need_matching_storage_evidence(tmp_path: Path, tamper: str) -> None:
+    cid, ds = "tw-taifex-futures-options-chip", "taifex_ssf_contracts"
+    now = datetime.fromisoformat("2026-12-26T08:25:00+08:00")
+    started = "2026-12-26T00:25:00Z"
+    meta = {"dataset": ds, "schema_hash": "tw_taifex_ssf_contracts.v1", "date": "2026-12-24",
+            "underlying_code": "2330", "normalized_row": {
+                "date": "2026-12-24", "underlying_code": "2330", "contract_id": "ssf:QFF:202701",
+                "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"], "snapshot_empty_underlyings": [],
+                "snapshot_contract_ids": ["ssf:QFF:202701"], "snapshot_contracts": ["QFF"],
+                "snapshot_record_count": 1, "snapshot_market_date": "2026-12-24"}}
+    meta, refs = _ssf_evidence(meta, "run-ssf-1", 1)
+    latest_run = {"ingest_run_id": "run-ssf-1", "normalized_count": 1, "status": "completed"}
+    if tamper == "keyed_rejection":
+        refs["keyed_rejections"] = [{"dataset": ds, "partition": "2026-12-24", "bytes": 102720, "day_budget_bytes": 100000}]
+    elif tamper in {"raw_count", "normalized_count"}:
+        refs[f"{tamper.split('_')[0]}_refs"][0]["row_count"] = 100
+    elif tamper in {"raw_date", "normalized_date"}:
+        refs[f"{tamper.split('_')[0]}_refs"][0]["date"] = "2026-12-23"
+    elif tamper == "record_raw_ref":
+        meta["raw_storage_refs"] = [{**meta["raw_storage_refs"][0], "row_count": 100}]
+    elif tamper == "latest_run_count":
+        latest_run["normalized_count"] = 100
+    elif tamper == "record_run_id":
+        meta["source_ingest_run_id"] = "run-other"
+    elif tamper == "no_ingest_job":
+        del meta["ingest_job"]
+    elif tamper == "raw_contract":
+        meta["normalized_row"]["raw_market_row"]["Contract"] = "ZZF"
+    elif tamper == "no_manifest":
+        refs = {}
+    elif tamper == "no_keyed_proof":
+        del refs["keyed_receipts"]
+    elif tamper == "keyed_error":
+        refs["keyed_receipts"].append({"dataset": ds, "ingest_run_id": "run-ssf-1", "status": "error", "partition": None})
+    elif tamper == "short_raw_row":
+        meta["normalized_row"]["raw_market_row"] = {"Contract": "QFF"}
+    elif tamper == "margin_underlying":
+        meta["normalized_row"]["raw_margin_row"] = {"Contract": "QFF", "UnderlyingSecurityCode": "9999"}
+    elif tamper == "snapshot_underlyings":
+        meta["normalized_row"]["snapshot_underlyings"] = ["2317"]
+    elif tamper == "other_dataset_uri":
+        refs["normalized_refs"][0]["uri"] = "/data/raw/other_dataset/date=2026-12-24/run-ssf-1.jsonl"
+    finished = "2026-12-26T00:27:00Z"
+    receipt = {"connector_id": cid, "ingest_run_id": "run-ssf-1", "normalized_count": 1, "status": "completed",
+               "typed_failure": None, "source_timestamp": finished, "source_timestamp_status": "valid",
+               "created_at": finished, "finished_at": finished, "storage_refs": refs}
+    if tamper == "failed_receipt":
+        receipt.update(status="failed", typed_failure={"code": "storage_write_failed"})
+    readback = {"connectors": [{
+        "connector_id": cid,
+        "freshness": {"last_success_at": finished, "source_timestamp_status": "valid", "status": "fresh",
+                      "latest_run": latest_run,
+                      "latest_receipt": {"ingest_run_id": "run-ssf-1", "finished_at": finished, "normalized_count": 1}},
+        "latest_source_record": {
+            "source_id": f"tw-taifex:{ds}:QFF:202701:abc", "status": "normalized", "metadata": meta,
+            "provenance": {"source_ingest_run_id": "run-ssf-1", "dataset": ds,
+                           "schema_hash": "tw_taifex_ssf_contracts.v1"}}}]}
+    snap = _preflight_snapshot("2026-12-24", calendar_day="2026-12-26")
+    pf = _run_preflight_script(False, now, snap, profile=(cid, ds), readback=readback, receipts=[receipt],
+                               active_symbols="2330.TW")
+    script = _deploy_script_text()
+    body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    for name, payload in (("receipts", {"receipts": [receipt]}), ("readback", readback), ("projection", {})):
+        (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+    proc = _exec_embedded_python(
+        body, [cid, started, str(tmp_path / "receipts.json"), str(tmp_path / "readback.json"),
+               str(tmp_path / "projection.json"), "2330.TW", ds],
+        env={"TW_REFRESH_SHARED_HELPERS_PY": _shared_tw_refresh_helpers_py(script)}, label="verify-r6")
+    if tamper == "none":
+        assert proc.returncode == 0, proc.stderr
+        assert (pf["status"], pf["reason"]) == ("skipped", "weekend"), pf
+    else:
+        # A scope contradiction is refused by the scope check; a failed receipt by the verifier's receipt selection.
+        needle = {"snapshot_underlyings": "snapshot_underlyings", "failed_receipt": "receipt"}.get(tamper, "storage evidence")
+        assert proc.returncode != 0 and needle in proc.stderr, (proc.stderr, proc.stdout)
+        assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+def _r8_store_and_replay(tmp_path: Path, call: dict, *, record_date: str, now: str, symbols: str, tamper=None, tamper_state=None):
+    """Official adapter -> isolated writer -> real manifest -> terminal verifier -> second preflight."""
+    from types import SimpleNamespace
+
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from services.source_ingestion.pipeline import compact_bulk_market_record
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+    from services.source_ingestion.scheduler import compact_receipt_storage_refs
+
+    connector, run_id = call["connector"], "run-r8-1"
+    records = execute_provider_owned_adapter(**call)
+    manifest = MarketDataStorageWriter(tmp_path / "store").write_run(
+        result=SimpleNamespace(records=records, run=SimpleNamespace(ingest_run_id=run_id)), connector=connector,
+    ).to_dict()
+    record = next(r for r in records if r.metadata["date"] == record_date)
+    meta = json.loads(json.dumps(dict(compact_bulk_market_record(record, manifest).metadata)))
+    stored = json.loads(json.dumps(compact_receipt_storage_refs(manifest)[0]))
+    if tamper is not None:
+        tamper(meta, stored)
+    cid, ds, count = connector.connector_id, call["fetch"]["request"]["dataset"], len(records)
+    now_tpe = datetime.fromisoformat(now)
+    started = now_tpe.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    finished = (now_tpe + timedelta(minutes=2)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    receipt = {"connector_id": cid, "ingest_run_id": run_id, "normalized_count": count, "status": "completed",
+               "typed_failure": None, "source_timestamp": finished, "source_timestamp_status": "valid",
+               "created_at": finished, "finished_at": finished, "storage_refs": stored}
+    provenance = {"source_ingest_run_id": run_id, "dataset": ds, "schema_hash": meta.get("schema_hash")}
+    readback = {"connectors": [{
+        "connector_id": cid,
+        "freshness": {"last_success_at": finished, "source_timestamp_status": "valid", "status": "fresh",
+                      "latest_run": {"ingest_run_id": run_id, "normalized_count": count, "status": "completed"},
+                      "latest_receipt": {"ingest_run_id": run_id, "finished_at": finished, "normalized_count": count}},
+        "latest_source_record": {"source_id": record.source_id, "status": "normalized", "metadata": meta,
+                                 "provenance": provenance}}]}
+    receipts = [receipt]
+    if tamper_state is not None:
+        tamper_state(readback["connectors"][0], receipts)
+    for name, payload in (("receipts", {"receipts": receipts}), ("readback", readback), ("projection", {})):
+        (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+    script = _deploy_script_text()
+    body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    proc = _exec_embedded_python(
+        body, [cid, started, str(tmp_path / "receipts.json"), str(tmp_path / "readback.json"),
+               str(tmp_path / "projection.json"), symbols, ds],
+        env={"TW_REFRESH_SHARED_HELPERS_PY": _shared_tw_refresh_helpers_py(script)}, label="verify-r8",
+        fixed_now=finished)
+    later = datetime.fromisoformat(now) if record_date == "2026-11-17" else datetime.fromisoformat("2026-12-26T08:25:00+08:00")
+    snap = _preflight_snapshot(record_date, calendar_day=later.date().isoformat())
+    preflight = _run_preflight_script(False, later, snap, profile=(cid, ds), readback=readback, receipts=receipts,
+                                      active_symbols=symbols)
+    return proc, preflight, meta
+
+
+def _r8_plain_call(cid: str, payload: list) -> dict:
+    """The ordinary scheduled run of a single-endpoint profile: provisioned fetch config, no job parameters."""
+    from services.source_ingestion.persona_source_reconciler import SourceProvisioningReconciler, chip_profile_provider
+
+    provider = chip_profile_provider(cid)
+    fetch = SourceProvisioningReconciler._fetch_for_requirement(
+        None, dict(provider.fetch_config()), connector_id=cid, requirement=None)
+    fetch["request"] = {**fetch["request"], "payload": payload}
+    return dict(connector=provider.connector(), fetch=fetch, trace_id="r8", job_parameters={})
+
+
+_R8_TAIFEX = ROOT / "services/source_ingestion/tests/fixtures/taifex_openapi_forms"
+_R8_TX_ROW = {"Date": "20261224", "Contract": "TX", "ContractMonth(Week)": "202701", "TradingSession": "一般",
+              "Open": "1", "High": "1", "Low": "1", "Last": "1", "Volume": "1", "SettlementPrice": "1",
+              "OpenInterest": "1"}
+
+
+def _r8_plain_payload(cid: str) -> list:
+    if cid.endswith("margin-balances"):
+        key = "SecuritiesCompanyCode" if "tpex" in cid else "Code"
+        return [{key: "2330", "Date": "1151224", "MarginPurchaseBalancePreviousDay": "9",
+                 "MarginPurchaseBalance": "10", "ShortSaleBalancePreviousDay": "1", "ShortSaleBalance": "1"}]
+    if cid == "tw-official-tpex-institutional-flow":
+        return [{"Date": "20261224", "SecuritiesCompanyCode": "6488"}]
+    if cid == "tw-taifex-tx-daily":
+        return [dict(_R8_TX_ROW)]
+    name = "institutional_json_derived.json" if "institutional" in cid else "put_call_ratio_json_recorded.json"
+    row = json.loads((_R8_TAIFEX / name).read_text(encoding="utf-8-sig"))[0]
+    return [{**row, ("日期" if "日期" in row else "Date"): "20261224"}]
+
+
+@pytest.mark.parametrize("cid", [
+    "tw-official-twse-margin-balances", "tw-official-tpex-margin-balances", "tw-official-tpex-institutional-flow",
+    "tw-taifex-institutional-positions", "tw-taifex-put-call", "tw-taifex-tx-daily",
+])
+def test_r8_plain_scheduled_run_is_complete_and_needs_no_second_fetch(tmp_path: Path, monkeypatch, cid: str) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    proc, pf, meta = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW")
+    assert set(meta["ingest_job"]) == {"dataset"}
+    assert proc.returncode == 0, proc.stderr
+    assert (pf["status"], pf["reason"]) == ("skipped", "weekend"), pf
+
+
+@pytest.mark.parametrize("mode", ["dual", "keyed_only"])
+@pytest.mark.parametrize("tamper", ["none", "no_refs", "target_partition_missing", "row_short"])
+def test_r8_put_call_multi_session_partitions(tmp_path: Path, monkeypatch, mode: str, tamper: str) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+    payload = json.loads((_R8_TAIFEX / "put_call_ratio_json_recorded.json").read_text(encoding="utf-8-sig"))
+    call = _r8_plain_call("tw-taifex-put-call", payload)
+    call["job_parameters"] = {"dataset": "taifex_options_chip", "run_date": "2026-11-17"}
+
+    def change(meta: dict, stored: dict) -> None:
+        if tamper == "no_refs":
+            for key in ("stores", "inline_refs"):
+                stored.pop(key, None)
+        elif tamper == "target_partition_missing":
+            meta["raw_storage_refs"] = [r for r in meta["raw_storage_refs"] if r["date"] != "2026-11-17"]
+        elif tamper == "row_short":
+            meta["raw_storage_refs"] = meta["raw_storage_refs"][1:]
+
+    proc, pf, _ = _r8_store_and_replay(tmp_path, call, record_date="2026-11-17", now="2026-11-18T08:25:00+08:00",
+                                       symbols="2330.TW", tamper=change)
+    if tamper == "none":
+        assert proc.returncode == 0, proc.stderr
+        assert pf["status"] != "proceed", pf
+    else:
+        assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
+        assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+@pytest.mark.parametrize("mode,tamper", [
+    ("dual", "none"), ("keyed_only", "none"), ("dual", "stored_short"), ("keyed_only", "stored_short"),
+    ("keyed_only", "stored_missing"), ("keyed_only", "other_run"), ("keyed_only", "stored_more"),
+    ("dual", "market_alias"), ("dual", "margin_no_underlying"),
+    ("dual", "repeated_partition"), ("keyed_only", "repeated_partition"),
+])
+def test_r8_ssf_early_publication_and_stored_evidence(tmp_path: Path, monkeypatch, mode: str, tamper: str) -> None:
+    """12/25 06:49 the job is scheduled for 12/23 while the provider already serves 12/24."""
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+    call = ssf_call(21, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-23"
+
+    def change(meta: dict, stored: dict) -> None:
+        proof = (stored.get("keyed_receipts") or [{}])[0]
+        nrow = meta["normalized_row"]
+        if tamper == "stored_short":
+            proof["stored_row_count"] = 100
+        elif tamper == "stored_missing":
+            del proof["stored_row_count"]
+        elif tamper == "stored_more":
+            proof["stored_row_count"] = 200
+        elif tamper == "other_run":
+            stored["keyed_receipts"].append({**proof, "ingest_run_id": "run-other"})
+        elif tamper == "repeated_partition":
+            stored["keyed_receipts"].append(
+                {**proof, "generation": "g-other", "content_digest": "sha256:" + "0" * 64})
+        elif tamper == "market_alias":
+            nrow["raw_market_row"]["contract"] = "ZZF"
+        elif tamper == "margin_no_underlying":
+            del nrow["raw_margin_row"]["UnderlyingSecurityCode"]
+
+    proc, pf, meta = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T06:49:00+08:00",
+        symbols=",".join(f"{2000 + i}.TW" for i in range(21)), tamper=change)
+    assert meta["ingest_job"]["run_date"] == "2026-12-23"
+    if tamper in {"none", "stored_more"}:
+        assert proc.returncode == 0, proc.stderr
+        assert (pf["status"], pf["reason"]) == ("skipped", "weekend"), pf
+    else:
+        assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
+        assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+@pytest.mark.parametrize("body,needle", [
+    ("日期,契約代號,到期月份(週別),開盤價,最高價,最低價,最後成交價,合計成交量,結算價,未沖銷契約數,交易時段,Date\n"
+     "20261223,TX,202701,1,1,1,1,1,1,1,一般,20261224\n", "states Date twice"),
+    ('[{"Date":"20261223","Date":"20261224","Contract":"TX"}]', "duplicate keys"),
+    ("Date,Date,Contract\n20261223,20261224,TX\n", "duplicate column"),
+])
+def test_r9_conflicting_tx_dates_are_refused_at_the_formal_fetch(monkeypatch, body: str, needle: str) -> None:
+    from services.source_ingestion.connectors import taiwan_official
+    from services.source_ingestion.connectors.base import SourceEvidenceError
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.read.side_effect = io.BytesIO(body.encode("utf-8")).read
+    response.headers, response.status = {}, 200
+    monkeypatch.setattr(taiwan_official, "open_external_url", lambda *a, **kw: response)
+    call = _r8_plain_call("tw-taifex-tx-daily", [])
+    del call["fetch"]["request"]["payload"]
+    with pytest.raises(SourceEvidenceError, match=needle):
+        execute_provider_owned_adapter(**call)
+
+
+@pytest.mark.parametrize("payload,needle", [
+    ({"fields": ["Code", "Date", "Date"], "data": [["6488", "20261223", "20261224"]]}, "duplicate column"),
+    ([{"Code": "0050", "symbol": "50", "Date": "20261224"}], "conflicting"),
+])
+def test_r9_duplicate_fields_and_leading_zero_codes_are_refused(payload, needle: str) -> None:
+    from services.source_ingestion.connectors.base import SourceEvidenceError
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    with pytest.raises(SourceEvidenceError, match=needle):
+        execute_provider_owned_adapter(**_r8_plain_call("tw-official-tpex-institutional-flow", payload))
+
+
+@pytest.mark.parametrize("tamper", ["no_raw_date", "conflicting_raw_date", "extra_partition", "future_run_date"])
+def test_r9_tx_readback_needs_raw_date_and_single_session(tmp_path: Path, monkeypatch, tamper: str) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call = _r8_plain_call("tw-taifex-tx-daily", [dict(_R8_TX_ROW)])
+    call["job_parameters"] = {"dataset": "taifex_tx_daily", "run_date": "2026-12-24"}
+
+    def change(meta: dict, stored: dict) -> None:
+        raw = meta["normalized_row"]["raw_row"]
+        if tamper == "no_raw_date":
+            del raw["Date"]
+        elif tamper == "conflicting_raw_date":
+            raw["日期"] = "20261223"
+        elif tamper == "extra_partition":
+            stored["keyed_receipts"].append({**stored["keyed_receipts"][0], "partition": "2026-12-30"})
+        else:
+            meta["ingest_job"]["run_date"] = "2027-01-10"
+
+    proc, pf, _ = _r8_store_and_replay(tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+                                       symbols="2330.TW", tamper=change)
+    # A second date is already refused by the record-date check that precedes the storage check.
+    needle = "conflicts with session" if tamper == "conflicting_raw_date" else "storage evidence"
+    assert proc.returncode != 0 and needle in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf
+
+
+def test_r9_ssf_scope_cannot_claim_an_underlying_without_contracts(tmp_path: Path, monkeypatch) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call = ssf_call(2, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+
+    def change(meta: dict, stored: dict) -> None:
+        meta["normalized_row"]["snapshot_scope"] = meta["normalized_row"]["snapshot_underlyings"] = ["2000", "2330"]
+
+    proc, pf, _ = _r8_store_and_replay(tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+                                       symbols="2000.TW,2330.TW", tamper=change)
+    assert proc.returncode != 0 and "outside active scope" in proc.stderr, (proc.stderr, proc.stdout)
+    assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+@pytest.mark.parametrize("mode,failing_batch,fault", [
+    ("dual", None, None), ("keyed_only", None, None), ("run_files", None, None), ("dual", "run-b1", None),
+    ("dual", "run-b2", None), ("dual", None, "latest_receipt_count"), ("dual", None, "latest_receipt_status"),
+    ("dual", None, "latest_run_status"), ("dual", None, "record_status"), ("dual", None, "record_trade_date"),
+    ("dual", None, "freshness_time"), ("dual", None, "receipt_rejected"),
+    *((mode, None, fault) for mode in ("dual", "keyed_only") for fault in (
+        "latest_state_missing", "latest_state_other_batch", "job_symbols", "declared_missing",
+        "latest_source_date", "older_batch_rejected", "older_batch_run_date", "wrong_day_batch_empty",
+        "wrong_day_batch_preserved")),
+    *(("dual", None, fault) for fault in (
+        "more_stocks_than_rows", "batch_job_mismatch", "stock_code_false", "stock_code_zero", "raw_row_date",
+        "raw_row_price_date", "raw_row_trading_date", "payload_raw_date")),
+])
+def test_r9_finmind_broker_every_batch_needs_its_write(
+    tmp_path: Path, monkeypatch, mode: str, failing_batch, fault
+) -> None:
+    """Formal adapter -> isolated writer -> compact receipts -> terminal verifier -> second preflight."""
+    from types import SimpleNamespace
+
+    from services.source_ingestion.connectors import finmind_taiwan
+    from services.source_ingestion.daily_bars_store import DailyBudgetError, KeyedDatasetStore
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+    from services.source_ingestion.scheduler import compact_receipt_storage_refs
+
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+    cid, ds, day = "tw-finmind-broker-daily-report", "tw_broker_top", "2026-12-24"
+    finished = "2026-12-26T00:27:00Z"
+    adapter = finmind_taiwan.FinMindTaiwanBrokerDailyReportAdapter(connector_id=cid)
+    write_records = KeyedDatasetStore.write_records
+    receipts, records, ran = [], [], []
+    for run_id, symbol in (("run-b1", "2330"), ("run-b2", "2317")):
+        rows = [{"date": day, "stock_id": symbol, "securities_trader": name, "securities_trader_id": bid,
+                 "price": 100, "buy": buy, "sell": sell}
+                for name, bid, buy, sell in (("A", "1001", 500, 0), ("B", "1002", 0, 300))]
+        batch = execute_provider_owned_adapter(
+            connector=adapter.connector(), trace_id=run_id,
+            fetch={**adapter.fetch_config(), "request": {"dataset": ds, "symbols": [symbol], "payload": rows}},
+            job_parameters={"dataset": ds, "symbols": [symbol], "run_date": day})
+
+        def refuse(self, *args, **kwargs):
+            raise DailyBudgetError(ds, day, 2, 1)
+
+        monkeypatch.setattr(KeyedDatasetStore, "write_records", refuse if run_id == failing_batch else write_records)
+        manifest = MarketDataStorageWriter(tmp_path / "store").write_run(
+            result=SimpleNamespace(records=batch, run=SimpleNamespace(ingest_run_id=run_id)),
+            connector=adapter.connector()).to_dict()
+        receipts.append({"connector_id": cid, "ingest_run_id": run_id, "status": "completed", "typed_failure": None,
+                         "normalized_count": len(batch), "source_timestamp": finished,
+                         "source_timestamp_status": "valid",
+                         "finished_at": finished if run_id == "run-b2" else "2026-12-26T00:26:00Z",
+                         "storage_refs": json.loads(json.dumps(compact_receipt_storage_refs(manifest)[0]))})
+        for record in batch[:1]:  # the production readback returns one row per stock
+            stored = json.loads(json.dumps(record.to_dict()))
+            stored["metadata"]["source_ingest_run_id"] = run_id
+            records.append(stored)
+        ran.append({"connector_id": cid, "frontier_id": f"fr-{run_id}", "run_date": day, "ingest_run_id": run_id})
+    last = records[-1]
+    readback = {"connectors": [{
+        "connector_id": cid,
+        "freshness": {"last_success_at": finished, "source_timestamp_status": "valid", "status": "fresh",
+                      "latest_run": {"ingest_run_id": "run-b2", "status": "completed",
+                                     "normalized_count": receipts[-1]["normalized_count"]},
+                      "latest_receipt": {"ingest_run_id": "run-b2", "finished_at": finished,
+                                         "normalized_count": receipts[-1]["normalized_count"]}},
+        "latest_source_record": {"source_id": last["source_id"], "status": "normalized",
+                                 "metadata": last["metadata"],
+                                 "provenance": {"source_ingest_run_id": "run-b2", "dataset": ds, "trade_date": day}}}]}
+    state, latest_record = readback["connectors"][0]["freshness"], readback["connectors"][0]["latest_source_record"]
+    active = "2330.TW,2317.TW"
+    if fault == "latest_receipt_count":
+        state["latest_receipt"]["normalized_count"] = 0
+    elif fault in {"latest_receipt_status", "latest_run_status"}:
+        state[fault.removesuffix("_status")]["status"] = "failed"
+    elif fault == "record_status":
+        latest_record["status"] = "failed"
+    elif fault == "record_trade_date":
+        latest_record["metadata"] = {**latest_record["metadata"], "trade_date": "2026-12-23"}
+    elif fault == "freshness_time":
+        state["source_timestamp_status"] = "invalid"
+    elif fault == "receipt_rejected":
+        receipts[-1].update(raw_count=receipts[-1]["normalized_count"] + 1, rejected_count=1)
+    elif fault == "latest_state_missing":
+        del state["latest_receipt"], state["latest_run"]
+    elif fault == "latest_state_other_batch":
+        state["latest_receipt"]["ingest_run_id"] = "run-b3"
+        state["latest_run"]["rejected_count"] = 5
+    elif fault == "job_symbols":
+        records[0]["metadata"]["ingest_job"]["symbols"] = ["2317"]
+    elif fault in {"more_stocks_than_rows", "batch_job_mismatch"}:
+        # run-b1 stored two rows; copies of its record claim more stocks, or the copy names another job.
+        copies = ["2331", "2332"] if fault == "more_stocks_than_rows" else ["2331"]
+        for symbol in copies:
+            copy = json.loads(json.dumps(records[0]).replace("2330", symbol))
+            records.insert(1, copy)
+        if fault == "more_stocks_than_rows":
+            for record in records[:3]:
+                record["metadata"]["ingest_job"]["symbols"] = ["2330", "2331", "2332"]
+        active = ",".join(f"{x}.TW" for x in ["2330", *copies, "2317"])
+    elif fault in {"stock_code_false", "stock_code_zero"}:
+        records[0]["metadata"]["stock_code"] = False if fault == "stock_code_false" else 0
+    elif fault == "raw_row_date":
+        records[0]["metadata"]["raw_row"] = {"date": "2026-12-23"}
+    elif fault in {"raw_row_price_date", "raw_row_trading_date"}:
+        records[0]["metadata"]["raw_row"] = {fault.removeprefix("raw_row_"): "2026-12-23"}
+    elif fault == "payload_raw_date":
+        records[0]["metadata"]["payload_raw_dates"] = {"Date": "20261223"}
+    elif fault == "declared_missing":
+        records[0]["metadata"]["refresh_coverage"] = {"covered_symbols": [], "missing_symbols": ["2330"]}
+    elif fault == "latest_source_date":
+        latest_record["source_id"] = latest_record["source_id"].replace(day, "2026-12-23")
+    elif fault == "older_batch_rejected":
+        receipts[0].update(raw_count=receipts[0]["normalized_count"] + 1, rejected_count=1)
+        records[0]["metadata"]["source_ingest_run_id"] = "run-b2"
+    elif fault == "older_batch_run_date":
+        records[0]["metadata"]["ingest_job"]["run_date"] = "2026-12-23"
+    elif fault and fault.startswith("wrong_day_batch"):
+        extra = json.loads(json.dumps(receipts[0]))
+        extra["ingest_run_id"] = extra["storage_refs"]["ingest_run_id"] = "run-b3"
+        if fault == "wrong_day_batch_empty":
+            extra["storage_refs"] = {}
+        else:
+            for proof in extra["storage_refs"]["keyed_receipts"]:
+                proof.update(status="preserved", ingest_run_id="run-b3")
+        receipts.append(extra)
+        other = json.loads(json.dumps(records[0]).replace(day, "2026-12-23"))
+        other["metadata"]["source_ingest_run_id"] = "run-b3"
+        records.append(other)
+        ran.append({"connector_id": cid, "frontier_id": "fr-run-b3", "run_date": day, "ingest_run_id": "run-b3"})
+    for name, payload in (("receipts", {"receipts": receipts}), ("readback", readback), ("projection", {}),
+                          ("records", {"source_records": records})):
+        (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+    (tmp_path / "scheduler.log").write_text(json.dumps({"ran_frontier_runs": ran}) + "\n", encoding="utf-8")
+    script = _deploy_script_text()
+    body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    proc = _exec_embedded_python(
+        body, [cid, "2026-12-26T00:25:00Z", str(tmp_path / "receipts.json"), str(tmp_path / "readback.json"),
+               str(tmp_path / "projection.json"), active, ds],
+        env={"TW_REFRESH_SHARED_HELPERS_PY": _shared_tw_refresh_helpers_py(script),
+             "FINMIND_SOURCE_RECORDS_PATH": str(tmp_path / "records.json"),
+             "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(tmp_path / "scheduler.log"),
+             "BOUNDED_REFRESH_SELECTED_FRONTIER_IDS": ",".join(x["frontier_id"] for x in ran)},
+        label="verify-r9-broker", fixed_now=finished)
+    pf = _run_preflight_script(
+        False, datetime.fromisoformat("2026-12-26T08:28:00+08:00"),
+        _preflight_snapshot(day, calendar_day="2026-12-26"), profile=(cid, ds), readback=readback,
+        receipts=receipts, source_records=records, active_symbols=active)
+    if fault and fault.startswith("wrong_day_batch"):  # the two good batches already cover every stock
+        assert proc.returncode != 0 and "run-b3" in proc.stderr, (proc.stderr, proc.stdout)
+    elif fault:
+        assert proc.returncode != 0 and pf["status"] == "proceed", (proc.stderr, proc.stdout, pf)
+    elif failing_batch is None:
+        assert proc.returncode == 0, proc.stderr
+        assert (pf["status"], pf["reason"]) == ("skipped", "weekend"), pf
+    else:
+        assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
+        missing = {"run-b1": "2330", "run-b2": "2317"}[failing_batch]
+        assert (pf["status"], pf["reason"], pf["missing_symbols"]) == ("proceed", "coverage_incomplete", [missing]), pf
+
+
+@pytest.mark.parametrize("field,value", [
+    ("contract", False), ("underlying_code", 0), ("contract_month", 0), ("contract_id", 0), ("underlying_code", "0.TW"),
+])
+def test_r18_ssf_broken_normalized_identity_is_not_masked_by_the_outer_layer(
+    tmp_path: Path, monkeypatch, field: str, value
+) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call = ssf_call(2, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00", symbols="2000.TW,2001.TW",
+        tamper=lambda meta, stored: meta["normalized_row"].update({field: value}))
+    assert proc.returncode != 0, proc.stdout
+    assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+@pytest.mark.parametrize("extra", [{"payload_raw_dates": {"Date": "20261223"}}, {"as_of_date": "2026-12-23"}])
+def test_r18_a_date_on_any_layer_is_judged_alike_on_readback(tmp_path: Path, monkeypatch, extra: dict) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    cid = "tw-official-twse-margin-balances"
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW",
+        tamper=lambda meta, stored: meta["normalized_row"]["raw_row"].update(extra))
+    assert proc.returncode != 0, proc.stdout
+    assert pf["status"] == "proceed", pf
+
+
+def _r10_chain(connector: str, session: str = "2026-12-24", status: str = "chain_verified", matched: int = 1) -> dict:
+    return {"connector_id": connector, "session": session, "status": status, "matched_count": matched,
+            "mismatched_count": 0, "first_load_accepted": status == "first_load_accepted"}
+
+
+@pytest.mark.parametrize("cid,dated,chain,complete", [
+    ("tw-official-tpex-margin-balances", False, {}, True),
+    ("tw-official-twse-margin-balances", False, {}, True),
+    ("tw-official-twse-margin-balances", False, {"status": "first_load_accepted", "matched": 0}, True),
+    ("tw-official-tpex-margin-balances", False, {"session": "2026-12-23", "matched": 0}, False),
+    ("tw-official-tpex-margin-balances", False, {"matched": 0}, False),
+    ("tw-official-tpex-margin-balances", False, {"status": "invalid"}, False),
+    ("tw-official-twse-margin-balances", False, None, False),
+    ("tw-taifex-tx-daily", False, {"status": "invalid"}, False),
+    ("tw-taifex-tx-daily", True, {}, False),
+])
+def test_r10_only_a_valid_margin_chain_replaces_the_raw_date(
+    tmp_path: Path, monkeypatch, cid: str, dated: bool, chain: dict | None, complete: bool
+) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+
+    def change(meta: dict, stored: dict) -> None:
+        for holder in (meta, meta["normalized_row"]):
+            holder.pop("session_chain", None)
+            if "ingest_time" in holder:  # the adapter stamped the real clock; the replay is on 12/25 08:00 Taipei
+                holder["ingest_time"] = "2026-12-25T00:00:00Z"
+            if not dated:
+                for key in ("Date", "payload_raw_dates"):
+                    (holder.get("raw_row") or {}).pop(key, None)
+                    holder.pop("payload_raw_dates", None)
+        if chain is not None:
+            meta["normalized_row"]["session_chain"] = _r10_chain(cid, **chain)
+
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper=change)
+    if complete:
+        assert proc.returncode == 0, proc.stderr
+        assert (pf["status"], pf["reason"]) == ("skipped", "weekend"), pf
+    else:
+        assert proc.returncode != 0 and "session_chain" in proc.stderr or "storage evidence" in proc.stderr, proc.stderr
+        assert pf["status"] == "proceed", pf
+
+
+@pytest.mark.parametrize("cid", ["tw-official-tpex-margin-balances", "tw-official-twse-margin-balances"])
+@pytest.mark.parametrize("mode", ["dual", "keyed_only"])
+def test_r16_chained_undated_margin_row_needs_its_session_acquisition_time(
+    tmp_path: Path, monkeypatch, cid: str, mode: str
+) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+
+    def change(meta: dict, stored: dict) -> None:
+        for holder in (meta, meta["normalized_row"]):
+            for key in ("Date", "payload_raw_dates"):
+                (holder.get("raw_row") or {}).pop(key, None)
+                holder.pop("payload_raw_dates", None)
+            holder.pop("session_chain", None)
+            holder["ingest_time"] = "2026-12-23T00:00:00Z"
+        meta["normalized_row"]["session_chain"] = _r10_chain(cid)
+
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper=change)
+    assert proc.returncode != 0 and "acquisition time" in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf
+
+
+@pytest.mark.parametrize("mode,tamper", [
+    ("dual", "none"), ("dual", "no_job_symbols"), ("dual", "closed_run_date"), ("dual", "after_hours_row"),
+    ("dual", "zero_ref_count"), ("keyed_only", "no_job_symbols"), ("keyed_only", "closed_run_date"),
+    ("keyed_only", "after_hours_row"),
+])
+def test_r10_ssf_scope_session_and_partition_evidence_is_mandatory(
+    tmp_path: Path, monkeypatch, mode: str, tamper: str
+) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+    call = ssf_call(2, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+
+    def change(meta: dict, stored: dict) -> None:
+        if tamper == "no_job_symbols":
+            del meta["ingest_job"]["symbols"]
+        elif tamper == "closed_run_date":
+            meta["ingest_job"]["run_date"] = "2026-12-25"
+        elif tamper == "after_hours_row":
+            meta["normalized_row"]["raw_market_row"]["TradingSession"] = "盤後"
+        elif tamper == "zero_ref_count":
+            stored["stores"]["normalized"][0]["count"] = 0
+
+    proc, pf, _ = _r8_store_and_replay(tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+                                       symbols="2000.TW,2001.TW", tamper=change)
+    if tamper == "none":
+        assert proc.returncode == 0, proc.stderr
+        assert (pf["status"], pf["reason"]) == ("skipped", "weekend"), pf
+    else:
+        assert proc.returncode != 0, proc.stdout
+        assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+@pytest.mark.parametrize("tamper", [
+    "none", "relisted_group", "relisted_record_raw", "summary_rows", "ref_counts", "present_and_absent", "no_date",
+    "no_record_date",
+])
+def test_r11_ssf_contradicting_evidence_is_not_complete(tmp_path: Path, monkeypatch, tamper: str) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call = ssf_call(21, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+
+    def split(entries: list) -> None:
+        first = entries[0]
+        entries[:] = [{**first, "row_count": 100}, {**first, "row_count": 5}]
+
+    def change(meta: dict, stored: dict) -> None:
+        nrow = meta["normalized_row"]
+        if tamper == "relisted_group":
+            split(stored["stores"]["normalized"])
+        elif tamper == "relisted_record_raw":
+            split(meta["raw_storage_refs"])
+        elif tamper == "summary_rows":
+            stored["summary"]["normalized_row_count"] = 100
+        elif tamper == "ref_counts":
+            stored["ref_counts"]["normalized"] = 0
+        elif tamper == "present_and_absent":
+            for holder in (meta, nrow):
+                if "snapshot_absent_contracts" in holder or holder is nrow:
+                    holder["snapshot_absent_contracts"] = [nrow["contract"]]
+        elif tamper == "no_date":
+            meta.pop("date")
+            nrow.pop("date")
+        elif tamper == "no_record_date":
+            meta.pop("date")
+
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+        symbols=",".join(f"{2000 + i}.TW" for i in range(21)), tamper=change)
+    if tamper == "none":
+        assert proc.returncode == 0, proc.stderr
+        assert (pf["status"], pf["reason"]) == ("skipped", "weekend"), pf
+    else:
+        assert proc.returncode != 0, proc.stdout
+        assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+@pytest.mark.parametrize("target", ["ssf_market", "ssf_margin", "ssf_envelope", "tx_row", "tx_envelope"])
+def test_r11_outer_and_inner_taifex_dates_must_agree(target: str) -> None:
+    from services.source_ingestion.connectors.taiwan_official import (
+        taifex_ssf_normalized_rows, taifex_tx_daily_normalized_rows,
+    )
+    from services.source_ingestion.connectors import SourceEvidenceError
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    payload = ssf_call(1, 5000)["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    tx = {"DailyMarketReportFut": [dict(_R8_TX_ROW)]}
+
+    def run():
+        return taifex_tx_daily_normalized_rows(tx) if target.startswith("tx") else taifex_ssf_normalized_rows(payload)
+
+    def nest(day: str) -> None:
+        if target.endswith("envelope"):
+            (tx if target.startswith("tx") else payload)["Date"] = day
+            return
+        rows = {"ssf_market": payload["DailyMarketReportFut"], "ssf_margin": payload["SingleStockFuturesMargining"],
+                "tx_row": tx["DailyMarketReportFut"]}[target]
+        rows[0]["raw_row"] = {"Date": day}
+
+    nest("20261224")
+    assert run()
+    nest("20261223")
+    with pytest.raises(SourceEvidenceError):
+        run()
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "schema_hash", "freshness_time", "receipt_time", "latest_failed", "earlier_failed", "no_generation",
+    "no_digest", "omitted_failure", "latest_no_count", "latest_time", "record_failed", "earlier_keyed_counts",
+    "earlier_keyed_partition", "earlier_keyed_preserved", "earlier_keyed_no_digest", "earlier_keyed_disagrees",
+])
+def test_r13_terminal_and_preflight_judge_stored_evidence_alike(tmp_path: Path, monkeypatch, fault: str) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    cid = "tw-taifex-tx-daily"
+
+    def tamper(connector: dict, receipts: list) -> None:
+        freshness, stored = connector["freshness"], receipts[0]["storage_refs"]
+        if fault == "schema_hash":
+            connector["latest_source_record"]["provenance"].pop("schema_hash")
+            connector["latest_source_record"]["metadata"].pop("schema_hash", None)
+        elif fault == "freshness_time":
+            freshness["source_timestamp_status"] = "invalid"
+        elif fault == "receipt_time":
+            receipts[0]["source_timestamp_status"] = "invalid"
+        elif fault == "latest_failed":
+            freshness["latest_receipt"]["status"] = "failed"
+        elif fault == "earlier_failed":
+            receipts.insert(0, {**receipts[0], "status": "failed"})
+        elif fault == "no_generation":
+            stored["keyed_receipts"][0].pop("generation")
+        elif fault == "no_digest":
+            stored["keyed_receipts"][0].pop("content_digest")
+        elif fault == "omitted_failure":
+            stored["keyed_receipts_omitted"] = {"preserved": 1}
+        elif fault == "latest_no_count":
+            freshness["latest_receipt"].pop("normalized_count")
+        elif fault == "latest_time":
+            freshness["latest_receipt"]["source_timestamp_status"] = "invalid"
+        elif fault == "record_failed":
+            connector["latest_source_record"]["status"] = "failed"
+        elif fault.startswith("earlier_keyed"):
+            earlier = json.loads(json.dumps(receipts[0]))
+            said = earlier["storage_refs"]["keyed_receipts"][0]
+            if fault == "earlier_keyed_counts":
+                said.update(stored_row_count=0, run_key_count=0)
+            elif fault == "earlier_keyed_partition":
+                said["partition"] = "2026-12-23"
+            elif fault == "earlier_keyed_preserved":
+                said["status"] = "preserved"
+            elif fault == "earlier_keyed_no_digest":
+                said.pop("content_digest")
+            else:
+                said["content_digest"] = "another-content"
+            receipts.insert(0, earlier)
+
+    proc, preflight, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper_state=tamper)
+    accepted = fault == "none"
+    assert (proc.returncode == 0) is accepted, proc.stderr
+    assert (preflight["status"] == "skipped") is accepted, preflight
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "trading_session", "tradingsession", "market_nested_date", "margin_nested_identity",
+])
+def test_r14_ssf_readback_reads_raw_columns_like_the_writer(tmp_path: Path, monkeypatch, fault: str) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call = ssf_call(21, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    if fault in ("trading_session", "tradingsession"):
+        payload["DailyMarketReportFut"] = [
+            {(fault if key == "TradingSession" else key): value for key, value in row.items()}
+            for row in payload["DailyMarketReportFut"]]
+
+    def change(meta: dict, stored: dict) -> None:
+        for holder in (meta, meta["normalized_row"]):
+            if fault == "market_nested_date" and "raw_market_row" in holder:
+                holder["raw_market_row"]["raw_row"] = {"Date": "20261223"}
+            elif fault == "margin_nested_identity" and "raw_margin_row" in holder:
+                holder["raw_margin_row"]["raw_row"] = {"Contract": "CCF", "UnderlyingSecurityCode": "2330"}
+
+    proc, preflight, _ = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+        symbols=",".join(f"{2000 + i}.TW" for i in range(21)), tamper=change)
+    accepted = fault in ("none", "trading_session", "tradingsession")
+    assert (proc.returncode == 0) is accepted, proc.stderr
+    assert (preflight["status"] == "skipped") is accepted, preflight
+
+
+@pytest.mark.parametrize("cid", [
+    "tw-official-tpex-margin-balances", "tw-official-tpex-institutional-flow", "tw-taifex-tx-daily",
+])
+def test_r14_nested_raw_row_date_must_be_the_stored_session(tmp_path: Path, monkeypatch, cid: str) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+
+    def change(meta: dict, stored: dict) -> None:
+        raw = meta["normalized_row"]["raw_row"]
+        raw["raw_row"] = {**(raw.get("raw_row") or {}), "raw_row": {"Date": "20261223"}}
+
+    proc, preflight, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper=change)
+    assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
+    assert (preflight["status"], preflight["reason"]) == ("proceed", "coverage_incomplete"), preflight
+
+
+@pytest.mark.parametrize("fault", ["partial_rejection", "latest_run_rejected", "bad_contract_id"])
+def test_r15_refused_rows_or_impossible_contracts_are_not_complete(tmp_path: Path, monkeypatch, fault: str) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+
+    def tamper_state(connector: dict, receipts: list) -> None:
+        state = connector["freshness"]
+        holders = (receipts[0], state["latest_receipt"], state["latest_run"])
+        if fault == "bad_contract_id":
+            return
+        for holder in holders if fault == "partial_rejection" else holders[2:]:
+            holder.update(raw_count=holder["normalized_count"] + 5, rejected_count=5)
+
+    def tamper(meta: dict, stored: dict) -> None:
+        if fault == "bad_contract_id":
+            for holder in (meta, meta["normalized_row"]):
+                ids = holder.get("snapshot_contract_ids")
+                if ids:
+                    other = next(i for i, value in enumerate(ids) if value != meta["normalized_row"]["contract_id"])
+                    ids[other] = ids[other].rsplit(":", 1)[0] + ":INVALID"
+
+    call = ssf_call(2, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+    proc, preflight, _ = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+        symbols=",".join(call["job_parameters"]["symbols"]), tamper=tamper, tamper_state=tamper_state)
+    needle = "outside active scope" if fault == "bad_contract_id" else "storage evidence"
+    assert proc.returncode != 0 and needle in proc.stderr, (proc.stderr, proc.stdout)
+    assert preflight["status"] == "proceed", preflight
+
+
+@pytest.mark.parametrize("tamper", ["contract_family", "dataset", "as_of_date", "payload_raw_dates"])
+def test_r19_ssf_stored_identity_and_date_layers_are_refused_by_both_gates(tmp_path: Path, monkeypatch, tamper) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call = ssf_call(2, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+
+    def change(meta: dict, stored: dict) -> None:
+        nrow = meta["normalized_row"]
+        if tamper == "contract_family":
+            nrow["contract_family"] = "ZZ"
+        elif tamper == "dataset":
+            nrow["dataset"] = "tw_broker_top"
+        elif tamper == "as_of_date":
+            nrow["raw_market_row"]["as_of_date"] = "2026-12-23"
+        else:
+            nrow["raw_market_row"]["payload_raw_dates"] = {"Date": "20261223"}
+
+    proc, pf, _ = _r8_store_and_replay(tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+                                       symbols="2000.TWSE,2001.TWSE", tamper=change)
+    # The identity rule is part of the scope check, which reports before the storage proof does.
+    needle = "contract_family" if tamper == "contract_family" else "storage evidence"
+    assert proc.returncode != 0 and needle in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf
+
+
+@pytest.mark.parametrize("field,value", [("MarginPurchaseBalance", "999"), ("Code", "9999"), ("margin_balance", 1.5)])
+def test_r19_margin_raw_and_normalized_values_must_agree(tmp_path: Path, monkeypatch, field, value) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    cid = "tw-official-twse-margin-balances"
+
+    def change(meta: dict, stored: dict) -> None:
+        nrow = meta["normalized_row"]
+        (nrow if field == "margin_balance" else nrow["raw_row"])[field] = value
+
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper=change)
+    assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf
+
+
+def test_r20_ssf_job_dataset_must_match_the_stored_dataset(tmp_path: Path, monkeypatch) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call = ssf_call(2, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00", symbols="2000.TW,2001.TW",
+        tamper=lambda meta, stored: meta["ingest_job"].update(dataset="tw_broker_top"))
+    assert proc.returncode != 0 and "declares dataset" in proc.stderr, (proc.stderr, proc.stdout)
+    assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+def test_r21_ssf_record_schema_hash_must_be_the_declared_one(tmp_path: Path, monkeypatch) -> None:
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import _dated_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    call, _ = _dated_call("ssf", "2026-12-24")
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00", symbols="2000.TW,2001.TW",
+        tamper=lambda meta, stored: meta.update(schema_hash="other"))
+    assert proc.returncode != 0 and "schema_hash" in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf
+
+
+@pytest.mark.parametrize("now,snapshot_day,force,expected", [
+    ("2026-10-04T08:25:00+08:00", "2026-10-02", False, "2026-10-03"),
+    ("2026-10-04T08:25:00+08:00", None, False, "2026-10-03"),
+    ("2026-10-04T08:25:00+08:00", "2026-10-02", True, "2026-10-03"),
+    ("2026-10-26T08:25:00+08:00", "2026-10-21", False, "2026-10-22"),
+])
+def test_r20_cash_preflight_uses_the_governed_calendar(now, snapshot_day, force, expected) -> None:
+    from services.execution import market_snapshot_admission as msa
+    from services.source_ingestion import controller_worker
+    from services.source_ingestion.connectors import taiwan_official
+
+    when = datetime.fromisoformat(now)
+    original = taiwan_official.governed_taiwan_calendar_evidence
+    calendar, digest = _make_synthetic_calendar_snapshot(
+        "2026-10-02", coverage_start="2026-10-01", coverage_end="2026-10-05", holidays={},
+        trading_days=["2026-10-01", "2026-10-02", "2026-10-03", "2026-10-05"])
+
+    def governed(*, venue: str, trade_date: str):
+        if "2026-10-01" <= trade_date <= "2026-10-05":
+            return calendar["calendar_evidence"]
+        return original(venue=venue, trade_date=trade_date)
+
+    snap = None
+    if snapshot_day:
+        snap = _preflight_snapshot(snapshot_day, calendar_day=snapshot_day)
+    with patch.dict(msa.TW_GOVERNED_CALENDAR_PINS, {"twse-synthetic-makeup-v1": digest}), \
+         patch.object(taiwan_official, "governed_taiwan_calendar_evidence", governed):
+        res = _run_preflight_script(force, when, snap)
+        assert (res["status"], res["session_date"]) == ("proceed", expected), res
+        assert str(controller_worker._latest_eligible_session("tw-taifex-futures-options-chip", when)) == expected
+
+
+@pytest.mark.parametrize("explicit,stored,expected", [
+    ("2026-12-23", "2026-12-23", ("skipped", "weekend", "2026-12-23")),
+    ("2026-12-23", "2026-12-24", ("proceed", None, "2026-12-23")),
+    ("2026-12-25", "2026-12-24", ("error", "bounded_trade_date_refused", None)),
+    ("2026-12-28", "2026-12-24", ("error", "bounded_trade_date_refused", None)),
+    ("2026-12-23T00:00:00", "2026-12-23", ("error", "bounded_trade_date_refused", None)),
+])
+def test_r22_preflight_honours_the_explicit_broker_date(monkeypatch, explicit, stored, expected) -> None:
+    profile = ("tw-finmind-broker-daily-report", "tw_broker_top")
+    monkeypatch.setenv("SOURCE_INGEST_BOUNDED_TRADE_DATE", explicit)
+    result = _run_preflight_script(
+        False, datetime.fromisoformat("2026-12-26T08:25:00+08:00"),
+        _preflight_snapshot("2026-12-24", calendar_day="2026-12-26"), profile=profile,
+        readback=_preflight_readback(profile, stored), source_records=_preflight_broker_coverage(stored))
+    status, reason, session = expected
+    assert result["status"] == status, result
+    assert reason is None or result["reason"] == reason, result
+    assert session is None or result["session_date"] == session, result
+
+
+@pytest.mark.parametrize("cid,source_id", [
+    ("tw-official-twse-margin-balances", None),
+    ("tw-official-twse-margin-balances", "tw-official:tw_margin_short_balance:TPEx:9999:abc"),
+    ("tw-official-twse-margin-balances", "tw-official:tw_margin_short_balance:TWSE:9999:abc"),
+    ("ssf", None),
+    ("ssf", "tw-taifex:taifex_ssf_contracts:ZZF"),
+    ("ssf", "tw-taifex:taifex_ssf_contracts:::abc"),
+    ("ssf", "tw-taifex:taifex_ssf_contracts:ZZF:202701:abc"),
+])
+def test_r22_record_source_id_must_name_the_stored_row(tmp_path: Path, monkeypatch, cid, source_id) -> None:
+    """The writer's own id passes both gates; an id naming another market, stock or contract passes neither."""
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import _dated_call
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    if cid == "ssf":
+        call, symbols = _dated_call("ssf", "2026-12-24")[0], "2000.TW,2001.TW"
+    else:
+        call, symbols = _r8_plain_call(cid, _r8_plain_payload(cid)), "2330.TW"
+
+    def tamper_state(state, _receipts):
+        if source_id is not None:
+            state["latest_source_record"]["source_id"] = source_id
+
+    proc, preflight, _ = _r8_store_and_replay(
+        tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00", symbols=symbols,
+        tamper_state=tamper_state)
+    if source_id is None:
+        assert (proc.returncode, preflight["status"]) == (0, "skipped"), (proc.stderr, preflight)
+    else:
+        assert proc.returncode != 0 and preflight["status"] == "proceed", (proc.stdout, preflight)
+
+
+@pytest.mark.parametrize("day,written", [
+    ("2026-12-24", True), ("2026-12-25", False), ("2026-12-26", False), ("2099-01-05", False),
+])
+def test_r22_broker_dlq_replay_cannot_fetch_or_write_a_closed_or_unpublished_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, day: str, written: bool,
+) -> None:
+    """A failed frontier keeps the date it was enqueued with; its replay answers to the same gate as a new run."""
+    from services.foundation import EnvironmentScope, EventEnvelope, TraceContext
+    from services.source_ingestion.connectors import finmind_taiwan
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "rt"))
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("FINMIND_API_TOKEN", "offline-token")
+    requests: list[str] = []
+
+    def transport(self, url, *, token, max_bytes=0):
+        requests.append(url)
+        row = {"stock_id": "2330", "date": day, "securities_trader": "A", "securities_trader_id": "1",
+               "price": 1, "buy": 10, "sell": 0}
+        return json.dumps({"status": 200, "msg": "success", "data": [row]}).encode(), {"request_url": url}
+
+    monkeypatch.setattr(finmind_taiwan.FinMindLiveFetcher, "_get_raw", transport)
+    runtime = SourceIngestionRuntime()
+    cid = "tw-finmind-broker-daily-report"
+    adapter = finmind_taiwan.FinMindTaiwanBrokerDailyReportAdapter()
+    fetch = {**adapter.fetch_config(), "request": {"symbols": ["2330"], "run_date": day}}
+    runtime.connector_store.upsert_config(adapter.connector(), fetch)
+    frontier = runtime.store.enqueue_frontier(connector_id=cid, available_at="2026-12-24T11:00:00Z", max_attempts=1)
+    runtime.store.claim_frontier(frontier.frontier_id)
+    runtime.store.fail_frontier(frontier.frontier_id, error="external egress denied", backoff_seconds=0)
+    event = EventEnvelope.new(
+        event_type="source_ingestion.scheduled_run_failed", aggregate_type="source_ingest_run",
+        aggregate_id="run-r22", sequence_no=1, trace=TraceContext.new(environment=EnvironmentScope(name="dev")),
+        producer_service="source-ingestion", payload={"connector_id": cid, "frontier_id": frontier.frontier_id},
+    )
+    if written:
+        runtime.pipeline.replay_source_event(event)
+    else:
+        with pytest.raises(Exception, match="did not complete"):
+            runtime.pipeline.replay_source_event(event)
+    assert len(requests) == (1 if written else 0), requests
+    assert bool(list((tmp_path / "store").rglob(f"date={day}*"))) is written
+
+
+@pytest.mark.parametrize("cid", ["tw-official-twse-margin-balances", "tw-official-tpex-margin-balances"])
+def test_r23_chain_claim_without_any_comparable_balance_is_not_complete(tmp_path: Path, monkeypatch, cid: str) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    key = "SecuritiesCompanyCode" if "tpex" in cid else "Code"
+
+    def change(meta: dict, stored: dict) -> None:
+        for holder in (meta, meta["normalized_row"]):
+            holder["raw_row"] = {key: "2330"}
+            holder["ingest_time"] = "2026-12-25T00:25:00Z"
+            holder.pop("payload_raw_dates", None)
+        for name in ("margin_previous_balance", "margin_balance", "short_previous_balance", "short_balance"):
+            meta["normalized_row"][name] = None
+        meta["normalized_row"]["session_chain"] = _r10_chain(cid)
+
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper=change)
+    assert proc.returncode != 0 and "session_chain" in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf
+
+
+@pytest.mark.parametrize("cid,field,value", [
+    ("tw-taifex-tx-daily", "source_id", (":regular:", ":after_hours:")),
+    ("tw-taifex-tx-daily", "raw", ("Contract", "MTX")),
+    ("tw-taifex-institutional-positions", "source_id", None),
+    ("tw-taifex-put-call", "source_id", (":ALL:", ":OTHER:")),
+    ("tw-official-tpex-institutional-flow", "raw", ("SecuritiesCompanyCode", "9999")),
+])
+def test_r23_record_identity_must_match_its_id_and_raw_row(tmp_path: Path, monkeypatch, cid, field, value) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+
+    def change(meta: dict, stored: dict) -> None:
+        if field == "raw":
+            raws = [h["raw_row"] for h in (meta, meta["normalized_row"]) if h.get("raw_row")]
+            assert raws
+            for raw in raws:
+                raw[value[0]] = value[1]
+
+    def rename(connector: dict, receipts: list) -> None:
+        if field == "source_id":
+            record = connector["latest_source_record"]
+            if value is None:
+                parts = record["source_id"].split(":")
+                parts[3] = "OTHER"
+                record["source_id"] = ":".join(parts)
+            else:
+                assert value[0] in record["source_id"]
+                record["source_id"] = record["source_id"].replace(*value)
+
+    day = "2026-11-17" if cid == "tw-taifex-put-call" else "2026-12-24"
+    call = _r8_plain_call(cid, _r8_plain_payload(cid))
+    if day == "2026-11-17":
+        call = _r8_plain_call(cid, json.loads(
+            (_R8_TAIFEX / "put_call_ratio_json_recorded.json").read_text(encoding="utf-8-sig")))
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, call, record_date=day,
+        now="2026-11-18T08:25:00+08:00" if day == "2026-11-17" else "2026-12-25T08:25:00+08:00",
+        symbols="2330.TW", tamper=change, tamper_state=rename)
+    assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf
+
+
+@pytest.mark.parametrize("first,second", [("06:49", "06:50"), ("06:50", "06:49"), ("06:50", "06:50")])
+def test_r23_preflight_and_prepare_pick_one_session_from_two_clocks(monkeypatch, first: str, second: str) -> None:
+    preflight_now, selected = (f"2026-12-25T{clock}:00+08:00" for clock in (first, second))
+    monkeypatch.setenv("SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT", selected)
+    cid, ds = "tw-taifex-futures-options-chip", "taifex_ssf_contracts"
+    pinned = _run_preflight_script(
+        False, datetime.fromisoformat(preflight_now), _preflight_snapshot("2026-12-24", calendar_day="2026-12-25"),
+        profile=(cid, ds), readback=None)
+    expected = "2026-12-24" if second >= "06:50" else "2026-12-23"
+    assert pinned["session_date"] == expected, pinned
+
+
+@pytest.mark.parametrize("cid,change", [
+    ("tw-taifex-tx-daily", lambda m, r: m["normalized_row"].update(contract_id="taifex:MTX:202701:regular")),
+    ("tw-official-tpex-institutional-flow", lambda m, r: m["normalized_row"].update(symbol_canonical="9999.TPEX")),
+    ("tw-official-twse-margin-balances", lambda m, r: r.update(connector_id="tw-official-tpex-margin-balances")),
+    ("tw-official-twse-margin-balances", lambda m, r: r.update(trade_date="2026-12-23")),
+])
+def test_r24_keyed_and_outer_identity_of_the_record(tmp_path: Path, monkeypatch, cid: str, change) -> None:
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+
+    def tamper(connector: dict, receipts: list) -> None:
+        record = connector["latest_source_record"]
+        change(record["metadata"], record)
+
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, _r8_plain_payload(cid)), record_date="2026-12-24",
+        now="2026-12-25T08:25:00+08:00", symbols="2330.TW", tamper_state=tamper)
+    assert proc.returncode != 0 and "storage evidence" in proc.stderr, (proc.stderr, proc.stdout)
+    assert pf["status"] == "proceed", pf
+
+
+@pytest.mark.parametrize("matched,refused", [(1, True), (2, False)])
+def test_r24_readback_judges_the_whole_stored_margin_batch(tmp_path: Path, monkeypatch, matched, refused) -> None:
+    cid = "tw-official-twse-margin-balances"
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path / "store"))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "run_files")
+    payload = _r8_plain_payload(cid)
+    payload.append({**payload[0], "Code": "2317"})
+    if refused:
+        payload[1].update(MarginPurchaseBalancePreviousDay="", ShortSaleBalancePreviousDay="")
+    chain = {**_r10_chain(cid), "matched_count": matched, "mismatched_count": 0}
+
+    def change(meta: dict, stored: dict) -> None:
+        meta["normalized_row"]["session_chain"] = chain
+        for path in (tmp_path / "store" / "normalized").rglob("*.jsonl*"):
+            opener = gzip.open if path.suffix == ".gz" else open
+            with opener(path, "rt", encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle if line.strip()]
+            for row in rows:
+                row["metadata"]["normalized_row"]["session_chain"] = chain
+            with opener(path, "wt", encoding="utf-8") as handle:
+                handle.write("".join(json.dumps(row) + "\n" for row in rows))
+
+    proc, pf, _ = _r8_store_and_replay(
+        tmp_path, _r8_plain_call(cid, payload), record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+        symbols="2330.TW", tamper=change)
+    if refused:
+        assert proc.returncode != 0 and "stored batch" in proc.stderr, (proc.stderr, proc.stdout)
+        assert pf["status"] == "proceed", pf
+    else:
+        assert proc.returncode == 0, proc.stderr
+        assert pf["status"] == "skipped", pf
+
+
+@pytest.mark.parametrize("mode", ["dual", "keyed_only", "run_files"])
+@pytest.mark.parametrize("damage", ["none", "first_100", "removed"])
+def test_r25_receipt_history_does_not_prove_the_rows_are_still_stored(
+    tmp_path: Path, monkeypatch, mode: str, damage: str,
+) -> None:
+    """The run wrote 105 SSF rows and kept its receipt; the stores then lost rows. A shared extra row stays legal."""
+    import gzip
+
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    root = tmp_path / "store"
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(root))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+    call = ssf_call(21, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    for table in ("SingleStockFuturesMargining", "DailyMarketReportFut"):
+        payload[table] = [{**row, "Date": "20261224"} for row in payload[table]]
+    call["job_parameters"]["run_date"] = "2026-12-24"
+
+    def damage_stores(meta: dict, stored: dict) -> None:
+        if damage == "none":
+            return
+        if mode != "run_files":
+            store = keyed_dataset_store(root, "taifex_ssf_contracts")
+            records = store.records("2026-12-24")
+            store.delete_partition("2026-12-24")
+            if damage == "first_100":
+                store.write_records(records[:100], ingest_run_id="rebuilt")
+        if mode != "keyed_only":
+            path, = (root / "normalized" / "taifex_ssf_contracts" / "date=2026-12-24").glob("run-r8-1.*")
+            opener = gzip.open if path.suffix == ".gz" else open
+            with opener(path, "rt", encoding="utf-8") as handle:
+                lines = handle.readlines()
+            if damage == "removed":
+                path.rename(tmp_path / "isolated")
+            else:
+                with opener(path, "wt", encoding="utf-8") as handle:
+                    handle.writelines(lines[:100])
+
+    proc, pf, _ = _r8_store_and_replay(tmp_path, call, record_date="2026-12-24", now="2026-12-25T08:25:00+08:00",
+                                       symbols=",".join(call["job_parameters"]["symbols"]), tamper=damage_stores)
+    if damage == "none":
+        assert proc.returncode == 0, proc.stderr
+        assert pf["status"] != "proceed", pf
+    else:
+        assert proc.returncode != 0 and "stored" in proc.stderr, (proc.stderr, proc.stdout)
+        assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+@pytest.mark.parametrize("cid,dataset,framing", [
+    ("tw-taifex-tx-daily", "taifex_tx_daily", "chunked"),
+    ("tw-official-tpex-institutional-flow", "tw_institutional_flow", "content-length"),
+])
+def test_r27_cut_http_response_stores_nothing_and_date_stays_due(
+        tmp_path: Path, monkeypatch, cid: str, dataset: str, framing: str) -> None:
+    """A real HTTP/1.1 body cut after row 93 of 105 goes through the reader on the scheduled path."""
+    import http.server
+    import threading
+    import urllib.request
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from services.source_ingestion import pipeline
+    from services.source_ingestion.api_models import RunScheduledRequest
+    from services.source_ingestion.connectors import taiwan_official
+    from services.source_ingestion.persona_source_reconciler import chip_profile_provider
+    from services.source_ingestion.routers.catalog_controller import create_catalog_controller_router
+    from services.source_ingestion.routers.ingest_operations import create_ingest_operations_router
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+
+    if dataset == "taifex_tx_daily":
+        rows = [{**_R8_TX_ROW, "Contract": contract, "ContractMonth(Week)": str(202701 + i)}
+                for contract, count in (("TX", 93), ("MTX", 12)) for i in range(count)]
+    else:
+        rows = [{"Date": "20261224", "SecuritiesCompanyCode": str(3000 + i)} for i in range(105)]
+    body = json.dumps(rows).encode()
+    cut_at = len(json.dumps(rows[:93]).encode()) - 1
+    server_state = {"cut": True, "requests": 0}
+
+    class _AfterBackoff(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(minutes=5)
+
+    class _Official(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            server_state["requests"] += 1
+            sent = body[:cut_at] if server_state["cut"] else body
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Connection", "close")
+            if framing == "chunked":
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(sent), sent))
+                if not server_state["cut"]:
+                    self.wfile.write(b"0\r\n\r\n")
+            else:
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(sent)
+            self.close_connection = True
+
+        def log_message(self, *args) -> None:
+            pass
+
+    store = tmp_path / "store"
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(store))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    monkeypatch.setattr(taiwan_official.time, "sleep", lambda _seconds: None)
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Official)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    monkeypatch.setattr(taiwan_official, "open_external_url", lambda request, **kw: opener.open(
+        f"http://127.0.0.1:{server.server_port}/", timeout=kw["timeout"]))
+
+    provider = chip_profile_provider(cid)
+    runtime = SourceIngestionRuntime()
+    fetch = _r8_plain_call(cid, [])["fetch"]
+    del fetch["request"]["payload"]
+    runtime.connector_store.upsert_config(provider.connector(), fetch)
+    runtime.schedule_config_store.upsert_schedule(cid, interval_seconds=86400, enabled=True)
+    app = FastAPI()
+    app.include_router(create_ingest_operations_router(runtime))
+    app.include_router(create_catalog_controller_router(runtime))
+    client = TestClient(app)
+
+    def scheduled_run() -> tuple[dict, list, dict]:
+        outcome = runtime.pipeline.run_scheduled_connectors(RunScheduledRequest(
+            max_concurrency=1, force_connector_ids=[cid], exclusive_connector_ids=[cid]))
+        receipts = client.get("/api/source-ingest/receipts", params={"connector_id": cid}).json()["receipts"]
+        readback = client.get("/api/source-ingest/controller/readback",
+                              params={"connector_id": cid, "dataset": dataset}).json()
+        preflight = _run_preflight_script(
+            False, datetime.fromisoformat("2026-12-26T08:25:00+08:00"),
+            _preflight_snapshot("2026-12-24", calendar_day="2026-12-26"),
+            profile=(cid, dataset), readback=readback, receipts=receipts, active_symbols="2330.TW")
+        return outcome, receipts, preflight
+
+    try:
+        outcome, receipts, preflight = scheduled_run()
+        assert server_state["requests"] >= taiwan_official.OFFICIAL_FETCH_ATTEMPTS
+        assert receipts and all(r["status"] != "completed" for r in receipts), receipts
+        failure = outcome["failed"][0]["frontier"]["last_error"]
+        assert ("IncompleteRead" if framing == "chunked" else "ResponseTruncated") in failure, failure
+        assert [p for p in store.rglob("*") if p.is_file()] == []
+        assert preflight["status"] == "proceed", preflight
+
+        server_state["cut"] = False
+        # The scheduler retries the failed item after its backoff; move only the scheduler clock past it.
+        monkeypatch.setattr(pipeline, "datetime", _AfterBackoff)
+        _, receipts, preflight = scheduled_run()
+        assert any(r["status"] == "completed" and r["normalized_count"] == 105 for r in receipts), receipts
+        assert [p for p in store.rglob("*") if p.is_file()]
+        assert (preflight["status"], preflight["reason"]) == ("skipped", "weekend"), preflight
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _r28_harness(tmp_path: Path, monkeypatch, cid: str, ds: str) -> SimpleNamespace:
+    """Real prepare, active-universe API, guard, run-scheduled and verifier; only source calls are stubbed."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from services.source_ingestion import controller_worker as cw
+    from services.source_ingestion import pipeline, scheduler
+    from services.source_ingestion.connectors import finmind_taiwan, taiwan_official
+    from services.source_ingestion.connectors.base import SourceConnector
+    from services.source_ingestion.routers import catalog_controller
+    from services.source_ingestion.routers.ingest_operations import create_ingest_operations_router
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+
+    clock = {"now": datetime.fromisoformat("2026-12-24T16:00:00+08:00"), "served": "20261223", "fetches": 0,
+             "down": False}
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"].astimezone(tz) if tz else clock["now"].astimezone(timezone.utc).replace(tzinfo=None)
+
+    def _stamp(delta: int = 0) -> str:
+        return (clock["now"].astimezone(timezone.utc) + timedelta(seconds=delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _fetch(self, **_kwargs) -> dict[str, Any]:
+        clock["fetches"] += 1
+        if clock["down"]:
+            raise TimeoutError("source timeout")
+        day = clock["served"]
+        pairs = (("AAF", "2330"), ("ABF", "2317"))
+        return {
+            "SingleStockFuturesMargining": [{"Contract": c, "UnderlyingSecurityCode": u, "Date": day} for c, u in pairs],
+            "SingleStockFuturesETFMargining": [],
+            "DailyMarketReportFut": [{
+                "Date": day, "Contract": c, "ContractMonth(Week)": "202701", "TradingSession": "一般",
+                "SettlementPrice": "100", "Volume": "1", "OpenInterest": "1"} for c, _ in pairs],
+            "FinalSettlementPriceSSF": [],
+            "stockLists": {c[:2]: {"unit": 2000, "underlying_code": u} for c, u in pairs},
+        }
+
+    def _finmind(request, **_kwargs):
+        clock["fetches"] += 1
+        if clock["down"]:
+            raise TimeoutError("source timeout")
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(request.full_url).query)
+        rows = [{"date": query["date"][0], "stock_id": query["data_id"][0], "securities_trader": "A",
+                 "securities_trader_id": "1000", "price": 100, "buy": 2000, "sell": 1000}]
+        response = MagicMock()
+        response.__enter__.return_value.status = 200
+        response.__enter__.return_value.headers = {}
+        response.__enter__.return_value.read.return_value = json.dumps(
+            {"status": 200, "msg": "success", "data": rows}).encode()
+        return response
+
+    store = tmp_path / "store"
+    token = "r28-offline-controller-token-000000"
+    auth = {"Authorization": f"Bearer {token}"}
+    monkeypatch.setenv("SOURCE_INGEST_CONTROLLER_TOKEN", token)
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(store))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    monkeypatch.setattr(taiwan_official.TaifexDerivativesChipAdapter, "_fetch_ssf_payload", _fetch)
+    monkeypatch.setenv("FINMIND_API_TOKEN", "r28-offline-token")
+    monkeypatch.setenv("BROKER_WHOLE_MARKET_DISABLED", "true")
+    monkeypatch.setattr(finmind_taiwan, "open_external_url", _finmind)
+    monkeypatch.setattr(finmind_taiwan, "datetime", _Clock)
+    monkeypatch.setattr(scheduler, "_utc_now", _stamp)
+    monkeypatch.setattr(scheduler, "_utc_after", _stamp)
+    monkeypatch.setattr(pipeline, "datetime", _Clock)
+    monkeypatch.setattr(catalog_controller, "datetime", _Clock)
+
+    api: dict[str, Any] = {}
+
+    def _restart() -> None:
+        api["runtime"] = SourceIngestionRuntime()
+        app = FastAPI()
+        app.include_router(create_ingest_operations_router(api["runtime"]))
+        app.include_router(catalog_controller.create_catalog_controller_router(api["runtime"]))
+        api["client"] = TestClient(app)
+
+    _restart()
+
+    def _run_scheduled() -> Any:
+        return api["client"].post("/api/source-ingest/run-scheduled", headers=auth, json={
+            "max_concurrency": 1, "force_connector_ids": [cid], "exclusive_connector_ids": [cid]})
+
+    def _urlopen(req, *, timeout=30.0):
+        path = urllib.parse.urlparse(req.full_url).path
+        # Provisioning writes (tenant-JWT fenced) go straight to the runtime stores; scheduling is the real API.
+        if path.endswith("/reconcile"):
+            payload: Any = {}
+        elif path == "/api/source-ingest/connectors":
+            body = json.loads(req.data)
+            api["runtime"].connector_store.upsert_config(SourceConnector.from_dict(body["connector"]), body["fetch"])
+            payload = {}
+        elif req.get_method() == "PUT":
+            api["runtime"].schedule_config_store.upsert_schedule(cid, **json.loads(req.data))
+            payload = {}
+        else:
+            answer = api["client"].request(req.get_method(), path, content=req.data,
+                                    headers={"Content-Type": "application/json", **auth})
+            assert answer.status_code < 300, (path, answer.text)
+            payload = answer.json()
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+        return response
+
+    script = _deploy_script_text()
+    prepare_body = script.split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
+    verify_body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+
+    records_body = script.split("<<'FINMIND_RECORDS_PY' || return 1\n", 1)[1].split("\nFINMIND_RECORDS_PY", 1)[0]
+
+    def _records(since: str = "") -> Path | None:
+        """The deploy script's own authenticated source-records fetch (broker profile only)."""
+        if cid != "tw-finmind-broker-daily-report":
+            return None
+
+        def _get(req, *, timeout=30.0):
+            parsed = urllib.parse.urlsplit(req.full_url)
+            repository = api["runtime"].evidence_repository
+            kind, key = parsed.path.rsplit("/", 2)[-2:]
+            key = urllib.parse.unquote(key)
+            # Connectors are written to the store without tenant provisioning, so the two tenant-owned
+            # evidence reads are answered from the same repository.
+            if kind == "bundles":
+                payload: Any = {"bundle": repository.get_bundle(key).to_dict()}
+            elif kind == "source-records":
+                payload = {"source_record": repository.get_source_record(key).to_dict()}
+            else:
+                payload = api["client"].get(f"{parsed.path}?{parsed.query}").json()
+            response = MagicMock()
+            response.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+            return response
+
+        with patch("urllib.request.urlopen", side_effect=_get):
+            proc = _exec_embedded_python(
+                records_body, [since], label="r28-records", fixed_now=clock["now"].isoformat(),
+                env={"PANTHEON_RUNTIME_JWT_SECRET": "r28-offline-jwt-secret-000000000000",
+                     "SOURCE_INGEST_DEFAULT_TENANT_ID": "tenant-r28"})
+        assert proc.returncode == 0, proc.stderr
+        path = tmp_path / "records.json"
+        path.write_text(proc.stdout, encoding="utf-8")
+        return path
+
+    def _readback() -> tuple[dict, list]:
+        return (api["client"].get("/api/source-ingest/controller/readback",
+                           params={"connector_id": cid, "dataset": ds}).json(),
+                api["client"].get("/api/source-ingest/receipts", params={"connector_id": cid}).json()["receipts"])
+
+    def _preflight(active: str) -> dict[str, Any]:
+        readback, receipts = _readback()
+        today = clock["now"].date().isoformat()
+        records = _records()
+        return _run_preflight_script(
+            False, clock["now"], _preflight_snapshot("2026-12-24", calendar_day=today), profile=(cid, ds),
+            readback=readback, receipts=receipts, active_symbols=active,
+            source_records=json.loads(records.read_text())["source_records"] if records else None)
+
+    def _prepare(active: str) -> dict[str, Any]:
+        meta_path = tmp_path / "meta.json"
+        with patch("urllib.request.urlopen", side_effect=_urlopen):
+            proc = _exec_embedded_python(
+                prepare_body, [cid, ds, active], label="r28-prepare", fixed_now=clock["now"].isoformat(),
+                env={"SOURCE_INGEST_API_URL": "http://prepare.test", "SOURCE_INGEST_CONTROLLER_TOKEN": token,
+                     "BOUNDED_PREPARE_SCHEDULE_META_PATH": str(meta_path)})
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(meta_path.read_text(encoding="utf-8"))
+
+    def _tick_and_verify(active: str, meta: dict[str, Any]) -> Any:
+        cw._validate_expected_frontier_queue_head(
+            frontier_items=api["client"].get("/api/source-ingest/frontier").json()["frontier"],
+            exclusive_connector_ids=[cid], expected_frontier_ids=meta["selected_frontier_ids"],
+            expected_run_date=meta["selected_run_date"], max_concurrency=1, now_dt=clock["now"])
+        started = _stamp()
+        answer = _run_scheduled()
+        assert answer.status_code == 200, answer.text
+        (tmp_path / "scheduler.log").write_text(
+            json.dumps({"ran_frontier_runs": cw._extract_ran_frontier_runs(answer.json(), [cid])}) + "\n")
+        readback, receipts = _readback()
+        for name, payload in (("receipts", {"receipts": receipts}), ("readback", readback), ("projection", {})):
+            (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+        records = _records(started)
+        return _exec_embedded_python(
+            verify_body, [cid, started, str(tmp_path / "receipts.json"), str(tmp_path / "readback.json"),
+                          str(tmp_path / "projection.json"), active, ds],
+            label="r28-verify", fixed_now=_stamp(),
+            env={"TW_REFRESH_SHARED_HELPERS_PY": _shared_tw_refresh_helpers_py(script),
+                 "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(tmp_path / "scheduler.log"),
+                 "BOUNDED_REFRESH_SELECTED_FRONTIER_IDS": ",".join(meta["selected_frontier_ids"]),
+                 "BOUNDED_REFRESH_SELECTED_RUN_DATE": meta["selected_run_date"],
+                 "FINMIND_SOURCE_RECORDS_PATH": str(records or "")})
+
+    return SimpleNamespace(
+        api=api, clock=clock, store=store, stamp=_stamp, restart=_restart, run_scheduled=_run_scheduled,
+        preflight=_preflight, prepare=_prepare, tick_and_verify=_tick_and_verify,
+        frontier=lambda: api["client"].get("/api/source-ingest/frontier").json()["frontier"])
+
+
+@pytest.mark.parametrize("cut,again,symbols", [
+    ("before_claim", "2026-12-25T15:00:00+08:00", "2330.TW"),
+    ("source_timeout", "2026-12-25T15:00:00+08:00", "2330.TW"),
+    ("after_claim", "2026-12-25T15:00:00+08:00", "2330.TW"),
+    ("before_claim", "2026-12-25T15:00:00+08:00", "2330.TW,2317.TW"),
+    ("before_claim", "2026-12-24T16:30:00+08:00", "2330.TW"),
+    ("after_claim", "2026-12-24T16:30:00+08:00", "2330.TW"),
+    ("source_timeout", "2026-12-24T16:30:00+08:00", "2330.TW"),
+])
+def test_r28_left_over_ssf_job_never_blocks_the_published_session(
+        tmp_path: Path, monkeypatch, cut: str, again: str, symbols: str) -> None:
+    """A run cut off part-way leaves its job; later runs finish it and store the published session."""
+    cid, ds = "tw-taifex-futures-options-chip", "taifex_ssf_contracts"
+    h = _r28_harness(tmp_path, monkeypatch, cid, ds)
+    clock, store, _stamp, _prepare, _preflight, _tick_and_verify = (
+        h.clock, h.store, h.stamp, h.prepare, h.preflight, h.tick_and_verify)
+    runtime = h.api["runtime"]
+
+    # Run 1 is cut off: before the claim, after it, or by a source timeout that leaves a retry.
+    left = _prepare("2330.TW")["selected_frontier_ids"]
+    if cut == "after_claim":
+        assert [f.frontier_id for f in runtime.store.claim_due_frontier(limit=1, now=_stamp())] == left
+    elif cut == "source_timeout":
+        clock["down"] = True
+        h.run_scheduled()
+        assert runtime.store.get_frontier(left[0]).status == "retry"
+        clock["down"] = False
+
+    clock["now"] = datetime.fromisoformat(again)
+    next_day = clock["now"].day == 25
+    clock["served"] = "20261224" if next_day else "20261223"
+    wanted = "2026-12-24" if next_day else "2026-12-23"
+    runs = 0
+    while _preflight(symbols)["status"] == "proceed":
+        runs += 1
+        assert runs <= 2, "the published session must be stored one run later at most"
+        meta = _prepare(symbols)
+        if runs == 1:
+            assert meta["selected_frontier_ids"] == left, meta
+        before = clock["fetches"]
+        proc = _tick_and_verify(symbols, meta)
+        assert clock["fetches"] - before == 1, proc.stderr
+        if runs == 1 and "," in symbols:  # The left-over job lacks the added symbol: never reported as covered.
+            assert proc.returncode != 0 and "outside active scope" in proc.stderr, proc.stderr
+        else:
+            assert proc.returncode == 0, proc.stderr
+        clock["now"] += timedelta(minutes=10)
+        time_mod.sleep(1.1)  # Receipt finish times are real, whole-second clock readings.
+    assert runs == (2 if "," in symbols else 1)
+    assert runtime.store.get_frontier(left[0]).status == "done"
+    partition = store / "normalized" / ds / f"date={wanted}"
+    assert list(partition.iterdir()), proc.stderr
+    final = _preflight(symbols)
+    assert final["status"] in {"skipped", "noop"}, final
+
+
+@pytest.mark.parametrize("cid,ds", CHIP_PROFILES)
+@pytest.mark.parametrize("case", ["third_run_stores", "third_run_times_out", "undated_retry_at_start"])
+def test_r30_exhausted_or_undated_job_never_stops_the_catch_up(
+        tmp_path: Path, monkeypatch, case: str, cid: str, ds: str) -> None:
+    """Restarts and source timeouts only: a later scheduled run stores the published session by itself."""
+    from services.source_ingestion import controller_worker as cw
+
+    h = _r28_harness(tmp_path, monkeypatch, cid, ds)
+    clock = h.clock
+    clock["served"] = "20261224"
+    log: list[tuple[str, int, str]] = []
+
+    def scheduled(at: str, *, down: bool = False) -> None:
+        clock["now"], clock["down"] = datetime.fromisoformat(at), down
+        before = clock["fetches"]
+        if h.preflight("2330.TW")["status"] != "proceed":
+            log.append((at, clock["fetches"] - before, "nothing_due"))
+            return
+        meta = h.prepare("2330.TW")
+        try:
+            proc = h.tick_and_verify("2330.TW", meta)
+        except cw.ControllerTickError as exc:
+            log.append((at, clock["fetches"] - before, f"guard: {exc}"))
+            return
+        log.append((at, clock["fetches"] - before, "fresh" if proc.returncode == 0 else proc.stderr))
+        time_mod.sleep(1.1)  # Receipt finish times are real, whole-second clock readings.
+
+    if case == "undated_retry_at_start":
+        clock["now"] = datetime.fromisoformat("2026-12-25T07:00:00+08:00")
+        scheduler_store = h.api["runtime"].store
+        job = scheduler_store.enqueue_frontier(
+            connector_id=cid, trace_id="scheduled-r30", trigger_type="scheduled", max_attempts=2,
+            available_at=h.stamp())
+        scheduler_store.claim_frontier(job.frontier_id, now=h.stamp())
+        scheduler_store.fail_frontier(job.frontier_id, error="source timeout", backoff_seconds=60)
+    else:
+        clock["now"], clock["down"] = datetime.fromisoformat("2026-12-25T07:30:00+08:00"), True
+        h.prepare("2330.TW")
+        h.run_scheduled()
+        clock["now"] = datetime.fromisoformat("2026-12-25T08:30:00+08:00")
+        assert len(h.api["runtime"].store.claim_due_frontier(limit=1, now=h.stamp())) == 1  # Cut off here.
+        h.restart()
+        scheduled("2026-12-25T15:00:00+08:00", down=case == "third_run_times_out")
+
+    for at in ("2026-12-26T07:30:00+08:00", "2026-12-26T15:00:00+08:00",
+               "2026-12-27T15:00:00+08:00", "2026-12-28T07:30:00+08:00"):
+        scheduled(at)
+
+    assert not [entry for entry in log if entry[2].startswith("guard")], log
+    assert list((h.store / "normalized" / ds / "date=2026-12-24").iterdir()), log
+    stored = next(i for i, entry in enumerate(log) if entry[2] == "fresh")
+    assert [entry[1:] for entry in log[stored + 1:]] == [(0, "nothing_due")] * (len(log) - stored - 1), log
+    assert len(log) - stored - 1 >= 2, log
+    assert all(n <= 1 for at, n, _ in log if not (case == "third_run_times_out" and at.startswith("2026-12-25"))), log
+    assert not [item for item in h.frontier() if item["status"] in {"queued", "running", "retry"}], h.frontier()
+
+
+def test_r28_guard_keeps_a_live_running_job_exclusive() -> None:
+    from services.source_ingestion import controller_worker as cw
+
+    now = datetime.fromisoformat("2026-12-25T07:00:00+00:00")
+    item = {"frontier_id": "old", "connector_id": "c", "status": "running", "attempts": 1, "max_attempts": 2,
+            "updated_at": "2026-12-25T06:56:00Z", "job_parameters": {"run_date": "2026-12-23"}}
+    new = {"frontier_id": "new", "connector_id": "c", "status": "queued",
+           "available_at": "2026-12-25T06:59:00Z", "job_parameters": {"run_date": "2026-12-24"}}
+    kwargs = dict(exclusive_connector_ids=["c"], expected_frontier_ids=["new"], expected_run_date="2026-12-24",
+                  max_concurrency=1, now_dt=now)
+    with pytest.raises(cw.ControllerTickError, match="running"):
+        cw._validate_expected_frontier_queue_head(frontier_items=[item, new], **kwargs)
+    for attempts in (1, 2):
+        expired = {**item, "updated_at": "2026-12-25T06:55:00Z", "attempts": attempts}
+        cw._validate_expected_frontier_queue_head(frontier_items=[expired, new], **kwargs)
+    with pytest.raises(cw.ControllerTickError, match="running"):  # The same without a run_date.
+        cw._validate_expected_frontier_queue_head(frontier_items=[{**item, "job_parameters": {}}, new], **kwargs)
+
+
+@pytest.mark.parametrize("change,drained", [
+    ({}, True),
+    ({"status": "retry", "available_at": "2026-12-25T06:00:00Z"}, True),
+    ({"status": "running", "updated_at": "2026-12-25T06:00:00Z", "attempts": 1, "max_attempts": 2}, True),
+    ({"status": "retry", "available_at": "2026-12-25T08:00:00Z"}, False),
+    ({"status": "running", "updated_at": "2026-12-25T06:58:00Z", "attempts": 1, "max_attempts": 2}, False),
+    ({"status": "running", "updated_at": "2026-12-25T06:00:00Z", "attempts": 2, "max_attempts": 2}, False),
+    ({"status": "done"}, False),
+])
+def test_r28_prepare_finishes_left_over_broker_batches_before_enqueueing(
+        tmp_path: Path, change: dict, drained: bool) -> None:
+    cid, ds = "tw-finmind-broker-daily-report", "tw_broker_top"
+    left = [{"frontier_id": f"old-{i}", "connector_id": cid, "status": "queued", "available_at": "2026-12-25T05:00:00Z",
+             "job_parameters": {"dataset": ds, "symbols": [f"{2300 + i}.TW"], "run_date": "2026-12-23"}, **change}
+            for i in range(2)]
+    posted: list[str] = []
+
+    def _urlopen(req, *, timeout=30.0):
+        path = urllib.parse.urlparse(req.full_url).path
+        posted.append(path)
+        payload: dict[str, Any] = {}
+        if path.endswith("/frontier"):
+            payload = {"frontier": left}
+        elif path.endswith("/active-universe/schedule"):
+            body = json.loads(req.data)
+            payload = {"enqueued": [{"frontier_id": "new", "connector_id": cid, "job_parameters": {
+                "dataset": ds, "symbols": [m["symbol"] for m in body["members"]], "run_date": body["run_date"]}}]}
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+        return response
+
+    meta_path = tmp_path / "meta.json"
+    body = _deploy_script_text().split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
+    with patch("urllib.request.urlopen", side_effect=_urlopen):
+        proc = _exec_embedded_python(
+            body, [cid, ds, "2330.TW"], label="r28-broker", fixed_now="2026-12-25T07:00:00Z",
+            env={"SOURCE_INGEST_API_URL": "http://prepare.test", "SOURCE_INGEST_CONTROLLER_TOKEN": "t",
+                 "SOURCE_INGEST_BOUNDED_TRADE_DATE": "", "BOUNDED_PREPARE_SCHEDULE_META_PATH": str(meta_path)})
+    assert proc.returncode == 0, proc.stderr
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert any(p.endswith("/active-universe/schedule") for p in posted) is not drained
+    assert meta["selected_frontier_ids"] == (["old-0", "old-1"] if drained else ["new"]), meta
+    assert meta["deferred_older_session"] is drained
