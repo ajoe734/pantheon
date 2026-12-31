@@ -6,7 +6,7 @@
   "change": {
     "files": {
       "conftest.py": "+33 -3",
-      "tests/test_pytest_import_isolation.py": "+136 -0"
+      "tests/test_pytest_import_isolation.py": "+144 -0"
     },
     "behaviour": "Each scan by _clear_transient_local_modules resolves a module's parent directory once, in a dict dropped with the scan. File symlinks, '.', '..' or empty tails, bare names, NUL bytes, non-str __file__ and unresolvable parents take the unchanged full resolve. _record_transient_modules still resolves in full.",
     "suite_limits_or_timeouts_changed": false,
@@ -25,7 +25,7 @@
     ],
     "4_isolation_tests": {
       "command": "python -m pytest -q -p no:cacheprovider tests/test_pytest_import_isolation.py",
-      "result": "49 passed"
+      "result": "49 passed on Python 3.12.3 and on Python 3.13.15"
     }
   },
   "local_adapter_comparison": {
@@ -165,8 +165,13 @@
       }
     },
     "adapter_tests_in_both": "1099 passed, 16 skipped, 35 subtests passed",
-    "note": "Single run each on GitHub-hosted runners, so part of the difference can be runner variance. conftest.py and the test file are byte-identical between 252ae7616f and 2f78605816.",
+    "note": "Single run each on GitHub-hosted runners, so part of the difference can be runner variance. The timings were measured at 252ae7616f; conftest.py is unchanged since, and the only later test change is the symlink loop expectation described in review_fix.",
     "split_follow_up_needed": false
   },
-  "manifest_sync_required": false
+  "manifest_sync_required": false,
+  "review_fix": {
+    "finding": "test_scan_link_cases_keep_their_expected_classes required RuntimeError for a symlink loop, which fails on Python 3.13 (48 passed, 1 failed).",
+    "changed_assertion": "The expected loop outcome is now derived from full resolution on the running interpreter, as in test_symlink_loop_preserves_path_resolve_semantics. The cold and warm path, classification and exception comparisons are unchanged. The assertion is new in this change, so no dev test is weakened.",
+    "conftest_changed": false
+  }
 }

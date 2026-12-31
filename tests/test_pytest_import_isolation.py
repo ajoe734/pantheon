@@ -363,7 +363,15 @@ def test_scan_link_cases_keep_their_expected_classes(link_tree) -> None:
     assert _assert_scan_matches_full_resolve("missing_dir/../file_link.py") == transient
     assert _assert_scan_matches_full_resolve("plain/a.py") == stable
     assert _assert_scan_matches_full_resolve(str(SERVICES_DIR / "svc" / "a.py"), "") == transient
-    assert _assert_scan_matches_full_resolve(f"{link_tree}/loop.py")[:2] == ("raise", RuntimeError)
+    # Python 3.12 raises on a symlink loop, 3.13 returns the path unresolved.
+    loop = f"{link_tree}/loop.py"
+    try:
+        resolved = conftest._module_file(_mod("m", loop))
+    except RuntimeError:
+        expected = ("raise", RuntimeError)
+    else:
+        expected = ("value", conftest._is_relative_to(resolved, SERVICES_DIR))
+    assert _assert_scan_matches_full_resolve(loop)[:2] == expected
 
 
 def test_one_scan_resolves_each_parent_once_and_keeps_nothing(tmp_path, monkeypatch) -> None:
