@@ -2327,11 +2327,14 @@ def _pulse_performance(row: Dict[str, Any], raw: Optional[Dict[str, Any]], snap:
     )
     if resolved_currency is None and currency_reason:
         reasons["pnl_currency"] = currency_reason
-    stale = raw.get("staleness") or {}
+    stale = raw.get("staleness")
     # Telemetry attaches this block only to an expired heartbeat, with the age cut
-    # to whole seconds (90.5s reads as 90), so the block itself is the verdict.
-    expired = isinstance(stale, dict) and bool(
-        stale.get("is_stale") or stale.get("last_known_at") and stale.get("threshold_seconds") is not None)
+    # to whole seconds (90.5s reads as 90), so a present block is fresh only when
+    # it names no last known beat and states an age below its threshold.
+    expired = stale is not None
+    if isinstance(stale, dict) and not (stale.get("is_stale") or stale.get("last_known_at")):
+        age, threshold = _pulse_number(stale.get("age_seconds")), _pulse_number(stale.get("threshold_seconds"))
+        expired = age is None or threshold is None or age >= threshold
     row["performance_context"] = {
         **{key: raw.get(key) for key in ("ledger_fill_count", "pnl_currency", "pnl_period_start_at", "pnl_at", "pnl_definition", "fill_rate_details", "sharpe_ratio_status", "sharpe_ratio_reason", "staleness")},
         "pnl_currency": resolved_currency,
