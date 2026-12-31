@@ -734,6 +734,9 @@ def test_tool_capability_request_cycle_proposal_and_v2_prompt_guidance():
         assert field_name in prompt, field_name
     for rule in (
         "kind=tool_capability_request",
+        "missing_mcp_facade/adapter_gap need existing_adapter_ref or underlying_oss_candidate",
+        "underlying_oss_gap needs alternatives & >=2 pos/neg cases",
+        "Never fake refs/perms/type or force tools",
         "shell/install commands",
         "raw credentials",
         "arbitrary endpoints/URLs",
@@ -743,6 +746,11 @@ def test_tool_capability_request_cycle_proposal_and_v2_prompt_guidance():
         "never assume Governance approval",
     ):
         assert rule in prompt, rule
+    assert (
+        "optional candidate_capability_ref/underlying_oss_candidate/"
+        "existing_adapter_ref/alternatives/expiry"
+    ) not in prompt
+    assert len(rt.build_brokered_cycle_prompt({"persona_id": "p", "mandate": "m"}, {}).encode("utf-8")) == 5567
 
 
 def test_brokered_prompt_budget_headroom_regression_four_returns_keep_nonempty_truncated_excerpts():
