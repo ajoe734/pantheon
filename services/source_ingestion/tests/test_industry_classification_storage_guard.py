@@ -1,6 +1,10 @@
 """TW-INDUSTRY-CLASSIFICATION-UNCHANGED-AND-SHORT-LIST-GUARD-20261211."""
 from __future__ import annotations
 
+import copy
+import json
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +12,7 @@ import pytest
 from services.knowledge.evidence import EvidenceBundleBuilder
 from services.knowledge.evidence.repository import InMemoryEvidenceRepository
 from services.source_ingestion import IngestManager
+from services.source_ingestion.controller_worker import ControllerTickError, _validate_terminal_readback
 from services.source_ingestion.distillation_worker import DistillationJobQueue
 from services.source_ingestion.market_data_storage import (
     INDUSTRY_LIST_REFUSED_CODE, IndustryClassificationListRefused, MarketDataStorageWriter,
@@ -15,6 +20,7 @@ from services.source_ingestion.market_data_storage import (
 from services.source_ingestion.pipeline import (
     persist_market_data_storage_refs, persist_source_evidence_refs, post_processing_typed_failure)
 from services.source_ingestion.scheduler import ScheduledIngestResult
+from services.source_ingestion.tests.test_controller_worker import _actual_readback, _reconcile, _schedule
 from services.source_ingestion.tests.test_taiwan_official_connectors import (
     _IND_TPEX, _IND_TWSE, _Clock, _industry_payload, _tree)
 
@@ -132,6 +138,7 @@ def _run_job(rt, h, cid, venue, payload, *, fetch_error=None):
     connector = adapter.connector()
     if rt.manager.get_connector(cid) is None:
         rt.manager.register_connector(connector)
+    connector = rt.manager.get_connector(cid)  # as hosted: the registered connector carries the tenant
     fetch = dict(adapter.fetch_config())
     fetch["request"] = {**fetch["request"], "dataset": "tw_industry_classification",
                         "venues": TW_CHIP_REFRESH_PROFILES[cid]["venues"], "payload": payload}
@@ -206,3 +213,173 @@ def test_refused_industry_step_is_a_failure_in_refresh_outcome_summary_and_other
     assert any("industry" in f and INDUSTRY_LIST_REFUSED_CODE in f for f in failures)
     others = [r for r in rows if r["kind"] == "connector" and "industry" not in r["name"]]
     assert others and all(r["ok"] == "yes" for r in others)   # price/chip/broker connectors unaffected
+
+
+# TW-INDUSTRY-CLASSIFICATION-UNCHANGED-READBACK-20261230: real run job, runtime readback and terminal check.
+_TENANT = "tenant-ind"
+
+
+def _readback_runtime(tmp_path, monkeypatch, cid):
+    from services.source_ingestion.connectors.base import SourceConnector
+    from services.source_ingestion.persona_source_reconciler import chip_profile_provider
+    from services.source_ingestion.runtime import create_runtime
+
+    h = _Harness(tmp_path, monkeypatch)
+    h.clock.value = datetime.now(timezone.utc) - timedelta(hours=1)
+    rt = create_runtime(data_dir=tmp_path / "rt")
+    data = chip_profile_provider(cid).connector().to_dict()
+    data["metadata"] = {**data.get("metadata", {}), "tenant_id": _TENANT}
+    connector = SourceConnector.from_dict(data)
+    rt.manager.register_connector(connector)
+    rt.connector_store.upsert_config(connector, chip_profile_provider(cid).fetch_config())
+    rt.schedule_config_store.upsert_schedule(cid, interval_seconds=86400, enabled=True)
+    return h, rt
+
+
+def _actual(rt, cid):
+    """The runtime's own connector readback, as JSON, inside an otherwise valid controller readback."""
+    actual = _actual_readback()
+    item = next(i for i in rt._controller_connector_readbacks() if i["connector_id"] == cid)
+    item["desired_state"] = {"dataset": "tw_industry_classification", "cadence": "daily",
+                             "source_class": "live_pull", "policy_gates": []}
+    actual["connectors"] = [item]
+    actual["captured_at"] = datetime.now(timezone.utc).isoformat()
+    actual["controller_state"]["tenant_id"] = _TENANT
+    return json.loads(json.dumps(actual, default=str))
+
+
+def _terminal(actual, cid):
+    reconcile = _reconcile()
+    reconcile["results"] = [{"actions": [{"connector_id": cid, "dataset": "tw_industry_classification",
+                                          "status": "reconciled"}]}]
+    state = actual["controller_state"]
+    _validate_terminal_readback(
+        reconcile=reconcile, schedule=_schedule(), actual=actual, expected_controller_id=state["controller_id"],
+        expected_sequence_no=state["sequence_no"], expected_deployment=state["deployment"])
+
+
+def _refused(actual, cid):
+    with pytest.raises(ControllerTickError) as caught:
+        _terminal(actual, cid)
+    return str(caught.value)
+
+
+def _day(h, rt, cid, venue, count, **kwargs):
+    h.clock.value += timedelta(minutes=10)
+    receipt = _run_job(rt, h, cid, venue, _industry_payload(venue, count, **kwargs))
+    assert receipt.status == "completed", receipt.typed_failure
+    return receipt
+
+
+@pytest.mark.parametrize("cid,venue,count", VENUES)
+def test_unchanged_list_passes_terminal_readback_and_changed_list_needs_current_evidence(
+        tmp_path, monkeypatch, cid, venue, count):
+    h, rt = _readback_runtime(tmp_path, monkeypatch, cid)
+    first = _day(h, rt, cid, venue, count)
+    actual = _actual(rt, cid)
+    assert "retained_list_proof" not in actual["connectors"][0]
+    _terminal(actual, cid)
+
+    files = _tree(rt.market_data_storage_writer.root)
+    items, jobs = len(rt.evidence_repository.list_evidence_items()), len(rt.distillation_job_queue.list_all())
+    created = actual["connectors"][0]["latest_source_record"]["created_at"]
+    second = _day(h, rt, cid, venue, count, report="1151211")
+    actual = _actual(rt, cid)
+    item = actual["connectors"][0]
+    assert item["latest_source_record"]["provenance"]["source_ingest_run_id"] == first.ingest_run_id
+    assert item["latest_source_record"]["created_at"] == created
+    assert item["retained_list_proof"]["ingest_run_id"] == second.ingest_run_id
+    _terminal(actual, cid)
+    assert _tree(rt.market_data_storage_writer.root) == files
+    assert (len(rt.evidence_repository.list_evidence_items()), len(rt.distillation_job_queue.list_all())) == (items, jobs)
+
+    third = _day(h, rt, cid, venue, count, code_for=lambda i: "05")
+    actual = _actual(rt, cid)
+    assert "retained_list_proof" not in actual["connectors"][0]
+    _terminal(actual, cid)
+    actual["connectors"][0]["latest_source_record"]["provenance"]["source_ingest_run_id"] = first.ingest_run_id
+    assert f"{cid}:record_run_mismatch" in _refused(actual, cid)
+    assert third.ingest_run_id != first.ingest_run_id
+
+
+@pytest.mark.parametrize("cid,venue,count", VENUES)
+def test_unchanged_list_fails_closed_without_consistent_proof(tmp_path, monkeypatch, cid, venue, count):
+    h, rt = _readback_runtime(tmp_path, monkeypatch, cid)
+    _day(h, rt, cid, venue, count)
+    _day(h, rt, cid, venue, count, report="1151211")
+    good = _actual(rt, cid)
+    _terminal(good, cid)
+
+    other = "TPEX" if venue == "TWSE" else "TWSE"
+    proof = ("retained_list_proof",)
+    record = ("latest_source_record", "provenance")
+    receipt = ("freshness", "latest_receipt")
+    marker = ("source_health", "metadata", "storage_refs", "summary", "unchanged_company_profile_venues")
+    cases = [
+        (proof, None), (marker, None), (marker, [other]),
+        (proof + ("unchanged_venues",), [other]), (proof + ("ingest_run_id",), "other-run"),
+        (proof + ("retained_run_id",), "other-run"), (proof + ("retained_company_count",), count - 1),
+        (proof + ("retained_record_listed",), False), (proof + ("retained_run_attested",), False),
+        (receipt, None), (receipt + ("ingest_run_id",), "other-run"), (receipt + ("connector_id",), "other"),
+        (receipt + ("status",), "failed"), (receipt + ("rejected_count",), 1),
+        (receipt + ("normalized_count",), count - 1), (receipt + ("raw_count",), 0),
+        (record + ("venue",), other), (record + ("dataset",), "tw_price_daily"),
+        (record + ("tenant_id",), "other-tenant"), (record + ("tenant_id",), None),
+        (record + ("source_ingest_run_id",), "other-run"), (("latest_source_record", "status"), "rejected"),
+        (("latest_source_record", "connector_id"), "other"), (("source_health", "status"), "degraded"),
+        (("freshness", "status"), "stale"), (("freshness", "staleness_seconds"), 90000),
+    ]
+    for path, value in cases:
+        actual = copy.deepcopy(good)
+        target = actual["connectors"][0]
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = value
+        assert cid in _refused(actual, cid), (path, value)
+    # the source age rule is unchanged: a retained list older than the daily limit is still refused
+    actual = copy.deepcopy(good)
+    actual["connectors"][0]["latest_source_record"]["provenance"]["available_time"] = (
+        datetime.now(timezone.utc) - timedelta(days=11)).isoformat()
+    assert f"{cid}:source_data_stale" in _refused(actual, cid)
+    # no other connector may use the proof
+    actual = copy.deepcopy(good)
+    renamed = actual["connectors"][0]
+    for part in (renamed, renamed["latest_source_record"], renamed["freshness"]["latest_receipt"]):
+        part["connector_id"] = "tw-official-other"
+    renamed["source_health"]["source_id"] = "tw-official-other"
+    assert "tw-official-other:record_run_mismatch" in _refused(actual, "tw-official-other")
+
+
+@pytest.mark.parametrize("cid,venue,count", VENUES)
+def test_retained_run_needs_its_completed_receipt_until_retention_and_its_own_stored_list(
+        tmp_path, monkeypatch, cid, venue, count):
+    h, rt = _readback_runtime(tmp_path, monkeypatch, cid)
+    first = _day(h, rt, cid, venue, count)
+    _day(h, rt, cid, venue, count, report="1151211")
+    grouped = rt._grouped_freshness_snapshot()
+    runs, receipts = grouped["runs_by_connector"][cid], grouped["ordered_receipts_by_connector"][cid]
+    record = rt._latest_source_record_by_connector(connector_ids=(cid,))[cid]
+
+    def attested(kept):
+        return rt._retained_industry_list_proof(
+            cid, record=record, runs=runs, receipts=kept)["retained_run_attested"]
+
+    without = [r for r in receipts if r.ingest_run_id != first.ingest_run_id]
+    failed = [replace(r, status="failed") if r.ingest_run_id == first.ingest_run_id else r for r in receipts]
+    assert attested(receipts) and not attested(without) and not attested(failed)
+    monkeypatch.setattr(rt.store, "retention_days", 30)
+    old = datetime.now(timezone.utc) - timedelta(days=31)
+    runs = [replace(r, finished_at=old) if r.ingest_run_id == first.ingest_run_id else r for r in runs]
+    assert attested(without) and not attested(failed)
+
+    # a newer list that was stored but never became evidence leaves the retained record unproven
+    def no_evidence(*args, **kwargs):
+        raise RuntimeError("evidence store down")
+
+    with monkeypatch.context() as patched:
+        patched.setattr("services.source_ingestion.pipeline.persist_source_evidence_refs", no_evidence)
+        h.clock.value += timedelta(minutes=10)
+        failed_run = _run_job(rt, h, cid, venue, _industry_payload(venue, count, code_for=lambda i: "05"))
+    assert failed_run.status == "failed"
+    _day(h, rt, cid, venue, count, code_for=lambda i: "05")
+    assert f"{cid}:record_run_mismatch" in _refused(_actual(rt, cid), cid)

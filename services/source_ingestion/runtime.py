@@ -81,6 +81,7 @@ from .chip_publication_schedule import (
     FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS,
     finmind_fundamental_stamp_is_statutory,
     finmind_fundamental_publication_fresh,
+    is_company_profile_connector,
     TAIPEI_TZ,
 )
 from .configured import ConfiguredConnector, ConfiguredConnectorFetcher, JsonlConfiguredConnectorStore, JsonlConnectorScheduleStore
@@ -94,7 +95,7 @@ from .external_sources import (
 )
 from .financial_source_catalog import financial_data_source_catalog_payload
 from .ingest_manager import IngestManager
-from .market_data_storage import MarketDataStorageWriter
+from .market_data_storage import MarketDataStorageWriter, _industry_codes, _industry_row, _industry_venue_files
 from .pg_store import build_source_evidence_repository
 from .pin_source import PinSource
 from .security_listing import HOSTED_STATE_FILENAME, HostedListing, set_hosted_listing
@@ -127,6 +128,7 @@ from .connector_coverage_matrix import build_coverage_matrix, build_source_alert
 from .gap_report import generate_market_data_gap_report, render_gap_report_markdown
 from .connector_definitions import (
     DEPLOYED_CONNECTOR_DEFINITIONS,
+    TW_CHIP_REFRESH_PROFILES,
     get_connector_definition,
     list_connector_definitions,
 )
@@ -3166,6 +3168,52 @@ class SourceIngestionRuntime:
             )
         return offerings
 
+    def _retained_industry_list_proof(
+        self, connector_id: str, *, record: SourceRecord | None,
+        runs: Sequence[Any], receipts: Sequence[IngestReceipt],
+    ) -> dict[str, Any] | None:
+        """Bounded proof that an unchanged official industry list is backed by ``record``'s run.
+
+        None unless the connector is one of the two official industry connectors and its latest
+        receipt says the venue was unchanged. Reads the venue's newest stored list only.
+        """
+        if record is None or not receipts or not is_company_profile_connector(connector_id):
+            return None
+        latest = receipts[-1]
+        summary = latest.storage_refs.get("summary") or {}
+        unchanged = summary.get("unchanged_company_profile_venues")
+        if not unchanged:
+            return None
+        venue = str(TW_CHIP_REFRESH_PROFILES[connector_id]["venues"][0]).upper()
+        from .pipeline import _parse_utc_datetime
+
+        unreadable: list[Path] = []
+        stored = next(_industry_venue_files(
+            self.market_data_storage_writer.root, venue, unreadable=unreadable), None)
+        if stored is None or unreadable:
+            return None
+        retained_run_id, codes = stored[0].stem, stored[1]
+        record_code = _industry_codes([_industry_row(record)])
+        run = next((r for r in runs if r.ingest_run_id == retained_run_id), None)
+        receipt = next((r for r in reversed(receipts) if r.ingest_run_id == retained_run_id), None)
+        attested = run is not None and getattr(run.status, "value", run.status) == "completed"
+        if attested and receipt is not None:
+            attested = receipt.status == "completed"
+        elif attested:
+            # A missing receipt is accepted only once receipt retention could have dropped it.
+            retention_days = int(getattr(self.store, "retention_days", 0) or 0)
+            finished = _parse_utc_datetime(run.to_dict().get("finished_at"))
+            attested = bool(retention_days and finished
+                            and datetime.now(timezone.utc) - finished > timedelta(days=retention_days))
+        return {
+            "ingest_run_id": latest.ingest_run_id,
+            "unchanged_venues": [str(v).upper() for v in unchanged][:2],
+            "retained_run_id": retained_run_id,
+            "retained_company_count": len(codes),
+            "retained_record_listed": bool(record_code) and record_code.items() <= codes.items(),
+            "retained_run_attested": attested,
+        }
+
     def _controller_connector_readbacks(self) -> list[dict[str, Any]]:
         configs, fetch_states = self.connector_store.read_snapshot()
         schedules = {
@@ -3217,6 +3265,12 @@ class SourceIngestionRuntime:
             if not isinstance(reconciliation, Mapping):
                 reconciliation = {}
             desired_state = reconciliation.get("desired_state")
+            retained_proof = self._retained_industry_list_proof(
+                connector_id,
+                record=latest_by_connector.get(connector_id),
+                runs=runs_by_connector.get(connector_id, ()),
+                receipts=receipts_by_connector.get(connector_id, ()),
+            )
             readbacks.append(
                 {
                     "connector_id": connector_id,
@@ -3232,6 +3286,7 @@ class SourceIngestionRuntime:
                         latest_by_connector.get(connector_id), receipts_by_connector.get(connector_id, ())
                     ),
                     "source_health": health_payload,
+                    **({"retained_list_proof": retained_proof} if retained_proof else {}),
                     **({"collector_offering": offerings[connector_id]} if connector_id in offerings else {}),
                 }
             )

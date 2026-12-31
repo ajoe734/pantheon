@@ -34,6 +34,7 @@ from .chip_publication_schedule import (
     evaluate_chip_record_session,
     FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS,
     finmind_fundamental_publication_fresh,
+    is_company_profile_connector,
     latest_closed_trading_session,
 )
 from .connectors.collector_bundle import (
@@ -47,6 +48,7 @@ from .connectors.agora_owner import (
     load_agora_platform_source_desired_state,
 )
 from .connectors.base import SourceEvidenceError
+from .connector_definitions import TW_CHIP_REFRESH_PROFILES
 
 
 DEFAULT_DESIRED_STATE_PATH = Path(__file__).with_name("default_desired_state.json")
@@ -1114,6 +1116,51 @@ def _validate_expected_frontier_queue_head(
             raise ControllerTickError("pre_schedule_frontier", f"next claimable {err}")
 
 
+def _unchanged_industry_list_proven(
+    connector_id: str, item: Mapping[str, Any], record: Mapping[str, Any], *, tenant_id: str,
+) -> bool:
+    """A record of an earlier run stands for the latest run only for a proven unchanged industry list.
+
+    Source health, run status and source age are judged by the caller and are not relaxed here.
+    """
+    if not is_company_profile_connector(connector_id):
+        return False
+
+    def mapping(value: Any) -> Mapping[str, Any]:
+        return value if isinstance(value, Mapping) else {}
+
+    venue = str(TW_CHIP_REFRESH_PROFILES[connector_id]["venues"][0]).upper()
+    freshness = mapping(item.get("freshness"))
+    run_id = mapping(freshness.get("latest_run")).get("ingest_run_id")
+    receipt = mapping(freshness.get("latest_receipt"))
+    proof = mapping(item.get("retained_list_proof"))
+    health_refs = mapping(mapping(mapping(item.get("source_health")).get("metadata")).get("storage_refs"))
+    provenance = mapping(record.get("provenance"))
+    count = proof.get("retained_company_count")
+    return bool(
+        run_id
+        and receipt.get("ingest_run_id") == run_id
+        and receipt.get("connector_id") == connector_id
+        and receipt.get("status") == "completed"
+        and receipt.get("rejected_count") == 0
+        and isinstance(count, int)
+        and count > 0
+        and receipt.get("raw_count") == count
+        and receipt.get("normalized_count") == count
+        and proof.get("ingest_run_id") == run_id
+        and proof.get("unchanged_venues") == [venue]
+        and mapping(health_refs.get("summary")).get("unchanged_company_profile_venues") == [venue]
+        and proof.get("retained_record_listed") is True
+        and proof.get("retained_run_attested") is True
+        and proof.get("retained_run_id")
+        and provenance.get("source_ingest_run_id") == proof.get("retained_run_id")
+        and str(provenance.get("venue") or "").upper() == venue
+        and provenance.get("dataset") == "tw_industry_classification"
+        and tenant_id
+        and provenance.get("tenant_id") == tenant_id
+    )
+
+
 def _validate_terminal_readback(
     *,
     reconcile: Mapping[str, Any],
@@ -1912,7 +1959,11 @@ def _validate_terminal_readback(
                                 for entry in collector_close_cover["lineage"]
                             )
                         )
-                        if not retained_close_attested and not empty_poll:
+                        unchanged_list_proven = _unchanged_industry_list_proven(
+                            connector_id, item, record,
+                            tenant_id=str(controller_state.get("tenant_id") or ""),
+                        )
+                        if not retained_close_attested and not empty_poll and not unchanged_list_proven:
                             invalid.append(f"{connector_id}:record_run_mismatch")
     if invalid:
         raise ControllerTickError(

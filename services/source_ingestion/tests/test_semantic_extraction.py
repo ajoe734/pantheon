@@ -247,6 +247,36 @@ def _trickle_in_lockstep(handler: Any, clock: _FakeClock, total_bytes: int) -> i
 
 
 class TestSemanticExtractionClientBoundedFailures:
+    @pytest.mark.parametrize(("status", "body", "failure", "unsent"), [
+        (502, '{"error_code":"OPENCLAW_RESPONSES_STREAM_INTERRUPTED","message":"stream interrupted: EOF"}',
+         "transport_error", None),
+        (502, '{"error_code":"OPENCLAW_TOOL_MISMATCH","message":"structured extraction must not emit tool calls"}',
+         "wrong_tool", None),
+        (502, '{"error_code":"OTHER","message":"OPENCLAW_RESPONSES_STREAM_INTERRUPTED"}', "wrong_tool", None),
+        (502, '{"error":{"error_code":"OPENCLAW_RESPONSES_STREAM_INTERRUPTED"}}', "wrong_tool", None),
+        (502, '{"error_code":"OPENCLAW_RESPONSES_STREAM_INTERRUPTED"', "wrong_tool", None),
+        (502, '["OPENCLAW_RESPONSES_STREAM_INTERRUPTED"]', "wrong_tool", None),
+        (502, '{"error_code":"OPENCLAW_RESPONSES_STREAM_INTERRUPTED","message":"insufficient_quota"}',
+         "provider_billing", None),
+        (502, '{"error_code":"OPENCLAW_STRUCTURED_POLICY_UNAVAILABLE","message":"billing"}',
+         "transport_error", "adapter_policy_unavailable"),
+        (422, '{"error_code":"OPENCLAW_TOOL_ARGS_INVALID_JSON"}', "invalid_schema", None),
+        (504, '{"error_code":"OPENCLAW_RESPONSES_STREAM_INTERRUPTED"}', "timeout", None),
+    ])
+    def test_l2_adapter_error_classification(self, monkeypatch, status, body, failure, unsent):
+        calls = []
+
+        def reply(endpoint, **kwargs):
+            calls.append(endpoint)
+            return status, body.encode(), {}
+
+        monkeypatch.setattr(client_module, "_perform_http_request", reply)
+        client = SemanticExtractionClient(adapter_url="http://adapter.invalid")
+        result = client.extract(_base_req(task_type=ExtractionTaskType.HYPOTHESIS_CARD, max_retries=1))
+        assert len(calls) == 1 and result.retry_count == 0
+        assert result.failure_code == failure and result.failure_message == body
+        assert result.unsent_reason == unsent and result.hypothesis_card is None
+
     def test_invalid_schema_mapped_to_failure(self):
         # Transport returns invalid tool arguments that violate schema
         def bad_schema_transport(payload: dict) -> dict:

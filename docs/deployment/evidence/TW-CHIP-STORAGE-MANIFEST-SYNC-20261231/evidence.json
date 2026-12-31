@@ -1,0 +1,60 @@
+{
+  "task_id": "TW-CHIP-STORAGE-MANIFEST-SYNC-20261231",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "scope": "RC3 WP3.2 serialized registration of four existing RC2 Taiwan refresh budgets. Zero new jobs, emitters or persistent writers. No cleanup, deployment, hosted access or change to alarms.",
+  "source": {
+    "pr": 9453,
+    "merge_and_comparison_base": "995c15d752527910e0cdacc39667b0b537fbe19b",
+    "evidence": "docs/deployment/evidence/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2/evidence.json",
+    "evidence_blob": "09949111e9c8a3f163b40f4120321cdae7b3d547",
+    "section": "writer_runtime_budget.writers",
+    "manifest_sync_required": true
+  },
+  "manifest": "docs/operations/storage-manifest.json",
+  "manifest_anchor": "627b63df1a9a7438d8c2f395d0a10b3b26f21932",
+  "manifest_blob": "8797578d4f0ddfa50458b304cb97ab8ccbd03bd2",
+  "manifest_sync_required": false,
+  "before": {"entries": 408, "runtime_budgets": 105, "waivers": 4, "manifest_blob": "1cad97f3c5b06adef62ffa22785ef7b64ad09a4b"},
+  "after": {"entries": 408, "runtime_budgets": 108, "waivers": 4},
+  "deduplication": "The base includes #9565 and #9601. The tree measurement already covers market_data_store. Extend it beside taiex_replay without adding a second measured path. Daily broker and backfill rows describe active partitions, receipts and progress. Neither covers _damaged. No existing registration for either log destination.",
+  "mapping": [
+    {
+      "source_index": 0,
+      "destination": "runtime_budgets[83].taifex_ssf_contracts",
+      "implementation": "services/source_ingestion/connectors/taiwan_official.py:3846-3902 and provider_adapters.py:191 supply snapshot metadata, tombstone symbol and the 5000-record provider ceiling. market_data_storage.py:946-1000,1197-1219 records keyed refusal and still permits raw/normalized run files in dual mode.",
+      "budget": "daily_bars_store.py:1917,1944-1946,2627-2649 checks the compressed part before publication. The 100000 B limit excludes metadata and run files. retention.py:_plan_keyed selects unpinned dates older than 750 days. The 89273 B measurement for 380 records is an offline #9453 sample, not a hosted total."
+    },
+    {
+      "source_index": 1,
+      "destination": "runtime_budgets[105] Source-ingest scheduler tick run identities",
+      "implementation": "services/source_ingestion/controller_worker.py:1009-1035,2977-2982,3091-3110 filters selected runs and nonempty IDs. docker-compose.yml sets a default 60 s interval without a logging cap.",
+      "budget": "The #9453 estimate of 271 B per ran item covers populated output. Success includes empty ran_frontier_runs and ran_ingest_run_ids even with no items. Compact JSON length delta with both empty arrays is 47 B, or 67680 B at 1440 idle successes/day. Failure omits empty arrays. No hosted sample."
+    },
+    {
+      "source_index": 2,
+      "destination": "runtime_budgets[106] Bounded source refresh scheduler log copy",
+      "implementation": "scripts/deploy_nonprod_vm.sh:1807-1854,1996-2006,2447-2458 captures docker logs into scheduler.log, checks run identities and removes the temporary directory on handled exits.",
+      "budget": "One full dump per capture with unknown hosted bytes. Zero retained after successful removal does not limit peak space or interrupted copies."
+    },
+    {
+      "source_index": 3,
+      "destination": "runtime_budgets[107] FinMind broker first damaged generation",
+      "implementation": "services/source_ingestion/finmind_broker_backfill.py:622-632,905,950-1014,1558-1564 keeps the first available files plus manifest after failed digest recovery. Both replacement paths call release_damaged on completion. Removal ignores errors.",
+      "budget": "Expected zero in normal operation, unmeasured on hosted. The 6000000 B budget in daily_bars_store.py:1936-1940 applies at normal publication. _keep_damaged copies existing files without a byte check. KeyedDatasetStore.partitions enumerates active manifests only."
+    }
+  ],
+  "validation": [
+    {"command": "python3 scripts/check_storage_manifest.py", "exit": 0, "before_after_identical": true, "bounded": 52, "unbounded": 22, "unreviewed": 334, "failures": []},
+    {"command": "python3 -m pytest -q -p no:cacheprovider scripts/test_check_storage_manifest.py scripts/test_ci_docs_only_change.py scripts/git/test_diff_budget.py --tb=short --durations=3", "exit": 0, "passed": 143, "subtests_passed": 2},
+    {"command": "python3 -m pytest -q -p no:cacheprovider scripts/test_measure_hosted_storage.py scripts/test_dev_storage_budget_workflow.py --tb=short --durations=3", "exit": 0, "passed": 75, "subtests_passed": 15},
+    {"command": "git diff --check origin/dev", "exit": 0},
+    {"command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "exit": 0, "production_net": 0, "test_net": 0},
+    {"check": "Direct JSON comparison independent of the static inventory. Reject duplicate keys. Confirm four unique source destinations with nonempty budget fields, unbounded status and matching file/contains proofs. Removing only the SSF child and three appended rows reproduces the entire base object, including waivers and alarm thresholds.", "exit": 0}
+  ],
+  "residual_findings": [
+    "RC3 WP3.1 and RC2 market-data retain SSF run files and scheduler logs without verified aggregate quotas or expiry. Interrupted verifier copies can remain.",
+    "Carry #9453 RESIDUAL-BROKER-DAMAGED-COPY-CLEANUP to the coordinator. Incomplete replacement or unsuccessful best-effort removal can retain quarantine indefinitely. No aggregate limit verified.",
+    "Existing unreviewed and unbounded inventory findings and the source-ingest queue size alarm reported by #9565 remain unchanged. No hosted remeasurement."
+  ]
+}
