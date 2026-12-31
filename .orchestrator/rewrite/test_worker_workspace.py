@@ -2504,6 +2504,40 @@ class CleanupFinalJudgmentTests(unittest.TestCase):
         self.assertTrue((workspace / "draft.txt").exists())
         self.assertEqual((summary["archived"], summary["removed"]), (0, 0))
 
+    def test_checkout_of_a_live_card_survives_a_branch_switch_after_restart(self) -> None:
+        draft = Path("docs/evidence/approval-notes.md")
+        for tree, dirty in itertools.product(
+            ("switched", "detached", "moved", "own-branch-no-draft"), (False, True),
+        ):
+            with self.subTest(tree=tree, dirty=dirty):
+                fixture, task, state, workspace = self._unleased(status="in_progress", dirty=dirty)
+                task["artifacts"] = [f"pantheon:{draft}"]
+                fixture._seed_status(fixture.config, task)
+                if tree == "own-branch-no-draft":
+                    # No conflict and the card is finished: still removed.
+                    fixture._seed_status(fixture.config, dict(task, status="done"))
+                else:
+                    (workspace / draft).parent.mkdir(parents=True, exist_ok=True)
+                    (workspace / draft).write_text("only copy\n", encoding="utf-8")
+                    exclude = Path(fixture._git(workspace, "rev-parse", "--git-path", "info/exclude"))
+                    with (workspace / exclude).open("a", encoding="utf-8") as handle:
+                        handle.write(f"{draft}\n")
+                    if tree == "detached":
+                        fixture._git(workspace, "switch", "-q", "--detach")
+                    else:
+                        fixture._git(workspace, "switch", "-qc", "task/OTHER-111")
+                if tree == "moved":
+                    moved = workspace.with_name("moved")
+                    fixture._git(workspace, "worktree", "move", str(workspace), str(moved))
+                    workspace = moved
+                summary = self._prune(fixture, state)
+                if tree == "own-branch-no-draft":
+                    self.assertEqual(summary["removed"], 1, summary)
+                    self.assertFalse(workspace.exists())
+                else:
+                    self.assertEqual((summary["archived"], summary["removed"]), (0, 0), summary)
+                    self.assertEqual((workspace / draft).read_text(encoding="utf-8"), "only copy\n")
+
     def test_unleased_checkout_is_judged_again_before_removal(self) -> None:
         for change in ("unreadable", "card_appears", "leased"):
             with self.subTest(change):
@@ -4302,6 +4336,42 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                     split(written, used, writer=False, **extra), lease_kept=False,
                 )
                 self.assertEqual(launches, [1], state["queue"]["events"])
+
+    def test_writer_under_a_numbered_gitdir_of_the_card_blocks_dispatch(self) -> None:
+        def numbered(*, writer=True):
+            def corrupt(state):
+                self._git(self.worktree, "stash", "push", "-u")
+                self._git(self.worktree, "switch", "-q", "--detach")
+                slug = worker_workspace._task_id_slug(self.task_id)
+                default = self.root / "worktrees" / "pantheon" / slug
+                self._git(self.repo, "worktree", "add", "-q", "--detach", str(default))
+                self._git(self.repo, "worktree", "move", str(default), str(
+                    default.with_name("prior")))
+                # The default path again: Git numbers the new private gitdir.
+                self._git(self.repo, "worktree", "add", "-q", str(default), self.source_branch)
+                gitdir = Path(self._git(default, "rev-parse", "--absolute-git-dir"))
+                self.assertEqual(gitdir.name, f"{slug}1")
+                if writer:
+                    self._hold_wip_writer(cwd=default)
+                self._git(default, "switch", "-qc", "task/OTHER-111")
+                self._git(self.repo, "worktree", "move", str(default), str(
+                    default.with_name("moved")))
+                state["workers"].clear()
+                del state["queue"]["events"]["evt-0"]
+                state["worker_worktrees"]["leases"].clear()
+            return corrupt
+
+        for requeue in (False, True):
+            with self.subTest(requeue=requeue):
+                launches, _, _ = self._planned_exit_resume(
+                    numbered(), requeue=requeue, lease_kept=False,
+                )
+                self.assertEqual(launches, [])
+        with self.subTest("no writer"):
+            launches, _, state = self._planned_exit_resume(
+                numbered(writer=False), lease_kept=False,
+            )
+            self.assertEqual(launches, [1], state["queue"]["events"])
 
     def _at_archive_compare(self, call, action):
         real, calls = worker_workspace._owner_archive_matches, []

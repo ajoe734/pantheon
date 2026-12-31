@@ -469,6 +469,17 @@ def _checkout_gone(path: Path) -> bool:
     return False
 
 
+def _gitdir_named_for(gitdir_name: str, names: set[str]) -> bool:
+    """True if Git could have given a checkout called one of names this gitdir.
+
+    Git swaps characters a ref cannot hold for "-", and numbers a taken name.
+    """
+    return any(
+        re.fullmatch(re.escape(re.sub(r"[\x00-\x20\x7f~^:?*\[\\]", "-", name)) + "[0-9]*", gitdir_name)
+        for name in names
+    )
+
+
 def _task_registrations(
     repo_root: Path, branch: str, paths: tuple[Path, ...]
 ) -> list[tuple[Path, Path | None, str]]:
@@ -482,10 +493,7 @@ def _task_registrations(
     common = Path(_index_git(repo_root, "rev-parse", "--git-common-dir").strip())
     admins = (repo_root / common).resolve() / "worktrees"
     targets = {path.resolve() for path in paths}
-    # Git swaps characters a ref cannot hold for "-" in the gitdir name.
-    names = "|".join(
-        re.escape(re.sub(r"[\x00-\x20\x7f~^:?*\[\\]", "-", path.name)) for path in targets
-    )
+    names = {path.name for path in targets}
     found: list[tuple[Path, Path | None, str]] = []
     for admin in sorted(admins.iterdir()) if admins.is_dir() else []:
         target = None
@@ -498,7 +506,7 @@ def _task_registrations(
         if (
             target in targets
             or task_branch_matches(head.removeprefix("ref: refs/heads/"), branch)
-            or re.fullmatch(rf"(?:{names})[0-9]*", admin.name)
+            or _gitdir_named_for(admin.name, names)
         ):
             found.append((admin, target, head))
     return found
@@ -3537,17 +3545,22 @@ def _other_tree_writer_refusal(
     """Why another registered checkout of this card may still have a writer.
 
     ``selected`` is judged by its own checks. A registration is this card's by
-    branch family, or by gitdir name unless it is now on another task's branch.
+    branch family, path or gitdir name, whichever branch it is on now.
     """
     names = {path.name for path in paths}
     for admin, target, head in _task_registrations(source_root, branch, paths):
         if target is None or target == selected.resolve():
             continue
         current = head.removeprefix("ref: refs/heads/")
+        # A numbered name that is the own name of the card on that branch is
+        # that card's (DEV-11), not a second gitdir of this one (DEV-1).
+        other_card = current.startswith("task/") and admin.name not in names and (
+            admin.name == _task_id_slug(re.sub(r"-v\d+$", "", current[len("task/"):]))
+        )
         if not (
             task_branch_matches(current, branch)
             or target in paths
-            or admin.name in names
+            or (_gitdir_named_for(admin.name, names) and not other_card)
             or not current.startswith("task/")
         ):
             continue
@@ -6543,6 +6556,29 @@ def _has_ignored_artifact_wip(worktree_path: Path, artifacts: Any) -> bool:
     return any("__pycache__" not in Path(name).parts for name in listed.split("\0") if name)
 
 
+def _checkout_claimed_elsewhere(
+    wt_path: Path, task_id: str, tasks: Mapping[str, Any],
+) -> bool:
+    """True if a live card other than task_id is named by this path or gitdir.
+
+    Both survive a branch switch, so the branch alone never settles ownership.
+    """
+    gitdir = Path(_index_git(wt_path, "rev-parse", "--absolute-git-dir").strip()).name
+    slugs = {str(card): _task_id_slug(str(card)) for card in tasks}
+    taken = set(slugs.values())
+    claimants = {
+        card for card, slug in slugs.items()
+        if str(_layer(tasks[card]).get("status") or "") not in _TERMINAL_TASK_STATUSES
+        and (
+            wt_path.name == slug
+            or gitdir == slug
+            # A numbered gitdir that is another card's own name is that card's.
+            or (gitdir not in taken and _gitdir_named_for(gitdir, {slug}))
+        )
+    }
+    return bool(claimants - {task_id})
+
+
 def _cleanup_worktree_protection(
     config: dict[str, Any],
     state: Mapping[str, Any],
@@ -6590,6 +6626,12 @@ def _cleanup_worktree_protection(
         return "skipped", "task_status_unreadable"
     if activity is not None:
         return activity
+    if exists and canonical_tasks is not None:
+        try:
+            if _checkout_claimed_elsewhere(wt_path, effective_task_id, canonical_tasks):
+                return "skipped", "checkout_attribution_conflict"
+        except (OSError, RuntimeError):
+            return "skipped", "resumable_git_state"
 
     task_row = (
         canonical_tasks.get(effective_task_id)
