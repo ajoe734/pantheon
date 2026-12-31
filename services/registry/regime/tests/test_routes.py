@@ -884,3 +884,82 @@ def test_evaluate_reopens_only_changed_files(client, seeded, monkeypatch, tmp_pa
     next(o for o in rows[0] if "constituent_entities" in o)["constituent_entities"].clear()
     assert rows[1] == expected
     assert preflight(routes.EvaluateRequest(session=day, latest_complete_session=True), now)[0] == expected
+
+
+def measure_history_preflight():
+    """Manual Linux benchmark in a fresh process. Keep 230 MB of fixture I/O out of routine CI."""
+    import gc
+    import json
+    import tempfile
+    from datetime import date, timedelta
+
+    from services.research.regime import features as F
+    from services.research.regime.tests import test_features as data
+    from services.source_ingestion.tests.test_collector_bundle_connector import (
+        pull_regime_records, regime_collector_files,
+    )
+
+    def rss_kib():
+        return int(next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines()
+                        if line.startswith("VmRSS:")))
+
+    with tempfile.TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        root = Path(directory)
+        files = regime_collector_files(root / "collector")
+        panel = [r for r in pull_regime_records(files, root, patch, "collector-tw-twse-index-breadth")[1]
+                 if r.metadata["dataset"] == "tw_index_daily"]
+        history = pull_regime_records(files, root, patch, "collector-tw-twse-taiex-history")[1]
+        assert len(panel) == 56 and len(history) == 15
+        for name in data.HOSTED_PHYSICAL_DIRS:
+            (root / "normalized" / name).mkdir(parents=True)
+
+        dates = []
+        d = date(2026, 12, 28)
+        while len(dates) < 3666:
+            if d.weekday() < 5:
+                dates.append(d.isoformat())
+            d -= timedelta(days=1)
+        # Replay duplicate runs of the same day. Only the run provenance changes.
+        days = dates + ["2026-12-24"] * 4830 + ["2026-12-28"] * 992 + ["2026-12-23"] * 915
+        count = size = 0
+        for i, day in enumerate(days):
+            folder = root / "normalized" / "tw_index_daily" / f"date={day}"
+            folder.mkdir(exist_ok=True)
+            path = folder / f"ingest-{i:06}.jsonl"
+            # 1,259 complete panels, one partial panel and 9,143 single TAIEX history runs.
+            records = panel if 3 <= i < 1262 else panel[:4] if i == 1262 else [history[0]]
+            with path.open("w", encoding="utf-8") as handle:
+                for record in records:
+                    event = day + "T06:30:00Z"
+                    row = {**record.metadata["normalized_row"], "trade_date": day, "date": day}
+                    meta = {**record.metadata, "normalized_row": row, "trade_date": day, "event_time": event,
+                            "available_time": event, "ingest_time": f"2026-12-29T00:00:{i % 60:02}.{i:06}Z",
+                            "trace_id": f"replay-{i:06}"}
+                    handle.write(json.dumps(dict(source_id=record.source_id, connector_id=record.connector_id,
+                                                 content_ref=record.content_ref, dataset="tw_index_daily", metadata=meta),
+                                            ensure_ascii=False, separators=(",", ":")) + "\n")
+                    count += 1
+            size += path.stat().st_size
+        assert (len(days), len(set(days)), count) == (10403, 3666, 79651)
+        patch.setenv(routes.STORE_ROOT_ENV, str(root))
+        cache = F.NormalizedFileCache()
+        patch.setattr(F, "REGISTRY_FILE_CACHE", cache)
+        request = routes.EvaluateRequest(session=dates[0], latest_complete_session=True)
+        times, resident = [], []
+        gc.collect()
+        before = rss_kib()
+        for _ in range(2):
+            start = time.perf_counter()
+            result = routes._preflight_observations(request, "2026-12-31T10:00:00Z")
+            times.append(time.perf_counter() - start)
+            resident.append(rss_kib())
+            assert result[1] == dates[0] and cache._count == 10403
+            if len(times) == 1:
+                first = result
+            else:
+                assert result == first
+        delta = max(resident) - before
+        print(json.dumps(dict(files=len(days), folders=len(set(days)), rows=count, bytes=size,
+                              seconds=times, rss_before_kib=before, rss_after_kib=resident,
+                              added_mib=delta / 1024, charged_bytes=cache._bytes, observations=len(result[0]))))
+        assert delta < 64 * 1024 and times[1] < 2

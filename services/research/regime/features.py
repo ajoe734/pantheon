@@ -331,8 +331,8 @@ BUILDERS = {"volatility": build_volatility_inputs, "trend": build_trend_inputs,
 import gzip  # noqa: E402
 import json  # noqa: E402
 import marshal  # noqa: E402
+import os  # noqa: E402
 import sys  # noqa: E402
-from io import BytesIO  # noqa: E402
 from threading import Lock  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -524,8 +524,19 @@ def _file_inputs(path: Path, dataset: str, note: dict[str, Any]) -> Iterable[dic
                     yield obs
 
 
-def _identity(path: Path) -> tuple[int, ...]:
-    st = path.stat()
+def _input_paths(base: str) -> Iterable[str]:
+    """One directory listing per level, in sorted Path order, without following directory links."""
+    with os.scandir(base) as directory:
+        entries = sorted(directory, key=lambda entry: entry.name)
+    for entry in entries:
+        if entry.is_dir(follow_symlinks=False):
+            yield from _input_paths(entry.path)
+        elif ".jsonl" in entry.name:
+            yield entry.path
+
+
+def _identity(path: str) -> tuple[int, ...]:
+    st = os.stat(path)
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
@@ -534,7 +545,7 @@ class _FileInputs:
     identity: tuple[int, ...]
     rows: int
     error: str
-    payload: bytes
+    payload: tuple[bytes, ...]
     cost: int
 
 
@@ -567,14 +578,13 @@ class NormalizedFileCache:
     def read(self, dataset: str, base: Path, note: dict[str, Any]) -> Iterable[dict[str, Any]]:
         # Serialize scans so two cold callers cannot duplicate the fill or prune each other's files.
         with self._lock:
-            paths = sorted(base.rglob("*.jsonl*")) if base.is_dir() else []
+            paths = list(_input_paths(str(base))) if base.is_dir() else []
             files = self._files.setdefault(dataset, {})
-            for key in files.keys() - {str(p) for p in paths}:
+            for key in files.keys() - set(paths):
                 self._bytes -= files.pop(key).cost
                 self._count -= 1
-            for path in paths:
-                key = str(path)
-                identity = _identity(path)
+            for key in paths:
+                identity = _identity(key)
                 entry = files.get(key)
                 if entry is not None and entry.identity == identity:
                     note["rows"] += entry.rows
@@ -582,29 +592,32 @@ class NormalizedFileCache:
                         note.setdefault("error", entry.error)
                     # Only bytes encoded here in this process are decoded. Every reader gets fresh
                     # dicts, including nested TAIFEX source data, without retaining JSON envelopes.
-                    buffer = BytesIO(entry.payload)
-                    while buffer.tell() < len(entry.payload):
-                        yield marshal.load(buffer)
+                    for encoded in entry.payload:
+                        yield marshal.loads(encoded)
                     continue
                 if entry is not None:
                     self._bytes -= files.pop(key).cost
                     self._count -= 1
-                remaining = self.MAX_BYTES - self._bytes - sys.getsizeof(key) - 512
+                # Fixed allowance covers the dictionary slot, dataclass, tuple headers and stat fields.
+                cost = sys.getsizeof(key) + 512
                 local: dict[str, Any] = {"rows": 0}
-                buffer = BytesIO() if remaining > 0 and self._count < self.MAX_FILES else None
-                for row in _file_inputs(path, dataset, local):
-                    if buffer is not None:
-                        marshal.dump(_cache_row(dataset, row), buffer)
-                        if buffer.tell() > remaining:
-                            buffer = None  # Stream oversized files without retaining a partial result.
+                payload: list[bytes] | None = [] if self._count < self.MAX_FILES else None
+                for row in _file_inputs(Path(key), dataset, local):
+                    if payload is not None:
+                        encoded = marshal.dumps(_cache_row(dataset, row))
+                        cost += sys.getsizeof(encoded) + 8  # bytes object and tuple slot
+                        if self._bytes + cost <= self.MAX_BYTES:
+                            payload.append(encoded)
+                        else:
+                            payload = None  # Keep streaming without retaining a partial file.
                     yield row
                 note["rows"] += local["rows"]
                 error = local.get("error", "")
                 if error:
                     note.setdefault("error", error)
-                if buffer is not None and buffer.tell() + sys.getsizeof(error) <= remaining and _identity(path) == identity:
-                    cost = sys.getsizeof(key) + 512 + sys.getsizeof(error) + buffer.tell()
-                    files[key] = _FileInputs(identity, local["rows"], error, buffer.getvalue(), cost)
+                cost += sys.getsizeof(error)
+                if payload is not None and self._bytes + cost <= self.MAX_BYTES and _identity(key) == identity:
+                    files[key] = _FileInputs(identity, local["rows"], error, tuple(payload), cost)
                     self._bytes += cost
                     self._count += 1
 
