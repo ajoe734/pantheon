@@ -3813,6 +3813,666 @@ def _pending_runtime_phase_launch_reservation(state: Mapping[str, Any]) -> str |
     return None
 
 
+_UNSET_WORKSPACE_LEASE = object()
+
+
+def _extract_pending_launch_reservation_identity(
+    config: Mapping[str, Any] | None,
+    reservation: Any,
+) -> dict[str, Any] | None:
+    if not isinstance(reservation, Mapping):
+        return None
+    raw_intent = reservation.get("launch_intent")
+    intent = raw_intent if isinstance(raw_intent, Mapping) else None
+    raw_receipt = reservation.get("launch_receipt")
+    raw_worker = (
+        raw_receipt.get("worker")
+        if isinstance(raw_receipt, Mapping)
+        else None
+    )
+    receipt_worker = raw_worker if isinstance(raw_worker, Mapping) else None
+    if intent is None and receipt_worker is None:
+        return None
+
+    worker_metadata = (
+        receipt_worker.get("metadata")
+        if receipt_worker is not None
+        and isinstance(receipt_worker.get("metadata"), Mapping)
+        else {}
+    )
+    worker_snapshot = (
+        receipt_worker.get("request_snapshot")
+        if receipt_worker is not None
+        and isinstance(receipt_worker.get("request_snapshot"), Mapping)
+        else {}
+    )
+    worker_snapshot_meta = (
+        worker_snapshot.get("metadata")
+        if isinstance(worker_snapshot.get("metadata"), Mapping)
+        else {}
+    )
+    intent_snapshot = (
+        intent.get("request_snapshot")
+        if intent is not None
+        and isinstance(intent.get("request_snapshot"), Mapping)
+        else {}
+    )
+    intent_snapshot_meta = (
+        intent_snapshot.get("metadata")
+        if isinstance(intent_snapshot.get("metadata"), Mapping)
+        else {}
+    )
+    intent_event = (
+        intent.get("event")
+        if intent is not None and isinstance(intent.get("event"), Mapping)
+        else {}
+    )
+
+    intent_task_id = (
+        str(
+            intent.get("task_id")
+            or intent_snapshot.get("task_id")
+            or intent_event.get("task_id")
+            or ""
+        ).strip()
+        if intent is not None
+        else ""
+    )
+    worker_task_id = (
+        str(
+            receipt_worker.get("task_id")
+            or worker_snapshot.get("task_id")
+            or ""
+        ).strip()
+        if receipt_worker is not None
+        else ""
+    )
+    if intent_task_id and worker_task_id and intent_task_id != worker_task_id:
+        return None
+    task_id = worker_task_id or intent_task_id
+
+    def _parse_gen(raw_val: Any) -> int | None:
+        if raw_val in (None, ""):
+            return 0
+        if isinstance(raw_val, bool):
+            return None
+        try:
+            return int(raw_val)
+        except (TypeError, ValueError):
+            return None
+
+    intent_gen = (
+        _parse_gen(
+            intent.get("task_generation")
+            or intent_snapshot.get("task_generation")
+            or intent_snapshot_meta.get("task_generation")
+            or intent_event.get("task_generation")
+        )
+        if intent is not None
+        else 0
+    )
+    worker_gen = (
+        _parse_gen(
+            receipt_worker.get("task_generation")
+            or worker_snapshot.get("task_generation")
+            or worker_snapshot_meta.get("task_generation")
+        )
+        if receipt_worker is not None
+        else 0
+    )
+    if intent_gen is None or worker_gen is None:
+        return None
+    if intent_gen > 0 and worker_gen > 0 and intent_gen != worker_gen:
+        return None
+    task_gen = worker_gen or intent_gen
+
+    intent_queue_event_id = (
+        str(
+            intent.get("queue_event_id")
+            or intent_event.get("event_id")
+            or ""
+        ).strip()
+        if intent is not None
+        else ""
+    )
+    worker_queue_event_id = (
+        str(receipt_worker.get("queue_event_id") or "").strip()
+        if receipt_worker is not None
+        else ""
+    )
+    if (
+        intent_queue_event_id
+        and worker_queue_event_id
+        and intent_queue_event_id != worker_queue_event_id
+    ):
+        return None
+    queue_event_id = worker_queue_event_id or intent_queue_event_id
+
+    worker_run_id = (
+        str(receipt_worker.get("run_id") or "").strip()
+        if receipt_worker is not None
+        else ""
+    )
+
+    if receipt_worker is not None and "recovery_receipt_id" in receipt_worker:
+        recovery_receipt_id = str(
+            receipt_worker.get("recovery_receipt_id") or ""
+        ).strip()
+    else:
+        recovery_receipt_id = str(
+            worker_metadata.get("recovery_receipt_id")
+            or worker_snapshot_meta.get("recovery_receipt_id")
+            or (intent.get("recovery_receipt_id") if intent is not None else "")
+            or intent_snapshot_meta.get("recovery_receipt_id")
+            or intent_event.get("recovery_receipt_id")
+            or ""
+        ).strip()
+
+    worker_agent = (
+        _recovery_worker_actor(config, receipt_worker)
+        if receipt_worker is not None
+        else ""
+    )
+    intent_agent = (
+        _recovery_canonical_agent(
+            config,
+            intent_snapshot_meta.get("logical_agent_id")
+            or intent.get("agent_id")
+            or intent_snapshot.get("agent_id")
+            or intent_event.get("target_agent")
+            or intent.get("provider"),
+        )
+        if intent is not None
+        else ""
+    )
+    if (
+        worker_agent
+        and intent_agent
+        and worker_agent.casefold() != intent_agent.casefold()
+    ):
+        return None
+    resolved_agent = worker_agent or intent_agent
+
+    intent_reason = intent_snapshot.get("reason") or intent_event.get("reason")
+    worker_role = (
+        _recovery_worker_role(receipt_worker, intent_reason)
+        if receipt_worker is not None
+        else _recovery_role_from_reason(intent_reason)
+    )
+
+    return {
+        "task_id": task_id,
+        "task_generation": task_gen,
+        "queue_event_id": queue_event_id,
+        "worker_run_id": worker_run_id,
+        "recovery_receipt_id": recovery_receipt_id,
+        "worker_agent": resolved_agent,
+        "worker_role": worker_role,
+    }
+
+
+def _pending_launch_reservation_matches_recovery_receipt(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+    *,
+    task: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+    replacement_records: Iterable[tuple[str, Mapping[str, Any]]] = (),
+) -> bool:
+    supervisor_state = state.get("supervisor")
+    if not isinstance(supervisor_state, Mapping):
+        return False
+    reservations = supervisor_state.get("runtime_phase_reservations")
+    if not isinstance(reservations, Mapping):
+        return False
+    t_id = str(task.get("id") or "").strip()
+    t_gen = task_generation(dict(task))
+    rcpt_id = str(receipt.get("receipt_id") or "").strip()
+    if not t_id or t_gen <= 0 or not rcpt_id:
+        return False
+    rep_event_ids = {
+        str(ev_id) for ev_id, _rec in replacement_records if str(ev_id)
+    }
+    queue_map = (state.get("queue") or {}).get("events")
+    for reservation in reservations.values():
+        ident = _extract_pending_launch_reservation_identity(config, reservation)
+        if ident is None:
+            continue
+        if ident["task_id"] != t_id:
+            continue
+        if ident["task_generation"] != t_gen:
+            continue
+        if ident["recovery_receipt_id"] != rcpt_id:
+            continue
+        q_ev_id = ident["queue_event_id"]
+        if not q_ev_id:
+            continue
+        if rep_event_ids and q_ev_id not in rep_event_ids:
+            continue
+        if not _recovery_replacement_identity_matches(
+            receipt,
+            config=config,
+            task_id=t_id,
+            task_generation=t_gen,
+            queue_event_id=q_ev_id,
+            worker_run_id=ident["worker_run_id"] or None,
+            worker_agent=ident["worker_agent"],
+            worker_role=ident["worker_role"],
+            expected_owner=str(task.get("owner") or ""),
+            expected_reviewer=str(task.get("reviewer") or ""),
+            expected_receipt_id=rcpt_id,
+            is_runtime=False,
+        ):
+            continue
+        if (
+            isinstance(queue_map, Mapping)
+            and q_ev_id in queue_map
+            and not _recovery_queue_identity_matches(
+                config,
+                state,
+                receipt_id=rcpt_id,
+                task_id=t_id,
+                task_generation=t_gen,
+                queue_event_id=q_ev_id,
+                worker_run_id=ident["worker_run_id"] or None,
+                worker_agent=ident["worker_agent"],
+                worker_role=ident["worker_role"],
+            )
+        ):
+            continue
+        return True
+    return False
+
+
+def _pending_launch_reservation_matches_task(
+    config: dict[str, Any],
+    state: Mapping[str, Any],
+    task: Mapping[str, Any],
+) -> bool:
+    supervisor_state = state.get("supervisor")
+    if not isinstance(supervisor_state, Mapping):
+        return False
+    reservations = supervisor_state.get("runtime_phase_reservations")
+    if not isinstance(reservations, Mapping):
+        return False
+    t_id = str(task.get("id") or "").strip()
+    t_gen = task_generation(dict(task))
+    if not t_id or t_gen <= 0:
+        return False
+    owner_actor = _recovery_canonical_agent(config, task.get("owner"))
+    reviewer_actor = _recovery_canonical_agent(config, task.get("reviewer"))
+    for reservation in reservations.values():
+        ident = _extract_pending_launch_reservation_identity(config, reservation)
+        if ident is None:
+            continue
+        if ident["task_id"] != t_id or ident["task_generation"] != t_gen:
+            continue
+        expected_actor = (
+            reviewer_actor if ident["worker_role"] == "reviewer" else owner_actor
+        )
+        if (
+            expected_actor
+            and ident["worker_agent"]
+            and ident["worker_agent"].casefold() == expected_actor.casefold()
+        ):
+            return True
+    return False
+
+
+def _recover_pending_runtime_phase_launch_reservations(
+    config: dict[str, Any],
+) -> bool:
+    if not (config.get("paths") or {}).get("state_file"):
+        return False
+    snapshot = load_runtime_state_snapshot(config)
+    supervisor_state = snapshot.get("supervisor")
+    if not isinstance(supervisor_state, Mapping):
+        return False
+    reservations = supervisor_state.get("runtime_phase_reservations")
+    if not isinstance(reservations, Mapping):
+        return False
+    pending_phases = [
+        str(phase_name)
+        for phase_name, reservation in reservations.items()
+        if isinstance(reservation, Mapping)
+        and isinstance(reservation.get("launch_intent"), Mapping)
+    ]
+    changed = False
+    for phase_name in pending_phases:
+        outcome = _recover_runtime_phase_reservation(config, phase_name)
+        if outcome is True:
+            changed = True
+    return changed
+
+
+def _direct_launch_runtime_leases(
+    state: Mapping[str, Any],
+) -> tuple[Mapping[str, Any] | None, bool]:
+    if "worker_worktrees" not in state:
+        return {}, True
+    bucket = state.get("worker_worktrees")
+    if not isinstance(bucket, Mapping):
+        return None, False
+    if "leases" not in bucket:
+        return {}, True
+    leases = bucket.get("leases")
+    if not isinstance(leases, Mapping):
+        return None, False
+    return leases, True
+
+
+def _workspace_paths_overlap(path_a: str, path_b: str) -> bool:
+    norm_a = os.path.normpath(str(path_a or "").strip())
+    norm_b = os.path.normpath(str(path_b or "").strip())
+    if not norm_a or not norm_b:
+        return False
+    pa = Path(norm_a)
+    pb = Path(norm_b)
+    return pa == pb or pa in pb.parents or pb in pa.parents
+
+
+def _direct_launch_workspace_lease_check_and_extract(
+    config: dict[str, Any],
+    committed_state: Mapping[str, Any],
+    *,
+    caller_state: Mapping[str, Any],
+    task_id: str,
+    queue_event_id: str,
+    request: DeliveryRequest | None = None,
+    prior_workspace_lease: Any = _UNSET_WORKSPACE_LEASE,
+    pre_workspace: bool = False,
+) -> tuple[str, Mapping[str, Any] | None, str | None]:
+    committed_leases, committed_ok = _direct_launch_runtime_leases(committed_state)
+    if not committed_ok or committed_leases is None:
+        return (
+            "",
+            None,
+            f"Skipped direct launch for {task_id or queue_event_id}: "
+            "committed worker_worktrees is malformed.",
+        )
+    caller_leases, caller_ok = _direct_launch_runtime_leases(caller_state)
+    if not caller_ok or caller_leases is None:
+        return (
+            "",
+            None,
+            f"Skipped direct launch for {task_id or queue_event_id}: "
+            "caller worker_worktrees is malformed.",
+        )
+
+    workspace_task_id = (
+        worker_workspace_task_id(request) if request is not None else None
+    ) or str(task_id or "").strip()
+
+    if pre_workspace:
+        if workspace_task_id:
+            caller_prior = caller_leases.get(workspace_task_id)
+            committed_cur = committed_leases.get(workspace_task_id)
+            if committed_cur is not None and not isinstance(committed_cur, Mapping):
+                return (
+                    workspace_task_id,
+                    None,
+                    f"Skipped direct launch for {task_id or queue_event_id}: "
+                    f"committed workspace lease for {workspace_task_id} is malformed.",
+                )
+            if committed_cur != caller_prior:
+                return (
+                    workspace_task_id,
+                    None,
+                    f"Skipped direct launch for {task_id or queue_event_id}: "
+                    f"committed workspace lease for {workspace_task_id} changed concurrently.",
+                )
+            for other_key, other_lease in committed_leases.items():
+                if other_key == workspace_task_id or not isinstance(other_lease, Mapping):
+                    continue
+                other_tid = str(other_lease.get("task_id") or "").strip()
+                other_wtid = str(other_lease.get("workspace_task_id") or "").strip()
+                if (
+                    workspace_task_id in {other_tid, other_wtid}
+                    or (task_id and task_id in {other_tid, other_wtid})
+                ):
+                    return (
+                        workspace_task_id,
+                        None,
+                        f"Skipped direct launch for {task_id or queue_event_id}: "
+                        f"foreign workspace lease {other_key} already binds {workspace_task_id}.",
+                    )
+        return workspace_task_id, None, None
+
+    req_meta = (
+        request.metadata
+        if request is not None and isinstance(request.metadata, Mapping)
+        else {}
+    )
+    prepared_raw = (
+        caller_leases.get(workspace_task_id) if workspace_task_id else None
+    )
+    prepared_lease: Mapping[str, Any] | None = None
+    committed_cur = (
+        committed_leases.get(workspace_task_id) if workspace_task_id else None
+    )
+    if prepared_raw is not None:
+        if not isinstance(prepared_raw, Mapping):
+            return (
+                workspace_task_id,
+                None,
+                f"Skipped direct launch for {task_id or queue_event_id}: "
+                f"prepared workspace lease for {workspace_task_id} is malformed.",
+            )
+        prepared_lease = prepared_raw
+        prep_tid = str(prepared_lease.get("task_id") or "").strip()
+        prep_wtid = str(prepared_lease.get("workspace_task_id") or "").strip()
+        if prep_tid and task_id and prep_tid != task_id:
+            return (
+                workspace_task_id,
+                None,
+                f"Skipped direct launch for {task_id or queue_event_id}: "
+                f"prepared workspace lease task_id {prep_tid} mismatches {task_id}.",
+            )
+        if prep_wtid and workspace_task_id and prep_wtid != workspace_task_id:
+            return (
+                workspace_task_id,
+                None,
+                f"Skipped direct launch for {task_id or queue_event_id}: "
+                f"prepared workspace lease workspace_task_id {prep_wtid} mismatches {workspace_task_id}.",
+            )
+        for lease_key, meta_key in (
+            ("path", "workspace_path"),
+            ("branch", "workspace_branch"),
+            ("repository_id", "workspace_repository_id"),
+            ("source_root", "workspace_source_root"),
+        ):
+            l_val = str(prepared_lease.get(lease_key) or "").strip()
+            m_val = str(req_meta.get(meta_key) or "").strip()
+            if l_val and m_val:
+                if lease_key in {"path", "source_root"}:
+                    if os.path.normpath(l_val) != os.path.normpath(m_val):
+                        return (
+                            workspace_task_id,
+                            None,
+                            f"Skipped direct launch for {task_id or queue_event_id}: "
+                            f"prepared workspace lease {lease_key} mismatches request {meta_key}.",
+                        )
+                elif l_val != m_val:
+                    return (
+                        workspace_task_id,
+                        None,
+                        f"Skipped direct launch for {task_id or queue_event_id}: "
+                        f"prepared workspace lease {lease_key} mismatches request {meta_key}.",
+                    )
+        lease_q = str(prepared_lease.get("last_queue_event_id") or "").strip()
+        if queue_event_id and lease_q and lease_q != queue_event_id:
+            if prior_workspace_lease is not _UNSET_WORKSPACE_LEASE:
+                return (
+                    workspace_task_id,
+                    None,
+                    f"Skipped direct launch for {task_id or queue_event_id}: "
+                    f"prepared workspace lease queue event {lease_q} mismatches {queue_event_id}.",
+                )
+            if committed_cur != prepared_lease:
+                return (
+                    workspace_task_id,
+                    None,
+                    f"Skipped direct launch for {task_id or queue_event_id}: "
+                    f"prepared workspace lease queue event {lease_q} conflicts with committed lease.",
+                )
+            prepared_lease = None
+
+    if workspace_task_id:
+        if prior_workspace_lease is not _UNSET_WORKSPACE_LEASE:
+            if committed_cur != prior_workspace_lease and (
+                prepared_lease is None or committed_cur != prepared_lease
+            ):
+                return (
+                    workspace_task_id,
+                    None,
+                    f"Skipped direct launch for {task_id or queue_event_id}: "
+                    f"committed workspace lease for {workspace_task_id} changed concurrently before spawn.",
+                )
+        elif committed_cur is not None:
+            if not isinstance(committed_cur, Mapping):
+                return (
+                    workspace_task_id,
+                    None,
+                    f"Skipped direct launch for {task_id or queue_event_id}: "
+                    f"committed workspace lease for {workspace_task_id} is malformed.",
+                )
+            if prepared_lease is not None and committed_cur != prepared_lease:
+                cur_tid = str(committed_cur.get("task_id") or "").strip()
+                cur_wtid = str(committed_cur.get("workspace_task_id") or "").strip()
+                if (cur_tid and task_id and cur_tid != task_id) or (
+                    cur_wtid and cur_wtid != workspace_task_id
+                ):
+                    return (
+                        workspace_task_id,
+                        None,
+                        f"Skipped direct launch for {task_id or queue_event_id}: "
+                        f"committed workspace lease for {workspace_task_id} has mismatched task identity.",
+                    )
+                for lease_key in ("path", "branch", "repository_id", "source_root"):
+                    c_val = str(committed_cur.get(lease_key) or "").strip()
+                    p_val = str(prepared_lease.get(lease_key) or "").strip()
+                    if c_val and p_val:
+                        if lease_key in {"path", "source_root"}:
+                            if os.path.normpath(c_val) != os.path.normpath(p_val):
+                                return (
+                                    workspace_task_id,
+                                    None,
+                                    f"Skipped direct launch for {task_id or queue_event_id}: "
+                                    f"committed workspace lease {lease_key} conflicts with prepared lease.",
+                                )
+                        elif c_val != p_val:
+                            return (
+                                workspace_task_id,
+                                None,
+                                f"Skipped direct launch for {task_id or queue_event_id}: "
+                                f"committed workspace lease {lease_key} conflicts with prepared lease.",
+                            )
+                cur_q = str(committed_cur.get("last_queue_event_id") or "").strip()
+                committed_events = (
+                    (committed_state.get("queue") or {}).get("events") or {}
+                )
+                cur_q_record = (
+                    committed_events.get(cur_q)
+                    if cur_q and isinstance(committed_events, Mapping)
+                    else None
+                )
+                cur_q_status = (
+                    str(cur_q_record.get("status") or "").strip().lower()
+                    if isinstance(cur_q_record, Mapping)
+                    else ""
+                )
+                if (
+                    not cur_q
+                    or cur_q == queue_event_id
+                    or cur_q_status not in {"completed", "failed"}
+                ):
+                    return (
+                        workspace_task_id,
+                        None,
+                        f"Skipped direct launch for {task_id or queue_event_id}: "
+                        f"committed workspace lease for {workspace_task_id} is owned by non-terminal queue event {cur_q or '(unknown)'}.",
+                    )
+
+    prep_path = str(
+        (prepared_lease.get("path") if isinstance(prepared_lease, Mapping) else None)
+        or req_meta.get("workspace_path")
+        or ""
+    ).strip()
+    prep_branch = str(
+        (prepared_lease.get("branch") if isinstance(prepared_lease, Mapping) else None)
+        or req_meta.get("workspace_branch")
+        or ""
+    ).strip()
+    prep_repo = str(
+        (prepared_lease.get("repository_id") if isinstance(prepared_lease, Mapping) else None)
+        or req_meta.get("workspace_repository_id")
+        or ""
+    ).strip()
+    prep_mode = str(req_meta.get("workspace_mode") or "").strip().lower()
+    prep_source_root = str(
+        (prepared_lease.get("source_root") if isinstance(prepared_lease, Mapping) else None)
+        or req_meta.get("workspace_source_root")
+        or ""
+    ).strip()
+    prep_status_root = str(
+        (prepared_lease.get("status_root") if isinstance(prepared_lease, Mapping) else None)
+        or req_meta.get("status_root")
+        or ""
+    ).strip()
+    norm_prep_path = os.path.normpath(prep_path) if prep_path else ""
+    shared_roots = {
+        os.path.normpath(p)
+        for p in (prep_status_root, prep_source_root)
+        if p
+    }
+    check_isolated_path = bool(
+        norm_prep_path
+        and prep_mode != "shared"
+        and norm_prep_path not in shared_roots
+    )
+
+    for other_key, other_lease in committed_leases.items():
+        if workspace_task_id and other_key == workspace_task_id:
+            continue
+        if not isinstance(other_lease, Mapping):
+            continue
+        other_tid = str(other_lease.get("task_id") or "").strip()
+        other_wtid = str(other_lease.get("workspace_task_id") or "").strip()
+        if (
+            (workspace_task_id and workspace_task_id in {other_tid, other_wtid})
+            or (task_id and task_id in {other_tid, other_wtid})
+        ):
+            return (
+                workspace_task_id,
+                None,
+                f"Skipped direct launch for {task_id or queue_event_id}: "
+                f"foreign workspace lease {other_key} already binds {workspace_task_id or task_id}.",
+            )
+        if check_isolated_path:
+            other_path = str(other_lease.get("path") or "").strip()
+            if other_path and _workspace_paths_overlap(prep_path, other_path):
+                return (
+                    workspace_task_id,
+                    None,
+                    f"Skipped direct launch for {task_id or queue_event_id}: "
+                    f"isolated workspace path {prep_path} overlaps lease {other_key}.",
+                )
+        if prep_branch:
+            other_branch = str(other_lease.get("branch") or "").strip()
+            other_repo = str(other_lease.get("repository_id") or "").strip()
+            if other_branch == prep_branch and (
+                not prep_repo or not other_repo or other_repo == prep_repo
+            ):
+                return (
+                    workspace_task_id,
+                    None,
+                    f"Skipped direct launch for {task_id or queue_event_id}: "
+                    f"workspace branch {prep_branch} collides with lease {other_key}.",
+                )
+
+    return workspace_task_id, prepared_lease, None
+
+
 def _direct_launch_runtime_conflict_reason(
     config: dict[str, Any],
     committed_state: Mapping[str, Any],
@@ -3826,6 +4486,9 @@ def _direct_launch_runtime_conflict_reason(
     worker_role: str,
     expected_owner: str | None,
     expected_reviewer: str | None,
+    request: DeliveryRequest | None = None,
+    prior_workspace_lease: Any = _UNSET_WORKSPACE_LEASE,
+    pre_workspace: bool = False,
 ) -> str | None:
     pending_phase = _pending_runtime_phase_launch_reservation(committed_state)
     if pending_phase is not None:
@@ -3946,6 +4609,21 @@ def _direct_launch_runtime_conflict_reason(
                 f"committed runtime recovery receipt {recovery_receipt_id} conflicts or is already materialized."
             )
 
+    _ws_task_id, _prepared_lease, lease_conflict = (
+        _direct_launch_workspace_lease_check_and_extract(
+            config,
+            committed_state,
+            caller_state=caller_state,
+            task_id=task_id,
+            queue_event_id=queue_event_id,
+            request=request,
+            prior_workspace_lease=prior_workspace_lease,
+            pre_workspace=pre_workspace,
+        )
+    )
+    if lease_conflict:
+        return lease_conflict
+
     return None
 
 
@@ -3969,6 +4647,8 @@ def _merge_direct_launch_into_committed_state(
     task_id: str | None,
     agent_id: str,
     provider: str,
+    workspace_task_id: str | None = None,
+    prepared_workspace_lease: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     if direct_committed_state is caller_state:
         return direct_committed_state, True
@@ -3976,6 +4656,7 @@ def _merge_direct_launch_into_committed_state(
         (
             direct_committed_state.get("workers"),
             (direct_committed_state.get("queue") or {}).get("events"),
+            (direct_committed_state.get("worker_worktrees") or {}).get("leases"),
             direct_committed_state.get(WORKER_RECOVERY_RECEIPTS_KEY),
             (
                 (direct_committed_state.get("supervisor") or {}).get(
@@ -3986,6 +4667,11 @@ def _merge_direct_launch_into_committed_state(
         )
     ):
         return dict(caller_state), True
+
+    if workspace_task_id and isinstance(prepared_workspace_lease, Mapping):
+        direct_committed_state.setdefault("worker_worktrees", {}).setdefault(
+            "leases", {}
+        )[workspace_task_id] = deepcopy(dict(prepared_workspace_lease))
 
     worker_run_id = str(worker_record.get("run_id") or "")
     direct_committed_state.setdefault("workers", {})[worker_run_id] = deepcopy(
@@ -4164,6 +4850,7 @@ def start_worker_for_request(
     activity_type: str = "worker_started",
     activity_message: str | None = None,
     latest_task_map: Mapping[str, dict[str, Any]] | None = None,
+    prior_workspace_lease: Any = _UNSET_WORKSPACE_LEASE,
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
     agent = agent_config_for(config, request.agent_id)
     adapter_name = delivery_mode_override or str(agent.get("adapter") or "")
@@ -4235,6 +4922,8 @@ def start_worker_for_request(
         or None,
     )
     delivery_invoked = False
+    direct_workspace_task_id = ""
+    direct_prepared_workspace_lease: Mapping[str, Any] | None = None
     try:
         # Keep the canonical assignment read lock through process creation.
         # Human/Ops reassignment takes the exclusive side of this lock, so a
@@ -4386,9 +5075,26 @@ def start_worker_for_request(
                         if isinstance(direct_task, Mapping)
                         else None
                     ),
+                    request=request,
+                    prior_workspace_lease=prior_workspace_lease,
                 )
                 if direct_conflict:
                     raise DirectLaunchRuntimeConflict(direct_conflict)
+                (
+                    direct_workspace_task_id,
+                    direct_prepared_workspace_lease,
+                    direct_lease_conflict,
+                ) = _direct_launch_workspace_lease_check_and_extract(
+                    config,
+                    direct_committed_state,
+                    caller_state=state,
+                    task_id=direct_task_id,
+                    queue_event_id=str(queue_event_id or ""),
+                    request=request,
+                    prior_workspace_lease=prior_workspace_lease,
+                )
+                if direct_lease_conflict:
+                    raise DirectLaunchRuntimeConflict(direct_lease_conflict)
             delivery_invoked = True
             result = adapter.deliver(request)
     except BaseException:
@@ -4645,6 +5351,8 @@ def start_worker_for_request(
                     task_id=request.task_id,
                     agent_id=agent["id"],
                     provider=request.provider,
+                    workspace_task_id=direct_workspace_task_id,
+                    prepared_workspace_lease=direct_prepared_workspace_lease,
                 )
             )
             recovery_can_materialize = (
@@ -5048,10 +5756,26 @@ def process_queue(
                     if isinstance(pq_task, Mapping)
                     else None
                 ),
+                pre_workspace=True,
             )
             if pq_conflict:
                 continue
         request = build_request(config, event, agent_id_override=endpoint_id)
+        ws_task_id = worker_workspace_task_id(request) or task_id
+        prior_ws_lease_present = False
+        prior_ws_lease: Any = _UNSET_WORKSPACE_LEASE
+        if _RUNTIME_PHASE_RESERVATION.get() is None:
+            ws_bucket = state.get("worker_worktrees")
+            ws_leases = (
+                ws_bucket.get("leases")
+                if isinstance(ws_bucket, Mapping)
+                else None
+            )
+            if isinstance(ws_leases, Mapping) and ws_task_id in ws_leases:
+                prior_ws_lease_present = True
+                prior_ws_lease = deepcopy(ws_leases[ws_task_id])
+            else:
+                prior_ws_lease = None
         workspace_ok, workspace_message = prepare_worker_workspace(
             config,
             state,
@@ -5131,8 +5855,20 @@ def process_queue(
                 attempt_count=attempt_count,
                 event_id_for_log=event_id,
                 latest_task_map=latest_task_map,
+                prior_workspace_lease=prior_ws_lease,
             )
         except DirectLaunchRuntimeConflict:
+            if _RUNTIME_PHASE_RESERVATION.get() is None and ws_task_id:
+                if prior_ws_lease_present:
+                    state.setdefault("worker_worktrees", {}).setdefault(
+                        "leases", {}
+                    )[ws_task_id] = prior_ws_lease
+                else:
+                    ws_bucket = state.get("worker_worktrees")
+                    if isinstance(ws_bucket, dict) and isinstance(
+                        ws_bucket.get("leases"), dict
+                    ):
+                        ws_bucket["leases"].pop(ws_task_id, None)
             continue
         except StaleDispatchBeforeLaunch as exc:
             record["status"] = "completed"
@@ -13986,6 +14722,8 @@ def reconcile_unavailable_approved_closeouts(
         task_id = str(task.get("id") or "")
         if not task_id or task_id in active_task_ids or task_has_pending_worker_recovery(task):
             continue
+        if _pending_launch_reservation_matches_task(config, state, task):
+            continue
         owner = canonical_agent_name(config, str(task.get("owner") or ""))
         reason = assignment_terminal_unavailability(config, state, owner)
         if (not (reason or "").startswith(("terminal_quota:", "terminal_auth:"))
@@ -14168,6 +14906,8 @@ def reconcile_unavailable_assignments(
         if not task_id or task_id in active_task_ids:
             continue
         if task_has_active_worker_recovery(task):
+            continue
+        if _pending_launch_reservation_matches_task(config, state, task):
             continue
         if task_status == "blocked" and task_has_explicit_recovery_hold(status, task, config=config):
             continue
@@ -14506,6 +15246,8 @@ def reconcile_failure_loops(config: dict[str, Any], state: dict[str, Any]) -> bo
         if task_has_active_worker_recovery(task):
             continue
         if task_id in active_task_ids:
+            continue
+        if _pending_launch_reservation_matches_task(config, state, task):
             continue
         if str(task.get("waiting_for") or "").strip():
             continue
@@ -17902,6 +18644,14 @@ def reconcile_pending_worker_recoveries(
                     for event_id, record in replacement_records
                 ):
                     continue
+                if _pending_launch_reservation_matches_recovery_receipt(
+                    config,
+                    state,
+                    task=task,
+                    receipt=receipt,
+                    replacement_records=replacement_records,
+                ):
+                    continue
 
                 # Do not count this receipt's own reservation against the lane
                 # whose health/capacity we are re-evaluating.
@@ -20652,6 +21402,16 @@ def run_once(
             quiet=quiet,
         )
         changed = bool(pruned_approvals) or changed
+        pending_launch_recovered = bool(
+            _safe_phase(
+                "recover_pending_runtime_phase_launch_reservations",
+                _recover_pending_runtime_phase_launch_reservations,
+                config,
+                quiet=quiet,
+                critical=True,
+            )
+        )
+        changed = pending_launch_recovered or changed
         # Close the previous cycle's local worker/process observations before
         # taking planner snapshots.  A dead or completed worker must not keep
         # capacity occupied for another cycle.  This phase performs no slow
