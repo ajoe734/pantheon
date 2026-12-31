@@ -3031,6 +3031,10 @@ def test_deploy_read_failures_and_lease_cli_error_record_failed_without_leaking_
         )
         assert proc.returncode == 75
         assert acquires == []
+        step_summary_text = (case_dir / "step_summary.md").read_text(encoding="utf-8")
+        assert sentinel not in proc.stdout
+        assert sentinel not in proc.stderr
+        assert sentinel not in step_summary_text
         outcome_path = case_dir / "runner_temp" / "tw-refresh-outcome.json"
         raw_text = outcome_path.read_text(encoding="utf-8")
         assert len(raw_text.encode("utf-8")) <= 4096
@@ -3046,6 +3050,8 @@ def test_deploy_read_failures_and_lease_cli_error_record_failed_without_leaking_
             case_dir, case_dir / "runner_temp", lease_outcome="failure", schedule="0 7 * * 1-5"
         )
         assert sum_proc.returncode == 1
+        assert sentinel not in sum_proc.stdout
+        assert sentinel not in sum_proc.stderr
         assert sentinel not in table
         assert "lease_busy" not in table
         assert "| refresh_execution | check | failed |" in table
@@ -3111,6 +3117,11 @@ def test_deploy_read_failures_and_lease_cli_error_record_failed_without_leaking_
         srv.server_close()
         th.join(timeout=5)
     assert proc2.returncode == 2
+    step_sum2 = (cli_dir2 / "step_summary.md").read_text(encoding="utf-8")
+    assert sentinel not in proc2.stdout
+    assert sentinel not in proc2.stderr
+    assert sentinel not in step_sum2
+    assert "cli_exit_code=2" in step_sum2
     raw2 = (rt / "tw-refresh-outcome.json").read_text(encoding="utf-8")
     assert sentinel not in raw2
     rec2 = json.loads(raw2)
@@ -3122,9 +3133,166 @@ def test_deploy_read_failures_and_lease_cli_error_record_failed_without_leaking_
         cli_dir2, rt, lease_outcome="failure", schedule="0 8 * * 1-5"
     )
     assert sum2_proc.returncode == 1
+    assert sentinel not in sum2_proc.stdout
+    assert sentinel not in sum2_proc.stderr
     assert sentinel not in table2
     assert "| refresh_execution | check | failed |" in table2
     assert "cli_exit_code=2" in table2
+
+    # Unparsed CLI exit 75 stderr carrying a sentinel must never leak into stdout/stderr/summaries/receipt.
+    cli_dir75 = tmp_path / "cli_exit_75_unparsed"
+    ctrl_dir75 = cli_dir75 / ".lease-controller/scripts"
+    ctrl_dir75.mkdir(parents=True)
+    cli75 = ctrl_dir75 / "dev_environment_lease.py"
+    cli75.write_text(
+        "#!/usr/bin/env python3\n"
+        f"import sys\nsys.stdout.write('stdout_leak={sentinel}\\n')\n"
+        f"sys.stderr.write('stderr_leak={sentinel}\\n')\nsys.exit(75)\n",
+        encoding="utf-8",
+    )
+    cli75.chmod(0o755)
+    sleep_log75 = cli_dir75 / "sleep.log"
+    _install_fixed_clock_summary_shim(cli_dir75 / "scripts", "2026-12-30T08:00:00Z", sleep_log=sleep_log75)
+    srv75 = HTTPServer(("127.0.0.1", 0), _OkHandler)
+    th75 = threading.Thread(target=srv75.serve_forever, daemon=True)
+    th75.start()
+    try:
+        rt75 = cli_dir75 / "runner_temp"
+        rt75.mkdir()
+        proc75 = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", lease_body],
+            cwd=cli_dir75,
+            env={
+                **os.environ,
+                "CONTROLLER": str(cli_dir75 / ".lease-controller"),
+                "RUNNER_TEMP": str(rt75),
+                "GITHUB_RUN_ID": "52900000009",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_REPOSITORY": "ajoe734/pantheon",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_API_URL": f"http://127.0.0.1:{srv75.server_address[1]}",
+                "GITHUB_TOKEN": "ghs_test",
+                "PANTHEON_ENVIRONMENT_LEASE_TOKEN": "pat_test",
+                "GITHUB_OUTPUT": str(cli_dir75 / "gh_output"),
+                "GITHUB_STEP_SUMMARY": str(cli_dir75 / "step_summary.md"),
+                "SCHEDULE": "0 8 * * 1-5",
+            },
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+    finally:
+        srv75.shutdown()
+        srv75.server_close()
+        th75.join(timeout=5)
+    assert proc75.returncode == 75
+    sleeps75 = [float(x) for x in sleep_log75.read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert len(sleeps75) == 30 and sum(sleeps75) == 1800.0
+    step_sum75 = (cli_dir75 / "step_summary.md").read_text(encoding="utf-8")
+    raw75 = (rt75 / "tw-refresh-outcome.json").read_text(encoding="utf-8")
+    assert sentinel not in proc75.stdout
+    assert sentinel not in proc75.stderr
+    assert sentinel not in step_sum75
+    assert sentinel not in raw75
+    assert "holder unverified" in step_sum75
+    rec75 = json.loads(raw75)
+    assert rec75["status"] == "not_run"
+    assert rec75["reason"] == "lease_busy"
+    assert rec75["blocker"] == {"kind": "lease_holder", "holder_verified": False}
+    sum75_proc, table75 = _run_summary_step_with_lease(
+        cli_dir75, rt75, lease_outcome="failure", schedule="0 8 * * 1-5"
+    )
+    assert sum75_proc.returncode == 1
+    assert sentinel not in sum75_proc.stdout
+    assert sentinel not in sum75_proc.stderr
+    assert sentinel not in table75
+    assert "holder=unverified" in table75
+
+
+def test_unknown_holder_and_contradictory_deploy_identity_are_not_verified_or_echoed(tmp_path: Path) -> None:
+    # 1. Arbitrary non-run holder string stays unverified and is never echoed.
+    holder_dir = tmp_path / "unknown_holder"
+    holder_details: dict[str, Any] = {}
+    proc, acquires = _run_lease_step(
+        holder_dir,
+        "0 8 * * 1-5",
+        "2026-12-30T15:37:56Z",
+        acquire_busy_holder="review_fixture_20261231",
+        acquire_busy_until="2026-12-30T16:30:00Z",
+        record_details=holder_details,
+    )
+    assert proc.returncode == 75
+    assert len(acquires) == 31
+    assert len(holder_details["sleeps"]) == 30 and sum(holder_details["sleeps"]) == 1800.0
+    step_sum = (holder_dir / "step_summary.md").read_text(encoding="utf-8")
+    raw = (holder_dir / "runner_temp" / "tw-refresh-outcome.json").read_text(encoding="utf-8")
+    assert "review_fixture_20261231" not in proc.stdout
+    assert "review_fixture_20261231" not in proc.stderr
+    assert "review_fixture_20261231" not in step_sum
+    assert "review_fixture_20261231" not in raw
+    assert "holder unverified" in step_sum
+    receipt = json.loads(raw)
+    assert receipt["status"] == "not_run"
+    assert receipt["reason"] == "lease_busy"
+    assert receipt["blocker"] == {"kind": "lease_holder", "holder_verified": False}
+    sum_proc, table = _run_summary_step_with_lease(
+        holder_dir, holder_dir / "runner_temp", lease_outcome="failure", schedule="0 8 * * 1-5"
+    )
+    assert sum_proc.returncode == 1
+    assert "review_fixture_20261231" not in sum_proc.stdout
+    assert "review_fixture_20261231" not in sum_proc.stderr
+    assert "review_fixture_20261231" not in table
+    assert "| refresh_execution | check | not_run |" in table
+    assert "holder=unverified" in table
+
+    # 2. Contradictory active deploy id vs html_url and wrong repository fail closed as read failure.
+    for case_name, entry, forbidden in (
+        (
+            "contradictory_id_url",
+            {"id": 123, "status": "in_progress", "html_url": "https://github.com/ajoe734/pantheon/actions/runs/456"},
+            "456",
+        ),
+        (
+            "wrong_repo_url",
+            {"id": 123, "status": "in_progress", "html_url": "https://github.com/evil/other/actions/runs/123"},
+            "evil/other",
+        ),
+    ):
+        case_dir = tmp_path / case_name
+        details: dict[str, Any] = {}
+        d_proc, d_acquires = _run_lease_step(
+            case_dir,
+            "0 7 * * 1-5",
+            "2026-12-30T07:00:00Z",
+            deploy_responder=lambda _i, _r, e=entry: (
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"workflow_runs": [e]}),
+            ),
+            record_details=details,
+        )
+        assert d_proc.returncode == 75
+        assert d_acquires == []
+        assert details["sleeps"] == []
+        d_step_sum = (case_dir / "step_summary.md").read_text(encoding="utf-8")
+        d_raw = (case_dir / "runner_temp" / "tw-refresh-outcome.json").read_text(encoding="utf-8")
+        assert forbidden not in d_proc.stdout
+        assert forbidden not in d_proc.stderr
+        assert forbidden not in d_step_sum
+        assert forbidden not in d_raw
+        d_rec = json.loads(d_raw)
+        assert d_rec["status"] == "failed"
+        assert d_rec["reason"] == "deploy_run_state_read_failed"
+        assert d_rec["blocker"]["error_kind"] == "malformed_response"
+        assert d_rec["blocker"]["detail_code"] == "invalid_deploy_identity"
+        d_sum_proc, d_table = _run_summary_step_with_lease(
+            case_dir, case_dir / "runner_temp", lease_outcome="failure", schedule="0 7 * * 1-5"
+        )
+        assert d_sum_proc.returncode == 1
+        assert forbidden not in d_sum_proc.stdout
+        assert forbidden not in d_sum_proc.stderr
+        assert forbidden not in d_table
+        assert "| refresh_execution | check | failed |" in d_table
 
 
 def test_broker_window_closed_records_not_run_receipt_and_summary(tmp_path: Path) -> None:

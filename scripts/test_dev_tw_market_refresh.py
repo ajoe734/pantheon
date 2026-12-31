@@ -6239,6 +6239,173 @@ def test_lease_outcome_receipt_schema_sanitization_cap_and_evaluate(tmp_path: Pa
     assert any(r["name"] == "refresh_execution" and r["status"] == "not_run" for r in rows_fg)
 
 
+def test_lease_identity_verification_and_redacted_formatters(tmp_path: Path):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    sentinel = "review_leak_sentinel_20261231"
+    allowed = {"ajoe734/pantheon", "ajoe734/execute-plans"}
+
+    # 1. Known lease owners and valid modes verify; arbitrary owners/modes/repos stay unverified and un-echoed.
+    for owner, mode in (
+        ("pantheon:ajoe734/pantheon:52780879579:1", "deployment"),
+        ("pantheon:ajoe734/pantheon:52780879579:2:rollback", "deployment"),
+        ("execute-plans:ajoe734/execute-plans:99001:1", "qualification"),
+    ):
+        parsed = summary._parse_lease_busy_holder(
+            f"dev environment is leased by {owner} ({mode}) until 2026-12-30T16:30:00Z",
+            allowed_repositories=allowed,
+        )
+        assert parsed["holder_verified"] is True
+        assert parsed["holder_owner"] == owner
+        assert parsed["holder_mode"] == mode
+
+    for bad_stderr in (
+        "dev environment is leased by review_fixture_20261231 (deployment) until 2026-12-30T16:30:00Z",
+        "dev environment is leased by pantheon:ajoe734/pantheon:52780879579:1 (bogus_mode) until 2026-12-30T16:30:00Z",
+        "dev environment is leased by pantheon:evil/other:123:1 (deployment) until 2026-12-30T16:30:00Z",
+        f"dev environment lease CAS remained contended; last owner=unknown_{sentinel}",
+        f"unexpected cli error {sentinel}",
+    ):
+        parsed = summary._parse_lease_busy_holder(bad_stderr, allowed_repositories=allowed)
+        assert parsed["holder_verified"] is False
+        assert "holder_owner" not in parsed
+        rendered = summary.format_lease_busy_summary(bad_stderr, schedule="0 8 * * 1-5", wait_seconds=1800)
+        assert "review_fixture_20261231" not in rendered
+        assert "evil/other" not in rendered
+        assert "bogus_mode" not in rendered
+        assert sentinel not in rendered
+        assert "holder unverified" in rendered
+
+    # 2. Deploy run parser & blocker reject contradictory id/url, wrong repo, and wrong origin; rebuild canonical URL.
+    with pytest.raises(summary.DeployRunReadError, match="contradictory"):
+        summary.parse_active_dev_deploy_run(
+            {"workflow_runs": [{"id": 123, "status": "in_progress", "html_url": "https://github.com/ajoe734/pantheon/actions/runs/456"}]},
+            repository="ajoe734/pantheon",
+        )
+    with pytest.raises(summary.DeployRunReadError, match="invalid deploy run identity"):
+        summary.parse_active_dev_deploy_run(
+            {"workflow_runs": [{"id": 123, "status": "in_progress", "html_url": "https://github.com/evil/other/actions/runs/123"}]},
+            repository="ajoe734/pantheon",
+        )
+    with pytest.raises(summary.DeployRunReadError, match="invalid deploy run identity"):
+        summary.parse_active_dev_deploy_run(
+            {"workflow_runs": [{"id": 123, "status": "in_progress", "html_url": "https://evil.example/ajoe734/pantheon/actions/runs/123"}]},
+            repository="ajoe734/pantheon",
+        )
+    rebuilt = summary.parse_active_dev_deploy_run(
+        {"workflow_runs": [{"id": 123, "status": "in_progress"}]},
+        repository="ajoe734/pantheon",
+    )
+    assert rebuilt == {"id": "123", "status": "in_progress", "html_url": "https://github.com/ajoe734/pantheon/actions/runs/123"}
+    with pytest.raises(summary.DeployRunReadError, match="contradictory"):
+        summary._build_active_deploy_blocker(
+            {"id": "123", "status": "in_progress", "html_url": "https://github.com/ajoe734/pantheon/actions/runs/456"},
+            repository="ajoe734/pantheon",
+            workflow="nonprod-deploy.yml",
+        )
+
+    # 3. fetch_active_dev_deploy_run and format_deploy_read_failure_summary never echo HTTP body or network exception text.
+    def _http_500_opener(req, timeout=30):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            500,
+            "Internal Server Error",
+            {},
+            io.BytesIO(f'{{"message":"leak {sentinel}"}}'.encode("utf-8")),
+        )
+
+    with pytest.raises(summary.DeployRunReadError) as exc_http:
+        summary.fetch_active_dev_deploy_run(repository="ajoe734/pantheon", token="ghs_test", opener=_http_500_opener)
+    assert sentinel not in str(exc_http.value)
+    assert sentinel not in summary.format_deploy_read_failure_summary(str(exc_http.value), schedule="0 7 * * 1-5")
+
+    def _net_err_opener(req, timeout=30):
+        raise urllib.error.URLError(f"boom {sentinel}")
+
+    with pytest.raises(summary.DeployRunReadError) as exc_net:
+        summary.fetch_active_dev_deploy_run(repository="ajoe734/pantheon", token="ghs_test", opener=_net_err_opener)
+    assert sentinel not in str(exc_net.value)
+    assert "network error" in summary.format_deploy_read_failure_summary(str(exc_net.value), schedule="0 7 * * 1-5")
+    assert sentinel not in summary.format_deploy_read_failure_summary(f"raw error {sentinel}", schedule="0 7 * * 1-5")
+
+    # 4. validate_lease_outcome_payload rejects contradictory identities and unverified holders with owner strings.
+    now = datetime(2026, 12, 30, 16, 7, 56, tzinfo=timezone.utc)
+    base_run = summary._build_current_run_identity(
+        repository="ajoe734/pantheon",
+        run_id="52782647346",
+        run_attempt="1",
+        run_url="https://github.com/ajoe734/pantheon/actions/runs/52782647346",
+        lease_owner="pantheon:ajoe734/pantheon:52782647346:1",
+    )
+    for bad_blocker in (
+        {"kind": "active_deploy", "deploy_run_id": "123", "deploy_run_status": "in_progress", "deploy_run_url": "https://github.com/ajoe734/pantheon/actions/runs/456"},
+        {"kind": "active_deploy", "deploy_run_id": "123", "deploy_run_status": "in_progress", "deploy_run_url": "https://github.com/evil/other/actions/runs/123"},
+    ):
+        payload = summary.build_lease_outcome_payload(
+            status="not_run", reason="lease_blocked_by_active_deploy", exit_code=75, recorded_at=now,
+            schedule="0 8 * * 1-5", wait_seconds_budget=1800, poll_seconds=60, elapsed_wait_seconds=1800,
+            poll_count=31, sleep_count=30, acquire_attempts=0, current_run=base_run, blocker=bad_blocker,
+        )
+        assert summary.validate_lease_outcome_payload(payload) is None
+
+    for bad_holder in (
+        {"kind": "lease_holder", "holder_verified": True, "holder_owner": "review_fixture_20261231", "holder_mode": "deployment", "holder_expires_at": "2026-12-30T16:30:00Z"},
+        {"kind": "lease_holder", "holder_verified": True, "holder_owner": "pantheon:ajoe734/pantheon:52780879579:1", "holder_mode": "bogus", "holder_expires_at": "2026-12-30T16:30:00Z"},
+        {"kind": "lease_holder", "holder_verified": True, "holder_owner": "pantheon:ajoe734/pantheon:52780879579:1", "holder_run_id": "999999", "holder_mode": "deployment", "holder_expires_at": "2026-12-30T16:30:00Z"},
+    ):
+        payload = summary.build_lease_outcome_payload(
+            status="not_run", reason="lease_busy", exit_code=75, recorded_at=now,
+            schedule="0 8 * * 1-5", wait_seconds_budget=1800, poll_seconds=60, elapsed_wait_seconds=1800,
+            poll_count=31, sleep_count=30, acquire_attempts=31, current_run=base_run, blocker=bad_holder,
+        )
+        assert summary.validate_lease_outcome_payload(payload) is None
+
+    stripped_payload = summary.build_lease_outcome_payload(
+        status="not_run", reason="lease_busy", exit_code=75, recorded_at=now,
+        schedule="0 8 * * 1-5", wait_seconds_budget=1800, poll_seconds=60, elapsed_wait_seconds=1800,
+        poll_count=31, sleep_count=30, acquire_attempts=31, current_run=base_run,
+        blocker={"kind": "lease_holder", "holder_verified": False, "holder_owner": "review_fixture_20261231"},
+    )
+    validated_stripped = summary.validate_lease_outcome_payload(stripped_payload)
+    assert validated_stripped is not None
+    assert validated_stripped["blocker"] == {"kind": "lease_holder", "holder_verified": False}
+
+    # 5. acquire_refresh_lease rejects contradictory injected check_deploy_fn identity as read failure (rc=75, 0 acquires).
+    out_file = tmp_path / "contradictory.json"
+    acquires: list[list[str]] = []
+    rc, line = summary.acquire_refresh_lease(
+        schedule="0 7 * * 1-5",
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner="pantheon:ajoe734/pantheon:52782647346:1",
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52782647346",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: now,
+        monotonic_fn=lambda: 0.0,
+        sleep_fn=lambda _s: pytest.fail("must not sleep"),
+        check_deploy_fn=lambda: {"id": "123", "status": "in_progress", "html_url": "https://github.com/ajoe734/pantheon/actions/runs/456"},
+        acquire_cli_fn=lambda cmd: (acquires.append(cmd) or (0, "")),
+        outcome_out=out_file,
+        run_id="52782647346",
+        run_attempt="1",
+    )
+    assert rc == 75
+    assert acquires == []
+    assert "456" not in line
+    assert "invalid deploy run identity" in line
+    rec = json.loads(out_file.read_text(encoding="utf-8"))
+    assert rec["status"] == "failed"
+    assert rec["reason"] == "deploy_run_state_read_failed"
+    assert rec["blocker"]["error_kind"] == "malformed_response"
+    assert rec["blocker"]["detail_code"] == "invalid_deploy_identity"
+
+
 def _deploy_script_real_preflight_without_readback(tmp_path: Path) -> Path:
     """Copy of deploy_nonprod_vm.sh keeping REAL preflight & binding, skipping only post-run readback."""
     scripts = tmp_path / "scripts-real-preflight"

@@ -155,6 +155,17 @@ DEPLOY_READ_ERROR_KINDS = frozenset({
     "malformed_response",
     "read_failed",
 })
+DEPLOY_READ_DETAIL_CODES = frozenset({
+    "malformed_json",
+    "missing_workflow_runs",
+    "invalid_deploy_identity",
+})
+VALID_LEASE_MODES = frozenset({"qualification", "deployment"})
+KNOWN_LEASE_OWNER_REPOS = frozenset({"pantheon", "execute-plans"})
+KNOWN_LEASE_OWNER_RE = re.compile(
+    r"^(pantheon|execute-plans):([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+):([1-9]\d{0,19}):([1-9]\d{0,5})"
+    r"(?::(rollback|restore|restore-final|verify))?$"
+)
 _LEASE_REASON_TO_BLOCKER_KIND: dict[str, str] = {
     "lease_blocked_by_active_deploy": "active_deploy",
     "lease_busy": "lease_holder",
@@ -165,15 +176,16 @@ _LEASE_REASON_TO_BLOCKER_KIND: dict[str, str] = {
 }
 _LEASE_BUSY_RE = re.compile(r"dev environment is leased by\s+(\S+)\s+\(([^)]+)\)\s+until\s+(\S+)")
 _LEASE_CAS_OWNER_RE = re.compile(r"dev environment lease CAS remained contended(?:;\s*last owner=(\S+))?")
-_PANTHEON_LEASE_OWNER_RE = re.compile(r"^pantheon:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+):(\d{1,20}):(\d{1,6})$")
-_SAFE_OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,127}$")
-_SAFE_MODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
-_SAFE_RUN_ID_RE = re.compile(r"^\d{1,20}$")
-_SAFE_ATTEMPT_RE = re.compile(r"^\d{1,6}$")
+_SAFE_RUN_ID_RE = re.compile(r"^[1-9]\d{0,19}$")
+_SAFE_ATTEMPT_RE = re.compile(r"^[1-9]\d{0,5}$")
 _SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SAFE_WORKFLOW_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _SAFE_SCHEDULE_RE = re.compile(r"^(?:|broker_window|[0-9*,/-]+(?: [0-9*,/-]+){4})$")
-_SAFE_RUN_URL_RE = re.compile(r"^https?://[A-Za-z0-9.-]+(?::\d+)?/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/\d{1,20}$")
+_SAFE_SERVER_ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9.-]+(?::\d+)?$")
+_RUN_URL_PARTS_RE = re.compile(
+    r"^(https?://[A-Za-z0-9.-]+(?::\d+)?)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/actions/runs/([1-9]\d{0,19})$"
+)
+_HTTP_STATUS_TEXT_RE = re.compile(r"\bHTTP\s+(\d{3})\b", re.IGNORECASE)
 
 
 def _current_utc_time(now: datetime | None = None) -> datetime:
@@ -265,6 +277,37 @@ def broker_lease_wait_seconds(
     return safe_wait, safe_poll
 
 
+def _classify_deploy_read_error_text(message: str) -> tuple[str, int | None, str | None]:
+    """Map an error message to closed-schema (error_kind, http_status, detail_code)."""
+    text = str(message or "")
+    lower = text.lower()
+    http_match = _HTTP_STATUS_TEXT_RE.search(text)
+    http_status: int | None = None
+    if http_match:
+        code = int(http_match.group(1))
+        if 100 <= code <= 599:
+            http_status = code
+    if http_status is not None:
+        if "rate limit" in lower or http_status == 429:
+            return "http_rate_limit", http_status, None
+        return "http_status", http_status, None
+    if "missing github_token" in lower:
+        return "missing_token", None, None
+    if "invalid deploy repository" in lower or "missing deploy workflow" in lower:
+        return "invalid_config", None, None
+    if "network error" in lower:
+        return "network_error", None, None
+    if "malformed json" in lower:
+        return "malformed_response", None, "malformed_json"
+    if "missing workflow_runs" in lower:
+        return "malformed_response", None, "missing_workflow_runs"
+    if "invalid deploy run identity" in lower or "contradictory run id" in lower:
+        return "malformed_response", None, "invalid_deploy_identity"
+    if "malformed deploy run-state reply" in lower or "malformed" in lower:
+        return "malformed_response", None, None
+    return "read_failed", None, None
+
+
 class DeployRunReadError(RuntimeError):
     """Raised when the dev deploy workflow run state cannot be reliably read."""
 
@@ -272,16 +315,93 @@ class DeployRunReadError(RuntimeError):
         self,
         message: str,
         *,
-        error_kind: str = "read_failed",
+        error_kind: str | None = None,
         http_status: int | None = None,
+        detail_code: str | None = None,
     ) -> None:
         super().__init__(message)
-        self.error_kind = error_kind if error_kind in DEPLOY_READ_ERROR_KINDS else "read_failed"
+        inferred_kind, inferred_status, inferred_detail = _classify_deploy_read_error_text(message)
+        if error_kind is None:
+            self.error_kind = inferred_kind
+        else:
+            self.error_kind = error_kind if error_kind in DEPLOY_READ_ERROR_KINDS else "read_failed"
+        resolved_status = http_status if http_status is not None else inferred_status
         self.http_status = (
-            int(http_status)
-            if isinstance(http_status, int) and not isinstance(http_status, bool) and 100 <= http_status <= 599
+            int(resolved_status)
+            if isinstance(resolved_status, int) and not isinstance(resolved_status, bool) and 100 <= resolved_status <= 599
             else None
         )
+        resolved_detail = detail_code if detail_code is not None else inferred_detail
+        self.detail_code = resolved_detail if resolved_detail in DEPLOY_READ_DETAIL_CODES else None
+
+
+def _normalize_server_origin(server_url: str | None) -> str:
+    candidate = str(server_url or DEFAULT_GITHUB_SERVER_URL).strip().rstrip("/")
+    if _SAFE_SERVER_ORIGIN_RE.fullmatch(candidate):
+        return candidate
+    return ""
+
+
+def _resolve_verified_run_identity(
+    *,
+    raw_id: object,
+    raw_url: object,
+    expected_repository: str,
+    server_url: str = DEFAULT_GITHUB_SERVER_URL,
+) -> tuple[str, str]:
+    """Validate run id/url consistency against trusted repo/origin and rebuild canonical URL."""
+    repo = str(expected_repository or "").strip()
+    origin = _normalize_server_origin(server_url)
+    if not _SAFE_REPO_RE.fullmatch(repo) or not origin:
+        raise DeployRunReadError(
+            "malformed deploy run-state reply: invalid deploy run identity",
+            error_kind="malformed_response",
+            detail_code="invalid_deploy_identity",
+        )
+    if isinstance(raw_id, bool):
+        raise DeployRunReadError(
+            "malformed deploy run-state reply: invalid deploy run identity",
+            error_kind="malformed_response",
+            detail_code="invalid_deploy_identity",
+        )
+    run_id = "" if raw_id is None else str(raw_id).strip()
+    html_url = "" if raw_url is None else str(raw_url).strip()
+    if run_id and not _SAFE_RUN_ID_RE.fullmatch(run_id):
+        raise DeployRunReadError(
+            "malformed deploy run-state reply: invalid deploy run identity",
+            error_kind="malformed_response",
+            detail_code="invalid_deploy_identity",
+        )
+    if not run_id and not html_url:
+        raise DeployRunReadError(
+            "malformed deploy run-state reply: active run missing html_url and id",
+            error_kind="malformed_response",
+            detail_code="invalid_deploy_identity",
+        )
+    if html_url:
+        match = _RUN_URL_PARTS_RE.fullmatch(html_url)
+        if not match:
+            raise DeployRunReadError(
+                "malformed deploy run-state reply: invalid deploy run identity",
+                error_kind="malformed_response",
+                detail_code="invalid_deploy_identity",
+            )
+        url_origin, url_repo, url_run_id = match.group(1), match.group(2), match.group(3)
+        if url_origin.lower() != origin.lower() or url_repo.lower() != repo.lower():
+            raise DeployRunReadError(
+                "malformed deploy run-state reply: invalid deploy run identity",
+                error_kind="malformed_response",
+                detail_code="invalid_deploy_identity",
+            )
+        if run_id and run_id != url_run_id:
+            raise DeployRunReadError(
+                "malformed deploy run-state reply: contradictory run id and html_url",
+                error_kind="malformed_response",
+                detail_code="invalid_deploy_identity",
+            )
+        run_id = url_run_id
+    canonical_url = f"{origin}/{repo}/actions/runs/{run_id}"
+    return run_id, canonical_url
 
 
 def parse_active_dev_deploy_run(
@@ -295,7 +415,11 @@ def parse_active_dev_deploy_run(
         raise DeployRunReadError("malformed deploy run-state reply: expected JSON object", error_kind="malformed_response")
     runs = payload.get("workflow_runs")
     if not isinstance(runs, list):
-        raise DeployRunReadError("malformed deploy run-state reply: missing workflow_runs list", error_kind="malformed_response")
+        raise DeployRunReadError(
+            "malformed deploy run-state reply: missing workflow_runs list",
+            error_kind="malformed_response",
+            detail_code="missing_workflow_runs",
+        )
     active: list[dict[str, str]] = []
     for entry in runs:
         if not isinstance(entry, dict):
@@ -305,15 +429,18 @@ def parse_active_dev_deploy_run(
             raise DeployRunReadError("malformed deploy run-state reply: workflow run missing status", error_kind="malformed_response")
         status = raw_status.strip().lower()
         if status in ACTIVE_DEPLOY_RUN_STATUSES:
-            run_id = str(entry.get("id") or "").strip()
-            html_url = str(entry.get("html_url") or "").strip()
-            if not html_url and run_id:
-                html_url = f"{server_url.rstrip('/')}/{repository}/actions/runs/{run_id}"
-            if not html_url:
-                raise DeployRunReadError("malformed deploy run-state reply: active run missing html_url and id", error_kind="malformed_response")
-            active.append({"id": run_id, "status": status, "html_url": html_url})
+            run_id, canonical_url = _resolve_verified_run_identity(
+                raw_id=entry.get("id"),
+                raw_url=entry.get("html_url"),
+                expected_repository=repository,
+                server_url=server_url,
+            )
+            active.append({"id": run_id, "status": status, "html_url": canonical_url})
         elif status not in TERMINAL_DEPLOY_RUN_STATUSES:
-            raise DeployRunReadError(f"malformed deploy run-state reply: unrecognized status {status!r}", error_kind="malformed_response")
+            raise DeployRunReadError(
+                "malformed deploy run-state reply: unrecognized status",
+                error_kind="malformed_response",
+            )
     if not active:
         return None
     return min(active, key=lambda item: _DEPLOY_STATUS_PRIORITY.get(item["status"], 99))
@@ -333,9 +460,10 @@ def fetch_active_dev_deploy_run(
     repo = (repository or "").strip()
     wf = (workflow_file or "").strip()
     auth_token = (token or "").strip()
-    if not repo or "/" not in repo:
-        raise DeployRunReadError(f"invalid deploy repository {repo!r}", error_kind="invalid_config")
-    if not wf:
+    safe_wf = wf if _SAFE_WORKFLOW_RE.fullmatch(wf) else "deploy_workflow"
+    if not repo or not _SAFE_REPO_RE.fullmatch(repo):
+        raise DeployRunReadError("invalid deploy repository", error_kind="invalid_config")
+    if not wf or not _SAFE_WORKFLOW_RE.fullmatch(wf):
         raise DeployRunReadError("missing deploy workflow filename", error_kind="invalid_config")
     if not auth_token:
         raise DeployRunReadError("missing GITHUB_TOKEN for deploy run-state read", error_kind="missing_token")
@@ -363,42 +491,39 @@ def fetch_active_dev_deploy_run(
             body_text = ""
         headers = exc.headers or {}
         remaining = str(headers.get("X-RateLimit-Remaining", "")).strip()
-        retry_after = str(headers.get("Retry-After", "")).strip()
         is_rate_limit = exc.code == 429 or (
             exc.code == 403 and (remaining == "0" or "rate limit" in body_text.lower())
         )
         if is_rate_limit:
-            extra = f" retry-after={retry_after}s" if retry_after else ""
             raise DeployRunReadError(
-                f"HTTP {exc.code} rate limit reading {wf} runs{extra}",
+                f"HTTP {exc.code} rate limit reading {safe_wf} runs",
                 error_kind="http_rate_limit",
                 http_status=exc.code,
             ) from exc
-        detail = ""
-        if body_text:
-            try:
-                msg = json.loads(body_text).get("message")
-                if isinstance(msg, str) and msg.strip():
-                    detail = f": {msg.strip()[:120]}"
-            except Exception:
-                detail = f": {' '.join(body_text.split())[:120]}"
         raise DeployRunReadError(
-            f"HTTP {exc.code} reading {wf} runs{detail}",
+            f"HTTP {exc.code} reading {safe_wf} runs",
             error_kind="http_status",
             http_status=exc.code,
         ) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise DeployRunReadError(f"network error reading {wf} runs: {exc}", error_kind="network_error") from exc
+        raise DeployRunReadError(
+            f"network error reading {safe_wf} runs",
+            error_kind="network_error",
+        ) from exc
     if status_code != 200:
         raise DeployRunReadError(
-            f"unexpected HTTP {status_code} reading {wf} runs",
+            f"unexpected HTTP {status_code} reading {safe_wf} runs",
             error_kind="http_status",
             http_status=int(status_code) if isinstance(status_code, int) and not isinstance(status_code, bool) else None,
         )
     try:
         parsed = json.loads(raw_body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise DeployRunReadError(f"malformed JSON reading {wf} runs", error_kind="malformed_response") from exc
+        raise DeployRunReadError(
+            f"malformed JSON reading {safe_wf} runs",
+            error_kind="malformed_response",
+            detail_code="malformed_json",
+        ) from exc
     return parse_active_dev_deploy_run(parsed, repository=repo, server_url=server_url)
 
 
@@ -422,36 +547,77 @@ def _sanitize_run_url(
     run_id: str = "",
     server_url: str = DEFAULT_GITHUB_SERVER_URL,
 ) -> str | None:
-    candidate = str(raw_url or "").strip()
-    if _SAFE_RUN_URL_RE.fullmatch(candidate):
-        return candidate
+    origin = _normalize_server_origin(server_url)
     repo = str(repository or "").strip()
     rid = str(run_id or "").strip()
-    if _SAFE_REPO_RE.fullmatch(repo) and _SAFE_RUN_ID_RE.fullmatch(rid):
-        built = f"{str(server_url or DEFAULT_GITHUB_SERVER_URL).rstrip('/')}/{repo}/actions/runs/{rid}"
-        if _SAFE_RUN_URL_RE.fullmatch(built):
-            return built
+    candidate = str(raw_url or "").strip()
+    if candidate:
+        match = _RUN_URL_PARTS_RE.fullmatch(candidate)
+        if not match:
+            return None
+        url_origin, url_repo, url_rid = match.group(1), match.group(2), match.group(3)
+        if origin and url_origin.lower() != origin.lower():
+            return None
+        if repo and url_repo.lower() != repo.lower():
+            return None
+        if rid and url_rid != rid:
+            return None
+        return f"{origin or url_origin}/{repo or url_repo}/actions/runs/{rid or url_rid}"
+    if origin and _SAFE_REPO_RE.fullmatch(repo) and _SAFE_RUN_ID_RE.fullmatch(rid):
+        return f"{origin}/{repo}/actions/runs/{rid}"
     return None
 
 
-def _pantheon_owner_fields(owner: str, prefix: str) -> dict[str, str]:
-    match = _PANTHEON_LEASE_OWNER_RE.fullmatch(owner)
+def _parse_known_lease_owner(
+    owner: str,
+    *,
+    allowed_repositories: set[str] | frozenset[str] | None = None,
+) -> dict[str, str] | None:
+    text = str(owner or "").strip()
+    match = KNOWN_LEASE_OWNER_RE.fullmatch(text)
     if not match:
-        return {}
-    return {
-        f"{prefix}_repository": match.group(1),
-        f"{prefix}_run_id": match.group(2),
-        f"{prefix}_run_attempt": match.group(3),
+        return None
+    _prefix, repo, run_id, run_attempt, operation = match.groups()
+    repo_name = repo.split("/", 1)[1].lower()
+    if repo_name not in KNOWN_LEASE_OWNER_REPOS:
+        return None
+    if allowed_repositories:
+        allowed_lower = {r.lower() for r in allowed_repositories if r}
+        if repo.lower() not in allowed_lower:
+            return None
+    parsed: dict[str, str] = {
+        "repository": repo,
+        "run_id": run_id,
+        "run_attempt": run_attempt,
     }
+    if operation:
+        parsed["operation"] = operation
+    return parsed
 
 
-def _parse_lease_busy_holder(stderr_text: str) -> dict[str, Any]:
+def _owner_prefixed_fields(parsed_owner: dict[str, str], prefix: str) -> dict[str, str]:
+    fields = {
+        f"{prefix}_repository": parsed_owner["repository"],
+        f"{prefix}_run_id": parsed_owner["run_id"],
+        f"{prefix}_run_attempt": parsed_owner["run_attempt"],
+    }
+    if "operation" in parsed_owner:
+        fields[f"{prefix}_operation"] = parsed_owner["operation"]
+    return fields
+
+
+def _parse_lease_busy_holder(
+    stderr_text: str,
+    *,
+    allowed_repositories: set[str] | frozenset[str] | None = None,
+) -> dict[str, Any]:
     text = str(stderr_text or "")
     match = _LEASE_BUSY_RE.search(text)
     if match:
         owner, mode, expires_raw = match.group(1).strip(), match.group(2).strip(), match.group(3).strip()
         expires_at = _sanitize_utc_iso(expires_raw)
-        if _SAFE_OWNER_RE.fullmatch(owner) and _SAFE_MODE_RE.fullmatch(mode) and expires_at is not None:
+        parsed_owner = _parse_known_lease_owner(owner, allowed_repositories=allowed_repositories)
+        if parsed_owner is not None and mode in VALID_LEASE_MODES and expires_at is not None:
             holder: dict[str, Any] = {
                 "kind": "lease_holder",
                 "holder_owner": owner,
@@ -459,20 +625,21 @@ def _parse_lease_busy_holder(stderr_text: str) -> dict[str, Any]:
                 "holder_expires_at": expires_at,
                 "holder_verified": True,
             }
-            holder.update(_pantheon_owner_fields(owner, "holder"))
+            holder.update(_owner_prefixed_fields(parsed_owner, "holder"))
             return holder
         return {"kind": "lease_holder", "holder_verified": False}
     cas_match = _LEASE_CAS_OWNER_RE.search(text)
     if cas_match:
         owner = str(cas_match.group(1) or "").strip()
-        if owner and _SAFE_OWNER_RE.fullmatch(owner):
+        parsed_owner = _parse_known_lease_owner(owner, allowed_repositories=allowed_repositories)
+        if owner and parsed_owner is not None:
             holder = {
                 "kind": "lease_holder",
                 "cas_contended": True,
                 "holder_owner": owner,
                 "holder_verified": True,
             }
-            holder.update(_pantheon_owner_fields(owner, "holder"))
+            holder.update(_owner_prefixed_fields(parsed_owner, "holder"))
             return holder
         return {"kind": "lease_holder", "cas_contended": True, "holder_verified": False}
     return {"kind": "lease_holder", "holder_verified": False}
@@ -485,24 +652,34 @@ def _build_active_deploy_blocker(
     workflow: str,
     server_url: str = DEFAULT_GITHUB_SERVER_URL,
 ) -> dict[str, Any]:
-    blocker: dict[str, Any] = {"kind": "active_deploy"}
+    if not isinstance(run, dict):
+        raise DeployRunReadError(
+            "malformed deploy run-state reply: invalid deploy run identity",
+            error_kind="malformed_response",
+            detail_code="invalid_deploy_identity",
+        )
+    status = str(run.get("status") or "").strip().lower()
+    if status not in ACTIVE_DEPLOY_RUN_STATUSES:
+        raise DeployRunReadError(
+            "malformed deploy run-state reply: invalid deploy run identity",
+            error_kind="malformed_response",
+            detail_code="invalid_deploy_identity",
+        )
+    run_id, canonical_url = _resolve_verified_run_identity(
+        raw_id=run.get("id"),
+        raw_url=run.get("html_url"),
+        expected_repository=repository,
+        server_url=server_url,
+    )
+    blocker: dict[str, Any] = {
+        "kind": "active_deploy",
+        "deploy_run_status": status,
+        "deploy_run_id": run_id,
+        "deploy_run_url": canonical_url,
+    }
     wf = str(workflow or "").strip()
     if _SAFE_WORKFLOW_RE.fullmatch(wf):
         blocker["deploy_workflow"] = wf
-    status = str(run.get("status") or "").strip().lower()
-    if status in ACTIVE_DEPLOY_RUN_STATUSES:
-        blocker["deploy_run_status"] = status
-    raw_id = str(run.get("id") or "").strip()
-    raw_url = str(run.get("html_url") or "").strip()
-    if not _SAFE_RUN_ID_RE.fullmatch(raw_id) and raw_url:
-        tail = raw_url.rstrip("/").rsplit("/", 1)[-1]
-        if _SAFE_RUN_ID_RE.fullmatch(tail):
-            raw_id = tail
-    if _SAFE_RUN_ID_RE.fullmatch(raw_id):
-        blocker["deploy_run_id"] = raw_id
-    safe_url = _sanitize_run_url(raw_url, repository=repository, run_id=raw_id, server_url=server_url)
-    if safe_url is not None:
-        blocker["deploy_run_url"] = safe_url
     return blocker
 
 
@@ -516,21 +693,33 @@ def _build_current_run_identity(
     server_url: str = DEFAULT_GITHUB_SERVER_URL,
 ) -> dict[str, str]:
     owner = str(lease_owner or "").strip()
-    owner_parts = _pantheon_owner_fields(owner, "run") if _SAFE_OWNER_RE.fullmatch(owner) else {}
-    repo = str(repository or "").strip() or owner_parts.get("run_repository", "")
-    rid = str(run_id or "").strip() or owner_parts.get("run_run_id", "")
-    attempt = str(run_attempt or "").strip() or owner_parts.get("run_run_attempt", "")
+    parsed_owner = _parse_known_lease_owner(owner) if owner else None
+    raw_repo = str(repository or "").strip()
+    raw_rid = str(run_id or "").strip()
+    raw_attempt = str(run_attempt or "").strip()
+    safe_repo = raw_repo if _SAFE_REPO_RE.fullmatch(raw_repo) else ""
+    safe_rid = raw_rid if _SAFE_RUN_ID_RE.fullmatch(raw_rid) else ""
+    safe_attempt = raw_attempt if _SAFE_ATTEMPT_RE.fullmatch(raw_attempt) else ""
+    owner_valid = parsed_owner is not None
+    if parsed_owner is not None:
+        if safe_repo and safe_repo.lower() != parsed_owner["repository"].lower():
+            owner_valid = False
+        if safe_rid and safe_rid != parsed_owner["run_id"]:
+            owner_valid = False
+        if safe_attempt and safe_attempt != parsed_owner["run_attempt"]:
+            owner_valid = False
+    if owner_valid and parsed_owner is not None:
+        safe_repo = safe_repo or parsed_owner["repository"]
+        safe_rid = safe_rid or parsed_owner["run_id"]
+        safe_attempt = safe_attempt or parsed_owner["run_attempt"]
     identity: dict[str, str] = {}
-    safe_repo = repo if _SAFE_REPO_RE.fullmatch(repo) else ""
-    safe_rid = rid if _SAFE_RUN_ID_RE.fullmatch(rid) else ""
-    safe_attempt = attempt if _SAFE_ATTEMPT_RE.fullmatch(attempt) else ""
     if safe_repo:
         identity["repository"] = safe_repo
     if safe_rid:
         identity["run_id"] = safe_rid
     if safe_attempt:
         identity["run_attempt"] = safe_attempt
-    if _SAFE_OWNER_RE.fullmatch(owner):
+    if owner_valid:
         identity["lease_owner"] = owner
     safe_url = _sanitize_run_url(run_url, repository=safe_repo, run_id=safe_rid, server_url=server_url)
     if safe_url is not None:
@@ -669,13 +858,50 @@ def validate_lease_outcome_payload(data: object) -> dict[str, Any] | None:
     raw_run = data.get("current_run")
     if not isinstance(raw_run, dict):
         return None
-    safe_run = _build_current_run_identity(
-        repository=str(raw_run.get("repository") or ""),
-        run_id=str(raw_run.get("run_id") or ""),
-        run_attempt=str(raw_run.get("run_attempt") or ""),
-        run_url=str(raw_run.get("run_url") or ""),
-        lease_owner=str(raw_run.get("lease_owner") or ""),
-    )
+    raw_run_repo = str(raw_run.get("repository") or "").strip()
+    raw_run_id = str(raw_run.get("run_id") or "").strip()
+    raw_run_attempt = str(raw_run.get("run_attempt") or "").strip()
+    raw_run_url = str(raw_run.get("run_url") or "").strip()
+    raw_run_owner = str(raw_run.get("lease_owner") or "").strip()
+    if raw_run_repo and not _SAFE_REPO_RE.fullmatch(raw_run_repo):
+        return None
+    if raw_run_id and not _SAFE_RUN_ID_RE.fullmatch(raw_run_id):
+        return None
+    if raw_run_attempt and not _SAFE_ATTEMPT_RE.fullmatch(raw_run_attempt):
+        return None
+    safe_run: dict[str, str] = {}
+    if raw_run_owner:
+        parsed_run_owner = _parse_known_lease_owner(raw_run_owner)
+        if parsed_run_owner is None:
+            return None
+        if raw_run_repo and raw_run_repo.lower() != parsed_run_owner["repository"].lower():
+            return None
+        if raw_run_id and raw_run_id != parsed_run_owner["run_id"]:
+            return None
+        if raw_run_attempt and raw_run_attempt != parsed_run_owner["run_attempt"]:
+            return None
+        raw_run_repo = raw_run_repo or parsed_run_owner["repository"]
+        raw_run_id = raw_run_id or parsed_run_owner["run_id"]
+        raw_run_attempt = raw_run_attempt or parsed_run_owner["run_attempt"]
+        safe_run["lease_owner"] = raw_run_owner
+    if raw_run_repo:
+        safe_run["repository"] = raw_run_repo
+    if raw_run_id:
+        safe_run["run_id"] = raw_run_id
+    if raw_run_attempt:
+        safe_run["run_attempt"] = raw_run_attempt
+    if raw_run_url:
+        match_run_url = _RUN_URL_PARTS_RE.fullmatch(raw_run_url)
+        if not match_run_url:
+            return None
+        u_origin, u_repo, u_rid = match_run_url.groups()
+        if raw_run_repo and u_repo.lower() != raw_run_repo.lower():
+            return None
+        if raw_run_id and u_rid != raw_run_id:
+            return None
+        safe_run["run_url"] = f"{u_origin}/{raw_run_repo or u_repo}/actions/runs/{raw_run_id or u_rid}"
+    elif raw_run_repo and raw_run_id:
+        safe_run["run_url"] = f"{DEFAULT_GITHUB_SERVER_URL}/{raw_run_repo}/actions/runs/{raw_run_id}"
     raw_blocker = data.get("blocker")
     if not isinstance(raw_blocker, dict):
         return None
@@ -685,47 +911,91 @@ def validate_lease_outcome_payload(data: object) -> dict[str, Any] | None:
     safe_blocker: dict[str, Any] = {"kind": kind}
     if kind == "active_deploy":
         wf = str(raw_blocker.get("deploy_workflow") or "").strip()
-        if _SAFE_WORKFLOW_RE.fullmatch(wf):
+        if wf:
+            if not _SAFE_WORKFLOW_RE.fullmatch(wf):
+                return None
             safe_blocker["deploy_workflow"] = wf
         d_status = str(raw_blocker.get("deploy_run_status") or "").strip().lower()
-        if d_status in ACTIVE_DEPLOY_RUN_STATUSES:
-            safe_blocker["deploy_run_status"] = d_status
+        if d_status not in ACTIVE_DEPLOY_RUN_STATUSES:
+            return None
+        safe_blocker["deploy_run_status"] = d_status
         d_id = str(raw_blocker.get("deploy_run_id") or "").strip()
-        if _SAFE_RUN_ID_RE.fullmatch(d_id):
+        d_url_raw = str(raw_blocker.get("deploy_run_url") or "").strip()
+        if d_id and not _SAFE_RUN_ID_RE.fullmatch(d_id):
+            return None
+        if not d_id and not d_url_raw:
+            return None
+        expected_deploy_repo = safe_run.get("repository", "")
+        if d_url_raw:
+            match_deploy = _RUN_URL_PARTS_RE.fullmatch(d_url_raw)
+            if not match_deploy:
+                return None
+            d_origin, d_repo, d_url_id = match_deploy.groups()
+            if expected_deploy_repo and d_repo.lower() != expected_deploy_repo.lower():
+                return None
+            if d_id and d_id != d_url_id:
+                return None
+            d_id = d_url_id
             safe_blocker["deploy_run_id"] = d_id
-        d_url = _sanitize_run_url(str(raw_blocker.get("deploy_run_url") or ""))
-        if d_url is not None:
-            safe_blocker["deploy_run_url"] = d_url
+            safe_blocker["deploy_run_url"] = f"{d_origin}/{expected_deploy_repo or d_repo}/actions/runs/{d_id}"
+        else:
+            safe_blocker["deploy_run_id"] = d_id
+            if expected_deploy_repo:
+                safe_blocker["deploy_run_url"] = f"{DEFAULT_GITHUB_SERVER_URL}/{expected_deploy_repo}/actions/runs/{d_id}"
     elif kind == "lease_holder":
         verified = raw_blocker.get("holder_verified") is True
         if raw_blocker.get("cas_contended") is True:
             safe_blocker["cas_contended"] = True
-        owner = str(raw_blocker.get("holder_owner") or "").strip()
-        mode = str(raw_blocker.get("holder_mode") or "").strip()
-        expires_at = _sanitize_utc_iso(str(raw_blocker.get("holder_expires_at") or ""))
-        if verified and _SAFE_OWNER_RE.fullmatch(owner):
+        if verified:
+            owner = str(raw_blocker.get("holder_owner") or "").strip()
+            parsed_holder = _parse_known_lease_owner(owner)
+            if parsed_holder is None:
+                return None
+            for field_key, parsed_key in (
+                ("holder_repository", "repository"),
+                ("holder_run_id", "run_id"),
+                ("holder_run_attempt", "run_attempt"),
+                ("holder_operation", "operation"),
+            ):
+                supplied = str(raw_blocker.get(field_key) or "").strip()
+                if supplied and supplied.lower() != parsed_holder.get(parsed_key, "").lower():
+                    return None
             if safe_blocker.get("cas_contended") is True:
                 safe_blocker["holder_owner"] = owner
-                safe_blocker.update(_pantheon_owner_fields(owner, "holder"))
+                safe_blocker.update(_owner_prefixed_fields(parsed_holder, "holder"))
                 safe_blocker["holder_verified"] = True
-            elif _SAFE_MODE_RE.fullmatch(mode) and expires_at is not None:
+            else:
+                mode = str(raw_blocker.get("holder_mode") or "").strip()
+                expires_at = _sanitize_utc_iso(str(raw_blocker.get("holder_expires_at") or ""))
+                if mode not in VALID_LEASE_MODES or expires_at is None:
+                    return None
                 safe_blocker["holder_owner"] = owner
                 safe_blocker["holder_mode"] = mode
                 safe_blocker["holder_expires_at"] = expires_at
-                safe_blocker.update(_pantheon_owner_fields(owner, "holder"))
+                safe_blocker.update(_owner_prefixed_fields(parsed_holder, "holder"))
                 safe_blocker["holder_verified"] = True
-            else:
-                safe_blocker["holder_verified"] = False
         else:
             safe_blocker["holder_verified"] = False
     elif kind == "deploy_run_state_read_error":
         err_kind = str(raw_blocker.get("error_kind") or "").strip()
-        safe_blocker["error_kind"] = err_kind if err_kind in DEPLOY_READ_ERROR_KINDS else "read_failed"
+        if err_kind not in DEPLOY_READ_ERROR_KINDS:
+            return None
+        safe_blocker["error_kind"] = err_kind
         http_status = raw_blocker.get("http_status")
-        if _is_strict_int(http_status) and 100 <= http_status <= 599:
+        if http_status is not None:
+            if not _is_strict_int(http_status) or not (100 <= http_status <= 599):
+                return None
             safe_blocker["http_status"] = http_status
+        detail_code = raw_blocker.get("detail_code")
+        if detail_code is not None:
+            norm_detail = str(detail_code).strip()
+            if norm_detail not in DEPLOY_READ_DETAIL_CODES:
+                return None
+            safe_blocker["detail_code"] = norm_detail
         wf = str(raw_blocker.get("deploy_workflow") or "").strip()
-        if _SAFE_WORKFLOW_RE.fullmatch(wf):
+        if wf:
+            if not _SAFE_WORKFLOW_RE.fullmatch(wf):
+                return None
             safe_blocker["deploy_workflow"] = wf
     elif kind == "lease_cli_error":
         cli_rc = raw_blocker.get("cli_exit_code")
@@ -780,6 +1050,8 @@ def _format_lease_outcome_summary_reason(receipt: dict[str, Any]) -> str:
         parts.append(f"error_kind={blocker.get('error_kind', 'read_failed')}")
         if "http_status" in blocker:
             parts.append(f"http_status={blocker['http_status']}")
+        if "detail_code" in blocker:
+            parts.append(f"detail_code={blocker['detail_code']}")
     elif reason == "lease_cli_error":
         parts.append(f"cli_exit_code={blocker.get('cli_exit_code', receipt['exit_code'])}")
     run_id = current_run.get("run_id")
@@ -791,35 +1063,103 @@ def _format_lease_outcome_summary_reason(receipt: dict[str, Any]) -> str:
     return f"{prefix}; no data written, source freshness unverified"
 
 
+def _deploy_read_error_summary_label(blocker: dict[str, Any]) -> str:
+    err_kind = str(blocker.get("error_kind") or "read_failed")
+    http_status = blocker.get("http_status")
+    detail_code = str(blocker.get("detail_code") or "")
+    if err_kind == "http_rate_limit":
+        return f"HTTP {http_status} rate limit" if isinstance(http_status, int) else "HTTP rate limit"
+    if err_kind == "http_status":
+        return f"HTTP {http_status}" if isinstance(http_status, int) else "HTTP error"
+    if err_kind == "missing_token":
+        return "missing GITHUB_TOKEN"
+    if err_kind == "invalid_config":
+        return "invalid deploy run-state config"
+    if err_kind == "network_error":
+        return "network error"
+    if err_kind == "malformed_response":
+        if detail_code == "malformed_json":
+            return "malformed JSON"
+        if detail_code == "missing_workflow_runs":
+            return "missing workflow_runs"
+        if detail_code == "invalid_deploy_identity":
+            return "invalid deploy run identity"
+        return "malformed response"
+    return "read_failed"
+
+
+def _build_deploy_read_error_blocker(
+    exc: DeployRunReadError,
+    *,
+    workflow: str = "",
+) -> dict[str, Any]:
+    blocker: dict[str, Any] = {
+        "kind": "deploy_run_state_read_error",
+        "error_kind": exc.error_kind if exc.error_kind in DEPLOY_READ_ERROR_KINDS else "read_failed",
+    }
+    if exc.http_status is not None:
+        blocker["http_status"] = exc.http_status
+    if exc.detail_code is not None and exc.detail_code in DEPLOY_READ_DETAIL_CODES:
+        blocker["detail_code"] = exc.detail_code
+    wf = str(workflow or "").strip()
+    if _SAFE_WORKFLOW_RE.fullmatch(wf):
+        blocker["deploy_workflow"] = wf
+    return blocker
+
+
+def _format_deploy_blocker_target(blocker: dict[str, Any]) -> tuple[str, str]:
+    raw_url = str(blocker.get("deploy_run_url") or blocker.get("html_url") or "").strip()
+    raw_id = str(blocker.get("deploy_run_id") or blocker.get("id") or "").strip()
+    raw_status = str(blocker.get("deploy_run_status") or blocker.get("status") or "").strip().lower()
+    safe_status = raw_status if raw_status in ACTIVE_DEPLOY_RUN_STATUSES else "active"
+    match = _RUN_URL_PARTS_RE.fullmatch(raw_url) if raw_url else None
+    if match:
+        u_origin, u_repo, u_rid = match.groups()
+        if not raw_id or raw_id == u_rid:
+            return f"{u_origin}/{u_repo}/actions/runs/{u_rid}", safe_status
+        return "unverified", safe_status
+    if _SAFE_RUN_ID_RE.fullmatch(raw_id):
+        return raw_id, safe_status
+    return "unknown", safe_status
+
+
 def format_deploy_blocked_summary(
-    run: dict[str, str],
+    run: dict[str, Any],
     *,
     wait_seconds: int = 0,
     schedule: str = BROKER_WINDOW_SLOT,
 ) -> str:
-    """Format a concise step-summary line naming the blocking dev deploy run on exit 75."""
-    run_url = str(run.get("html_url") or run.get("id") or "unknown").strip()
-    run_status = str(run.get("status") or "active").strip()
+    """Format a concise step-summary line from closed-schema active deploy fields on exit 75."""
+    run_target, run_status = _format_deploy_blocker_target(run if isinstance(run, dict) else {})
     if (schedule or "").strip() in BROKER_RESUME_SCHEDULES:
         return (
             f"Broker collection lease not acquired (exit 75, waited up to {int(wait_seconds)}s): "
-            f"blocked by active dev deploy run {run_url} ({run_status}); "
+            f"blocked by active dev deploy run {run_target} ({run_status}); "
             "next window resumes from durable cursor."
         )
     return (
         f"Shared dev environment lease not acquired (exit 75, waited up to {int(wait_seconds)}s): "
-        f"blocked by active dev deploy run {run_url} ({run_status}); "
+        f"blocked by active dev deploy run {run_target} ({run_status}); "
         "no data written, source freshness unverified, next scheduled/dispatched slot will retry."
     )
 
 
 def format_deploy_read_failure_summary(
-    error_detail: str,
+    error_detail: str | dict[str, Any],
     *,
     schedule: str = BROKER_WINDOW_SLOT,
 ) -> str:
-    """Format a concise step-summary line naming a deploy run-state read failure on exit 75."""
-    detail = " ".join(str(error_detail or "deploy run-state read failed").split())[:240]
+    """Format a concise step-summary line from closed-schema deploy read-failure fields on exit 75."""
+    if isinstance(error_detail, dict):
+        blocker = error_detail
+    else:
+        err_kind, http_status, detail_code = _classify_deploy_read_error_text(str(error_detail or ""))
+        blocker = {"kind": "deploy_run_state_read_error", "error_kind": err_kind}
+        if http_status is not None:
+            blocker["http_status"] = http_status
+        if detail_code is not None:
+            blocker["detail_code"] = detail_code
+    detail = _deploy_read_error_summary_label(blocker)
     if (schedule or "").strip() in BROKER_RESUME_SCHEDULES:
         return (
             f"Broker collection lease not acquired (exit 75): "
@@ -830,6 +1170,27 @@ def format_deploy_read_failure_summary(
         f"Shared dev environment lease not acquired (exit 75): "
         f"deploy run-state read failed ({detail}); "
         "no data written, source freshness unverified, next scheduled/dispatched slot will retry."
+    )
+
+
+def format_lease_cli_error_summary(
+    blocker: dict[str, Any],
+    *,
+    schedule: str = "",
+) -> str:
+    """Format a concise step-summary line from closed-schema non-75 lease CLI error fields."""
+    cli_rc = blocker.get("cli_exit_code")
+    safe_rc = int(cli_rc) if _is_strict_int(cli_rc) and cli_rc != 0 else -1
+    if (schedule or "").strip() in BROKER_RESUME_SCHEDULES:
+        return (
+            f"Broker collection lease not acquired (exit {safe_rc}): "
+            f"lease CLI failed (cli_exit_code={safe_rc}); "
+            "next window resumes from durable cursor."
+        )
+    return (
+        f"Shared dev environment lease not acquired (exit {safe_rc}): "
+        f"lease CLI failed (cli_exit_code={safe_rc}); "
+        "no data written, source freshness unverified."
     )
 
 
@@ -961,15 +1322,16 @@ def acquire_refresh_lease(
     else:
         check_deploy = check_deploy_fn
 
+    allowed_repos = {
+        r for r in (str(deploy_repository or "").strip(), str(lease_repository or "").strip())
+        if _SAFE_REPO_RE.fullmatch(r)
+    }
+
     if acquire_cli_fn is None:
         def run_acquire(cmd: list[str]) -> tuple[int, str]:
             child_env = dict(os.environ)
             child_env.pop("GITHUB_TOKEN", None)
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=child_env)
-            if proc.stdout:
-                sys.stdout.write(proc.stdout)
-            if proc.stderr:
-                sys.stderr.write(proc.stderr)
             return proc.returncode, proc.stderr
     else:
         run_acquire = acquire_cli_fn
@@ -977,9 +1339,10 @@ def acquire_refresh_lease(
     start_mono = float(get_mono())
     deadline_mono = start_mono + float(wait_seconds)
     last_blocker_kind = ""
-    last_deploy_run: dict[str, str] | None = None
-    last_lease_stderr = ""
+    last_deploy_blocker: dict[str, Any] | None = None
+    last_holder_blocker: dict[str, Any] | None = None
     wait_budget_exceeded = False
+    log_prefix = "Broker lease waiting" if dedicated else "Taiwan refresh lease waiting"
 
     while True:
         if dedicated and not _broker_collection_window_open(get_now(), DEDICATED_BROKER_LEASE_BUDGET_SECONDS):
@@ -988,17 +1351,18 @@ def acquire_refresh_lease(
             wait_budget_exceeded = True
             break
         poll_count += 1
+        deploy_blocker: dict[str, Any] | None = None
         try:
             active_deploy = check_deploy()
+            if active_deploy is not None:
+                deploy_blocker = _build_active_deploy_blocker(
+                    active_deploy,
+                    repository=deploy_repository,
+                    workflow=deploy_workflow,
+                    server_url=github_server_url,
+                )
         except DeployRunReadError as exc:
-            blocker: dict[str, Any] = {
-                "kind": "deploy_run_state_read_error",
-                "error_kind": exc.error_kind,
-            }
-            if exc.http_status is not None:
-                blocker["http_status"] = exc.http_status
-            if _SAFE_WORKFLOW_RE.fullmatch(str(deploy_workflow or "").strip()):
-                blocker["deploy_workflow"] = str(deploy_workflow).strip()
+            blocker = _build_deploy_read_error_blocker(exc, workflow=deploy_workflow)
             _record_non_acquisition(
                 status="failed",
                 reason="deploy_run_state_read_failed",
@@ -1007,15 +1371,18 @@ def acquire_refresh_lease(
                 eff_poll_seconds=effective_poll,
                 blocker=blocker,
             )
-            return 75, format_deploy_read_failure_summary(str(exc), schedule=slot)
-        if active_deploy is not None:
-            last_blocker_kind = "deploy_run"
-            last_deploy_run = active_deploy
-            elapsed = max(0, int(float(get_mono()) - start_mono))
-            prefix = "Broker lease waiting" if dedicated else "Taiwan refresh lease waiting"
             print(
-                f"{prefix}: active dev deploy run {active_deploy['html_url']} "
-                f"({active_deploy['status']}) (elapsed {elapsed}s/{wait_seconds}s)",
+                f"{log_prefix}: deploy run-state read failed ({_deploy_read_error_summary_label(blocker)})",
+                file=sys.stderr,
+            )
+            return 75, format_deploy_read_failure_summary(blocker, schedule=slot)
+        if deploy_blocker is not None:
+            last_blocker_kind = "deploy_run"
+            last_deploy_blocker = deploy_blocker
+            elapsed = max(0, int(float(get_mono()) - start_mono))
+            print(
+                f"{log_prefix}: active dev deploy run {deploy_blocker['deploy_run_url']} "
+                f"({deploy_blocker['deploy_run_status']}) (elapsed {elapsed}s/{wait_seconds}s)",
                 file=sys.stderr,
             )
         else:
@@ -1029,17 +1396,40 @@ def acquire_refresh_lease(
             if rc == 0:
                 return 0, ""
             if rc != 75:
+                cli_blocker: dict[str, Any] = {"kind": "lease_cli_error", "cli_exit_code": int(rc)}
                 _record_non_acquisition(
                     status="failed",
                     reason="lease_cli_error",
                     exit_code=rc,
                     wait_seconds_budget=wait_seconds,
                     eff_poll_seconds=effective_poll,
-                    blocker={"kind": "lease_cli_error", "cli_exit_code": int(rc)},
+                    blocker=cli_blocker,
                 )
-                return rc, ""
+                print(f"{log_prefix}: lease CLI failed (exit {int(rc)})", file=sys.stderr)
+                return rc, format_lease_cli_error_summary(cli_blocker, schedule=slot)
             last_blocker_kind = "lease_busy"
-            last_lease_stderr = stderr_text
+            last_holder_blocker = _parse_lease_busy_holder(
+                stderr_text,
+                allowed_repositories=allowed_repos,
+            )
+            elapsed = max(0, int(float(get_mono()) - start_mono))
+            if last_holder_blocker.get("holder_verified"):
+                holder_desc = str(last_holder_blocker["holder_owner"])
+                if last_holder_blocker.get("cas_contended"):
+                    holder_desc = f"{holder_desc} (cas_contended)"
+                else:
+                    holder_desc = (
+                        f"{holder_desc} ({last_holder_blocker['holder_mode']}) "
+                        f"until {last_holder_blocker['holder_expires_at']}"
+                    )
+            elif last_holder_blocker.get("cas_contended"):
+                holder_desc = "holder unverified (cas_contended)"
+            else:
+                holder_desc = "holder unverified"
+            print(
+                f"{log_prefix}: environment lease busy ({holder_desc}) (elapsed {elapsed}s/{wait_seconds}s)",
+                file=sys.stderr,
+            )
         now_mono = float(get_mono())
         if wait_seconds <= 0 or (now_mono + float(effective_poll)) > deadline_mono:
             break
@@ -1051,46 +1441,42 @@ def acquire_refresh_lease(
         sleep_count += 1
         do_sleep(float(effective_poll))
 
-    if last_blocker_kind == "deploy_run" and last_deploy_run is not None:
+    if last_blocker_kind == "deploy_run" and last_deploy_blocker is not None:
         _record_non_acquisition(
             status="not_run",
             reason="lease_blocked_by_active_deploy",
             exit_code=75,
             wait_seconds_budget=wait_seconds,
             eff_poll_seconds=effective_poll,
-            blocker=_build_active_deploy_blocker(
-                last_deploy_run,
-                repository=deploy_repository,
-                workflow=deploy_workflow,
-                server_url=github_server_url,
-            ),
+            blocker=last_deploy_blocker,
         )
-        return 75, format_deploy_blocked_summary(last_deploy_run, wait_seconds=wait_seconds, schedule=slot)
-    if last_blocker_kind == "lease_busy":
+        return 75, format_deploy_blocked_summary(last_deploy_blocker, wait_seconds=wait_seconds, schedule=slot)
+    if last_blocker_kind == "lease_busy" and last_holder_blocker is not None:
         _record_non_acquisition(
             status="not_run",
             reason="lease_busy",
             exit_code=75,
             wait_seconds_budget=wait_seconds,
             eff_poll_seconds=effective_poll,
-            blocker=_parse_lease_busy_holder(last_lease_stderr),
+            blocker=last_holder_blocker,
         )
         return 75, format_lease_busy_summary(
-            last_lease_stderr,
+            last_holder_blocker,
             schedule=slot,
             wait_seconds=wait_seconds,
         )
     if wait_budget_exceeded:
+        wait_blocker: dict[str, Any] = {"kind": "wait_budget_exceeded"}
         _record_non_acquisition(
             status="not_run",
             reason="lease_wait_budget_exceeded",
             exit_code=75,
             wait_seconds_budget=wait_seconds,
             eff_poll_seconds=effective_poll,
-            blocker={"kind": "wait_budget_exceeded"},
+            blocker=wait_blocker,
         )
         return 75, format_lease_busy_summary(
-            "wait budget exceeded before lease acquire",
+            wait_blocker,
             schedule=slot,
             wait_seconds=wait_seconds,
         )
@@ -1104,15 +1490,16 @@ def acquire_refresh_lease(
             blocker={"kind": "broker_window_closed"},
         )
         return 75, "Broker collection lease not acquired: quiet or market window"
+    wait_blocker = {"kind": "wait_budget_exceeded"}
     _record_non_acquisition(
         status="not_run",
         reason="lease_wait_budget_exceeded",
         exit_code=75,
         wait_seconds_budget=wait_seconds,
         eff_poll_seconds=effective_poll,
-        blocker={"kind": "wait_budget_exceeded"},
+        blocker=wait_blocker,
     )
-    return 75, format_lease_busy_summary("", schedule=slot, wait_seconds=wait_seconds)
+    return 75, format_lease_busy_summary(wait_blocker, schedule=slot, wait_seconds=wait_seconds)
 
 
 def acquire_dedicated_broker_lease(
@@ -1179,29 +1566,36 @@ def acquire_dedicated_broker_lease(
 
 
 def format_lease_busy_summary(
-    stderr_text: str,
+    stderr_text: str | dict[str, Any],
     *,
     schedule: str = "",
     wait_seconds: int = 0,
 ) -> str:
-    """Format a concise step-summary line naming the active lease holder on exit 75."""
+    """Format a concise step-summary line from closed-schema holder/wait fields on exit 75."""
     slot = (schedule or "").strip()
     dedicated = slot in BROKER_RESUME_SCHEDULES
-    match = _LEASE_BUSY_RE.search(stderr_text or "")
-    if match:
-        holder, mode, expires_at = match.group(1), match.group(2).strip(), match.group(3)
-        if dedicated:
-            return (
-                f"Broker collection lease not acquired (exit 75, waited up to {int(wait_seconds)}s): "
-                f"held by {holder} ({mode}) until {expires_at}; next window resumes from durable cursor."
-            )
-        return (
-            f"Shared dev environment lease not acquired (exit 75, waited up to {int(wait_seconds)}s): "
-            f"held by {holder} ({mode}) until {expires_at}; "
-            "no data written, source freshness unverified, next scheduled/dispatched slot will retry."
-        )
-    lines = [line.strip() for line in (stderr_text or "").splitlines() if line.strip()]
-    detail = (lines[-1] if lines else "environment lease busy").replace("\r", " ")[:240]
+    if isinstance(stderr_text, dict):
+        blocker = stderr_text
+    else:
+        raw = str(stderr_text or "")
+        if raw.strip() == "wait budget exceeded before lease acquire":
+            blocker = {"kind": "wait_budget_exceeded"}
+        else:
+            blocker = _parse_lease_busy_holder(raw)
+    if blocker.get("kind") == "wait_budget_exceeded":
+        detail = "wait budget exceeded before lease acquire"
+    elif blocker.get("holder_verified"):
+        holder = str(blocker.get("holder_owner") or "")
+        if blocker.get("cas_contended"):
+            detail = f"held by {holder} (cas_contended)"
+        else:
+            mode = str(blocker.get("holder_mode") or "")
+            expires_at = str(blocker.get("holder_expires_at") or "")
+            detail = f"held by {holder} ({mode}) until {expires_at}"
+    elif blocker.get("cas_contended"):
+        detail = "environment lease busy (holder unverified, cas_contended)"
+    else:
+        detail = "environment lease busy (holder unverified)"
     if dedicated:
         return (
             f"Broker collection lease not acquired (exit 75, waited up to {int(wait_seconds)}s): "

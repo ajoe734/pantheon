@@ -71,12 +71,12 @@
     ],
     "summary": [
       "Added closed-schema lease outcome receipt constants (tw_refresh_lease_outcome.v1, LEASE_OUTCOME_MAX_BYTES=4096) and strict regex/enum sanitizers in scripts/tw_refresh_outcome_summary.py so no arbitrary stderr, env vars, HTTP bodies, or secrets can enter tw-refresh-outcome.json or job summary output.",
-      "Added structured error_kind and http_status attributes to DeployRunReadError across parse_active_dev_deploy_run() and fetch_active_dev_deploy_run().",
-      "Added pure helpers (_sanitize_utc_iso, _sanitize_run_url, _pantheon_owner_fields, _parse_lease_busy_holder, _build_active_deploy_blocker, _build_current_run_identity, build_lease_outcome_payload, write_lease_outcome, validate_lease_outcome_payload, _format_lease_outcome_summary_reason) with atomic temp-sibling write and strict <= 4096 byte enforcement.",
+      "Added structured error_kind, http_status, and detail_code attributes to DeployRunReadError across parse_active_dev_deploy_run() and fetch_active_dev_deploy_run(), with closed _classify_deploy_read_error_text() fallback.",
+      "Added pure helpers (_sanitize_utc_iso, _sanitize_run_url, _resolve_verified_run_identity, _parse_known_lease_owner, _owner_prefixed_fields, _parse_lease_busy_holder, _build_active_deploy_blocker, _build_current_run_identity, _classify_deploy_read_error_text, _build_deploy_read_error_blocker, format_lease_cli_error_summary, build_lease_outcome_payload, write_lease_outcome, validate_lease_outcome_payload, _format_lease_outcome_summary_reason) with atomic temp-sibling write and strict <= 4096 byte enforcement.",
       "Updated acquire_refresh_lease() and acquire_dedicated_broker_lease() with optional outcome_out/run_id/run_attempt keyword args to emit not_run (active deploy, busy holder, wait budget exceeded, broker quiet/market window) or failed (deploy run-state read error, non-75 lease CLI error) into the existing tw-refresh-outcome.json path on non-zero exits only, writing nothing on rc == 0.",
       "Updated evaluate() to read and validate tw-refresh-outcome.json only when lease is not ok, surfacing validated reason/blocker/current_run identity and exact not_run/failed refresh_execution status while keeping all fallback, forged-receipt rejection, and lease-success behaviors unchanged.",
       "Wired --outcome-out, --run-id, --run-attempt (plus --repository/--run-url/--lease-owner on --broker-lease-window) into the existing lease step of .github/workflows/dev-tw-market-refresh.yml, widened if: ONLY on 'Upload refresh outcome artifact' and 'Summarize refresh outcomes and fail on any failed step' to always() && (steps.lease.outcome == 'success' || steps.lease.outcome == 'failure'), and passed LEASE_OUTCOME guarded by [[ -n \"${LEASE_OUTCOME:-}\" ]].",
-      "Added deterministic offline unit and workflow tests covering active deploy replays (52782647346, 52807110931), busy holder contention and continuation, 120s release and 2026-12-31 wait-then-acquire control (52917462054), secret-redacted deploy read errors and exit-2 lease CLI error, broker quiet-window refusal, oversized-receipt rejection, forged completed receipt rejection, and post-lease step-gating audit."
+      "Added deterministic offline unit and workflow tests covering active deploy replays (52782647346, 52807110931), busy holder contention and continuation, 120s release and 2026-12-31 wait-then-acquire control (52917462054), secret-redacted deploy read errors and exit-2/exit-75 lease CLI errors across stdout/stderr/summaries/receipts, unknown holder redaction, contradictory deploy id/url and wrong-repo rejection, broker quiet-window refusal, oversized-receipt rejection, forged completed receipt rejection, and post-lease step-gating audit."
     ],
     "explicitly_unchanged": [
       "Pinned lease controller commit 6619ff9c08273afc72fbf1984106b488ba9b2741 and SHA-256 verification (81dcaf21c3c0751aed5569ce172e2956c5717a625717f5513df22c04ea8f35c6 / cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9)",
@@ -88,18 +88,29 @@
     ]
   },
   "manifest_sync_required": true,
+  "review_round_fixes": {
+    "rejected_head_sha": "b772f23c7b655116b2094ad1b94e4ce07f4afde5",
+    "pr": 9611,
+    "reviewer": "Codex",
+    "findings_addressed": [
+      "Finding 1 (restricted output across stdout, stderr, summaries, and JSON): Removed raw CLI stdout/stderr forwarding in acquire_refresh_lease(); removed HTTP body/message/Retry-After and network exception text from DeployRunReadError and fetch_active_dev_deploy_run(); added closed _classify_deploy_read_error_text(), DEPLOY_READ_DETAIL_CODES, _build_deploy_read_error_blocker(), and format_lease_cli_error_summary(); unified lease step stderr logs, stdout/step_summary.md lines, JSON receipts, and Step 2 job_summary.md on shared closed-schema blocker fields.",
+      "Finding 2 (verifiable holder and deploy identity): Replaced permissive owner/mode regexes with strict KNOWN_LEASE_OWNER_RE (pantheon|execute-plans:<repo>:<run_id>:<attempt>[:rollback|restore|restore-final|verify]), VALID_LEASE_MODES (qualification, deployment), and repo/run/origin consistency checks via _parse_known_lease_owner() and _resolve_verified_run_identity(); unknown holders stay holder_verified=false and un-echoed; contradictory deploy id/url or wrong repo/origin fail closed as malformed_response/invalid_deploy_identity (rc=75, 0 acquires); canonical deploy/run URLs are rebuilt from trusted fields; validate_lease_outcome_payload() rejects contradictory identities and strips holder_owner when holder_verified=false."
+    ]
+  },
   "runtime_budget": {
     "cadence": "Existing 4 GitHub schedule crons + 5 dev-host refresh timer slots + 2 dev-host broker timer slots = 11 scheduled windows/weekday (plus existing manual workflow_dispatch). 0 new runs, 0 new retries, 0 new workflows/jobs, 0 persistent hosted writers.",
     "measured_receipt_bytes": {
-      "active_deploy": 921,
-      "busy_holder_verified": 968,
-      "busy_holder_cas_owner": 917,
-      "busy_holder_unverified": 736,
-      "wait_budget_exceeded": 733,
-      "broker_window_closed": 727,
-      "deploy_run_state_read_failed": 831,
-      "lease_cli_error": 735,
-      "max_observed_bytes": 968
+      "active_deploy": 919,
+      "busy_holder_verified": 966,
+      "busy_holder_verified_rollback": 1007,
+      "busy_holder_cas_owner": 915,
+      "busy_holder_unverified": 734,
+      "wait_budget_exceeded": 731,
+      "broker_window_closed": 725,
+      "deploy_run_state_read_failed": 824,
+      "deploy_run_state_read_failed_detail_code": 853,
+      "lease_cli_error": 728,
+      "max_observed_bytes": 1007
     },
     "per_window_cap_bytes": 4096,
     "per_window_cap_proof": "scripts/tw_refresh_outcome_summary.py: LEASE_OUTCOME_MAX_BYTES = 4096 enforced by write_lease_outcome()",
@@ -131,7 +142,7 @@
       "bound_status": "bounded",
       "cadence": "At most once per unacquired run of existing dev-tw-market-refresh.yml (4 GitHub crons + 5 dev-host refresh timer slots + 2 dev-host broker timer slots = 11 scheduled windows/weekday, plus existing manual workflow_dispatch); 0 new runs, 0 new retries, 0 hosted writes.",
       "count_at_hosted_scale": "At most 1 JSON receipt file per unacquired run (up to 11 scheduled/weekday plus manual runs); 0 hosted files.",
-      "size": "Measured 727-968 B across all 8 closed-schema variants; hard cap 4096 B (4 KiB) per receipt.",
+      "size": "Measured 725-1007 B across all 10 closed-schema variants; hard cap 4096 B (4 KiB) per receipt.",
       "growth_per_day": "0 hosted bytes/day. At most 45056 B (44 KiB) per weekday of additional GitHub Actions artifact data across 11 scheduled windows, plus at most 4096 B (4 KiB) per unacquired manual dispatch.",
       "cap": "LEASE_OUTCOME_MAX_BYTES = 4096 enforced by write_lease_outcome(); closed-schema fields with regex/enum validation and no raw stderr/env/HTTP body output.",
       "cleanup": "Atomic runner temp file cleaned by GitHub Actions runner at job end; uploaded tw-refresh-outcome artifact expires under existing GitHub Actions artifact retention.",
@@ -147,33 +158,33 @@
   ],
   "validation": [
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'workflow_file or workflow_triggers or finmind or broker or dispatch or summary_step_reason or lease_wait_seconds or lease_busy or acquire_dedicated_broker or acquire_refresh_lease or parse_active_dev_deploy or fetch_active_dev_deploy or evaluate_rejects_failed_lease or summary_cli_requires_explicit_broker_completion_proof or lease_outcome or calendar_coverage' --disable-warnings",
-      "result": "205 passed, 450 deselected, 1 warning in 129.50s (0:02:09)",
+      "command": ".venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'workflow_file or workflow_triggers or finmind or broker or dispatch or summary_step_reason or lease_wait_seconds or lease_busy or acquire_dedicated_broker or acquire_refresh_lease or parse_active_dev_deploy or fetch_active_dev_deploy or evaluate_rejects_failed_lease or summary_cli_requires_explicit_broker_completion_proof or lease_outcome or lease_identity or calendar_coverage' --disable-warnings",
+      "result": "206 passed, 450 deselected, 1 warning in 141.70s (0:02:21)",
       "exit_code": 0
     },
     {
       "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
-      "result": "117 passed in 255.59s (0:04:15)",
+      "result": "118 passed in 326.73s (0:05:26)",
       "exit_code": 0
     },
     {
       "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checkout_is_an_exact_immutable_separate_trust_root scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files scripts/test_dev_environment_lease_deploy_contract.py::test_every_clean_heartbeat_environment_preserves_only_the_actual_runner_marker scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_deploy_nonprod_vm.py::test_nonprod_deploy_and_refresh_workflows_separate_twse_and_taifex_bounded_runs scripts/test_intraday_refresh_deadline_alignment.py scripts/test_source_ingest_deploy_diagnostics_contract.py::test_workflows_dispatch_taifex_ssf_contracts_as_separate_bounded_run_after_twse scripts/test_source_ingest_deploy_diagnostics_contract.py::test_regression_no_wildcard_no_host_widening_and_never_merged_host_lists services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py",
-      "result": "172 passed in 105.82s (0:01:45)",
+      "result": "172 passed in 128.65s (0:02:08)",
       "exit_code": 0
     },
     {
       "command": "timeout 360 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_industry_classification_storage_guard.py",
-      "result": "8 passed in 110.38s (0:01:50)",
+      "result": "8 passed in 149.64s (0:02:29)",
       "exit_code": 0
     },
     {
       "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k 'tw_refresh_outcome_summary or broker or outcome_summary' --disable-warnings",
-      "result": "7 passed, 358 deselected in 29.35s",
+      "result": "7 passed, 358 deselected in 27.10s",
       "exit_code": 0
     },
     {
       "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest scripts.test_branch_ci_gate_selection",
-      "result": "Ran 45 tests in 24.603s - OK",
+      "result": "Ran 45 tests in 27.178s - OK",
       "exit_code": 0
     },
     {
