@@ -11,7 +11,7 @@
   "full_text_of_previous_version": {"git_blob": "1143e650daa24bd49ffd3143791a3b9f77246c49", "holds": "baseline reproduction, connector inventory, request-cap detail, rounds 1-11 narratives and their verification records"},
   "bases": {
     "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-    "frozen_review_base_dev_sha": "846e94fed71b40c9b876c7dcbbc84b269eb0868f",
+    "frozen_review_base_dev_sha": "a3f7bedd114c17b8930de976a4f147e1abeff475",
     "previous_tests_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
     "previous_tests_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc",
     "r13_tests": "refresh and source batches ran on merge of dcdb8cfc44 plus the r13 code; later dev syncs (to 26b7f3d6e8) changed only acceptance/, openclaw and docs, none of the files under test",
@@ -155,12 +155,12 @@
     {"command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check; scripts/git/diff_budget.py --base b4db13bc73", "result": "exit 0; see round_25.diff_budget", "exit_code": 0}
   ],
   "log_retention": "log_sha256 identifies the raw logs of this run; they lived in the worker's temporary directory and are not retained",
-  "ci_runtime_budget": {"ci_timeout_seconds": 600, "ci_timeout_modified": false, "original_def_test_preserved": "126/126", "total_def_test_functions": 188},
+  "ci_runtime_budget": {"ci_timeout_seconds": 600, "ci_timeout_modified": false, "original_def_test_preserved": "126/126", "total_def_test_functions": 193},
   "handoff_for_parent_card": {
     "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
     "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
     "pr": 9453,
-    "base_dev_sha": "4d9779aeb1e994136167dc8d7ebf5e4597fe514b",
+    "base_dev_sha": "a3f7bedd114c17b8930de976a4f147e1abeff475",
     "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
     "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
   },
@@ -183,6 +183,7 @@
     {"id": "RESIDUAL-WRAPPED-RESPONSE-LAST-MODIFIED", "summary": "taiwan_official.py carries Last-Modified only for a bare array: a {\"data\":[...]} margin response is dated without it; MI_MARGN is not shown to serve that form.", "disposition": "for_coordinator"},
     {"id": "RESIDUAL-BROKER-DAMAGED-COPY-CLEANUP", "summary": "A tw_broker_top _damaged copy of a session never completed needs coordinator cleanup.", "disposition": "for_coordinator"},
     {"id": "RESIDUAL-LEFT-OVER-JOB-ADDED-SYMBOL", "summary": "A left-over job that lacks a newly added symbol is finished first and that run reports 'outside active scope'; the next run stores the session.", "disposition": "recorded_for_reviewer"},
+    {"id": "RESIDUAL-UNDATED-SCHEDULER-JOB", "summary": "run_scheduled_connectors (same on origin/dev) queues a job without run_date when a connector has no active frontier, e.g. after an exhausted job is failed; the guard now lets a later tick finish or fail it, so one or two runs report not fresh before the dated job runs.", "disposition": "for_coordinator"},
     {"id": "RESIDUAL-MANIFEST-SYNC", "summary": "manifest_sync_required=true: docs/operations/storage-manifest.json is not edited here; see writer_runtime_budget.", "disposition": "for_coordinator"}
   ],
   "behaviour_notes": "A session stored before keyed_receipts existed has no proof, so the next preflight fetches it again; the identical rewrite records 'unchanged'. The preflight reads PANTHEON_KEYED_DATASETS_WRITE from its own process (default dual); compose sets no override. SSF snapshots and broker batches stored without the contract mapping or write evidence are judged incomplete, so the next preflight collects them once more. Test fixtures gained the fields a stored run carries (receipt timestamp, raw row date, contract mapping, broker batch manifest). One assertion in test_taiwan_official_connectors.py that required the mapping to be absent now requires it.",
@@ -198,7 +199,7 @@
     "behaviour_change": "a broker fetch config or job whose declared dates differ now fails the run, also where the job previously overrode a same-named static value",
     "changed_existing_tests": "no assertion changed against the reviewed head; fixtures in test_deploy_nonprod_vm.py and one margin fixture now carry writer-format source ids and the balances their chain claims"
   },
-  "verification_head": "round_27.tests_head; the later commit changes only this evidence file (exact head bound by the review handoff)",
+  "verification_head": "round_30.tests_head; the later commit changes only this evidence file (exact head bound by the review handoff)",
   "round_24": {
     "reviewed_head": "99d237c2d7d476b9591384350e2facae52f11804",
     "fixes": {
@@ -280,5 +281,49 @@
     ],
     "not_counted": "the whole services/source_ingestion/tests directory, and one third of its files, each ended at the 595s timeout (exit 124)",
     "external_requests": "0 added to source providers; one read of the local source-ingest frontier API per chip prepare"
+  },
+  "round_30": {
+    "reviewed_head": "0b2dc2dca906d91dce5d0cae6723124105e3854a",
+    "fix": "AC1/2: the pre-schedule guard skips a job that has no run_date and is not selected (queued, retry or expired running); a live running one keeps its exclusion. Selected-job date, scope, run id and request limit checks, tick enqueue, pipeline.py, scheduler.py and catalog_controller.py unchanged",
+    "tests": "test_r30 (SSF and FinMind per batch; third run stores, third run times out, undated retry at start); the r28 harness is now shared, its assertions unchanged; one live-running undated assertion added",
+    "counterexamples": "against the reviewed controller_worker.py, 5 of the 6 r30 cases fail; SSF third_run_stores passed already",
+    "base_dev_sha": "a3f7bedd114c17b8930de976a4f147e1abeff475",
+    "tests_head": "a5b567b5a8b012f9778faa94281d24b5e8dae080",
+    "diff_budget_base_to_head_net": {
+      "base": "a3f7bedd11",
+      "production": 2920,
+      "test": 9088,
+      "docs_evidence": 284,
+      "method": "scripts/git/diff_budget.py --base <base_dev_sha>, before this evidence update"
+    },
+    "verification": [
+      {
+        "command": "timeout 590 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py",
+        "result": "654 passed in 428.90s",
+        "exit_code": 0
+      },
+      {
+        "command": "pytest, ten changed test files under services/source_ingestion/tests",
+        "result": "1264 passed, 1 skipped in 428.89s",
+        "exit_code": 0
+      },
+      {
+        "command": "pytest test_dev_tw_market_refresh_workflow.py test_source_ingest_deploy_diagnostics_contract.py",
+        "result": "166 passed in 479.47s",
+        "exit_code": 0
+      },
+      {
+        "command": "pytest scripts/test_deploy_nonprod_vm.py -k 'refresh or source or bounded or chip'",
+        "result": "114 passed, 251 deselected",
+        "exit_code": 0
+      },
+      {
+        "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev...HEAD",
+        "result": "exit 0",
+        "exit_code": 0
+      }
+    ],
+    "not_run": "the 251 deselected deploy tests; this round changes no deploy script",
+    "external_requests": "0 added"
   }
 }
