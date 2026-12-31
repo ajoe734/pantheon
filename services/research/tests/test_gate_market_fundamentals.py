@@ -3933,3 +3933,35 @@ def test_finance_is_no_candidate_for_a_margin_card_only(tmp_path, monkeypatch):
     assert [metrics.get(s, {}).get("trade_count", 0) for s in FINANCE] == [0, 0]
     assert metrics["2330.TW"]["trade_count"] > 0
     assert bt["benchmarks"]["benchmark_0050"]["instruments"] == ["0050.TW"]
+
+
+def test_probe_prints_not_applicable_symbols_and_counts_emptied_boundary_as_held(tmp_path, monkeypatch):
+    from scripts import probe_gate_market_fundamentals as probe
+    from services.research import governed_market_dataset as gmd
+
+    dataset, store, filers = _hosted_shape(tmp_path, monkeypatch)
+    cards_file = tmp_path / "cards.json"
+
+    def run(symbols, source):
+        art = _statements_card_artifact("strat-margin", symbols=symbols)
+        logic = art["strategy_logic"]
+        logic["inputs"][1].update(name="gm_val", field="gross_margin")
+        logic["screen"]["steps"][0]["expression"]["args"][0] = {"ref": "gm_val"}
+        logic["signal"] = {"ref": "gm_val"}
+        cards_file.write_text(json.dumps({"items": [{"entry": _draft_card_entry("reg-gm", art)}]}),
+                              encoding="utf-8")
+        with mock.patch.object(gmd, "load_settled_market_dataset", return_value=source):
+            return probe.run_probe(store_root=store, cards_file=cards_file)
+
+    rc, report = run(["0050.TW", *filers], dataset)
+    assert rc == 0, report["errors"]
+    fields = report["datasets"][QUARTERLY]["fields"]
+    for field in MARGINS:
+        assert fields[field]["not_applicable_symbols"] == FINANCE
+    assert report["cards"][0]["verdict"] == "served"
+
+    only_finance = _daily_dataset(FINANCE, _trading_days(10, "2026-11-06"))
+    rc, report = run(FINANCE, only_finance)
+    assert rc == 0, report["errors"]
+    assert report["summary"]["held_cards"] == 1
+    assert report["cards"][0]["reason"].endswith("coverage=0/0:not_applicable=2881.TW,2891.TW")

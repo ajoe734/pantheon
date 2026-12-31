@@ -1,0 +1,51 @@
+{
+  "task_id": "GATE-MARGIN-NOT-APPLICABLE-FINANCE-20261230",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "evidence_type": "functional_source_only",
+  "hosted_verification": "not performed; left to the operator acceptance task (no VM/SSH access, no operator keys read)",
+  "behaviour": {
+    "rule": "tw_quarterly_statements.gross_margin and operating_margin do not apply to a filer whose newest stored official classification code is 17 (finance and insurance)",
+    "gap_reason": "a remaining gap carries :not_applicable=<symbols>; a boundary emptied by the exclusion stays held as coverage=0/0",
+    "no_invented_values": "finance filers get no margin series; margin cards exclude them from the candidate pool (fundamentals_not_applicable) and from the PIT history measurement",
+    "unchanged": "gate thresholds, trial budgets, availability lags, benchmark, price-only cards, eps/roe/revenue requirements, mixed daily inputs",
+    "probe": "datasets.<dataset>.fields.<field>.not_applicable_symbols lists the symbols per field; a 0/0 hold counts as held, not as an invalid verdict"
+  },
+  "industry_source": {
+    "listing_state_has_industry": false,
+    "read": "stored official classification normalized/tw_industry_classification via market_data_storage.latest_stored_industry_codes, one call per venue present among the filers",
+    "read_cost": "per _fundamental_universe call: parses the run files of the newest date partition for each venue; walks older partitions (retained lists are capped at 60 per venue) only when a venue has no list there",
+    "local_measurement": {"companies": {"TWSE": 1100, "TPEx": 900}, "partition_bytes": 1020000, "ms_per_venue": {"TWSE": 42.2, "TPEx": 40.4}, "note": "synthetic lists on a loaded development host, not hosted data"},
+    "other_callers": "services/source_ingestion/active_universe.py also calls _fundamental_universe, so it pays the same read; it uses only filers/non_filers/unknown_symbols and needs no change",
+    "new_source_calls": 0,
+    "new_stored_copies": 0
+  },
+  "exclusion_sites": {
+    "services/research/template_demand_search.py": "changed",
+    "services/registry/candidate_pool.py": "changed",
+    "services/research/vectorbt/adapter/vectorbt_adapter.py": "changed"
+  },
+  "limitations": [
+    "The classification is the newest stored list, not point-in-time, and has no freshness bound; the freshness requirement applies to the security listing as before.",
+    "The hosted classification of 2881.TW and 2891.TW as code 17 was not read; the replay uses the hosted counts from the brief (55 filers, 53 margins, 54 roe, 25 monthly revenue) with rows built by the real normalizer and filing shapes.",
+    "Clearing the margin gap does not by itself serve a card: other gaps such as monthly revenue 25/55 still hold it."
+  ],
+  "test_changes": "only additions to services/research/tests/test_gate_market_fundamentals.py (plus one import); no existing test or assertion changed",
+  "verification": {
+    "interpreter": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider",
+    "passed": {
+      "services/research/tests/test_gate_market_fundamentals.py": 73,
+      "services/research/tests/test_template_demand_search.py": 214,
+      "services/research/tests/test_card_gate_evaluation_ready.py": 56,
+      "services/research/vectorbt/test_adapter.py": 80,
+      "services/registry/test_candidate_pool.py": 73,
+      "services/research/tests/test_candidate_pool_parity.py": 11,
+      "services/research/tests/test_screen_survivorship_gate_integration.py": 10,
+      "services/research/tests/test_card_admission_unserved_inputs.py": 14,
+      "services/research/tests/test_hypothesis_card_gate_candidate.py": 7,
+      "services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py + test_finmind_fundamentals_history_page.py": 64
+    },
+    "batching": "large files were split into bounded chunks; earlier oversize batches hit the time limit and are not counted"
+  },
+  "manifest_sync_required": false
+}
