@@ -13190,6 +13190,149 @@ def test_paper_ledger_replacement_continuity_keeps_other_exchange_zero_row(tmp_p
     assert json.loads(res.stdout)["complete_proof"] is True
 
 
+def _state_workflow_steps():
+    import yaml
+
+    workflow = yaml.safe_load((REPO / ".github/workflows/dev-state-probes-acceptance.yml").read_text())
+    return workflow["jobs"]["state-probes"]["steps"]
+
+
+def _state_fe_history(tmp_path, source, *, shallow=False):
+    """Run the workflow shell with a local upload-pack in place of the public remote."""
+    steps = _state_workflow_steps()
+    prepare = steps[0]
+    assert prepare["id"] == "fe_history" and prepare["continue-on-error"] is True
+    assert prepare["working-directory"] == "${{ runner.temp }}"
+    assert "env" not in prepare and "secrets." not in str(prepare)
+    state = next(s for s in steps if s.get("id") == "state")
+    assert state["env"]["ACCEPTANCE_FE_REPO"] == "${{ steps.fe_history.outputs.repo }}"
+    assert all("ACCEPTANCE_FE_REPO" not in str(s) for s in steps if s != state)
+    public = "https://github.com/ajoe734/execute-plans.git"
+    script = prepare["run"]
+    assert script.count(public) == 1 and "env -i " in script and "GIT_TERMINAL_PROMPT=0" in script
+    assert "timeout --kill-after=5s 90s" in script and "ulimit -f 65536" in script
+    runner = tmp_path / "runner temp"
+    runner.mkdir()
+    output = tmp_path / "outputs"
+    output.touch()
+    env = {"RUNNER_TEMP": str(runner), "GITHUB_OUTPUT": str(output), "GITHUB_RUN_ID": "1",
+           "GITHUB_RUN_ATTEMPT": "2", "GIT_ALLOW_PROTOCOL": "none", "PATH": os.environ["PATH"]}
+    shell = ["/bin/bash", "--noprofile", "--norc", "-euo", "pipefail", "-c"]
+    if shallow:
+        script = script.replace("git clone", "git clone --depth=1")
+    subprocess.run([*shell, script.replace(public, source.as_uri())], cwd=runner, env=env, check=True, timeout=105)
+    repo = dict(line.split("=", 1) for line in output.read_text().splitlines()).get("repo", "")
+    if repo:
+        assert Path(repo).parent == runner
+    return repo, env
+
+
+def test_state_fe_history_only_keeps_dev_commits(tmp_path):
+    source, _, git, _ = _git_repo(tmp_path, "exit 0\n")
+    git("config", "uploadpack.allowfilter", "true")
+    git("tag", "unwanted")
+    git("branch", "other")
+    git("commit", "--allow-empty", "-qm", "tip")
+    repo, env = _state_fe_history(tmp_path, source)
+
+    def read(*args):
+        return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+
+    assert repo and read("rev-parse", "--is-bare-repository") == "true"
+    assert read("rev-parse", "--is-shallow-repository") == "false"
+    assert read("for-each-ref", "--format=%(refname)") == "refs/heads/dev"
+    assert read("rev-list", "dev") == git("rev-list", "dev")
+    assert read("remote") == ""
+    assert read("cat-file", "--batch-all-objects", "--batch-check=%(objecttype)").split() == ["commit"] * 2
+    cleanup = _state_workflow_steps()[-1]
+    assert cleanup["if"] == "always()"
+    subprocess.run(["bash", "-uo", "pipefail", "-c", cleanup["run"]], cwd=tmp_path, env=env, check=True)
+    assert not Path(repo).exists()
+
+
+def test_state_fe_history_rejects_shallow_result(tmp_path):
+    source, _, git, _ = _git_repo(tmp_path, "exit 0\n")
+    git("config", "uploadpack.allowfilter", "true")
+    git("commit", "--allow-empty", "-qm", "tip")
+    repo, _ = _state_fe_history(tmp_path, source, shallow=True)
+    assert not repo
+
+
+@pytest.mark.parametrize("case, anchor", [
+    ("successor", True), ("reverse", False), ("diverged", False), ("missing", None),
+    ("clone_failed", None), ("compare_available", True), ("live_failure", True),
+])
+def test_state_fe_history_agora_offline(tmp_path, monkeypatch, case, anchor):
+    import runpy
+    from unittest.mock import patch
+
+    from scripts import test_verify_agora_viz_v22_hosted_acceptance as agora
+
+    source, root, git, _ = _git_repo(tmp_path, "exit 0\n")
+    git("config", "uploadpack.allowfilter", "true")
+    left = git("commit-tree", "HEAD^{tree}", "-p", root, "-m", "left")
+    right = git("commit-tree", "HEAD^{tree}", "-p", root, "-m", "right")
+    tip = git("commit-tree", "HEAD^{tree}", "-p", left, "-p", right, "-m", "merge")
+    git("update-ref", "refs/heads/dev", tip)
+    unavailable = case in ("clone_failed", "compare_available")
+    repo, _ = _state_fe_history(tmp_path, tmp_path / "absent" if unavailable else source)
+    assert bool(repo) != unavailable
+    tested, served = {"reverse": (tip, right), "diverged": (left, right),
+                      "missing": (right, SHA_A)}.get(case, (right, tip))
+    evidence = agora._program_card_evidence()
+    for pair in [evidence["exact_pair"], evidence["observed_identity"],
+                 *(area["exact_pair"] for area in evidence["areas"].values())]:
+        pair["frontend_sha"] = tested
+    card = tmp_path / "card.json"
+    card.write_text(json.dumps(evidence))
+    comparisons = []
+
+    def raw(url):
+        if url.startswith("https://api.github.com/"):
+            comparisons.append(url)
+            if case == "compare_available":
+                return 200, {}, json.dumps(agora._comparison(url, tested)).encode()
+            return 429, {}, b""
+        if case == "live_failure" and url == "https://fe/":
+            return 500, {}, b""
+        return agora._healthy_raw(url)
+
+    main = agora.v.main
+    fetch = agora._fetch_with(fe={"frontendSha": served})
+    monkeypatch.setitem(sys.modules, "verify_agora_viz_v22_hosted_acceptance", agora.v)
+    monkeypatch.setattr(agora.v, "main", lambda args: main([*args, "--evidence", str(card)], fetch=fetch, raw=raw))
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+
+    def run(argv, env, timeout):
+        assert not stage.PRIVATE_INPUTS.intersection(env)
+        if argv[-1].endswith("sibling"):
+            return stage._run_probe(argv, env, timeout)
+        with patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()) as output:
+            with pytest.raises(SystemExit) as result:
+                runpy.run_path(argv[-1])
+        return result.value.code, output.getvalue()
+
+    target = next(p for p in stage.discover_probes(REPO / "scripts/acceptance")
+                  if p["id"] == "probe:agora-viz-v22-hosted-acceptance")
+    probe(tmp_path, "sibling", "#!/bin/sh\n# acceptance-owner: OTHER\nexit 0\n")
+    sibling = next(p for p in stage.discover_probes(tmp_path) if p["id"] == "probe:sibling")
+    results = stage.run_stage(probes=[target, sibling], identity={**IDENT, "frontend_sha": served},
+                              base_env={"ACCEPTANCE_FE_REPO": repo, stage.OWNER_READ_TOKEN: "private-fixture"},
+                              identity_fn=OK, runner=run)
+    assert results[-1]["status"] == "passed"
+    report = json.loads(results[1]["detail"])
+    success = case in ("successor", "compare_available")
+    assert results[1]["status"] == ("passed" if success else "failed")
+    assert report["overall_status"] == ("live_passed" if success else "failed")
+    assert report["pair_anchor"] == {"frontend_sha": anchor, "backend_sha": True, "exact": False}
+    assert report["delivery_states"]["accepted"] == "no"
+    assert report["evidence_pair"]["frontend_sha"] == tested and report["observed_pair"]["frontend_sha"] == served
+    url = f"https://api.github.com/repos/ajoe734/execute-plans/compare/{tested}...{served}?per_page=1&page=2"
+    assert comparisons == ([url] if unavailable or case == "missing" else [])
+    if anchor is None:
+        assert "ancestry unknown" in str(report["problems"])
+
+
 def test_state_workflow_prepares_owner_inputs_only_at_pinned_state_step():
     import yaml
     path = Path(stage.__file__).resolve().parents[1] / ".github/workflows/dev-state-probes-acceptance.yml"
