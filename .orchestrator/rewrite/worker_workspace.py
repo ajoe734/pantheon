@@ -22,6 +22,7 @@ import errno
 import fcntl
 import json
 import copy
+import ctypes
 import hashlib
 import math
 import os
@@ -29,6 +30,7 @@ import re
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1376,13 +1378,200 @@ def _take_write_lease(path: Path, guards: ExitStack, *, prefix: str) -> int:
     return fd
 
 
+_INOTIFY_EVENT_STRUCT = struct.Struct("iIII")
+_IN_NONBLOCK = os.O_NONBLOCK
+_IN_CLOEXEC = os.O_CLOEXEC
+_IN_MODIFY = 0x00000002
+_IN_ATTRIB = 0x00000004
+_IN_CLOSE_WRITE = 0x00000008
+_IN_MOVED_FROM = 0x00000040
+_IN_MOVED_TO = 0x00000080
+_IN_CREATE = 0x00000100
+_IN_DELETE = 0x00000200
+_IN_DELETE_SELF = 0x00000400
+_IN_MOVE_SELF = 0x00000800
+_IN_UNMOUNT = 0x00002000
+_IN_Q_OVERFLOW = 0x00004000
+_IN_IGNORED = 0x00008000
+_IN_ONLYDIR = 0x01000000
+_IN_DONT_FOLLOW = 0x02000000
+_IN_ISDIR = 0x40000000
+_IN_WATCH_MUTATIONS = (
+    _IN_MODIFY
+    | _IN_ATTRIB
+    | _IN_CLOSE_WRITE
+    | _IN_MOVED_FROM
+    | _IN_MOVED_TO
+    | _IN_CREATE
+    | _IN_DELETE
+    | _IN_DELETE_SELF
+    | _IN_MOVE_SELF
+    | _IN_DONT_FOLLOW
+)
+_INOTIFY_LIBC_CACHE: Any = None
+
+
+def _inotify_libc() -> Any:
+    global _INOTIFY_LIBC_CACHE
+    if _INOTIFY_LIBC_CACHE is None:
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            libc.inotify_init1.argtypes = [ctypes.c_int]
+            libc.inotify_init1.restype = ctypes.c_int
+            libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+            libc.inotify_add_watch.restype = ctypes.c_int
+        except (OSError, AttributeError) as exc:
+            raise RuntimeError(f"index_lock_watch_unavailable: {exc}") from exc
+        _INOTIFY_LIBC_CACHE = libc
+    return _INOTIFY_LIBC_CACHE
+
+
+class _ScopedTreeWatch:
+    """ExitStack-scoped Linux inotify watcher eliminating a post-scan full-tree walk."""
+
+    def __init__(self, guards: ExitStack) -> None:
+        self._libc = _inotify_libc()
+        fd = self._libc.inotify_init1(_IN_NONBLOCK | _IN_CLOEXEC)
+        if fd < 0:
+            err = ctypes.get_errno()
+            raise RuntimeError(f"index_lock_watch_unavailable: {os.strerror(err)}")
+        self._fd = fd
+        guards.callback(self.close)
+        self._worktree_wds: set[int] = set()
+        self._gitdir_wds: set[int] = set()
+        self._gitdir_root_wd: int | None = None
+        self._roots: dict[str, tuple[Path, os.stat_result]] = {}
+        self.watch_count = 0
+
+    def _changed_error(self, bucket: str) -> str:
+        return "index_lock_worktree_changed" if bucket == "worktree" else "index_lock_candidate_changed"
+
+    def _add_watch(self, path: Path, *, mask: int, bucket: str) -> int:
+        if self._fd < 0:
+            raise RuntimeError("index_lock_watch_unavailable: closed")
+        wd = self._libc.inotify_add_watch(self._fd, os.fsencode(path), mask)
+        if wd < 0:
+            err = ctypes.get_errno()
+            if err in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise RuntimeError(self._changed_error(bucket))
+            raise RuntimeError(f"index_lock_watch_unavailable: {os.strerror(err)}")
+        if bucket == "worktree":
+            self._worktree_wds.add(wd)
+        else:
+            self._gitdir_wds.add(wd)
+        self.watch_count = len(self._worktree_wds | self._gitdir_wds)
+        return wd
+
+    def watch_root(self, path: Path, *, bucket: str, root_stat: os.stat_result) -> int:
+        wd = self._add_watch(path, mask=_IN_WATCH_MUTATIONS | _IN_ONLYDIR, bucket=bucket)
+        self._roots[bucket] = (path, root_stat)
+        if bucket == "gitdir":
+            self._gitdir_root_wd = wd
+        try:
+            current = path.lstat()
+        except OSError as exc:
+            raise RuntimeError(self._changed_error(bucket)) from exc
+        if not os.path.samestat(current, root_stat):
+            raise RuntimeError(self._changed_error(bucket))
+        return wd
+
+    def watch_dir(self, path: Path, *, bucket: str) -> int:
+        return self._add_watch(path, mask=_IN_WATCH_MUTATIONS | _IN_ONLYDIR, bucket=bucket)
+
+    def watch_file(self, path: Path, *, bucket: str) -> int:
+        return self._add_watch(path, mask=_IN_WATCH_MUTATIONS, bucket=bucket)
+
+    def _drain_events(self) -> list[tuple[int, int, bytes]]:
+        events: list[tuple[int, int, bytes]] = []
+        hdr_size = _INOTIFY_EVENT_STRUCT.size
+        while True:
+            try:
+                buf = os.read(self._fd, 65536)
+            except BlockingIOError:
+                break
+            except OSError as exc:
+                raise RuntimeError(f"index_lock_watch_unavailable: {exc}") from exc
+            if not buf:
+                break
+            offset = 0
+            buf_len = len(buf)
+            while offset < buf_len:
+                if offset + hdr_size > buf_len:
+                    raise RuntimeError("index_lock_watch_unavailable: truncated event header")
+                wd, mask, _cookie, name_len = _INOTIFY_EVENT_STRUCT.unpack_from(buf, offset)
+                offset += hdr_size
+                if offset + name_len > buf_len:
+                    raise RuntimeError("index_lock_watch_unavailable: truncated event name")
+                raw_name = buf[offset:offset + name_len].split(b"\0", 1)[0]
+                offset += name_len
+                events.append((wd, mask, raw_name))
+        return events
+
+    def assert_unchanged(
+        self, *, allowed_release_events: tuple[str, str] | None = None,
+    ) -> None:
+        if self._fd < 0 or "worktree" not in self._roots or "gitdir" not in self._roots:
+            raise RuntimeError("index_lock_watch_unavailable: watcher incomplete")
+        for bucket, (root_path, root_stat) in self._roots.items():
+            try:
+                current = root_path.lstat()
+            except OSError as exc:
+                raise RuntimeError(self._changed_error(bucket)) from exc
+            if not os.path.samestat(current, root_stat):
+                raise RuntimeError(self._changed_error(bucket))
+        events = self._drain_events()
+        if not events:
+            return
+        allowed_hold = False
+        allowed_move = False
+        hold_bytes = os.fsencode(allowed_release_events[0]) if allowed_release_events else b""
+        lock_bytes = os.fsencode(allowed_release_events[1]) if allowed_release_events else b""
+        for wd, mask, raw_name in events:
+            if (
+                allowed_release_events is not None
+                and wd == self._gitdir_root_wd
+                and mask == (_IN_CREATE | _IN_ISDIR)
+                and raw_name == hold_bytes
+                and not allowed_hold
+            ):
+                allowed_hold = True
+                continue
+            if (
+                allowed_release_events is not None
+                and wd == self._gitdir_root_wd
+                and mask == _IN_MOVED_FROM
+                and raw_name == lock_bytes
+                and not allowed_move
+            ):
+                allowed_move = True
+                continue
+            if (mask & (_IN_Q_OVERFLOW | _IN_UNMOUNT)) or wd in self._worktree_wds:
+                raise RuntimeError("index_lock_worktree_changed")
+            raise RuntimeError("index_lock_candidate_changed")
+
+    def close(self) -> None:
+        fd = self._fd
+        if fd >= 0:
+            self._fd = -1
+            with suppress(OSError):
+                os.close(fd)
+
+
 def _walk_and_stamp_tree(
-    top: Path, *, lease_prefix: str | None = None, skip: Collection[Path] = (),
+    top: Path,
+    *,
+    lease_prefix: str | None = None,
+    skip: Collection[Path] = (),
+    watch: _ScopedTreeWatch | None = None,
+    watch_bucket: str | None = None,
 ) -> tuple[Any, ...]:
-    """Walk top once without following symlinks, recording lstat stamps and optional leases.
+    """Walk top once without following symlinks, recording lstat stamps, watches, and optional leases.
 
     When ``lease_prefix`` is set, take and release a write lease on every
     non-skipped regular file we own or can write, matching ``_lease_every_file``.
+    When ``watch`` and ``watch_bucket`` are set, add each directory's inotify
+    watch strictly before ``os.scandir`` reads it, and watch regular files with
+    ``st_nlink > 1`` so external hardlink writes are also detected.
     """
     skipped_inodes: set[tuple[int, int]] = set()
     if lease_prefix is not None:
@@ -1393,41 +1582,66 @@ def _walk_and_stamp_tree(
                 continue
             skipped_inodes.add((info.st_dev, info.st_ino))
 
-    def unlisted(error: OSError) -> None:
-        raise error
-
-    stamps: list[tuple[Any, ...]] = [_path_stamp(top)]
-    for directory, dirs, names in os.walk(top, onerror=unlisted):
-        dirs.sort()
-        for sub in dirs:
-            stamps.append(_path_stamp(Path(directory, sub)))
-        for name in sorted(names):
-            path = Path(directory, name)
-            info = path.lstat()
+    top_info = top.lstat()
+    if not stat.S_ISDIR(top_info.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(top))
+    euid = os.geteuid()
+    stamps: list[tuple[Any, ...]] = [(
+        str(top), top_info.st_dev, top_info.st_ino, top_info.st_mode,
+        top_info.st_size, top_info.st_mtime_ns, top_info.st_ctime_ns,
+    )]
+    stack: list[tuple[Path, bool]] = [(top, True)]
+    while stack:
+        directory, is_root = stack.pop()
+        if watch is not None and watch_bucket is not None:
+            if is_root:
+                watch.watch_root(directory, bucket=watch_bucket, root_stat=top_info)
+            else:
+                watch.watch_dir(directory, bucket=watch_bucket)
+        with os.scandir(directory) as entries:
+            ordered = sorted(entries, key=lambda entry: entry.name)
+        child_dirs: list[Path] = []
+        for entry in ordered:
+            path = Path(entry.path)
+            info = entry.stat(follow_symlinks=False)
             stamps.append((
                 str(path), info.st_dev, info.st_ino, info.st_mode,
                 info.st_size, info.st_mtime_ns, info.st_ctime_ns,
             ))
-            if lease_prefix is None or (info.st_dev, info.st_ino) in skipped_inodes:
+            if stat.S_ISDIR(info.st_mode):
+                child_dirs.append(path)
                 continue
+            if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) in skipped_inodes:
+                continue
+            if watch is not None and watch_bucket is not None and info.st_nlink > 1:
+                watch.watch_file(path, bucket=watch_bucket)
             # Another user's read-only file cannot be leased or written.
-            if stat.S_ISREG(info.st_mode) and (
-                info.st_uid == os.geteuid() or os.access(path, os.W_OK)
+            if lease_prefix is not None and (
+                info.st_uid == euid or os.access(path, os.W_OK)
             ):
                 with ExitStack() as guards:
                     _take_write_lease(path, guards, prefix=lease_prefix)
+        for child_dir in reversed(child_dirs):
+            stack.append((child_dir, False))
     return tuple(stamps)
 
 
 def _lease_every_file(
-    top: Path, *, prefix: str, skip: Collection[Path] = (),
+    top: Path,
+    *,
+    prefix: str,
+    skip: Collection[Path] = (),
+    watch: _ScopedTreeWatch | None = None,
+    watch_bucket: str | None = None,
 ) -> tuple[Any, ...]:
     """Raise if any process has a file under top open in a conflicting way.
 
     Paths alone miss hard links from outside and shared mappings whose
     descriptor is closed; a lease is per inode and sees both.
     """
-    return _walk_and_stamp_tree(top, lease_prefix=prefix, skip=skip)
+    return _walk_and_stamp_tree(
+        top, lease_prefix=prefix, skip=skip, watch=watch, watch_bucket=watch_bucket,
+    )
 
 
 def _gitdir_ref_stamp(gitdir: Path) -> tuple[Any, ...]:
@@ -1455,7 +1669,7 @@ def _check_index_users(
     worktree: Path,
     index: Path,
     guards: ExitStack,
-    stamps: dict[str, tuple[Any, ...]] | None = None,
+    tree_watch: _ScopedTreeWatch | None = None,
 ) -> list[int]:
     """Scan visible users and exclude hidden open files with kernel leases."""
     lock = index.with_name("index.lock")
@@ -1465,13 +1679,13 @@ def _check_index_users(
     )
     # Exclude open checkout inodes (including external hardlinks and mappings)
     # before taking the persistent lock/index leases held through publication.
-    worktree_stamp = _lease_every_file(worktree, prefix="index_lock")
-    gitdir_stamp = _lease_every_file(index.parent, prefix="index_lock", skip=(lock, index))
-    if stamps is not None:
-        if isinstance(worktree_stamp, tuple):
-            stamps["worktree"] = worktree_stamp
-        if isinstance(gitdir_stamp, tuple):
-            stamps["gitdir"] = gitdir_stamp
+    _lease_every_file(
+        worktree, prefix="index_lock", watch=tree_watch, watch_bucket="worktree",
+    )
+    _lease_every_file(
+        index.parent, prefix="index_lock", skip=(lock, index),
+        watch=tree_watch, watch_bucket="gitdir",
+    )
     return [_take_write_lease(path, guards, prefix="index_lock") for path in (lock, index)]
 
 
@@ -1696,6 +1910,7 @@ def _release_verified_stale_lock(
     index_id: tuple[int, ...],
     min_age_seconds: float,
     verify_authority: Callable[[], bool] | None = None,
+    verify_watch: Callable[[str, str], None] | None = None,
 ) -> None:
     """Move `lock` into a private hold, re-verify identity/leases, and unlink only our stale inode."""
     hold_dir = Path(tempfile.mkdtemp(prefix="stale-lock-", dir=index.parent))
@@ -1730,6 +1945,8 @@ def _release_verified_stale_lock(
         _check_index_operation(index.parent)
         if any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leases):
             raise RuntimeError("index_lock_in_use: lease break requested")
+        if verify_watch is not None:
+            verify_watch(hold_dir.name, lock.name)
         try:
             moved.unlink()
         except OSError as exc:
@@ -1816,10 +2033,8 @@ def _recover_stale_zero_index_lock(
         with ExitStack() as guards:
             if authorize(head) != authority:
                 raise RuntimeError("index_lock_authority_changed")
-            before_stamps: dict[str, tuple[Any, ...]] = {}
-            leases = _check_index_users(worktree_path, index, guards, before_stamps)
-            if "worktree" not in before_stamps or "gitdir" not in before_stamps:
-                raise RuntimeError("index_lock_identity_changed")
+            tree_watch = _ScopedTreeWatch(guards)
+            leases = _check_index_users(worktree_path, index, guards, tree_watch)
             before_ref_stamp = _gitdir_ref_stamp(index.parent)
             if authorize(head) != authority:
                 raise RuntimeError("index_lock_authority_changed")
@@ -1832,7 +2047,11 @@ def _recover_stale_zero_index_lock(
             if _index_identity(private_index) != private_index_id:
                 raise RuntimeError("index_lock_identity_changed")
             hidden = _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
-            # Zero-subprocess authority and tree/ref stability gate after the final
+            if hidden:
+                _lease_every_file(worktree_path, prefix="index_lock")
+                _lease_every_file(index.parent, prefix="index_lock", skip=(lock, index))
+                _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
+            # Zero-subprocess, zero-walk authority and watch stability gate after the final
             # live-process scan and strictly before moving `lock`.
             if _authorize_state_only(authorize, head) != authority:
                 raise RuntimeError("index_lock_authority_changed")
@@ -1846,20 +2065,10 @@ def _recover_stale_zero_index_lock(
                 raise RuntimeError("index_lock_identity_changed")
             if not _is_stale_zero_index_lock(lock_id, min_age_seconds=min_age_seconds):
                 raise RuntimeError("index_lock_not_stale")
-            lease_prefix = "index_lock" if hidden else None
-            if _walk_and_stamp_tree(worktree_path, lease_prefix=lease_prefix) != before_stamps["worktree"]:
-                raise RuntimeError("index_lock_worktree_changed")
-            if (
-                _walk_and_stamp_tree(
-                    index.parent, lease_prefix=lease_prefix, skip=(lock, index),
-                ) != before_stamps["gitdir"]
-                or _gitdir_ref_stamp(index.parent) != before_ref_stamp
-            ):
-                raise RuntimeError("index_lock_candidate_changed")
             if any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leases):
                 raise RuntimeError("index_lock_in_use: lease break requested")
-            # Re-verify authority and identity immediately after F_GETLEASE before moving
-            # the path so a replacement or authority drift is rejected without touching `lock`.
+            # Re-verify authority and identity immediately after F_GETLEASE before checking
+            # the tree watch and moving `lock`, so replacement or authority drift fails first.
             if _authorize_state_only(authorize, head) != authority:
                 raise RuntimeError("index_lock_authority_changed")
             if (
@@ -1869,6 +2078,15 @@ def _recover_stale_zero_index_lock(
                 or not os.path.samestat(os.fstat(leases[1]), index.lstat())
             ):
                 raise RuntimeError("index_lock_identity_changed")
+            tree_watch.assert_unchanged()
+            if _gitdir_ref_stamp(index.parent) != before_ref_stamp:
+                raise RuntimeError("index_lock_candidate_changed")
+
+            def verify_release_watch(hold_dir_name: str, lock_name: str) -> None:
+                tree_watch.assert_unchanged(allowed_release_events=(hold_dir_name, lock_name))
+                if _gitdir_ref_stamp(index.parent) != before_ref_stamp:
+                    raise RuntimeError("index_lock_candidate_changed")
+
             _release_verified_stale_lock(
                 lock=lock,
                 index=index,
@@ -1877,6 +2095,7 @@ def _recover_stale_zero_index_lock(
                 index_id=index_id,
                 min_age_seconds=min_age_seconds,
                 verify_authority=lambda: _authorize_state_only(authorize, head) == authority,
+                verify_watch=verify_release_watch,
             )
     _fsync_directory(index.parent)
     return "stale_zero_index_lock_removed"

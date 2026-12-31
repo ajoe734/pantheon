@@ -40,38 +40,64 @@
     "New helper _recover_stale_zero_index_lock runs only from _refresh_reused_worker_worktree when classification == 'clean', allow_index_split_repair is True (REASON_REVIEW_READY), and the lock is a regular, non-symlink, single-link, euid-owned 0-byte file aged past min_age_seconds with base_relation in {'contains_base', 'diverged'}.",
     "Unexpired 0-byte locks fail closed with 'index_lock_no_parent_split: lock_not_stale' (preserving the existing index_lock_no_parent_split prefix).",
     "Before unlinking, _recover_stale_zero_index_lock enforces existing _review_index_authority (canonical review state, delivery binding, lease match / failed identical reviewer retry, and _review_competing_writer_refusal), _check_index_users (process scan plus persistent F_WRLCK kernel leases on worktree/gitdir/lock/index), _check_visible_index (env overrides, hidden flags, submodules), no unmerged entries, _index_matches_parent(HEAD), core.filemode=true clean porcelain status, and _check_index_operation.",
-    "Inside the final ExitStack, _check_index_users collects sorted tree lstat stamps (via _walk_and_stamp_tree, reused by _lease_every_file) while taking persistent F_WRLCK leases on lock/index, followed by _gitdir_ref_stamp, the 4th authorize(head), strict _check_stale_lock_clean_state(worktree_path, index=index, head=head, index_copy=private_index), private_index identity, and the single post-status lock_stat=None _scan_process_users(prefix='index_lock'). The redundant 2nd real-index clean check, pre-status scan, and unconditional 3rd F_SETLEASE walk are removed; tree re-leasing runs only when hidden=True (non-dumpable/extra-cap bystander).",
-    "P1 fix (zero-subprocess authority and checkout stability gate through release): _review_index_authority and authorize_index_lock accept verify_git: bool = True (called via _authorize_state_only with verify_git=False after the final process scan, skipping only git subprocesses while keeping all canonical task/binding/lease/event/worker/_review_competing_writer_refusal checks). Between the final live-process scan and os.rename(lock, moved), _recover_stale_zero_index_lock verifies state-only authority, _check_index_operation, lock/index identity + samestat, staleness, worktree/gitdir tree stamps and _gitdir_ref_stamp, F_GETLEASE break check, and a post-F_GETLEASE state-only authority + identity/samestat recheck; _release_verified_stale_lock also verifies authority via verify_authority right before moved.unlink(), restoring moved with unchanged inode on drift.",
-    "P1 fix (_release_verified_stale_lock): atomically renames lock into a private mkdtemp hold dir (stale-lock-* inside index.parent), re-verifies (dev, ino, size, mtime_ns, mode) with moved_id[4] >= lock_id[4] (accounting for Linux rename ctime update) and os.path.samestat(os.fstat(leases[0]), moved_stat), re-verifies index identity/lease, staleness, authority (verify_authority), git ops, and F_GETLEASE, unlinks only the moved stale inode, verifies lock does not exist afterwards, and restores moved in finally via os.link(moved, lock, follow_symlinks=False) + os.unlink(moved) (or os.rename for directories) before rmdir(hold_dir) so live/closed/symlink replacements and authority-drift refusals preserve the original inode and an open writer's fstat(fd).st_nlink never drops to 0.",
+    "Inside the final ExitStack, _ScopedTreeWatch installs an ExitStack-scoped Linux inotify watcher (IN_NONBLOCK | IN_CLOEXEC, IN_ONLYDIR | IN_DONT_FOLLOW mutation mask excluding IN_OPEN/IN_ACCESS/IN_CLOSE_NOWRITE, plus file watches on st_nlink > 1 regular files) inside _check_index_users (Walk #2) strictly before os.scandir reads each directory, while taking persistent F_WRLCK leases on lock/index, followed by _gitdir_ref_stamp, the 4th authorize(head), strict _check_stale_lock_clean_state(worktree_path, index=index, head=head, index_copy=private_index), private_index identity, and the single post-status lock_stat=None _scan_process_users(prefix='index_lock'). Walk #3 is eliminated completely (3 -> 2 full-tree walks inside _recover_stale_zero_index_lock; 0 full-tree walks after the final _scan_process_users when hidden=False). If hidden=True (non-dumpable/extra-cap bystander), _recover_stale_zero_index_lock re-leases and immediately re-scans processes before the zero-walk checks.",
+    "P1 fix (zero-subprocess, zero-walk authority and tree-watch stability gate through release): _review_index_authority and authorize_index_lock accept verify_git: bool = True (called via _authorize_state_only with verify_git=False after the final process scan, skipping only git subprocesses while keeping all canonical task/binding/lease/event/worker/_review_competing_writer_refusal checks). Between the final live-process scan and os.rename(lock, moved), _recover_stale_zero_index_lock runs only O(1) zero-subprocess/zero-walk checks: state-only authority, _check_index_operation, lock/index identity + samestat, staleness, F_GETLEASE break check, post-F_GETLEASE state-only authority + identity/samestat recheck, tree_watch.assert_unchanged(), and _gitdir_ref_stamp. _release_verified_stale_lock also verifies authority (verify_authority) and tree_watch + ref stamp (verify_watch allowing at most 1 hold-dir IN_CREATE|IN_ISDIR and 1 lock IN_MOVED_FROM in gitdir root) right before moved.unlink(), restoring moved with unchanged inode on drift.",
+    "P1 fix (_release_verified_stale_lock): atomically renames lock into a private mkdtemp hold dir (stale-lock-* inside index.parent), re-verifies (dev, ino, size, mtime_ns, mode) with moved_id[4] >= lock_id[4] (accounting for Linux rename ctime update) and os.path.samestat(os.fstat(leases[0]), moved_stat), re-verifies index identity/lease, staleness, authority (verify_authority), git ops, F_GETLEASE, and verify_watch, unlinks only the moved stale inode, verifies lock does not exist afterwards, and restores moved in finally via os.link(moved, lock, follow_symlinks=False) + os.unlink(moved) (or os.rename for directories) before rmdir(hold_dir) so live/closed/symlink replacements and authority/watch-drift refusals preserve the original inode and an open writer's fstat(fd).st_nlink never drops to 0.",
     "P1/P2 clean-state & postcondition hardening: snapshots index bytes into a temporary private_index outside worktree_path/index.parent before the second ExitStack and calls shared helper _check_stale_lock_clean_state(..., index_copy=private_index) (passing optional index= to _check_visible_index, _check_submodules non-recursively, _index_matches_parent, ls-files -u, and core.filemode=true status --porcelain --ignore-submodules=none --untracked-files=all) after the second _check_index_users, 4th _review_index_authority, and final _scan_process_users so worktree edits, untracked files, or mode changes (even with core.filemode=false) introduced at any of those hooks fail closed with index_lock_worktree_changed while the stale lock and lease stay intact. After release, _refresh_reused_worker_worktree enforces an equally strict postcondition checking lock absence, index identity, clean status, branch symbolic-ref, and _check_stale_lock_clean_state(worktree_path, index=index, head=head).",
     "RC4 test fixture fix: RecoveryCurrentbaseDeliveryTests.test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities now runs the shell child with cwd='/' and waits for user-space 'ready' output before scanning /proc (Actions job 163819389576 root cause: O_CLOEXEC errpipe closes before Linux create_elf_tables populates /proc/<pid>/cmdline, leaving args == [b'']). _scan_process_users production guards and all 5 subtests/refusal assertions remain unchanged.",
     "Returns 'stale_zero_index_lock_removed' and keeps HEAD pinned to the exact review delivery without attempting a fast-forward merge or creating any archive directory.",
     "P1 fix (Git external-path, symlink+.. resolution, and HEAD.lock detection): _extract_cmdline_path_candidates returns (candidates, effective_base) without collapsing '..' via os.path.normpath before physical symlink resolution (including cumulative -C bases and absolute -C bases in pass 1), and parses --git-dir=<path>, --work-tree=<path>, separate --git-dir/--work-tree, -C<path> / -C <path>, and raw args; _scan_process_users normalizes/realpath-resolves roots and joins relative GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE against both effective_base and cwd without pre-normalizing so symlink+.. forms (e.g. current/../<gitdir.name>) resolve physically via refers(..., resolve_symlinks=True), while preserving the non-dumpable capability-proof guard and allowing unrelated symlink+.. repos; _check_index_operation also refuses HEAD.lock as index_lock_git_operation_in_progress.",
-    "Non-empty locks, symlinks, hardlinks, active leases/workers/PIDs, unexpired lease_expires_at, foreign leases/events, live processes (including external --git-dir=/--work-tree=/-C/GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE, symlink+.. paths, and late git processes started during private-index status), non-dumpable git processes, in-progress git ops (including HEAD.lock), scratch-only or dirty trees, mode-only changes, hidden index flags, dirty submodules, behind_base, owner dispatches, late inode replacements (including during final authorize), late authority/worktree mutations after private-index status or final process scan or before release rename, lease breaks, authority drift, and unlink errors all fail closed."
+    "Non-empty locks, symlinks, hardlinks, active leases/workers/PIDs, unexpired lease_expires_at, foreign leases/events, live processes (including external --git-dir=/--work-tree=/-C/GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE, symlink+.. paths, late git processes started during private-index status, and mid-walk git update-ref transactions in 6,500-ignored-file trees), non-dumpable git processes, in-progress git ops (including HEAD.lock), scratch-only or dirty trees, mode-only changes, hidden index flags, dirty submodules, behind_base, owner dispatches, late inode replacements (including during final authorize), late authority/worktree mutations (including mid-walk writes to already-scanned tracked or ignored files, writes via pre-existing external hardlinks, and mutations right before release rename), inotify ENOSPC/Q_OVERFLOW fail-closed errors, lease breaks, authority drift, and unlink errors all fail closed."
   ],
+  "scan_and_resource_measurements": {
+    "before_7c4a40ec": {
+      "worktree_walks_in_recover": 3,
+      "gitdir_walks_in_recover": 3,
+      "full_tree_walks_after_final_process_scan": 1
+    },
+    "after_this_head": {
+      "worktree_walks_in_recover": 2,
+      "gitdir_walks_in_recover": 2,
+      "full_tree_walks_after_final_process_scan_hidden_false": 0,
+      "hidden_true_behavior": "Re-leases worktree/gitdir and immediately re-runs _scan_process_users before zero-walk checks."
+    },
+    "pantheon_worktree_readonly_probe": {
+      "entries": { "worktree": 25808, "worktree_dirs": 5002, "gitdir": 10, "gitdir_dirs": 2 },
+      "walk_watch_ms": 1450.6,
+      "assert_unchanged_ms": 0.226,
+      "transient_resources": "1 inotify fd (IN_NONBLOCK|IN_CLOEXEC) + 5004 watch descriptors",
+      "fd_counts": { "before": 6, "during": 7, "after": 6, "leaked": 0 }
+    },
+    "bulk_6500_ignored_files_test": {
+      "worktree_walks": 2,
+      "gitdir_walks": 2,
+      "fd_delta_on_success_and_refusal": 0,
+      "persistent_watchers_services_schedules_or_config": 0
+    }
+  },
   "validation": {
     "py_compile": {
       "command": "$PANTHEON_PY -m py_compile .orchestrator/rewrite/worker_workspace.py .orchestrator/rewrite/test_worker_workspace.py",
       "exit_code": 0
     },
     "focused_review_and_rc4": {
-      "command": "timeout 420 $PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"ReviewIndexLockTests or test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities or test_process_exiting_during_the_scan_is_not_a_user\" --tb=short",
-      "result": "46 passed, 233 deselected, 133 subtests passed in 376.77s (0:06:16)",
+      "command": "timeout 540 $PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"ReviewIndexLockTests or test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities or test_process_exiting_during_the_scan_is_not_a_user\" --tb=short",
+      "result": "48 passed, 233 deselected, 142 subtests passed in 229.28s (0:03:49)",
       "exit_code": 0
     },
     "module_and_clean_retry": {
-      "command": "timeout 120 $PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"WorkerWorkspaceModuleTests or RecoveryWorktreeCleanRetryTests\" --tb=short",
-      "result": "10 passed, 269 deselected, 4 subtests passed in 46.39s",
+      "command": "timeout 180 $PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"WorkerWorkspaceModuleTests or RecoveryWorktreeCleanRetryTests\" --tb=short",
+      "result": "10 passed, 271 deselected, 4 subtests passed in 49.71s",
       "exit_code": 0
     },
     "host_storage_and_worker_recovery": {
       "command": "timeout 120 $PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py --tb=short",
-      "result": "36 passed, 112 subtests passed in 19.97s",
+      "result": "36 passed, 112 subtests passed in 8.45s",
       "exit_code": 0
     },
     "supervisor_workspace": {
       "command": "timeout 300 $PANTHEON_PY -m pytest -q .orchestrator/test_supervisor.py -k \"LostLeaseWorkspaceRecoveryTests or LostLeaseWorktreeRecoveryEligibilityTests or CrossRepositoryWorkerWorkspaceTests\" --tb=short",
-      "result": "31 passed, 493 deselected, 27 subtests passed in 117.56s (0:01:57)",
+      "result": "31 passed, 493 deselected, 27 subtests passed in 140.78s (0:02:20)",
       "exit_code": 0
     },
     "runtime_mirror_guard": {
@@ -91,14 +117,14 @@
     "new_recurring_jobs": 0,
     "new_emitters": 0,
     "new_persistent_writers": 0,
-    "notes": "Only unlinks an existing confirmed-stale 0-byte index.lock file in the linked worktree gitdir via a transient mkdtemp hold dir (stale-lock-*) and snapshots index into a transient $TMPDIR dir (stale-lock-idx-*), both cleaned up before returning. Creates no archive directory, cache, queue, table, or persistent file. Reuses the existing worker_worktree_refreshed activity log entry. docs/operations/storage-manifest.json is unchanged."
+    "notes": "Only unlinks an existing confirmed-stale 0-byte index.lock file in the linked worktree gitdir via a transient mkdtemp hold dir (stale-lock-*), snapshots index into a transient $TMPDIR dir (stale-lock-idx-*), and holds one transient ExitStack-scoped Linux inotify fd (IN_NONBLOCK|IN_CLOEXEC) with directory watches and st_nlink>1 file watches; all transient resources are cleaned up/closed before returning. Creates no archive directory, cache, queue, table, persistent watcher, service, schedule, config, or persistent file. Reuses the existing worker_worktree_refreshed activity log entry. docs/operations/storage-manifest.json is unchanged."
   },
   "limits": [
     "Source-level proof only. The live Supervisor runtime is unchanged until the governed runtime promotion process promotes the merged commit.",
-    "Process and lease checks rely on Linux /proc visibility for the Supervisor euid and F_SETLEASE(F_WRLCK) kernel lease support, matching DEV-FIX-EE94F995ACA5847D.",
+    "Process, lease, and tree-watch checks rely on Linux /proc visibility for the Supervisor euid, F_SETLEASE(F_WRLCK) kernel lease support, and Linux inotify (inotify_init1/inotify_add_watch); ENOSPC/overflow/unavailable watch states fail closed.",
     "Only applies to authorized review dispatches (allow_index_split_repair=True) with a matching prior owner lease or failed identical reviewer retry lease; owner dispatches and non-clean trees remain refused."
   ],
   "residual_findings": [
-    "Out of scope (parent-split archive recovery from DEV-FIX-51F0EDBD8F8E03ED / PR #9519): _restore_reused_index_split in .orchestrator/rewrite/worker_workspace.py:1727-1732 still performs stat-then-unlink (_index_identity(lock) != lock_id followed by lock.unlink()) rather than moving into a private hold and unlinking the verified moved inode. Not modified here; flagged for follow-up under the owning RC4 class."
+    "Out of scope (parent-split archive recovery from DEV-FIX-51F0EDBD8F8E03ED / PR #9519): _restore_reused_index_split in .orchestrator/rewrite/worker_workspace.py:2170-2173 still performs stat-then-unlink (_index_identity(lock) != lock_id followed by lock.unlink()) rather than moving into a private hold and unlinking the verified moved inode. Not modified here; flagged for follow-up under the owning RC4 class."
   ]
 }

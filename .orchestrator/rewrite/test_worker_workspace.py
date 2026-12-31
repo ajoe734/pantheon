@@ -1093,6 +1093,30 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
                     self._assert_changed_head_retry_rejected(binding)
 
 
+_SCANDIR_AUDIT_CALLBACKS: list = []
+_SCANDIR_AUDIT_HOOK_INSTALLED = False
+
+
+def _register_scandir_audit_callback(callback):
+    global _SCANDIR_AUDIT_HOOK_INSTALLED
+    if not _SCANDIR_AUDIT_HOOK_INSTALLED:
+        def _dispatch(event, args):
+            if event != "os.scandir":
+                return
+            for cb in list(_SCANDIR_AUDIT_CALLBACKS):
+                cb(args)
+        sys.addaudithook(_dispatch)
+        _SCANDIR_AUDIT_HOOK_INSTALLED = True
+    _SCANDIR_AUDIT_CALLBACKS.append(callback)
+
+
+def _unregister_scandir_audit_callback(callback):
+    try:
+        _SCANDIR_AUDIT_CALLBACKS.remove(callback)
+    except ValueError:
+        pass
+
+
 class ReviewIndexLockTests(unittest.TestCase):
     """Real linked index, canonical delivery, and the supervisor lease entry."""
 
@@ -3179,6 +3203,455 @@ class ReviewIndexLockTests(unittest.TestCase):
                 finally:
                     self.leases[self.task["id"]].pop("active", None)
                     self.source.write_bytes(orig_source)
+
+    @staticmethod
+    def _fd_count() -> int:
+        return len(list(Path("/proc/self/fd").iterdir()))
+
+    def _info_exclude_path(self) -> Path:
+        raw = Path(self.git("rev-parse", "--git-path", "info/exclude"))
+        return raw if raw.is_absolute() else (self.workspace / raw)
+
+    def _populate_bulk_ignored(self, count: int = 6500) -> Path:
+        exclude = self._info_exclude_path()
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+        if "bulk_ignored/\n" not in existing:
+            exclude.write_text(existing + "bulk_ignored/\n", encoding="utf-8")
+        bulk_dir = self.workspace / "bulk_ignored"
+        bulk_dir.mkdir(exist_ok=True)
+        for i in range(count):
+            (bulk_dir / f"f{i:04d}.tmp").write_bytes(b"x")
+        return bulk_dir
+
+    def test_stale_zero_index_lock_refuses_mid_walk_git_and_already_scanned_write_with_6500_ignored_files(self):
+        bulk_dir = self._populate_bulk_ignored(6500)
+        gitdir = self.index.parent
+        orig_source = self.source.read_bytes()
+        ignored_root_file = self.workspace / "root_ignored.log"
+        gitignore = self.workspace / ".gitignore"
+        orig_gitignore = gitignore.read_bytes() if gitignore.exists() else None
+        real_walk = self.module._walk_and_stamp_tree
+        real_recover = self.module._recover_stale_zero_index_lock
+
+        def count_walks_during_recover(fn):
+            counts = {"worktree": 0, "gitdir": 0, "in_recover": False, "max_watches": 0}
+            wt_resolved = self.workspace.resolve()
+            gd_resolved = gitdir.resolve()
+
+            def wrapped_recover(*args, **kwargs):
+                counts["in_recover"] = True
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    counts["in_recover"] = False
+
+            def wrapped_walk(top, *args, **kwargs):
+                resolved = Path(top).resolve()
+                if counts["in_recover"]:
+                    if resolved == wt_resolved:
+                        counts["worktree"] += 1
+                    elif resolved == gd_resolved:
+                        counts["gitdir"] += 1
+                result = real_walk(top, *args, **kwargs)
+                watch = kwargs.get("watch")
+                if watch is not None and watch.watch_count > counts["max_watches"]:
+                    counts["max_watches"] = watch.watch_count
+                return result
+
+            return counts, wrapped_recover, wrapped_walk
+
+        for label, cmd, cwd in (
+            ("mid_walk_git_in_worktree", ["git", "update-ref", "--stdin"], self.workspace),
+            ("mid_walk_git_external_git_dir", ["git", f"--git-dir={gitdir}", "update-ref", "--stdin"], "/"),
+        ):
+            with self.subTest(label):
+                info = self._setup_clean_zero_lock()
+                orig_lock_ino = info.st_ino
+                aged = self._aged_time_ns(info, 4560)
+                prior_lease = dict(self.leases[self.task["id"]])
+                fd_before = self._fd_count()
+                walk_state = {"in_recover": False, "wt_walk": 0, "fired": False, "ready_line": ""}
+                wt_resolved = self.workspace.resolve()
+                bulk_str = str(bulk_dir)
+                tx_holder: dict[str, subprocess.Popen | None] = {"proc": None}
+
+                def on_scandir(args):
+                    if walk_state["fired"] or not walk_state["in_recover"] or walk_state["wt_walk"] != 2:
+                        return
+                    raw_path = args[0] if args else None
+                    if raw_path is None:
+                        return
+                    try:
+                        path_str = os.fsdecode(raw_path)
+                    except TypeError:
+                        return
+                    if path_str != bulk_str:
+                        return
+                    walk_state["fired"] = True
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=cwd,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    tx_holder["proc"] = proc
+                    proc.stdin.write("start\n")
+                    proc.stdin.flush()
+                    walk_state["ready_line"] = proc.stdout.readline().strip()
+
+                def wrapped_recover(*args, **kwargs):
+                    walk_state["in_recover"] = True
+                    try:
+                        return real_recover(*args, **kwargs)
+                    finally:
+                        walk_state["in_recover"] = False
+
+                def wrapped_walk(top, *args, **kwargs):
+                    if walk_state["in_recover"] and Path(top).resolve() == wt_resolved:
+                        walk_state["wt_walk"] += 1
+                    return real_walk(top, *args, **kwargs)
+
+                _register_scandir_audit_callback(on_scandir)
+                try:
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                            mock.patch.object(self.module, "_recover_stale_zero_index_lock", wrapped_recover), \
+                            mock.patch.object(self.module, "_walk_and_stamp_tree", wrapped_walk):
+                        ok, error, request = self.prepare()
+                    fd_after = self._fd_count()
+                    self.assertTrue(walk_state["fired"])
+                    self.assertEqual(walk_state["ready_line"], "start: ok")
+                    self.assertFalse(ok, error)
+                    self.assertIn("index_lock_in_use", error)
+                    self.assertNotIn("live_process", error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                    self.assertTrue(self.lock.exists())
+                    self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                    self.assertEqual(self.lock.read_bytes(), b"")
+                    self.assertEqual(self.index.read_bytes(), self.original)
+                    self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+                    self.assertEqual(fd_after, fd_before + 3)
+                finally:
+                    _unregister_scandir_audit_callback(on_scandir)
+                    proc = tx_holder["proc"]
+                    if proc is not None:
+                        try:
+                            if proc.poll() is None:
+                                proc.stdin.write("abort\n")
+                                proc.stdin.flush()
+                                abort_line = proc.stdout.readline().strip()
+                                _, stderr = proc.communicate(timeout=5)
+                                self.assertEqual(abort_line, "abort: ok", stderr)
+                                self.assertEqual(proc.returncode, 0, stderr)
+                            else:
+                                proc.communicate(timeout=5)
+                        except Exception:
+                            proc.kill()
+                            proc.communicate(timeout=5)
+                            raise
+                self.assertEqual(self._fd_count(), fd_before)
+
+        with self.subTest("mid_walk_write_already_scanned_guide"):
+            info = self._setup_clean_zero_lock()
+            orig_lock_ino = info.st_ino
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            fd_before = self._fd_count()
+            walk_state = {"in_recover": False, "wt_walk": 0, "fired": False}
+            wt_resolved = self.workspace.resolve()
+            bulk_str = str(bulk_dir)
+            writers: list[subprocess.Popen] = []
+
+            def on_scandir(args):
+                if walk_state["fired"] or not walk_state["in_recover"] or walk_state["wt_walk"] != 2:
+                    return
+                raw_path = args[0] if args else None
+                if raw_path is None:
+                    return
+                try:
+                    path_str = os.fsdecode(raw_path)
+                except TypeError:
+                    return
+                if path_str != bulk_str:
+                    return
+                walk_state["fired"] = True
+                writers.append(subprocess.Popen(
+                    [sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b'mid-walk write\\n')",
+                     str(self.source)],
+                    cwd="/",
+                ))
+
+            def wrapped_recover(*args, **kwargs):
+                walk_state["in_recover"] = True
+                try:
+                    return real_recover(*args, **kwargs)
+                finally:
+                    walk_state["in_recover"] = False
+
+            def wrapped_walk(top, *args, **kwargs):
+                if walk_state["in_recover"] and Path(top).resolve() == wt_resolved:
+                    walk_state["wt_walk"] += 1
+                return real_walk(top, *args, **kwargs)
+
+            _register_scandir_audit_callback(on_scandir)
+            try:
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                        mock.patch.object(self.module, "_recover_stale_zero_index_lock", wrapped_recover), \
+                        mock.patch.object(self.module, "_walk_and_stamp_tree", wrapped_walk):
+                    ok, error, request = self.prepare()
+                for proc in writers:
+                    proc.wait(timeout=5)
+                fd_after = self._fd_count()
+                self.assertTrue(walk_state["fired"])
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_worktree_changed", error)
+                self.assertNotIn("index_lock_postcondition_failed", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                self.assertTrue(self.lock.exists())
+                self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                self.assertEqual(self.lock.read_bytes(), b"")
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(self.source.read_bytes(), b"mid-walk write\n")
+                self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+                self.assertEqual(fd_after, fd_before)
+            finally:
+                _unregister_scandir_audit_callback(on_scandir)
+                for proc in writers:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                self.source.write_bytes(orig_source)
+
+        with self.subTest("mid_walk_write_already_scanned_ignored_file"):
+            ignored_root_file.write_bytes(b"ignored-before\n")
+            exclude = self._info_exclude_path()
+            exclude.write_text(exclude.read_text(encoding="utf-8") + "root_ignored.log\n", encoding="utf-8")
+            info = self._setup_clean_zero_lock()
+            orig_lock_ino = info.st_ino
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            fd_before = self._fd_count()
+            walk_state = {"in_recover": False, "wt_walk": 0, "fired": False}
+            wt_resolved = self.workspace.resolve()
+            bulk_str = str(bulk_dir)
+            writers: list[subprocess.Popen] = []
+
+            def on_scandir(args):
+                if walk_state["fired"] or not walk_state["in_recover"] or walk_state["wt_walk"] != 2:
+                    return
+                raw_path = args[0] if args else None
+                if raw_path is None:
+                    return
+                try:
+                    path_str = os.fsdecode(raw_path)
+                except TypeError:
+                    return
+                if path_str != bulk_str:
+                    return
+                walk_state["fired"] = True
+                writers.append(subprocess.Popen(
+                    [sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b'ignored-after\\n')",
+                     str(ignored_root_file)],
+                    cwd="/",
+                ))
+
+            def wrapped_recover(*args, **kwargs):
+                walk_state["in_recover"] = True
+                try:
+                    return real_recover(*args, **kwargs)
+                finally:
+                    walk_state["in_recover"] = False
+
+            def wrapped_walk(top, *args, **kwargs):
+                if walk_state["in_recover"] and Path(top).resolve() == wt_resolved:
+                    walk_state["wt_walk"] += 1
+                return real_walk(top, *args, **kwargs)
+
+            _register_scandir_audit_callback(on_scandir)
+            try:
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                        mock.patch.object(self.module, "_recover_stale_zero_index_lock", wrapped_recover), \
+                        mock.patch.object(self.module, "_walk_and_stamp_tree", wrapped_walk):
+                    ok, error, request = self.prepare()
+                for proc in writers:
+                    proc.wait(timeout=5)
+                fd_after = self._fd_count()
+                self.assertTrue(walk_state["fired"])
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_worktree_changed", error)
+                self.assertNotIn("index_lock_postcondition_failed", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                self.assertTrue(self.lock.exists())
+                self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                self.assertEqual(self.lock.read_bytes(), b"")
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(ignored_root_file.read_bytes(), b"ignored-after\n")
+                self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+                self.assertEqual(fd_after, fd_before)
+            finally:
+                _unregister_scandir_audit_callback(on_scandir)
+                for proc in writers:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                ignored_root_file.unlink(missing_ok=True)
+                if orig_gitignore is not None:
+                    gitignore.write_bytes(orig_gitignore)
+
+        with self.subTest("positive_control_scan_count_and_fd_release"):
+            info = self._setup_clean_zero_lock()
+            aged = self._aged_time_ns(info, 4560)
+            fd_before = self._fd_count()
+            counts, wrapped_recover, wrapped_walk = count_walks_during_recover(real_recover)
+            with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                    mock.patch.object(self.module, "_recover_stale_zero_index_lock", wrapped_recover), \
+                    mock.patch.object(self.module, "_walk_and_stamp_tree", wrapped_walk):
+                ok, error, request = self.prepare()
+            fd_after = self._fd_count()
+            self.assertTrue(ok, error)
+            self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+            self.assertFalse(self.lock.exists())
+            self.assertEqual(self.index.read_bytes(), self.original)
+            self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+            self.assertEqual(counts["worktree"], 2)
+            self.assertEqual(counts["gitdir"], 2)
+            self.assertGreater(counts["max_watches"], 0)
+            self.assertEqual(fd_after, fd_before)
+            self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+
+    def test_stale_zero_index_lock_tree_watch_release_mutation_hardlink_and_fail_closed(self):
+        orig_source = self.source.read_bytes()
+        gitdir = self.index.parent
+
+        with self.subTest("before_release_rename_tracked_edit"):
+            info = self._setup_clean_zero_lock()
+            orig_lock_ino = info.st_ino
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            fd_before = self._fd_count()
+            real_rename = os.rename
+            state = {"fired": 0}
+
+            def wrapped_rename(src, dst, *args, **kwargs):
+                if Path(src) == self.lock and state["fired"] == 0:
+                    state["fired"] += 1
+                    self.source.write_bytes(b"edit before release rename\n")
+                return real_rename(src, dst, *args, **kwargs)
+
+            try:
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                        mock.patch.object(self.module.os, "rename", wrapped_rename):
+                    ok, error, request = self.prepare()
+                self.assertEqual(state["fired"], 1)
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_worktree_changed", error)
+                self.assertNotIn("index_lock_postcondition_failed", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                self.assertTrue(self.lock.exists())
+                self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                self.assertEqual(self.lock.read_bytes(), b"")
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+                self.assertEqual(self._fd_count(), fd_before)
+            finally:
+                self.source.write_bytes(orig_source)
+
+        with self.subTest("external_hardlink_write_after_private_status"):
+            ext_link = self.root / "guide-ext-hardlink"
+            os.link(self.source, ext_link)
+            info = self._setup_clean_zero_lock()
+            orig_lock_ino = info.st_ino
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            fd_before = self._fd_count()
+            real_index_git = self.module._index_git
+            state = {"fired": 0}
+
+            def wrapped_index_git(worktree, *args, **kwargs):
+                result = real_index_git(worktree, *args, **kwargs)
+                if kwargs.get("index") is not None and "status" in args and state["fired"] == 0:
+                    state["fired"] += 1
+                    ext_link.write_bytes(b"written via external hardlink\n")
+                return result
+
+            try:
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                        mock.patch.object(self.module, "_index_git", wrapped_index_git):
+                    ok, error, request = self.prepare()
+                self.assertEqual(state["fired"], 1)
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_worktree_changed", error)
+                self.assertNotIn("index_lock_postcondition_failed", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                self.assertTrue(self.lock.exists())
+                self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                self.assertEqual(self.lock.read_bytes(), b"")
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+                self.assertEqual(self._fd_count(), fd_before)
+            finally:
+                ext_link.unlink(missing_ok=True)
+                self.source.write_bytes(orig_source)
+
+        with self.subTest("inotify_enospc_fail_closed"):
+            info = self._setup_clean_zero_lock()
+            orig_lock_ino = info.st_ino
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            fd_before = self._fd_count()
+
+            class _FakeLibc:
+                def inotify_init1(self, flags):
+                    return real_libc.inotify_init1(flags)
+
+                def inotify_add_watch(self, fd, path, mask):
+                    ctypes.set_errno(errno.ENOSPC)
+                    return -1
+
+            import ctypes, errno
+            real_libc = self.module._inotify_libc()
+            with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                    mock.patch.object(self.module, "_inotify_libc", return_value=_FakeLibc()):
+                ok, error, request = self.prepare()
+            self.assertFalse(ok, error)
+            self.assertIn("index_lock_watch_unavailable", error)
+            self.assertNotIn("workspace_path", request.metadata)
+            self.assertEqual(self.leases[self.task["id"]], prior_lease)
+            self.assertTrue(self.lock.exists())
+            self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+            self.assertEqual(self.lock.read_bytes(), b"")
+            self.assertEqual(self.index.read_bytes(), self.original)
+            self.assertEqual(self._fd_count(), fd_before)
+
+        with self.subTest("inotify_q_overflow_fail_closed"):
+            info = self._setup_clean_zero_lock()
+            orig_lock_ino = info.st_ino
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            fd_before = self._fd_count()
+
+            def fake_drain(self_watch):
+                return [(-1, self.module._IN_Q_OVERFLOW, b"")]
+
+            with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                    mock.patch.object(self.module._ScopedTreeWatch, "_drain_events", fake_drain):
+                ok, error, request = self.prepare()
+            self.assertFalse(ok, error)
+            self.assertIn("index_lock_worktree_changed", error)
+            self.assertNotIn("workspace_path", request.metadata)
+            self.assertEqual(self.leases[self.task["id"]], prior_lease)
+            self.assertTrue(self.lock.exists())
+            self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+            self.assertEqual(self.lock.read_bytes(), b"")
+            self.assertEqual(self.index.read_bytes(), self.original)
+            self.assertEqual(self._fd_count(), fd_before)
 
 
 class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
