@@ -1,0 +1,85 @@
+{
+  "task_id": "BFF-RANKING-TENANT-WITHOUT-HEADER-20261231",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "recorded_at": "2026-12-31",
+  "scope": "Local functional verification only. Hosted verification belongs to the operator acceptance task.",
+  "incident": {
+    "work_package": "RC2 WP2.1/WP2.3",
+    "source": "Task brief, Root 52903116833 and 52685981233",
+    "regression": "The owner read middleware sets selected_tenant from X-Tenant-Id. A headerless operator with one tenant lost all three paused ledger summaries before ranking. Exclusion evidence also had an independent header-only guard."
+  },
+  "change": "_pm12_exclusion_telemetry_refs delegates both tenant and binding checks to _pm12_summary_owned_by_row. With authorization, verified_caller_tenant resolves or rejects the selection. Verification failures return false. Only callers without authorization use selected_tenant directly. The runtime, binding lineage, time window, rank and eligibility rules are unchanged.",
+  "selected_tenant_audit": {
+    "base": "a3f7bedd114c17b8930de976a4f147e1abeff475",
+    "missing_header_changed_answer": {
+      "10709 _pm12_exclusion_telemetry_refs": "Suppressed all exclusion references even for verified callers. Removed redundant precheck. Each candidate must still pass the ownership predicate.",
+      "10739 _pm12_summary_owned_by_row": "Disowned the paused ledger and removed P&L. Resolve the caller's verified tenant like _pulse_operator_scope."
+    },
+    "missing_header_does_not_change_answer_for_same_authorized_tenant": {
+      "2609 _routed_strategy_counts_by_persona": "Request cache key for strategy counts only.",
+      "2641 _fleet_capital_bindings": "Request cache key for capital bindings only.",
+      "2663 _fleet_runtime_bindings": "Request cache key for runtime bindings only.",
+      "2681 _fleet_telemetry_summaries": "Request cache key for telemetry lists only.",
+      "2692 _fleet_persona_league_with_defaults": "Request cache key for league defaults only.",
+      "2703 _fleet_capital_pools_with_defaults": "Request cache key for pool defaults only.",
+      "2713 _fleet_incidents": "Request cache key for incidents only.",
+      "2723 _fleet_evolution_decisions": "Request cache key for evolution decisions only.",
+      "8042 _retrieve_canonical_persona_memory": "Outside ranking. Already calls bound_tenant with the caller credential.",
+      "10532 _pm12_persona_league_rows_shared": "Snapshot key also includes the tenant argument and caller digest. A missing header separates cache entries. The tenant argument filters the directory.",
+      "13898 _persona_fleet_shared_payload": "Snapshot key also includes tenant argument, caller digest and viewer. Cache reuse can differ. The underlying quarter projection uses the corrected ownership predicate."
+    }
+  },
+  "functional_evidence": {
+    "fixture": "Local 2026-Q4 replay on the existing Dec 29 TWSE fixture. PaperExecutionAlgorithm fills, emitted P&L samples and RuntimeSummaryProjectionStore produce three flat books with current bindings and lineage. Ended monitoring sessions, market_input_stale, no resumption. Tenant tenant-dev, last_known_at 05:29:46Z and threshold_seconds 90.",
+    "request": "GET /bff/management/quarterly-ranking?quarter=2026-Q4&page_size=200 via FastAPI TestClient and OwnerReadContextMiddleware. One tenant-scoped stub operator with and without X-Tenant-Id. The helper no longer seeds selected_tenant.",
+    "items": "Both requests returned identical full items. Each had one degraded telemetry-summary:rt-<persona_id> reference and exclusions inactive_runtime, ended_session, degraded_telemetry. The unchanged ranking_evidence passed, including the existing scalars and history-only cases.",
+    "pnl": {
+      "close-a": 16661.592196,
+      "close-b": 1905.277125,
+      "close-c": -588.754687
+    },
+    "isolation": "Other tenant received zero items. With a disallowed header or a role-only stub token plus matching header, every paused row had null P&L and no evidence. Existing wrong tenant, wrong binding and conflicting lineage cases now use middleware.",
+    "additional_local_checks": "With a valid explicit header and fixed fixture clock, compared complete data.items under both functions from a3f7bedd11 and the new code, clearing caches and recreating the store for each run. Identical league (3 rows), league rankings (overall and pnl blocks), persona fleet (3), human inbox (1 readiness blocker from close-a metadata), quarterly ranking (3). A malformed stub token received HTTP 403. Direct ranking item checks through middleware confirmed all three internal rows retained P&L and evidence with a selected tenant and no authorization, and none without either, with an invalid token, or with a different tenant's token and the fixture tenant header.",
+    "existing_assertions": "No existing assertion was changed or removed. The default close request now names its sole tenant in the stub credential. The probe and middleware are unchanged."
+  },
+  "validation": {
+    "environment": "VENV_ROOT=$(mktemp -d) && PY=$(python3 scripts/dev/provision_python_distribution.py --venv-dir \"$VENV_ROOT/venv\" --quiet --print-python)",
+    "variables": "B=services/control-plane/bff; T=$B/tests/test_bff_pm12_persona_league.py",
+    "focused": "timeout 90 \"$PY\" -m pytest -q \"$T\" -k 'close_pause_ranking_with_and_without or close_pause_ranking_rejects or close_pause_satisfies_unchanged' --tb=short --disable-warnings",
+    "before": "Exit 1 on unmodified service. Three cases failed in ranking_evidence at probe line 188. The role-only token with a header retained P&L in the fourth case.",
+    "after": "Exit 0, 4 passed.",
+    "rebased_on": "0f32facd0d94f86f5f57798e4e12985802f43192. The service and test blobs match the initial anchor.",
+    "initial_batch": {
+      "command": "timeout 420 \"$PY\" -m pytest -q --tb=short --disable-warnings \"$T\" \"$B/tests\"/{test_persona_league_concurrent_read,test_quarterly_rank_ledger_gaps,test_quarterly_ranking_read_latency,test_bff_b3_persona_fleet,test_persona_fleet_shared_read,test_bff_b3_human_inbox,test_human_inbox_persona_readiness_cost}.py",
+      "outcome": "Exited 124 at 420s. Not counted."
+    },
+    "collect": "timeout 90 \"$PY\" -m pytest --collect-only -q \"$T\" \"$B/tests\"/{test_persona_league_concurrent_read,test_quarterly_rank_ledger_gaps,test_quarterly_ranking_read_latency,test_bff_b3_persona_fleet,test_persona_fleet_shared_read,test_bff_b3_human_inbox,test_human_inbox_persona_readiness_cost}.py --disable-warnings > \"$TMPDIR/collection\"",
+    "batching": "995 unique node IDs collected. Run the first 707 (PM12) in three round-robin groups, the 207 test_bff_b3_persona_fleet.py nodes in two round-robin groups, and the remaining 81 together. The combined sorted node IDs matched collection exactly. Each group used its own mktemp directory as TMPDIR.",
+    "batch_command": "timeout 480 \"$PY\" -m pytest -p no:cacheprovider -q -rs --tb=short --disable-warnings \"${node_ids[@]}\"",
+    "results": {
+      "league": [
+        "236 passed",
+        "236 passed",
+        "235 passed"
+      ],
+      "fleet": [
+        "104 passed",
+        "103 passed"
+      ],
+      "adjacent": "80 passed, 1 skipped (opt-in LEAGUE_BENCH measurement)",
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "total": "994 passed, 1 skipped"
+    }
+  },
+  "runtime_budget": "Read-only change. No new or changed recurring jobs, emitters, caches or persistent writers.",
+  "manifest_sync_required": false,
+  "residual_findings": []
+}
