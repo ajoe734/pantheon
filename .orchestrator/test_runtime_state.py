@@ -1511,3 +1511,256 @@ class RetiredPathFenceResolutionTests(unittest.TestCase):
                 runtime_state._resolve_runtime_source_leaf(cfg, "state_file"),
                 orch / "state.json",
             )
+
+
+class WorkerWorktreesCacheValidationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name)
+        self.state_path = self.root / "state.json"
+        self.config = {"paths": {"state_file": str(self.state_path)}}
+
+    def _base_v2(self) -> dict[str, object]:
+        return {
+            "version": 2,
+            "workers": {},
+            "queue": {"version": 2, "events": {}},
+        }
+
+    def test_rejects_non_dict_worker_worktrees_leases_and_entries_preserving_file(self) -> None:
+        non_dict_values = (
+            ("null", None),
+            ("list", []),
+            ("str", "bad"),
+            ("int", 123),
+            ("bool_true", True),
+            ("bool_false", False),
+        )
+        layers = (
+            (
+                "worker_worktrees",
+                lambda value: {**self._base_v2(), "worker_worktrees": value},
+                "runtime cache worker_worktrees must be an object",
+            ),
+            (
+                "leases",
+                lambda value: {**self._base_v2(), "worker_worktrees": {"leases": value}},
+                "runtime cache worker_worktrees.leases must be an object",
+            ),
+            (
+                "lease_entry",
+                lambda value: {**self._base_v2(), "worker_worktrees": {"leases": {"TASK-1": value}}},
+                "runtime cache worker_worktrees lease TASK-1 is not an object",
+            ),
+        )
+        for layer_name, build_payload, expected_msg in layers:
+            for type_name, bad_value in non_dict_values:
+                with self.subTest(layer=layer_name, value_type=type_name):
+                    payload = build_payload(bad_value)
+                    with self.assertRaisesRegex(
+                        runtime_state.RuntimeStateSchemaError,
+                        expected_msg,
+                    ):
+                        runtime_state.normalize_v2_runtime_cache(payload)
+
+                    before_bytes = (
+                        json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+                    ).encode("utf-8")
+                    self.state_path.write_bytes(before_bytes)
+
+                    with self.assertRaisesRegex(
+                        runtime_state.RuntimeStateSchemaError,
+                        expected_msg,
+                    ):
+                        runtime_state.load_runtime_state(self.config)
+                    self.assertEqual(self.state_path.read_bytes(), before_bytes)
+
+                    with self.assertRaisesRegex(
+                        runtime_state.RuntimeStateSchemaError,
+                        expected_msg,
+                    ):
+                        runtime_state.load_runtime_state_snapshot(self.config)
+                    self.assertEqual(self.state_path.read_bytes(), before_bytes)
+
+                    entered = False
+                    with self.assertRaisesRegex(
+                        runtime_state.RuntimeStateSchemaError,
+                        expected_msg,
+                    ):
+                        with runtime_state.runtime_state_update(self.config):
+                            entered = True
+                    self.assertFalse(entered)
+                    self.assertEqual(self.state_path.read_bytes(), before_bytes)
+
+    def test_save_and_in_lock_mutation_reject_malformed_worktrees_without_overwriting(self) -> None:
+        valid = runtime_state.default_state()
+        valid["worker_worktrees"]["leases"]["TASK-KEEP"] = {
+            "task_id": "TASK-KEEP",
+            "branch": "task/TASK-KEEP",
+        }
+        runtime_state.save_runtime_state(self.config, valid)
+        before_bytes = self.state_path.read_bytes()
+
+        cases = (
+            ("worker_worktrees", lambda s: s.__setitem__("worker_worktrees", [])),
+            ("leases", lambda s: s["worker_worktrees"].__setitem__("leases", "bad")),
+            ("lease_entry", lambda s: s["worker_worktrees"]["leases"].__setitem__("TASK-BAD", 7)),
+        )
+        for label, mutate in cases:
+            with self.subTest(label=label):
+                candidate = json.loads(before_bytes.decode("utf-8"))
+                mutate(candidate)
+                with self.assertRaises(runtime_state.RuntimeStateSchemaError):
+                    runtime_state.save_runtime_state(self.config, candidate)
+                self.assertEqual(self.state_path.read_bytes(), before_bytes)
+
+                with self.assertRaises(runtime_state.RuntimeStateSchemaError):
+                    with runtime_state.runtime_state_update(self.config) as current:
+                        mutate(current)
+                self.assertEqual(self.state_path.read_bytes(), before_bytes)
+
+    def test_allows_first_start_omitted_optional_fields_and_empty_leases(self) -> None:
+        # First start (missing state.json).
+        self.assertFalse(self.state_path.exists())
+        self.assertEqual(
+            runtime_state.load_runtime_state_snapshot(self.config)["worker_worktrees"],
+            {"leases": {}},
+        )
+        self.assertEqual(
+            runtime_state.load_runtime_state(self.config)["worker_worktrees"],
+            {"leases": {}},
+        )
+        with runtime_state.runtime_state_update(self.config) as state:
+            self.assertEqual(state["worker_worktrees"], {"leases": {}})
+        self.assertEqual(
+            runtime_state.load_runtime_state(self.config)["worker_worktrees"],
+            {"leases": {}},
+        )
+
+        # Omitted worker_worktrees, empty dict, sibling meta without leases, and empty leases dict.
+        cases = (
+            ("omitted_worker_worktrees", self._base_v2(), {"leases": {}}),
+            (
+                "empty_worker_worktrees",
+                {**self._base_v2(), "worker_worktrees": {}},
+                {"leases": {}},
+            ),
+            (
+                "sibling_meta_omitted_leases",
+                {**self._base_v2(), "worker_worktrees": {"legacy_meta": "keep"}},
+                {"legacy_meta": "keep", "leases": {}},
+            ),
+            (
+                "empty_leases_dict",
+                {**self._base_v2(), "worker_worktrees": {"leases": {}}},
+                {"leases": {}},
+            ),
+        )
+        for label, payload, expected in cases:
+            with self.subTest(label=label):
+                self.state_path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+                self.assertEqual(
+                    runtime_state.load_runtime_state_snapshot(self.config)["worker_worktrees"],
+                    expected,
+                )
+                self.assertEqual(
+                    runtime_state.load_runtime_state(self.config)["worker_worktrees"],
+                    expected,
+                )
+                with runtime_state.runtime_state_update(self.config) as state:
+                    self.assertEqual(state["worker_worktrees"], expected)
+                    state["supervisor"]["pid"] = 100
+                self.assertEqual(
+                    runtime_state.load_runtime_state(self.config)["worker_worktrees"],
+                    expected,
+                )
+
+    def test_preserves_legacy_minimal_and_modern_v2_leases_across_reload_and_update(self) -> None:
+        leases = {
+            "TASK-EMPTY": {},
+            "TASK-MIN": {"task_id": "TASK-MIN"},
+            "TASK-LEGACY-1": {
+                "task_id": "TASK-LEGACY-1",
+                "branch": "task/TASK-LEGACY-1",
+                "path": "/tmp/wt/legacy-1",
+                "last_used_at": "2026-05-17T16:00:00Z",
+            },
+            "TASK-MODERN": {
+                "task_id": "TASK-MODERN",
+                "workspace_task_id": "TASK-MODERN",
+                "branch": "task/TASK-MODERN",
+                "path": "/tmp/wt/modern",
+                "status_root": str(self.root),
+                "source_root": "/repo/pantheon",
+                "repository_id": "pantheon",
+                "base_ref": "origin/dev",
+                "base_sha": "a" * 40,
+                "last_queue_event_id": "evt-modern",
+                "last_target_agent": "Antigravity",
+                "last_used_at": "2026-12-31T07:00:00Z",
+                "wip_resume": {"archive": "kept"},
+                "prelaunch_admission": {"ok": True},
+                "recovery_receipt_id": "rcpt-modern",
+            },
+        }
+        payload = {
+            "version": 2,
+            "workers": {
+                "run-modern": {
+                    "run_id": "run-modern",
+                    "task_id": "TASK-MODERN",
+                    "queue_event_id": "evt-modern",
+                    "status": "running",
+                }
+            },
+            "queue": {
+                "version": 2,
+                "events": {
+                    "evt-modern": {
+                        "intent": {"event_id": "evt-modern", "task_id": "TASK-MODERN"},
+                        "status": "started",
+                    }
+                },
+            },
+            "worker_worktrees": {"leases": leases},
+        }
+        self.state_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+        self.assertEqual(
+            runtime_state.load_runtime_state_snapshot(self.config)["worker_worktrees"]["leases"],
+            leases,
+        )
+        loaded = runtime_state.load_runtime_state(self.config)
+        self.assertEqual(loaded["worker_worktrees"]["leases"], leases)
+        self.assertIn("run-modern", loaded["workers"])
+
+        with runtime_state.runtime_state_update(self.config) as state:
+            state["supervisor"]["pid"] = 999
+        reloaded = runtime_state.load_runtime_state(self.config)
+        self.assertEqual(reloaded["supervisor"]["pid"], 999)
+        self.assertEqual(reloaded["worker_worktrees"]["leases"], leases)
+        self.assertIn("run-modern", reloaded["workers"])
+
+        runtime_state.save_runtime_state(self.config, reloaded)
+        self.assertEqual(
+            runtime_state.load_runtime_state(self.config)["worker_worktrees"]["leases"],
+            leases,
+        )
+
+    def test_ordinary_restart_fails_closed_while_direct_replacement_still_rebuilds(self) -> None:
+        corrupt = {**self._base_v2(), "worker_worktrees": None}
+        before_bytes = (json.dumps(corrupt) + "\n").encode("utf-8")
+        self.state_path.write_bytes(before_bytes)
+
+        with self.assertRaises(runtime_state.RuntimeStateSchemaError):
+            runtime_state.load_runtime_state(self.config)
+        with self.assertRaises(runtime_state.RuntimeStateSchemaError):
+            with runtime_state.runtime_state_update(self.config):
+                self.fail("runtime_state_update must not enter body on malformed cache")
+        self.assertEqual(self.state_path.read_bytes(), before_bytes)
+
+        runtime_state.save_runtime_state(self.config, runtime_state.default_state())
+        rebuilt = runtime_state.load_runtime_state(self.config)
+        self.assertEqual(rebuilt["worker_worktrees"], {"leases": {}})
+        self.assertEqual(rebuilt["version"], 2)
