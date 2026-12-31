@@ -534,6 +534,8 @@ def verify_card_artifact_identity(entry: Mapping[str, Any], artifact: Mapping[st
     lineage.source_strategy_spec_id, governed binding symbols/refs, and the full
     type-sensitive canonical JSON of the compiler-derived artifact must match.
     """
+    if not isinstance(artifact, Mapping):
+        raise CardAdmissionError("card_identity_inputs_missing")
     raw_sid = entry.get("strategy_id")
     if not isinstance(raw_sid, str) or not raw_sid.strip() or raw_sid != raw_sid.strip():
         raise CardAdmissionError("card_identity_strategy_id_missing")

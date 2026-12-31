@@ -425,3 +425,19 @@ def test_card_without_rule_or_binding_stays_research_only_draft_with_reason(card
     assert meta["card_wiring"] == {"status": "research_only_draft", "reason": reason}
     assert "strategy_artifact" not in meta and "backtest_dataset" not in meta
     assert meta["hypothesis_card"]["claim"] == "c"
+
+
+@pytest.mark.parametrize("frequency", ["1d", "5m"])
+def test_card_keeps_the_binding_symbols_and_only_a_non_default_frequency(frequency) -> None:
+    binding = {"dataset_id": "gmd-x", "symbols": ["2330.TW", "2317.TW"], "bar_frequency": frequency}
+    rule = _rule()
+    if frequency != "1d":  # an intraday rule must read the intraday dataset
+        rule["strategy_logic"]["inputs"][0]["dataset"] = f"tw_price_{frequency}"
+    meta = StrategySpecConversionService(dataset_binding=binding).convert_seed(
+        _card_seed({**_CARD, "factor_rule_v1": rule}), source_records=[_paper_source()],
+        evidence_items=[_paper_item()]).strategy_spec.metadata
+    stored = meta["backtest_dataset"]
+    assert stored["symbols"] == binding["symbols"]
+    assert meta["strategy_artifact"]["parameters"]["bar_frequency"] == frequency
+    # "1d" stays implicit so drafts already written for it still compare equal on a source replay.
+    assert stored.get("bar_frequency") == (None if frequency == "1d" else frequency)
