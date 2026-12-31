@@ -8809,3 +8809,378 @@ def test_steady_posture_reports_a_bounded_posture_left_on_source_ingest(tmp_path
     )
     proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
     assert proc.stdout.strip() == "bounded_posture_present", proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# DEV-ROOT-BFF-SEARCH-START-ORDER-20261231 regression suite
+# ---------------------------------------------------------------------------
+
+def _search_start_order_compose_deps(services: dict[str, object], name: str) -> dict[str, dict[str, object]]:
+    svc = services.get(name)
+    if not isinstance(svc, dict):
+        return {}
+    raw = svc.get("depends_on") or {}
+    if isinstance(raw, list):
+        return {item: {"condition": "service_started"} for item in raw}
+    if isinstance(raw, dict):
+        return {k: (v if isinstance(v, dict) else {}) for k, v in raw.items()}
+    return {}
+
+
+def _search_start_order_transitive_deps(services: dict[str, object], root: str) -> set[str]:
+    visited: set[str] = set()
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        for dep in _search_start_order_compose_deps(services, cur):
+            if dep not in visited:
+                visited.add(dep)
+                stack.append(dep)
+    return visited
+
+
+def _extract_deploy_shell_fn(source: str, name: str) -> str:
+    start = source.index(f"\n{name}() {{\n") + 1
+    end = source.index("\n}\n", start) + 3
+    return source[start:end]
+
+
+def _run_search_prestart_harness(
+    tmp_path: Path,
+    compose_payload: dict[str, object],
+    *,
+    acked: bool = True,
+    wait_fail: bool = False,
+    wait_timeout: str | None = None,
+) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
+    source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    root_case = source.split("\n  root)\n", 1)[1].split("\n  bff)\n", 1)[0]
+    snippet_start = root_case.index("    # Phase 3: Rollout persistent root runtime.\n")
+    snippet_end = root_case.index('      || rollback_dev_bff_on_failure "docker_compose_up"\n') + len(
+        '      || rollback_dev_bff_on_failure "docker_compose_up"\n'
+    )
+    snippet = root_case[snippet_start:snippet_end]
+
+    events_file = tmp_path / "compose_events.jsonl"
+    compose_json_file = tmp_path / "compose_config.json"
+    override_file = tmp_path / "candidate-images.override.json"
+    compose_json_file.write_text(json.dumps(compose_payload), encoding="utf-8")
+    override_file.write_text("{}", encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    docker_stub = bin_dir / "docker"
+    docker_stub.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+events_path = Path({str(events_file)!r})
+compose_path = Path({str(compose_json_file)!r})
+wait_fail = {wait_fail!r}
+
+with events_path.open("a", encoding="utf-8") as handle:
+    handle.write(json.dumps({{"argv": args, "env": dict(os.environ)}}) + "\\n")
+
+if "config" in args and "--format" in args and "json" in args:
+    sys.stdout.write(compose_path.read_text(encoding="utf-8"))
+    sys.exit(0)
+if "up" in args and "--wait" in args and wait_fail:
+    sys.exit(1)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    docker_stub.chmod(0o755)
+
+    helpers = "\n".join(
+        _extract_deploy_shell_fn(source, fn)
+        for fn in (
+            "memory_llm_bridge_env",
+            "with_dev_bff_runtime_env",
+            "run_dev_candidate_compose",
+            "prepare_dev_root_search_dependency",
+        )
+    )
+    harness = f"""set -euo pipefail
+info() {{ echo "[info] $*"; }}
+error() {{ echo "[error] $*" >&2; exit 1; }}
+cleanup_stale_compose_replacement_containers() {{ echo "[cleanup]"; }}
+validate_dev_candidate_override() {{ return 0; }}
+rollback_dev_bff_on_failure() {{ echo "ROLLBACK:$1" >&2; exit 42; }}
+{helpers}
+{snippet}
+echo "[root-rollout-complete]"
+"""
+    env: dict[str, str] = {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(tmp_path),
+        "PANTHEON_DEPLOY_SHA": "a" * 40,
+        "PANTHEON_DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED": "false",
+        "PANTHEON_DEV_MEMORY_LLM_BRIDGE_ENABLED": "false",
+        "DEV_CANDIDATE_RECEIPT_ACKED": "true" if acked else "false",
+        "PANTHEON_DEV_ARTIFACT_CANDIDATE_IMAGE_OVERRIDE_PATH": str(override_file),
+        "PANTHEON_DEV_COMPOSE_PROFILES": "root,dev-paper-principals",
+        "PANTHEON_EXTERNAL_EGRESS": "allowlist",
+        "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS": "collector.invalid",
+        "SOURCE_INGEST_CONTROLLER_MODE": "reconcile_only",
+        "SOURCE_INGEST_CONTROLLER_TRUTH_LEVEL": "scheduled_tick",
+        "SOURCE_INGEST_CONTROLLER_MAX_TICKS": "0",
+        "SOURCE_INGEST_CONTROLLER_RESTART_POLICY": "unless-stopped",
+        "SOURCE_INGEST_CONTROLLER_FORCE_CONNECTOR_IDS": "",
+        "SOURCE_INGEST_CONTROLLER_EXCLUSIVE_CONNECTOR_IDS": "",
+        "SOURCE_INGEST_SCHEDULER_MAX_CONCURRENCY": "1",
+        "SOURCE_INGEST_MAX_RECORDS": "100",
+        "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS": "2330.TW",
+        "PANTHEON_DEV_LIFECYCLE_PROJECTOR_HEALTH_MAX_AGE_SECONDS": "300",
+        "PANTHEON_DEV_BFF_CORS_ORIGINS": "https://app.synthetic.invalid",
+        "PANTHEON_DEV_PAPER_EXPRESSION_LAYER": "off",
+        "PANTHEON_DEV_BFF_AUTH_STUB": "false",
+        "PANTHEON_DEV_BFF_AUTH_MODE": "strict",
+        "PANTHEON_DEV_BFF_JWT_SECRET": "synthetic-jwt-secret",
+        "PANTHEON_DEV_CAPITAL_JWT_SECRET": "synthetic-capital-secret",
+        "PANTHEON_DEV_BFF_JWT_ISSUER": "pantheon-dev",
+        "PANTHEON_DEV_BFF_JWT_AUDIENCE": "bff-operators",
+        "PANTHEON_DEV_BFF_JWKS_URI": "",
+        "PANTHEON_DEV_BFF_OIDC_DISCOVERY_URL": "",
+        "PANTHEON_DEV_BFF_OIDC_ISSUER": "",
+        "PANTHEON_DEV_BFF_OIDC_AUDIENCE": "",
+        "PANTHEON_DEV_BFF_OIDC_CLIENT_ID": "",
+        "PANTHEON_DEV_BFF_OIDC_CLIENT_SECRET": "",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_ID": "viewer",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET": "viewer-secret",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_APPROVER_CLIENT_ID": "approver",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_APPROVER_CLIENT_SECRET": "approver-secret",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_RISK_OWNER_CLIENT_ID": "risk",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_RISK_OWNER_CLIENT_SECRET": "risk-secret",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_OPERATOR_A_CLIENT_ID": "op-a",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_OPERATOR_A_CLIENT_SECRET": "op-a-secret",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_OPERATOR_B_CLIENT_ID": "op-b",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_OPERATOR_B_CLIENT_SECRET": "op-b-secret",
+        "PANTHEON_DEV_BFF_MFA_REQUIRED": "false",
+        "PANTHEON_DEV_BFF_MFA_CLAIMS": "roles",
+        "PANTHEON_DEV_BFF_MFA_VALUES": "true",
+        "PANTHEON_DEV_BFF_REQUIRE_EMAIL_VERIFIED": "true",
+        "PANTHEON_DEV_BFF_ROLE_CLAIMS": "roles",
+        "PANTHEON_DEV_BFF_ROLE_MAP": "",
+        "PANTHEON_DEV_BFF_ROLE_MAP_MODE": "passthrough",
+        "PANTHEON_DEV_BFF_DEFAULT_ROLE": "viewer",
+        "PANTHEON_DEV_BFF_TENANT_ID": "tenant-dev",
+        "PANTHEON_DEV_BFF_ALLOWED_TENANTS": "tenant-dev,pantheon-dev",
+        "PANTHEON_ASSISTANT_KERNEL_ENABLED": "true",
+        "PANTHEON_ASSISTANT_CONTROL_MODE_STORE_PATH": "/data/bff/mode.json",
+        "PANTHEON_ASSISTANT_CONTROL_PASSPHRASE_HASH": "",
+        "PANTHEON_ASSISTANT_CONTROL_IDLE_TTL_SECONDS": "300",
+        "PANTHEON_BFF_STUB_CAPABILITIES": "assistant.kernel.debug",
+        "PANTHEON_OPENCLAW_ADAPTER_SERVICE_TOKEN": "adapter-token",
+        "PANTHEON_OPENCLAW_ADAPTER_SERVICE_AUTH_REQUIRED": "true",
+        "PANTHEON_OPENCLAW_CLAUDE_CODE_OAUTH_TOKEN": "",
+        "PANTHEON_OPENCLAW_ANTHROPIC_API_KEY": "",
+        "PANTHEON_OPENCLAW_ANTHROPIC_WORKSPACE_ID": "",
+        "MANAGEMENT_AI_STORE_BACKEND": "postgres",
+        "MANAGEMENT_AI_STORE_SCHEMA": "management_ai",
+        "MANAGEMENT_AI_DATABASE_URL": "postgresql://localhost/test",
+        "PANTHEON_MGMT_AI_ATTACH_BUCKET": "",
+        "PANTHEON_MGMT_AI_ATTACH_LOCATION": "asia-east1",
+        "RECONCILIATION_DRIFT_STORE_BACKEND": "postgres",
+        "RECONCILIATION_DRIFT_STORE_DSN": "postgresql://pantheon_app:pantheon_app@postgres:5432/pantheon",
+    }
+    if wait_timeout is not None:
+        env["PANTHEON_DEV_SEARCH_PRESTART_WAIT_TIMEOUT_SECONDS"] = wait_timeout
+
+    proc = subprocess.run(["bash", "-c", harness], env=env, capture_output=True, text=True, check=False, timeout=20)
+    events: list[dict[str, object]] = []
+    if events_file.exists():
+        events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return proc, events
+
+
+def test_compose_search_dependency_tree_and_remaining_bff_dependencies() -> None:
+    """Reproduce the early operator-bff replacement condition from real docker-compose.yml."""
+    compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    services = compose_data["services"]
+
+    bff_direct = _search_start_order_compose_deps(services, "operator-bff")
+    bff_transitive = _search_start_order_transitive_deps(services, "operator-bff")
+    assert len(bff_direct) == 25
+    assert sum(1 for cfg in bff_direct.values() if cfg.get("condition") == "service_healthy") == 24
+    assert sum(1 for cfg in bff_direct.values() if cfg.get("condition") == "service_started") == 1
+    assert len(bff_transitive) == 29
+    assert bff_direct["search-svc"].get("condition") == "service_healthy"
+
+    search_transitive = _search_start_order_transitive_deps(services, "search-svc")
+    assert search_transitive == {"postgres", "retrieval-postgres", "source-ingest"}
+    assert "operator-bff" not in search_transitive
+
+    # Document the remaining 22 direct BFF dependencies (outside search-svc tree)
+    # that still run in the subsequent full `up -d` (including reconciliation-drift-svc).
+    remaining_direct = set(bff_direct) - ({"search-svc"} | search_transitive)
+    assert len(remaining_direct) == 22
+    assert "reconciliation-drift-svc" in remaining_direct
+    assert "operator-bff" not in _search_start_order_transitive_deps(services, "reconciliation-drift-svc")
+
+
+def test_root_search_dependency_prestart_order_and_env_parity(tmp_path: Path) -> None:
+    """Root pre-starts candidate search-svc with identical runtime env before full Compose up."""
+    source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    root_case = source.split("\n  root)\n", 1)[1].split("\n  bff)\n", 1)[0]
+    order_markers = [
+        "seal_dev_candidate_images",
+        "bootstrap_dev_lifecycle_projection",
+        "start_dev_paper_principal_issuer",
+        "resolve_bounded_source_refresh_active_symbols",
+        "DEV_PRE_DEPLOY_BFF_SHA=",
+        "# Phase 3: Rollout persistent root runtime.",
+        "with_dev_root_compose_env() {",
+        "cleanup_stale_compose_replacement_containers",
+        "prepare_dev_root_search_dependency",
+        "run_dev_candidate_compose up -d \\\n",
+        "run_dev_candidate_compose up -d --force-recreate --no-deps loop-run-projector-scheduler",
+        "verify_steady_stack_complete",
+    ]
+    positions = [root_case.index(marker) for marker in order_markers]
+    assert positions == sorted(positions), f"Root ordering mismatch: {list(zip(order_markers, positions))}"
+
+    prestart_fn = _extract_deploy_shell_fn(source, "prepare_dev_root_search_dependency")
+    assert "_rsc" not in prestart_fn
+    assert "with_dev_bff_runtime_env" not in prestart_fn
+    assert "with_dev_root_compose_env run_dev_candidate_compose config --format json 2>/dev/null" in prestart_fn
+    assert 'with_dev_root_compose_env run_dev_candidate_compose up -d --wait --wait-timeout "${wt}" search-svc' in prestart_fn
+
+    compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    proc, events = _run_search_prestart_harness(tmp_path, compose_data)
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert "[cleanup]" in proc.stdout
+    assert "[root-rollout-complete]" in proc.stdout
+    assert "pre-starting candidate search-svc and dependencies (postgres,retrieval-postgres,source-ingest)" in proc.stdout
+
+    override_path = str(tmp_path / "candidate-images.override.json")
+    up_events = [ev for ev in events if "up" in ev["argv"]]
+    assert len(up_events) == 2, f"Expected pre-start + full up, got: {[e['argv'] for e in up_events]}"
+    pre_up, full_up = up_events
+    assert pre_up["argv"] == [
+        "compose", "-p", "pantheon", "-f", "docker-compose.yml", "-f", override_path,
+        "up", "-d", "--wait", "--wait-timeout", "660", "search-svc",
+    ]
+    assert "operator-bff" not in pre_up["argv"]
+    assert "--no-deps" not in pre_up["argv"]
+    assert "--force-recreate" not in pre_up["argv"]
+    assert full_up["argv"] == [
+        "compose", "-p", "pantheon", "-f", "docker-compose.yml", "-f", override_path,
+        "up", "-d",
+    ]
+
+    parity_keys = (
+        "COMPOSE_PROFILES",
+        "GIT_SHA",
+        "PANTHEON_ENV",
+        "PANTHEON_EXTERNAL_EGRESS",
+        "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS",
+        "SOURCE_INGEST_CONTROLLER_MODE",
+        "SOURCE_INGEST_CONTROLLER_TRUTH_LEVEL",
+        "SOURCE_INGEST_CONTROLLER_MAX_TICKS",
+        "SOURCE_INGEST_CONTROLLER_RESTART_POLICY",
+        "SOURCE_INGEST_SCHEDULER_MAX_CONCURRENCY",
+        "SOURCE_INGEST_MAX_RECORDS",
+        "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS",
+        "PANTHEON_BFF_JWT_SECRET",
+        "PANTHEON_BFF_JWT_ISSUER",
+        "PANTHEON_BFF_JWT_AUDIENCE",
+        "PANTHEON_PPL_ALLOC_009_DEV_PROOF_ENABLED",
+        "PANTHEON_TJ_E2E_FIXTURE_INGEST_ENABLED",
+    )
+    pre_env = pre_up["env"]
+    full_env = full_up["env"]
+    for key in parity_keys:
+        assert pre_env.get(key) == full_env.get(key), f"Env drift for {key}: {pre_env.get(key)!r} != {full_env.get(key)!r}"
+
+
+def test_root_search_dependency_prestart_failure_rolls_back_without_removing_bff(tmp_path: Path) -> None:
+    """If search-svc fails to reach healthy, fail into original rollback before full up."""
+    compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    proc, events = _run_search_prestart_harness(tmp_path, compose_data, wait_fail=True)
+    assert proc.returncode == 42
+    assert "ROLLBACK:search_dependency_prestart" in proc.stderr
+    assert "[root-rollout-complete]" not in proc.stdout
+    up_events = [ev for ev in events if "up" in ev["argv"]]
+    assert len(up_events) == 1
+    assert up_events[0]["argv"][-1] == "search-svc"
+    assert "operator-bff" not in up_events[0]["argv"]
+
+
+def test_root_search_dependency_prestart_refuses_cycle_to_operator_bff(tmp_path: Path) -> None:
+    """Refuse pre-start before any compose up if search-svc indirectly depends on operator-bff."""
+    cyclic_compose = {
+        "services": {
+            "operator-bff": {"depends_on": {"search-svc": {"condition": "service_healthy"}}},
+            "search-svc": {"depends_on": {"source-ingest": {"condition": "service_healthy"}}},
+            "source-ingest": {"depends_on": {"operator-bff": {"condition": "service_healthy"}}},
+        }
+    }
+    proc, events = _run_search_prestart_harness(tmp_path, cyclic_compose)
+    assert proc.returncode == 42
+    assert "search-svc transitively depends on operator-bff; refusing pre-start" in proc.stderr
+    assert "ROLLBACK:search_dependency_prestart" in proc.stderr
+    assert not any("up" in ev["argv"] for ev in events)
+
+
+def test_root_search_dependency_prestart_requires_candidate_receipt_ack(tmp_path: Path) -> None:
+    """Unacknowledged candidate images fail closed before any docker compose call."""
+    compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    proc, events = _run_search_prestart_harness(tmp_path, compose_data, acked=False)
+    assert proc.returncode == 42
+    assert "ROLLBACK:search_dependency_prestart" in proc.stderr
+    assert events == []
+
+
+@pytest.mark.parametrize("bad_timeout", ["0", "-5", "abc", "1801"])
+def test_root_search_dependency_prestart_rejects_invalid_wait_timeout(tmp_path: Path, bad_timeout: str) -> None:
+    """Invalid wait timeout fails closed before any docker compose call."""
+    compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    proc, events = _run_search_prestart_harness(tmp_path, compose_data, wait_timeout=bad_timeout)
+    assert proc.returncode == 42
+    assert "invalid PANTHEON_DEV_SEARCH_PRESTART_WAIT_TIMEOUT_SECONDS" in proc.stderr
+    assert "ROLLBACK:search_dependency_prestart" in proc.stderr
+    assert events == []
+
+
+@pytest.mark.parametrize("missing_service", ["search-svc", "operator-bff"])
+def test_root_search_dependency_prestart_skips_when_service_absent(tmp_path: Path, missing_service: str) -> None:
+    """If selected profile omits search-svc or operator-bff, skip pre-start and run full up."""
+    reduced = {
+        "services": {
+            "operator-bff": {"depends_on": {"search-svc": {"condition": "service_healthy"}}},
+            "search-svc": {"depends_on": {"postgres": {"condition": "service_healthy"}}},
+            "postgres": {},
+        }
+    }
+    del reduced["services"][missing_service]
+    proc, events = _run_search_prestart_harness(tmp_path, reduced)
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert "search-svc pre-start skipped (service_absent)" in proc.stdout
+    up_events = [ev for ev in events if "up" in ev["argv"]]
+    assert len(up_events) == 1
+    assert up_events[0]["argv"][-2:] == ["up", "-d"]
+
+
+def test_root_search_dependency_stage_map_and_non_root_isolation() -> None:
+    """Stage map names search-svc and non-root modes do not invoke pre-start."""
+    source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    stage_script = (
+        "set -euo pipefail\n"
+        + _extract_deploy_shell_fn(source, "post_up_stage_services")
+        + '\npost_up_stage_services "search_dependency_prestart"\n'
+    )
+    stage_proc = subprocess.run(["bash", "-c", stage_script], capture_output=True, text=True, check=False)
+    assert stage_proc.returncode == 0, stage_proc.stderr
+    assert stage_proc.stdout.strip() == "search-svc"
+
+    bff_case = source.split("\n  bff)\n", 1)[1].split("\n  refresh-only)\n", 1)[0]
+    refresh_case = source.split("\n  refresh-only)\n", 1)[1].split("\n  *)\n", 1)[0]
+    restore_block = source.split(
+        'if [[ "${PANTHEON_DEV_ARTIFACT_RESTORE:-false}" == true || "${PANTHEON_DEV_ARTIFACT_VERIFY:-false}" == true ]]; then',
+        1,
+    )[1].split("\nif [[ \"${PANTHEON_DEPLOY_COMPONENT}\" == refresh-only ]]; then", 1)[0]
+    for name, block in (("bff", bff_case), ("refresh-only", refresh_case), ("artifact-restore/verify", restore_block)):
+        assert "prepare_dev_root_search_dependency" not in block, f"{name} must not call pre-start"
