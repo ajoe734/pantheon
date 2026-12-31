@@ -4,7 +4,7 @@
   "owner": "Codex",
   "reviewer": "Claude",
   "register_class": "RC2 market data refresh",
-  "base": "995c15d752527910e0cdacc39667b0b537fbe19b",
+  "base": "99cf359217898622ab25413bb51bfe5c2559dfa3",
   "repairs_pr": 9453,
   "scope": "Functional verification only. The tests reconstruct the supplied December row distributions locally. No hosted data inspection, deployment or hosted acceptance was performed.",
   "acceptance": {
@@ -14,9 +14,22 @@
     "4": "The same market shape refuses the repeat, one-session lead, 155/1321 current balances, 126 one-sided mismatches, 584/1320 overlap and 1321 comparisons for 1320 rows. After removing 66 historical blank matches, 1129/1254 passes and 1128/1254 fails. Sparse anchors and invalid nonnumeric values retain their refusal tests.",
     "5": "test_twse_default_chain_stores_two_dateless_sessions_after_legacy_batch uses chip_profile_provider with its default lookup and MarketDataStorageWriter in an isolated keyed_only store. Only the 12/30 seed has its chain populated with legacy counts. The 12/31 and 01/04 sessions are inferred, persisted and read back with 1154/100 and 1254/0 respectively.",
     "6": "Production changes are confined to margin_chain_claim_error and verify_margin_session_chain. TWSE alone handles shared blanks specially. The 0.90 ratio, 0.50 overlap threshold, replay and Last-Modified checks and TPEx rules are unchanged.",
-    "7": "No existing test or assertion was changed. All new tests are appended."
+    "7": "No existing test or assertion was changed. All new tests are appended.",
+    "review_repair": "Only verified TWSE chains record uncomparable_count. Readback uses the writer's denominator. A first current balance does not add a comparison, and a one-sided mismatch is never subtracted as a historical match. Legacy chains without the count retain the existing inference, including both r24 refusals. An unshared blank still costs a comparison. Invalid counts are refused.",
+    "runtime_budget": "The existing keyed margin partition gains one integer in the TWSE session proof. The proposed manifest update below preserves its daily byte cap, cadence and retention."
   },
   "verification": [
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_tw_official_chip_full_market.py -k twse_revisions_at_threshold --tb=short",
+      "base_with_new_test": "48843c364d",
+      "exit": 1,
+      "result": "All three writes passed at 1129/1254. The first lookup rejected one and six first balances as extra uncomparable rows and discounted six one-sided mismatches to 1123/1248."
+    },
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_tw_official_chip_full_market.py -k twse_revisions_at_threshold --tb=short",
+      "exit": 0,
+      "result": "3 passed. Both lookups read 1320 rows for 12/31. The adapter then matched 1255, 1260 and 1254 symbols respectively for 01/04 and all three sessions were stored and read back."
+    },
     {
       "command": "python -m pytest -q services/source_ingestion/tests/test_tw_official_chip_full_market.py -k twse_default_chain_stores_two_dateless_sessions --tb=short",
       "base_with_new_test": "995c15d752",
@@ -26,7 +39,7 @@
     {
       "command": "python -m pytest -q services/source_ingestion/tests/test_{chip_publication_schedule,tw_margin_session_chain_wired,tw_official_chip_full_market,provider_adapter_chip_session_and_bounds,controller_worker_dlq_backlog}.py --tb=short",
       "exit": 0,
-      "result": "533 passed, one Starlette TestClient deprecation warning"
+      "result": "537 passed, one Starlette TestClient deprecation warning"
     },
     {
       "command": "python -m pytest -q scripts/test_dev_tw_market_refresh.py -k 'margin or r7_preserved_keyed_partition' --tb=short",
@@ -34,8 +47,27 @@
       "result": "82 passed, 572 deselected"
     }
   ],
-  "runtime": "Only in-memory evidence validation changes. No writer, schedule, storage layout, record fields, row limits or retention policy changed.",
-  "manifest_sync_required": false,
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "proposed_manifest_entry": {
+      "name": "keyed/tw_margin_short_balance partitions (official TWSE + TPEx daily rows)",
+      "owner": "market-data domain / source_ingestion",
+      "kind": "jsonl",
+      "writer": "MarketDataStorageWriter.write_run via KeyedDatasetStore.write_records",
+      "pattern": "keyed/tw_margin_short_balance/date=YYYY-MM-DD/part-g*.jsonl.gz",
+      "cadence": "Existing ingestion runs, one partition per trading day. No extra runs or files.",
+      "count_at_hosted_scale": "Existing manifest estimate of 2250 TWSE plus TPEx rows, one part and one date manifest per trading day. About 1321 TWSE rows gain the count.",
+      "size": "Existing estimate of 440000 bytes gzip per combined day. The three local TWSE-only 1320-row 12/31 parts measured 129320, 129318 and 129237 bytes gzip after the change, up 41, 36 and 37 bytes respectively from the regression run.",
+      "growth_per_day": "Estimated 0.44 MB gzip per trading day plus the compressed field. Each compact JSON chain gains 23 to 26 bytes before compression at 1321 rows, at most 34346 bytes for one copy per row.",
+      "cap": "1000000 compressed bytes per partition. Oversize generations are rejected before publication. No global cap under dry-run retention.",
+      "retention": "2555 calendar days with pin protection. About 1750 trading partitions at the cap would be 1.75 GB plus manifests and pinned history when deletion is active.",
+      "cleanup": "KeyedDatasetStore removes superseded parts on manifest swap. services/source_ingestion/retention.py expires unpinned partitions only in delete mode. The repository default dry_run does not expire dates.",
+      "bound_proof": {
+        "file": "services/source_ingestion/daily_bars_store.py",
+        "contains": "optional=(\"symbol\",), budget=1 * _MB,"
+      }
+    }
+  },
   "residual_findings": [
     {
       "id": "RESIDUAL-MARGIN-STALL-AFTER-MISSING-SESSION",
