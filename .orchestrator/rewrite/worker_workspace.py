@@ -1052,17 +1052,24 @@ def _index_git(worktree: Path, *args: str, index: Path | None = None) -> str:
 
 def _index_matches_parent(
     worktree_path: Path, parent: str, *, index: Path | None = None,
+    regular_paths: list[str] | None = None,
 ) -> bool:
     # Include modes, stage and flags. A clean-looking diff alone misses
     # assume-unchanged, skip-worktree and intent-to-add entries.
     # --format quotes non-ASCII paths even with -z. Parse Git's raw records.
     tree = _index_git(worktree_path, "ls-tree", "-rz", parent)
     expected = []
+    reg_paths: list[str] = []
     for entry in tree.split("\0")[:-1]:
         fields, path = entry.split("\t", 1)
         mode, _, oid = fields.split()
         expected.append(f"H {mode} {oid} 0\t{path}\0")
-    return _index_git(worktree_path, "ls-files", "-v", "--stage", "-z", index=index) == "".join(expected)
+        if regular_paths is not None and mode in ("100644", "100755"):
+            reg_paths.append(path)
+    matched = _index_git(worktree_path, "ls-files", "-v", "--stage", "-z", index=index) == "".join(expected)
+    if matched and regular_paths is not None:
+        regular_paths[:] = reg_paths
+    return matched
 
 
 def _staged_index_split_paths_matching_head(worktree_path: Path, *, locked: bool = False) -> list[str]:
@@ -1439,8 +1446,14 @@ class _ScopedTreeWatch:
         guards.callback(self.close)
         self._worktree_wds: set[int] = set()
         self._gitdir_wds: set[int] = set()
+        self._ref_parent_wds: dict[int, set[bytes]] = {}
         self._gitdir_root_wd: int | None = None
         self._roots: dict[str, tuple[Path, os.stat_result]] = {}
+        self._file_stamps: dict[str, dict[str, tuple[int, ...]]] = {
+            "worktree": {}, "gitdir": {},
+        }
+        self._tracked_stamps: tuple[tuple[str, tuple[int, ...]], ...] = ()
+        self._gitdir_file_stamps: tuple[tuple[str, tuple[int, ...]], ...] = ()
         self.watch_count = 0
 
     def _changed_error(self, bucket: str) -> str:
@@ -1459,7 +1472,7 @@ class _ScopedTreeWatch:
             self._worktree_wds.add(wd)
         else:
             self._gitdir_wds.add(wd)
-        self.watch_count = len(self._worktree_wds | self._gitdir_wds)
+        self.watch_count = len(self._worktree_wds | self._gitdir_wds | self._ref_parent_wds.keys())
         return wd
 
     def watch_root(self, path: Path, *, bucket: str, root_stat: os.stat_result) -> int:
@@ -1480,6 +1493,52 @@ class _ScopedTreeWatch:
 
     def watch_file(self, path: Path, *, bucket: str) -> int:
         return self._add_watch(path, mask=_IN_WATCH_MUTATIONS, bucket=bucket)
+
+    def watch_ref_parent(self, ref_path: Path) -> None:
+        parent = ref_path.parent
+        try:
+            parent_info = parent.lstat()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise RuntimeError("index_lock_candidate_changed") from exc
+        if not stat.S_ISDIR(parent_info.st_mode):
+            return
+        if self._fd < 0:
+            raise RuntimeError("index_lock_watch_unavailable: closed")
+        wd = self._libc.inotify_add_watch(
+            self._fd, os.fsencode(parent), _IN_WATCH_MUTATIONS | _IN_ONLYDIR,
+        )
+        if wd < 0:
+            err = ctypes.get_errno()
+            if err in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise RuntimeError("index_lock_candidate_changed")
+            raise RuntimeError(f"index_lock_watch_unavailable: {os.strerror(err)}")
+        if wd not in self._worktree_wds and wd not in self._gitdir_wds:
+            names = self._ref_parent_wds.setdefault(wd, set())
+            names.add(os.fsencode(ref_path.name))
+            names.add(os.fsencode(ref_path.name + ".lock"))
+        self.watch_count = len(self._worktree_wds | self._gitdir_wds | self._ref_parent_wds.keys())
+
+    def record_file_stamp(self, path: Path, info: os.stat_result, *, bucket: str) -> None:
+        self._file_stamps[bucket][str(path)] = (
+            info.st_dev, info.st_ino, info.st_mode,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink,
+        )
+
+    def pin_tracked_files(self, worktree: Path, tracked_regular_paths: Sequence[str]) -> None:
+        worktree_stamps = self._file_stamps["worktree"]
+        pinned: list[tuple[str, tuple[int, ...]]] = []
+        for rel_path in tracked_regular_paths:
+            full_path = str(worktree / rel_path)
+            stamp = worktree_stamps.get(full_path)
+            if stamp is None:
+                raise RuntimeError("index_lock_worktree_changed")
+            pinned.append((full_path, stamp))
+        self._tracked_stamps = tuple(pinned)
+        self._gitdir_file_stamps = tuple(self._file_stamps["gitdir"].items())
+        self._file_stamps["worktree"].clear()
+        self._file_stamps["gitdir"].clear()
 
     def _drain_events(self) -> list[tuple[int, int, bytes]]:
         events: list[tuple[int, int, bytes]] = []
@@ -1520,8 +1579,6 @@ class _ScopedTreeWatch:
             if not os.path.samestat(current, root_stat):
                 raise RuntimeError(self._changed_error(bucket))
         events = self._drain_events()
-        if not events:
-            return
         allowed_hold = False
         allowed_move = False
         hold_bytes = os.fsencode(allowed_release_events[0]) if allowed_release_events else b""
@@ -1545,9 +1602,35 @@ class _ScopedTreeWatch:
             ):
                 allowed_move = True
                 continue
+            if wd in self._ref_parent_wds:
+                if mask & (_IN_Q_OVERFLOW | _IN_UNMOUNT | _IN_DELETE_SELF | _IN_MOVE_SELF | _IN_IGNORED):
+                    raise RuntimeError("index_lock_candidate_changed")
+                if raw_name in self._ref_parent_wds[wd]:
+                    raise RuntimeError("index_lock_git_operation_in_progress")
+                continue
             if (mask & (_IN_Q_OVERFLOW | _IN_UNMOUNT)) or wd in self._worktree_wds:
                 raise RuntimeError("index_lock_worktree_changed")
             raise RuntimeError("index_lock_candidate_changed")
+        for path_str, expected in self._tracked_stamps:
+            try:
+                info = os.lstat(path_str)
+            except OSError as exc:
+                raise RuntimeError("index_lock_worktree_changed") from exc
+            if (
+                info.st_dev, info.st_ino, info.st_mode,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink,
+            ) != expected:
+                raise RuntimeError("index_lock_worktree_changed")
+        for path_str, expected in self._gitdir_file_stamps:
+            try:
+                info = os.lstat(path_str)
+            except OSError as exc:
+                raise RuntimeError("index_lock_candidate_changed") from exc
+            if (
+                info.st_dev, info.st_ino, info.st_mode,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink,
+            ) != expected:
+                raise RuntimeError("index_lock_candidate_changed")
 
     def close(self) -> None:
         fd = self._fd
@@ -1613,8 +1696,10 @@ def _walk_and_stamp_tree(
                 continue
             if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) in skipped_inodes:
                 continue
-            if watch is not None and watch_bucket is not None and info.st_nlink > 1:
-                watch.watch_file(path, bucket=watch_bucket)
+            if watch is not None and watch_bucket is not None:
+                watch.record_file_stamp(path, info, bucket=watch_bucket)
+                if info.st_nlink > 1:
+                    watch.watch_file(path, bucket=watch_bucket)
             # Another user's read-only file cannot be leased or written.
             if lease_prefix is not None and (
                 info.st_uid == euid or os.access(path, os.W_OK)
@@ -1644,24 +1729,85 @@ def _lease_every_file(
     )
 
 
-def _gitdir_ref_stamp(gitdir: Path) -> tuple[Any, ...]:
-    """Stamp HEAD, packed-refs, and the resolved symbolic ref without running Git."""
-    head_path = gitdir / "HEAD"
-    head_bytes = read_regular_file_bytes(head_path, source="review HEAD")
-    entries: list[Any] = [_path_stamp(head_path), head_bytes]
+def _resolve_gitdir_head_refs(gitdir: Path) -> tuple[Path, tuple[str, ...]]:
+    """Resolve common gitdir and the chain of symbolic refs starting at HEAD."""
+    head_bytes = read_regular_file_bytes(gitdir / "HEAD", source="review HEAD")
     commondir_path = gitdir / "commondir"
     if os.path.lexists(commondir_path):
         rel = read_regular_file_bytes(commondir_path, source="review commondir").decode("utf-8").strip()
+        if not rel:
+            raise RuntimeError("index_lock_candidate_changed")
         common_dir = (gitdir / rel).resolve()
     else:
         common_dir = gitdir.resolve()
-    entries.append(_path_stamp(commondir_path))
-    entries.append(_path_stamp(common_dir / "packed-refs"))
-    head_text = head_bytes.decode("utf-8", "surrogateescape").strip()
-    if head_text.startswith("ref: "):
-        ref_name = head_text[5:].strip()
-        if ref_name and not os.path.isabs(ref_name) and ".." not in Path(ref_name).parts:
-            entries.append(_path_stamp(common_dir / ref_name))
+    refs: list[str] = []
+    seen: set[str] = set()
+    current_bytes = head_bytes
+    for _ in range(8):
+        text = current_bytes.decode("utf-8", "surrogateescape").strip()
+        if not text.startswith("ref: "):
+            break
+        ref_name = text[5:].strip()
+        if (
+            not ref_name
+            or "\0" in ref_name
+            or os.path.isabs(ref_name)
+            or ref_name.startswith("/")
+            or ".." in Path(ref_name).parts
+            or ref_name in seen
+        ):
+            raise RuntimeError("index_lock_candidate_changed")
+        seen.add(ref_name)
+        refs.append(ref_name)
+        ref_path = common_dir / ref_name
+        try:
+            ref_info = ref_path.lstat()
+        except FileNotFoundError:
+            break
+        if not stat.S_ISREG(ref_info.st_mode) or ref_info.st_size > 4096:
+            break
+        current_bytes = read_regular_file_bytes(ref_path, source="review HEAD ref")
+    else:
+        next_text = current_bytes.decode("utf-8", "surrogateescape").strip()
+        if next_text.startswith("ref: "):
+            raise RuntimeError("index_lock_candidate_changed")
+    return common_dir, tuple(refs)
+
+
+def _check_head_ref_lock(gitdir: Path) -> None:
+    """Refuse an active lock on the current branch ref (or symbolic-ref target)."""
+    common_dir, refs = _resolve_gitdir_head_refs(gitdir)
+    resolved_gitdir = gitdir.resolve()
+    for ref_name in refs:
+        candidates = [common_dir / f"{ref_name}.lock"]
+        if resolved_gitdir != common_dir:
+            candidates.append(gitdir / f"{ref_name}.lock")
+        for lock_path in candidates:
+            try:
+                lock_path.lstat()
+            except FileNotFoundError:
+                continue
+            raise RuntimeError(f"index_lock_git_operation_in_progress: {ref_name}.lock")
+
+
+def _gitdir_ref_stamp(gitdir: Path) -> tuple[Any, ...]:
+    """Stamp HEAD, packed-refs, and resolved symbolic refs/locks without running Git."""
+    head_path = gitdir / "HEAD"
+    head_bytes = read_regular_file_bytes(head_path, source="review HEAD")
+    commondir_path = gitdir / "commondir"
+    common_dir, refs = _resolve_gitdir_head_refs(gitdir)
+    resolved_gitdir = gitdir.resolve()
+    entries: list[Any] = [
+        _path_stamp(head_path),
+        head_bytes,
+        _path_stamp(commondir_path),
+        _path_stamp(common_dir / "packed-refs"),
+    ]
+    for ref_name in refs:
+        entries.append(_path_stamp(common_dir / ref_name))
+        entries.append(_path_stamp(common_dir / f"{ref_name}.lock"))
+        if resolved_gitdir != common_dir:
+            entries.append(_path_stamp(gitdir / f"{ref_name}.lock"))
     return tuple(entries)
 
 
@@ -1910,12 +2056,29 @@ def _release_verified_stale_lock(
     index_id: tuple[int, ...],
     min_age_seconds: float,
     verify_authority: Callable[[], bool] | None = None,
+    verify_processes: Callable[[], None] | None = None,
     verify_watch: Callable[[str, str], None] | None = None,
 ) -> None:
     """Move `lock` into a private hold, re-verify identity/leases, and unlink only our stale inode."""
     hold_dir = Path(tempfile.mkdtemp(prefix="stale-lock-", dir=index.parent))
     moved = hold_dir / "index.lock"
     removed = False
+
+    def _is_verified_unused_stale_moved() -> bool:
+        try:
+            current_id = _index_identity(moved)
+            current_stat = moved.lstat()
+            return (
+                (current_id[0], current_id[1], current_id[2], current_id[3], current_id[5])
+                == (lock_id[0], lock_id[1], 0, lock_id[3], lock_id[5])
+                and current_id[4] >= lock_id[4]
+                and os.path.samestat(os.fstat(leases[0]), current_stat)
+                and _is_stale_zero_index_lock(lock_id, min_age_seconds=min_age_seconds)
+                and fcntl.fcntl(leases[0], fcntl.F_GETLEASE) == fcntl.F_WRLCK
+            )
+        except (OSError, RuntimeError):
+            return False
+
     try:
         try:
             os.rename(lock, moved)
@@ -1943,10 +2106,15 @@ def _release_verified_stale_lock(
         if verify_authority is not None and not verify_authority():
             raise RuntimeError("index_lock_authority_changed")
         _check_index_operation(index.parent)
+        _check_head_ref_lock(index.parent)
         if any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leases):
             raise RuntimeError("index_lock_in_use: lease break requested")
+        if verify_processes is not None:
+            verify_processes()
         if verify_watch is not None:
             verify_watch(hold_dir.name, lock.name)
+        if os.path.lexists(lock):
+            raise RuntimeError("index_lock_identity_changed")
         try:
             moved.unlink()
         except OSError as exc:
@@ -1959,6 +2127,11 @@ def _release_verified_stale_lock(
             with suppress(OSError):
                 try:
                     os.link(moved, lock, follow_symlinks=False)
+                except FileExistsError:
+                    # Never overwrite a competing writer's lock; drop moved only
+                    # when it is still our verified, unused, stale 0-byte inode.
+                    if _is_verified_unused_stale_moved():
+                        os.unlink(moved)
                 except PermissionError:
                     if stat.S_ISDIR(moved.lstat().st_mode) and not os.path.lexists(lock):
                         os.rename(moved, lock)
@@ -1976,6 +2149,7 @@ def _check_stale_lock_clean_state(
     index: Path,
     head: str,
     index_copy: Path | None = None,
+    tracked_regular_paths: list[str] | None = None,
 ) -> None:
     if (
         Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()) != index.parent
@@ -1985,7 +2159,9 @@ def _check_stale_lock_clean_state(
     _check_visible_index(worktree_path, index=index_copy)
     if _index_git(worktree_path, "ls-files", "-u", index=index_copy):
         raise RuntimeError("unmerged_index")
-    if not _index_matches_parent(worktree_path, head, index=index_copy):
+    if not _index_matches_parent(
+        worktree_path, head, index=index_copy, regular_paths=tracked_regular_paths,
+    ):
         raise RuntimeError("index_lock_index_not_head")
     if _index_git(
         worktree_path, "-c", "core.filemode=true", "status", "--porcelain",
@@ -1994,6 +2170,7 @@ def _check_stale_lock_clean_state(
     ):
         raise RuntimeError("index_lock_worktree_changed")
     _check_index_operation(index.parent)
+    _check_head_ref_lock(index.parent)
 
 
 def _recover_stale_zero_index_lock(
@@ -2013,6 +2190,7 @@ def _recover_stale_zero_index_lock(
         raise RuntimeError("index_lock_nonempty")
     if not _is_stale_zero_index_lock(lock_id, min_age_seconds=min_age_seconds):
         raise RuntimeError("index_lock_not_stale")
+    _check_head_ref_lock(index.parent)
     lock = index.with_name("index.lock")
 
     authority = authorize(head)
@@ -2035,27 +2213,31 @@ def _recover_stale_zero_index_lock(
                 raise RuntimeError("index_lock_authority_changed")
             tree_watch = _ScopedTreeWatch(guards)
             leases = _check_index_users(worktree_path, index, guards, tree_watch)
+            common_dir, head_refs = _resolve_gitdir_head_refs(index.parent)
+            for ref_name in head_refs:
+                tree_watch.watch_ref_parent(common_dir / ref_name)
+            _check_head_ref_lock(index.parent)
             before_ref_stamp = _gitdir_ref_stamp(index.parent)
             if authorize(head) != authority:
                 raise RuntimeError("index_lock_authority_changed")
             # Revalidate strict clean state on private_index so tracked edits, untracked
             # files, mode changes (even with core.filemode=false), HEAD/gitdir changes,
             # hidden index flags, dirty submodules, or git ops fail closed before release.
+            tracked_regular_paths: list[str] = []
             _check_stale_lock_clean_state(
                 worktree_path, index=index, head=head, index_copy=private_index,
+                tracked_regular_paths=tracked_regular_paths,
             )
+            tree_watch.pin_tracked_files(worktree_path, tracked_regular_paths)
             if _index_identity(private_index) != private_index_id:
                 raise RuntimeError("index_lock_identity_changed")
-            hidden = _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
-            if hidden:
-                _lease_every_file(worktree_path, prefix="index_lock")
-                _lease_every_file(index.parent, prefix="index_lock", skip=(lock, index))
-                _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
-            # Zero-subprocess, zero-walk authority and watch stability gate after the final
-            # live-process scan and strictly before moving `lock`.
+            # Zero-subprocess, zero-walk authority, identity, and lease checks; then run
+            # the final live-process scan strictly after the last pre-rename authority read
+            # (which may block on the TaskStore flock).
             if _authorize_state_only(authorize, head) != authority:
                 raise RuntimeError("index_lock_authority_changed")
             _check_index_operation(index.parent)
+            _check_head_ref_lock(index.parent)
             if (
                 _index_identity(index) != index_id
                 or _index_identity(lock) != lock_id
@@ -2067,8 +2249,8 @@ def _recover_stale_zero_index_lock(
                 raise RuntimeError("index_lock_not_stale")
             if any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leases):
                 raise RuntimeError("index_lock_in_use: lease break requested")
-            # Re-verify authority and identity immediately after F_GETLEASE before checking
-            # the tree watch and moving `lock`, so replacement or authority drift fails first.
+            # Re-verify authority and identity immediately after F_GETLEASE before the
+            # final process scan and tree-watch check so replacement or drift fails first.
             if _authorize_state_only(authorize, head) != authority:
                 raise RuntimeError("index_lock_authority_changed")
             if (
@@ -2078,14 +2260,24 @@ def _recover_stale_zero_index_lock(
                 or not os.path.samestat(os.fstat(leases[1]), index.lstat())
             ):
                 raise RuntimeError("index_lock_identity_changed")
+            hidden = _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
+            if hidden:
+                _lease_every_file(worktree_path, prefix="index_lock")
+                _lease_every_file(index.parent, prefix="index_lock", skip=(lock, index))
+                _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
             tree_watch.assert_unchanged()
+            _check_head_ref_lock(index.parent)
             if _gitdir_ref_stamp(index.parent) != before_ref_stamp:
                 raise RuntimeError("index_lock_candidate_changed")
 
             def verify_release_watch(hold_dir_name: str, lock_name: str) -> None:
                 tree_watch.assert_unchanged(allowed_release_events=(hold_dir_name, lock_name))
+                _check_head_ref_lock(index.parent)
                 if _gitdir_ref_stamp(index.parent) != before_ref_stamp:
                     raise RuntimeError("index_lock_candidate_changed")
+
+            def verify_release_processes() -> None:
+                _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
 
             _release_verified_stale_lock(
                 lock=lock,
@@ -2095,6 +2287,7 @@ def _recover_stale_zero_index_lock(
                 index_id=index_id,
                 min_age_seconds=min_age_seconds,
                 verify_authority=lambda: _authorize_state_only(authorize, head) == authority,
+                verify_processes=verify_release_processes,
                 verify_watch=verify_release_watch,
             )
     _fsync_directory(index.parent)

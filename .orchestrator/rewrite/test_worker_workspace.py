@@ -3653,6 +3653,384 @@ class ReviewIndexLockTests(unittest.TestCase):
             self.assertEqual(self.index.read_bytes(), self.original)
             self.assertEqual(self._fd_count(), fd_before)
 
+    @contextmanager
+    def _git_ref_update_tx(self, ref_name, new_sha, old_sha):
+        proc = subprocess.Popen(
+            ["git", "update-ref", "--stdin"],
+            cwd=self.repo,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            proc.stdin.write(f"start\nupdate {ref_name} {new_sha} {old_sha}\nprepare\n")
+            proc.stdin.flush()
+            self.assertEqual(proc.stdout.readline().strip(), "start: ok")
+            self.assertEqual(proc.stdout.readline().strip(), "prepare: ok")
+            yield proc
+        finally:
+            try:
+                if proc.poll() is None and proc.stdin is not None and not proc.stdin.closed:
+                    proc.stdin.write("abort\n")
+                    proc.stdin.flush()
+                    abort_line = proc.stdout.readline().strip() if proc.stdout is not None else ""
+                    _, stderr = proc.communicate(timeout=5)
+                    self.assertEqual(abort_line, "abort: ok", stderr)
+                    self.assertEqual(proc.returncode, 0, stderr)
+                else:
+                    proc.communicate(timeout=5)
+            except Exception:
+                proc.kill()
+                proc.communicate(timeout=5)
+                raise
+
+    def test_stale_zero_index_lock_refuses_in_progress_current_branch_ref_transaction(self):
+        gitdir = self.index.parent
+        common_dir = Path(self.fixture._git(self.repo, "rev-parse", "--absolute-git-dir"))
+        branch_ref = self.git("symbolic-ref", "HEAD")
+        parent_sha = self.git("rev-parse", "HEAD^")
+        ref_lock = common_dir / f"{branch_ref}.lock"
+
+        with self.subTest("preexisting_same_branch_prepare"):
+            info = self._setup_clean_zero_lock()
+            orig_lock_ino = info.st_ino
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            with self._git_ref_update_tx(branch_ref, parent_sha, self.head):
+                self.assertTrue(ref_lock.exists())
+                self.assertFalse((gitdir / "HEAD.lock").exists())
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                    ok, error, request = self.prepare()
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_git_operation_in_progress", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                self.assertTrue(self.lock.exists())
+                self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                self.assertEqual(self.lock.read_bytes(), b"")
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+            self.assertFalse(ref_lock.exists())
+
+        with self.subTest("late_same_branch_prepare_before_release_rename"):
+            info = self._setup_clean_zero_lock()
+            orig_lock_ino = info.st_ino
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            real_rename = os.rename
+            tx_ctx = {}
+
+            def prepare_tx_before_rename(src, dst, *args, **kwargs):
+                if Path(src) == self.lock and "cm" not in tx_ctx:
+                    cm = self._git_ref_update_tx(branch_ref, parent_sha, self.head)
+                    tx_ctx["cm"] = cm
+                    cm.__enter__()
+                return real_rename(src, dst, *args, **kwargs)
+
+            try:
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                        mock.patch.object(self.module.os, "rename", prepare_tx_before_rename):
+                    ok, error, request = self.prepare()
+                self.assertIn("cm", tx_ctx)
+                self.assertTrue(ref_lock.exists())
+                self.assertFalse((gitdir / "HEAD.lock").exists())
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_git_operation_in_progress", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                self.assertTrue(self.lock.exists())
+                self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                self.assertEqual(self.lock.read_bytes(), b"")
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+            finally:
+                if "cm" in tx_ctx:
+                    tx_ctx["cm"].__exit__(None, None, None)
+
+        with self.subTest("no_transaction_control"):
+            initial_lease = dict(self.leases[self.task["id"]])
+            info = self._setup_clean_zero_lock()
+            aged = self._aged_time_ns(info, 4560)
+            with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                ok, error, request = self.prepare()
+            self.assertTrue(ok, error)
+            self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+            self.assertFalse(self.lock.exists())
+            self.assertEqual(self.index.read_bytes(), self.original)
+            self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+            self.leases[self.task["id"]] = initial_lease
+
+        with self.subTest("unrelated_branch_transaction_control"):
+            other_ref = "refs/heads/task/OTHER-TASK"
+            self.fixture._git(self.repo, "update-ref", other_ref, self.head)
+            other_lock = common_dir / f"{other_ref}.lock"
+            try:
+                info = self._setup_clean_zero_lock()
+                aged = self._aged_time_ns(info, 4560)
+                with self._git_ref_update_tx(other_ref, parent_sha, self.head):
+                    self.assertTrue(other_lock.exists())
+                    self.assertEqual(other_lock.parent, ref_lock.parent)
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                        ok, error, request = self.prepare()
+                    self.assertTrue(ok, error)
+                    self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+                    self.assertFalse(self.lock.exists())
+                    self.assertEqual(self.index.read_bytes(), self.original)
+                    self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+                    self.assertTrue(other_lock.exists())
+            finally:
+                self.fixture._git(self.repo, "update-ref", "-d", other_ref)
+
+    def test_stale_zero_index_lock_refuses_live_git_started_during_state_only_authorize(self):
+        real_state_only = self.module._authorize_state_only
+        gitdir = self.index.parent
+
+        for label, target_call in (
+            ("first_state_only_authorize", 1),
+            ("release_verify_authority", 3),
+        ):
+            with self.subTest(label):
+                info = self._setup_clean_zero_lock()
+                orig_lock_ino = info.st_ino
+                aged = self._aged_time_ns(info, 4560)
+                prior_lease = dict(self.leases[self.task["id"]])
+                state = {"calls": 0, "proc": None}
+
+                def wrapped_state_only(*args, **kwargs):
+                    state["calls"] += 1
+                    if state["calls"] == target_call:
+                        proc = subprocess.Popen(
+                            ["git", "update-ref", "--stdin"],
+                            cwd=self.workspace,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                        )
+                        state["proc"] = proc
+                        proc.stdin.write("start\n")
+                        proc.stdin.flush()
+                        self.assertEqual(proc.stdout.readline().strip(), "start: ok")
+                    return real_state_only(*args, **kwargs)
+
+                try:
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                            mock.patch.object(self.module, "_authorize_state_only", wrapped_state_only):
+                        ok, error, request = self.prepare()
+                    self.assertEqual(state["calls"], 2 if target_call == 1 else 3)
+                    self.assertFalse(ok, error)
+                    self.assertIn("index_lock_in_use", error)
+                    self.assertNotIn("live_process", error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                    self.assertTrue(self.lock.exists())
+                    self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                    self.assertEqual(self.lock.read_bytes(), b"")
+                    self.assertEqual(self.index.read_bytes(), self.original)
+                    self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+                finally:
+                    proc = state["proc"]
+                    if proc is not None:
+                        try:
+                            if proc.poll() is None:
+                                proc.stdin.write("abort\n")
+                                proc.stdin.flush()
+                                abort_line = proc.stdout.readline().strip()
+                                _, stderr = proc.communicate(timeout=5)
+                                self.assertEqual(abort_line, "abort: ok", stderr)
+                                self.assertEqual(proc.returncode, 0, stderr)
+                            else:
+                                proc.communicate(timeout=5)
+                        except Exception:
+                            proc.kill()
+                            proc.communicate(timeout=5)
+                            raise
+
+    def test_stale_zero_index_lock_refuses_new_external_hardlink_created_after_private_status(self):
+        real_index_git = self.module._index_git
+        real_rename = os.rename
+        orig_source = self.source.read_bytes()
+        gitdir = self.index.parent
+
+        for hook in ("after_private_status", "before_release_rename"):
+            with self.subTest(hook=hook):
+                info = self._setup_clean_zero_lock()
+                orig_lock_ino = info.st_ino
+                aged = self._aged_time_ns(info, 4560)
+                prior_lease = dict(self.leases[self.task["id"]])
+                ext_link = self.root / f"ext-{hook}"
+                payload = f"written-via-{hook}\n".encode()
+                fired = {"count": 0}
+
+                def link_and_write():
+                    fired["count"] += 1
+                    os.link(self.source, ext_link)
+                    ext_link.write_bytes(payload)
+
+                def wrapped_index_git(worktree, *args, **kwargs):
+                    result = real_index_git(worktree, *args, **kwargs)
+                    if (
+                        hook == "after_private_status"
+                        and kwargs.get("index") is not None
+                        and "status" in args
+                        and fired["count"] == 0
+                    ):
+                        self.assertEqual(result, "")
+                        link_and_write()
+                    return result
+
+                def wrapped_rename(src, dst, *args, **kwargs):
+                    if (
+                        hook == "before_release_rename"
+                        and Path(src) == self.lock
+                        and fired["count"] == 0
+                    ):
+                        link_and_write()
+                    return real_rename(src, dst, *args, **kwargs)
+
+                try:
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                            mock.patch.object(self.module, "_index_git", wrapped_index_git), \
+                            mock.patch.object(self.module.os, "rename", wrapped_rename):
+                        ok, error, request = self.prepare()
+                    self.assertEqual(fired["count"], 1)
+                    self.assertFalse(ok, error)
+                    self.assertIn("index_lock_worktree_changed", error)
+                    self.assertNotIn("index_lock_postcondition_failed", error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                    self.assertTrue(self.lock.exists())
+                    self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                    self.assertEqual(self.lock.read_bytes(), b"")
+                    self.assertEqual(self.index.read_bytes(), self.original)
+                    self.assertEqual(self.source.read_bytes(), payload)
+                    self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+                finally:
+                    ext_link.unlink(missing_ok=True)
+                    self.source.write_bytes(orig_source)
+
+    def test_stale_zero_index_lock_post_rename_competing_lock_preserves_new_writer_and_cleans_hold(self):
+        real_rename = os.rename
+        gitdir = self.index.parent
+        payload = b"competing post-rename lock!"
+        child_code = (
+            "import os, sys; "
+            "path, keep_open = sys.argv[1], sys.argv[2] == '1'; "
+            "payload = b'competing post-rename lock!'; "
+            "fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600); "
+            "os.write(fd, payload); "
+            "os.fsync(fd); "
+            "print(f'ready {os.fstat(fd).st_ino}', flush=True); "
+            "(\n"
+            "  sys.stdin.read(),\n"
+            "  print(f'nlink {os.fstat(fd).st_nlink}', flush=True),\n"
+            ") if keep_open else None; "
+            "os.close(fd)"
+        )
+
+        for label, keep_open in (
+            ("post_rename_xb_new_lock_open", True),
+            ("post_rename_xb_new_lock_closed", False),
+        ):
+            with self.subTest(label):
+                self._setup_clean_zero_lock()
+                info = self.lock.lstat()
+                aged = self._aged_time_ns(info, 4560)
+                prior_lease = dict(self.leases[self.task["id"]])
+                injected = {"done": False, "ino": None, "proc": None}
+
+                def wrapped_rename(src, dst, *args, **kwargs):
+                    result = real_rename(src, dst, *args, **kwargs)
+                    if Path(src) == self.lock and not injected["done"]:
+                        injected["done"] = True
+                        proc = subprocess.Popen(
+                            [sys.executable, "-c", child_code, str(self.lock), "1" if keep_open else "0"],
+                            cwd="/",
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            text=True,
+                        )
+                        line = proc.stdout.readline().strip()
+                        self.assertTrue(line.startswith("ready "), line)
+                        injected["ino"] = int(line.split()[1])
+                        if keep_open:
+                            injected["proc"] = proc
+                        else:
+                            out, _ = proc.communicate(timeout=5)
+                            self.assertEqual(proc.returncode, 0, out)
+                    return result
+
+                try:
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                            mock.patch.object(self.module.os, "rename", wrapped_rename):
+                        ok, error, request = self.prepare()
+                    self.assertTrue(injected["done"])
+                    self.assertFalse(ok, error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                    self.assertTrue(self.lock.exists())
+                    self.assertEqual(self.lock.lstat().st_ino, injected["ino"])
+                    self.assertEqual(self.lock.read_bytes(), payload)
+                    self.assertEqual(self.index.read_bytes(), self.original)
+                    self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+                    if keep_open and injected["proc"] is not None:
+                        out, _ = injected["proc"].communicate(input="\n", timeout=5)
+                        self.assertEqual(injected["proc"].returncode, 0, out)
+                        self.assertEqual(out.strip(), "nlink 1")
+                        injected["proc"] = None
+                finally:
+                    if injected["proc"] is not None:
+                        injected["proc"].kill()
+                        injected["proc"].communicate(timeout=5)
+
+        with self.subTest("double_race_preserves_both_writers_inodes"):
+            self._setup_clean_zero_lock()
+            info = self.lock.lstat()
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            w1_payload = b"writer-one-replacement"
+            w2_payload = b"writer-two-xb"
+            state = {"done": False, "w1_ino": None, "w2_ino": None}
+
+            def double_race_rename(src, dst, *args, **kwargs):
+                if Path(src) == self.lock and not state["done"]:
+                    state["done"] = True
+                    repl = self.root / "writer1-repl"
+                    repl.write_bytes(w1_payload)
+                    repl.replace(self.lock)
+                    state["w1_ino"] = self.lock.lstat().st_ino
+                    result = real_rename(src, dst, *args, **kwargs)
+                    fd = os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                    try:
+                        os.write(fd, w2_payload)
+                        state["w2_ino"] = os.fstat(fd).st_ino
+                    finally:
+                        os.close(fd)
+                    return result
+                return real_rename(src, dst, *args, **kwargs)
+
+            try:
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                        mock.patch.object(self.module.os, "rename", double_race_rename):
+                    ok, error, request = self.prepare()
+                self.assertTrue(state["done"])
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_identity_changed", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(self.lock.lstat().st_ino, state["w2_ino"])
+                self.assertEqual(self.lock.read_bytes(), w2_payload)
+                hold_dirs = list(gitdir.glob("stale-lock-*"))
+                self.assertEqual(len(hold_dirs), 1)
+                held = hold_dirs[0] / "index.lock"
+                self.assertEqual(held.lstat().st_ino, state["w1_ino"])
+                self.assertEqual(held.read_bytes(), w1_payload)
+            finally:
+                for leftover in gitdir.glob("stale-lock-*"):
+                    shutil.rmtree(leftover, ignore_errors=True)
+
 
 class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
     """Exercise archive revalidation through the real canonical handoff."""
