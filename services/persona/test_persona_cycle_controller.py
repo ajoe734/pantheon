@@ -6233,10 +6233,10 @@ def _experience_pressure_turn(pressure, revision):
     return persona, obs, case, args
 
 
-def _vary_experience_pressure_inputs(persona, obs, case):
+def _vary_experience_pressure_inputs(persona, obs, case, *, mandate_bytes=1972):
     # Same Dec 30 floor with distinct source IDs, excerpts, bundles and
     # observations. Only the owner packet, query and policy are shared.
-    persona["mandate"] = "M" * 1972
+    persona["mandate"] = "M" * mandate_bytes
     for group in case["groups"].values():
         for i, row in enumerate(group["items"]):
             if row["kind"] in ("removed_member", "search_excerpt", "lesson_candidate_status"):
@@ -6348,6 +6348,100 @@ def test_p3b_pressure_preserves_complete_experience_and_meeting_material(pressur
     decision = decisions[0]
     assert decision["disposition"] == "stale_unverified_ignored"
     assert decision["canonical_ref"] == first["canonical_ref"] and decision["confounder_count"] == 2
+
+
+def _four_ticket_turn(revision):
+    """Neutral Dec 31 pressure. Initial unshared floor 67,160 B, shared with first experience 69,442 B."""
+    from services.consultation.meeting_outputs import source_identity
+
+    pressure = (3932, (3454, 2324), (1408, 203))
+    persona, obs, case, args = _experience_pressure_turn(pressure, revision)
+    _vary_experience_pressure_inputs(persona, obs, case, mandate_bytes=pressure[0])
+    rows = obs["meeting_actions"]["runnable"]
+    facts = case["groups"]["facts"]["items"]
+    extra = copy.deepcopy(rows[-1])
+    extra.update(ticket_id="5" * 42, action_id="5" * 42)
+    extra["evidence_refs"][0].update(artifact_id="facts:5", excerpt="四" * 156 + "!!")
+    rows.append(extra)
+    facts.insert(5, copy.deepcopy(facts[4]))
+    for row, fact in zip(rows[2:], facts[4:6], strict=True):
+        tid = row["ticket_id"]
+        fact.update(item_id=f"facts:meeting_action_ticket:{tid}", source_id=tid,
+                    subject_fields=dict(fact["subject_fields"], ticket_id=tid),
+                    evidence_refs=[source_identity(r) for r in row["evidence_refs"]])
+    return persona, obs, case, args
+
+
+@pytest.mark.parametrize("revision", [False, True])
+@pytest.mark.parametrize("experiences", [True, False])
+def test_four_ticket_prompt_keeps_all_sources_without_a_visible_experience(revision, experiences):
+    c = regime_consumer
+    persona, obs, case, args = _four_ticket_turn(revision)
+    if not experiences:
+        del obs["tool_experiences"]
+    before = copy.deepcopy((persona, obs, case, args))
+    cuts, details = {}, {}
+    prompt = c._build_budgeted_case_prompt(persona, obs, case, *args, advisory_cuts=cuts, failure_details=details)
+    assert not details, details
+    assert len(prompt.encode()) <= c.TURN_INPUT_BYTES_BUDGET == 65536
+    assert (persona, obs, case, args) == before
+    _, sent, cycle = _prompt_parts(prompt)
+    assert "tool_experiences" not in sent and "Observe.tool_experiences canonical_ref" not in prompt
+    if experiences:
+        assert cuts["tool_experiences"] == dict(before=5781, after=0, removed=2)
+        assert not c._shown_tool_experience_refs(obs, cuts["tool_experiences"]["removed"])
+        assert all(exp["canonical_ref"] not in prompt for exp in obs["tool_experiences"])
+    else:
+        assert "tool_experiences" not in cuts
+    if revision:
+        assert cuts["tool_capability_requests"]["after"] == 0
+        assert cuts["lesson_endorsement_waiting"]["removed"] == 1
+        proposal = json.loads(prompt.split("ProposalCaseFiles: ")[1])["0"]
+        assert c.case_file_item_ids(proposal) == c.case_file_item_ids(args[1][0])
+    else:
+        assert not cuts.keys() - {"tool_experiences"}
+
+    removed = c._removed_members(obs)
+    bounded = c._decision_observe(obs, removed)
+    expected = c._compact_action_snapshot_fields(c._bound_prior_submission_excerpts(bounded, 0))
+    expected = c._bound_action_source_excerpts(expected, 0, keep_meeting=True)
+    _expand_observations(sent)
+    assert [len(row["evidence_refs"]) for row in sent["meeting_actions"]["runnable"]] == [7, 2, 1, 1]
+    expected.pop("tool_experiences", None)
+    if revision:
+        del expected["tool_capability_requests"]
+        expected["lesson_endorsement_waiting"] = c._keep_advisory_items(expected["lesson_endorsement_waiting"], 4)
+    assert sent == expected
+    projected = c._project_case_file_for_prompt(c._project_case_history_for_prompt(case, removed=removed), bounded)
+    expanded = _expand_case_fields(cycle, sent["meeting_actions"])
+    for item, original in zip(expanded["groups"]["evidence"]["items"],
+                              projected["groups"]["evidence"]["items"], strict=True):
+        assert original["excerpt"].startswith(item["excerpt"])
+        item["excerpt"] = original["excerpt"]
+        item.pop("excerpt_truncated", None)
+        item.pop("excerpt_omitted", None)
+    assert expanded == projected
+
+
+@pytest.mark.parametrize("revision", [False, True])
+def test_four_ticket_refusal_reports_shared_floor(revision):
+    c = regime_consumer
+    persona, obs, case, args = _four_ticket_turn(revision)
+    persona["mandate"] += "x" * 10000
+    cuts, details = {}, {}
+    prompt = c._build_budgeted_case_prompt(persona, obs, case, *args, advisory_cuts=cuts, failure_details=details)
+    floor = details["turn_input_floor_bytes"]
+    assert len(prompt.encode()) > floor > 65536 and not cuts
+    assert details["turn_input_floor_stage"] == ("revision" if revision else "initial")
+    assert sum(details["turn_input_floor_parts_bytes"].values()) == floor
+    # Remove exactly the excess from immutable text. The reported minimum must now fit exactly.
+    persona["mandate"] = persona["mandate"][:-(floor - 65536)]
+    details = {}
+    fitted = c._build_budgeted_case_prompt(persona, obs, case, *args, failure_details=details)
+    assert not details and len(fitted.encode()) == 65536
+    _, sent, cycle = _prompt_parts(fitted)
+    assert "observation_columns" in sent and "shared_by_kind" in cycle["groups"]["facts"]
+    assert all(row["source_excerpts_omitted"] for row in sent["meeting_actions"]["runnable"])
 
 
 def test_shared_fields_are_local_lossless_and_never_complete_legacy_rows():
