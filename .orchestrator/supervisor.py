@@ -316,6 +316,9 @@ _DEFERRED_DISPATCH_STATUS_SYNCS: ContextVar[
 _DEFERRED_RECOVERY_PROJECTION_SYNC: ContextVar[
     dict[str, bool] | None
 ] = ContextVar("deferred_recovery_projection_sync", default=None)
+_DEFERRED_RECOVERY_MATERIALIZATIONS: ContextVar[
+    list[dict[str, Any]] | None
+] = ContextVar("deferred_recovery_materializations", default=None)
 _DEFERRED_WORKER_TERMINATIONS: ContextVar[
     list[tuple[int, int]] | None
 ] = ContextVar(
@@ -3802,6 +3805,8 @@ def promotion_launch_guard(operation):
         # The recovery projection child acquires runtime admission itself.
         # Its canonical receipt is already durable; run projection after unlock
         # (or coalesce within an active reserved phase / delivery batch).
+        # Reserved runtime phases defer materialization until CAS commit, so
+        # they own scheduling recovery projection sync themselves.
         if (
             isinstance(result, tuple)
             and len(result) > 0
@@ -3809,6 +3814,7 @@ def promotion_launch_guard(operation):
             and request is not None
             and getattr(request, "metadata", {}).get("recovery_receipt_id")
             and config.get("paths", {}).get("status_file")
+            and _DEFERRED_RECOVERY_MATERIALIZATIONS.get() is None
         ):
             deferred_recovery_sync = _DEFERRED_RECOVERY_PROJECTION_SYNC.get()
             if deferred_recovery_sync is not None:
@@ -4032,15 +4038,14 @@ def start_worker_for_request(
         if recovery_receipt_id:
             q_record["recovery_receipt_id"] = recovery_receipt_id
     if recovery_receipt_id:
-        runtime_receipt = state.setdefault(
-            WORKER_RECOVERY_RECEIPTS_KEY, {}
-        ).get(recovery_receipt_id)
-        if isinstance(runtime_receipt, dict):
-            runtime_receipt["runtime_status"] = "materialized"
-            replacement = runtime_receipt.get("replacement")
-            if isinstance(replacement, dict):
-                replacement["queue_event_id"] = queue_event_id
-                replacement["worker_run_id"] = worker_run_id
+        _apply_runtime_worker_recovery_materialized(
+            state,
+            receipt_id=recovery_receipt_id,
+            task_id=str(request.task_id or ""),
+            task_generation=int(request.metadata.get("task_generation") or 0),
+            queue_event_id=str(queue_event_id or ""),
+            worker_run_id=str(worker_run_id),
+        )
     record_worker_runtime_measurement(
         config,
         state,
@@ -4071,15 +4076,27 @@ def start_worker_for_request(
     else:
         _persist_runtime_phase_launch_receipt(config, state, worker_record)
     if recovery_receipt_id and config.get("paths", {}).get("status_file"):
-        mark_worker_recovery_materialized(
-            config,
-            receipt_id=recovery_receipt_id,
-            task_id=str(request.task_id or ""),
-            task_generation=int(request.metadata.get("task_generation") or 0),
-            queue_event_id=str(queue_event_id or ""),
-            worker_run_id=str(worker_run_id),
-            sync_projection=False,
-        )
+        deferred_materializations = _DEFERRED_RECOVERY_MATERIALIZATIONS.get()
+        if deferred_materializations is not None:
+            deferred_materializations.append(
+                {
+                    "receipt_id": recovery_receipt_id,
+                    "task_id": str(request.task_id or ""),
+                    "task_generation": int(request.metadata.get("task_generation") or 0),
+                    "queue_event_id": str(queue_event_id or ""),
+                    "worker_run_id": str(worker_run_id),
+                }
+            )
+        else:
+            mark_worker_recovery_materialized(
+                config,
+                receipt_id=recovery_receipt_id,
+                task_id=str(request.task_id or ""),
+                task_generation=int(request.metadata.get("task_generation") or 0),
+                queue_event_id=str(queue_event_id or ""),
+                worker_run_id=str(worker_run_id),
+                sync_projection=False,
+            )
     write_activity_log(
         config,
         {
@@ -7335,6 +7352,7 @@ def _flush_deferred_runtime_side_effects(
     auto_commit_archives: list[dict[str, Any]],
     activity_events: list[tuple[dict[str, Any], dict[str, Any]]],
     recovery_projection_sync: dict[str, bool] | None = None,
+    recovery_materializations: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Run all subprocess/audit side effects after the short state commit."""
 
@@ -7351,13 +7369,34 @@ def _flush_deferred_runtime_side_effects(
             or archive_changed
         )
 
+    materialization_applied = False
+    for item in recovery_materializations or ():
+        if mark_worker_recovery_materialized(
+            config,
+            receipt_id=str(item.get("receipt_id") or ""),
+            task_id=str(item.get("task_id") or ""),
+            task_generation=int(item.get("task_generation") or 0),
+            queue_event_id=str(item.get("queue_event_id") or ""),
+            worker_run_id=str(item.get("worker_run_id") or ""),
+            sync_projection=False,
+        ):
+            materialization_applied = True
+            if recovery_projection_sync is not None:
+                recovery_projection_sync["pending"] = True
+
     sync_changed = sync_dispatched_task_status_batch(
         config,
         dispatch_status_syncs,
     )
     if sync_changed and recovery_projection_sync is not None:
         recovery_projection_sync["pending"] = False
-    return archive_changed or sync_changed
+    if (
+        materialization_applied
+        and not sync_changed
+        and recovery_projection_sync is None
+    ):
+        sync_status_pipeline(config)
+    return archive_changed or materialization_applied or sync_changed
 
 
 def _runtime_state_cas_digest(state: Mapping[str, Any]) -> str:
@@ -7416,6 +7455,19 @@ def _persist_runtime_phase_launch_intent(
     prepared_at = utc_now()
     prepared_epoch_seconds = time.time()
     prepared_boottime_ticks = _runtime_launch_prepared_boottime_ticks()
+    recovery_receipt_id = str(request.metadata.get("recovery_receipt_id") or "").strip()
+    intent_event = {
+        "event_id": queue_event_id,
+        "task_id": request.task_id,
+        "task_generation": request.metadata.get("task_generation"),
+        "target_agent": request.agent_id,
+        "target_display_name": request.metadata.get("target_display_name")
+        or display_name_for(config, request.agent_id),
+        "provider": request.provider,
+        "reason": request.reason,
+    }
+    if recovery_receipt_id:
+        intent_event["recovery_receipt_id"] = recovery_receipt_id
     intent = {
         "schema_version": 1,
         "status": "prepared",
@@ -7432,17 +7484,9 @@ def _persist_runtime_phase_launch_intent(
         "adapter_name": adapter_name,
         "activity_type": activity_type,
         "activity_message": activity_message,
+        "recovery_receipt_id": recovery_receipt_id or None,
         "request_snapshot": request_snapshot(request),
-        "event": {
-            "event_id": queue_event_id,
-            "task_id": request.task_id,
-            "task_generation": request.metadata.get("task_generation"),
-            "target_agent": request.agent_id,
-            "target_display_name": request.metadata.get("target_display_name")
-            or display_name_for(config, request.agent_id),
-            "provider": request.provider,
-            "reason": request.reason,
-        },
+        "event": intent_event,
     }
     if prepared_boottime_ticks is not None:
         # Linux process start ticks and CLOCK_BOOTTIME share the same boot
@@ -7987,6 +8031,11 @@ def _worker_record_from_runtime_launch_marker(
         if task_id and queue_event_id and pid is not None and pid_start_ticks is not None
         else None
     )
+    recovery_receipt_id = str(
+        metadata.get("recovery_receipt_id")
+        or intent.get("recovery_receipt_id")
+        or ""
+    ).strip()
     return {
         "run_id": run_id,
         "provider": provider,
@@ -8035,6 +8084,7 @@ def _worker_record_from_runtime_launch_marker(
         "notes": "Recovered from a durable pre-launch reservation intent.",
         "metadata": metadata,
         "request_snapshot": deepcopy(snapshot),
+        "recovery_receipt_id": recovery_receipt_id or None,
         "parent_run_id": intent.get("parent_run_id"),
         "retry_count": max(0, int(intent.get("attempt_count") or 1) - 1),
         "next_retry_at": None,
@@ -8227,6 +8277,44 @@ def _recover_runtime_phase_reservation(
     if not run_id or not event_id:
         return False
 
+    worker_metadata = worker.get("metadata") if isinstance(worker.get("metadata"), Mapping) else {}
+    worker_snapshot = (
+        worker.get("request_snapshot")
+        if isinstance(worker.get("request_snapshot"), Mapping)
+        else {}
+    )
+    worker_snapshot_meta = (
+        worker_snapshot.get("metadata")
+        if isinstance(worker_snapshot.get("metadata"), Mapping)
+        else {}
+    )
+    intent_snapshot = (
+        intent.get("request_snapshot")
+        if isinstance(intent.get("request_snapshot"), Mapping)
+        else {}
+    )
+    intent_snapshot_meta = (
+        intent_snapshot.get("metadata")
+        if isinstance(intent_snapshot.get("metadata"), Mapping)
+        else {}
+    )
+    intent_event = intent.get("event") if isinstance(intent.get("event"), Mapping) else {}
+    recovery_receipt_id = str(
+        worker.get("recovery_receipt_id")
+        or worker_metadata.get("recovery_receipt_id")
+        or worker_snapshot_meta.get("recovery_receipt_id")
+        or intent.get("recovery_receipt_id")
+        or intent_snapshot_meta.get("recovery_receipt_id")
+        or intent_event.get("recovery_receipt_id")
+        or ""
+    ).strip()
+    worker_task_id = str(worker.get("task_id") or intent.get("task_id") or "")
+    raw_task_generation = worker.get("task_generation") or intent.get("task_generation") or 0
+    try:
+        worker_task_generation = int(raw_task_generation)
+    except (TypeError, ValueError):
+        worker_task_generation = 0
+
     reservation_token = str(reservation_snapshot.get("token") or "")
     adopted = False
     if runtime_admission_locked and _DEFERRED_DISPATCH_STATUS_SYNCS.get() is None:
@@ -8270,6 +8358,18 @@ def _recover_runtime_phase_reservation(
             int(queue_record.get("attempt_count", 0) or 0),
             int(intent.get("attempt_count", 1) or 1),
         )
+        if recovery_receipt_id:
+            if not persisted_worker.get("recovery_receipt_id"):
+                persisted_worker["recovery_receipt_id"] = recovery_receipt_id
+            queue_record["recovery_receipt_id"] = recovery_receipt_id
+            _apply_runtime_worker_recovery_materialized(
+                current,
+                receipt_id=recovery_receipt_id,
+                task_id=worker_task_id,
+                task_generation=worker_task_generation,
+                queue_event_id=event_id,
+                worker_run_id=run_id,
+            )
         record_worker_runtime_measurement(
             config,
             current,
@@ -8313,15 +8413,33 @@ def _recover_runtime_phase_reservation(
                 "process_generation": worker.get("process_generation"),
             },
         )
+        materialized = False
+        if recovery_receipt_id and config.get("paths", {}).get("status_file"):
+            materialized = mark_worker_recovery_materialized(
+                config,
+                receipt_id=recovery_receipt_id,
+                task_id=worker_task_id,
+                task_generation=worker_task_generation,
+                queue_event_id=event_id,
+                worker_run_id=run_id,
+                sync_projection=False,
+            )
+        dispatch_synced = False
         event = intent.get("event")
         if isinstance(event, dict):
-            sync_dispatched_task_status(
+            dispatch_synced = sync_dispatched_task_status(
                 config,
                 event,
                 run_id=run_id,
                 workspace_path=worker.get("workspace_path")
                 or config_path(config, "status_file").parent,
             )
+        if materialized and not dispatch_synced:
+            deferred_recovery_sync = _DEFERRED_RECOVERY_PROJECTION_SYNC.get()
+            if deferred_recovery_sync is not None:
+                deferred_recovery_sync["pending"] = True
+            elif not runtime_admission_locked:
+                sync_status_pipeline(config)
     return adopted
 
 
@@ -8471,10 +8589,14 @@ def _run_reserved_runtime_phase(
     deferred_terminations: list[tuple[int, int]] = []
     deferred_archives: list[dict[str, Any]] = []
     deferred_activity_events: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    deferred_recovery_materializations: list[dict[str, Any]] = []
     dispatch_token = _DEFERRED_DISPATCH_STATUS_SYNCS.set(deferred_dispatches)
     termination_token = _DEFERRED_WORKER_TERMINATIONS.set(deferred_terminations)
     archive_token = _DEFERRED_AUTO_COMMIT_ARCHIVES.set(deferred_archives)
     activity_token = _DEFERRED_ACTIVITY_EVENTS.set(deferred_activity_events)
+    materialization_token = _DEFERRED_RECOVERY_MATERIALIZATIONS.set(
+        deferred_recovery_materializations
+    )
     phase_token = _RUNTIME_PHASE_RESERVATION.set(reservation_token)
     phase_context_token = _RUNTIME_PHASE_CONTEXT.set(phase_context)
     phase_error: BaseException | None = None
@@ -8486,10 +8608,11 @@ def _run_reserved_runtime_phase(
     finally:
         _RUNTIME_PHASE_CONTEXT.reset(phase_context_token)
         _RUNTIME_PHASE_RESERVATION.reset(phase_token)
-        _DEFERRED_DISPATCH_STATUS_SYNCS.reset(dispatch_token)
-        _DEFERRED_WORKER_TERMINATIONS.reset(termination_token)
-        _DEFERRED_AUTO_COMMIT_ARCHIVES.reset(archive_token)
+        _DEFERRED_RECOVERY_MATERIALIZATIONS.reset(materialization_token)
         _DEFERRED_ACTIVITY_EVENTS.reset(activity_token)
+        _DEFERRED_AUTO_COMMIT_ARCHIVES.reset(archive_token)
+        _DEFERRED_WORKER_TERMINATIONS.reset(termination_token)
+        _DEFERRED_DISPATCH_STATUS_SYNCS.reset(dispatch_token)
 
     committed = False
     launch_recovery_pending = False
@@ -8746,6 +8869,13 @@ def _run_reserved_runtime_phase(
     if not committed:
         if not launch_recovery_pending:
             _terminate_processes_started_by_failed_phase(reserved, scratch)
+        elif deferred_recovery_materializations:
+            # Leave canonical recovery receipt unassigned until adoption runs;
+            # keep projection flush pending on reserved-phase exception so
+            # pre-existing callers observe the deferred sync contract.
+            recovery_sync = _DEFERRED_RECOVERY_PROJECTION_SYNC.get()
+            if recovery_sync is not None:
+                recovery_sync["pending"] = True
         if phase_error is not None:
             raise phase_error
         streak = record_reserved_phase_outcome(phase_name, committed=False)
@@ -8776,6 +8906,7 @@ def _run_reserved_runtime_phase(
         auto_commit_archives=deferred_archives,
         activity_events=deferred_activity_events,
         recovery_projection_sync=_DEFERRED_RECOVERY_PROJECTION_SYNC.get(),
+        recovery_materializations=deferred_recovery_materializations,
     )
     return changed or side_effect_changed
 
@@ -11425,6 +11556,45 @@ def persist_task_reassignment(
     return sync_status_pipeline(config)
 
 
+def _apply_runtime_worker_recovery_materialized(
+    state: dict[str, Any],
+    *,
+    receipt_id: str,
+    task_id: str,
+    task_generation: int,
+    queue_event_id: str,
+    worker_run_id: str,
+) -> bool:
+    if not all((receipt_id, task_id, queue_event_id, worker_run_id)):
+        return False
+    runtime_receipt = state.setdefault(
+        WORKER_RECOVERY_RECEIPTS_KEY, {}
+    ).get(receipt_id)
+    if not isinstance(runtime_receipt, dict):
+        return False
+    if str(runtime_receipt.get("task_id") or "") != task_id:
+        return False
+    replacement = runtime_receipt.get("replacement")
+    if not isinstance(replacement, dict):
+        return False
+    try:
+        replacement_generation = int(replacement.get("task_generation") or 0)
+    except (TypeError, ValueError):
+        return False
+    if replacement_generation != int(task_generation or 0):
+        return False
+    prior_queue = str(replacement.get("queue_event_id") or "")
+    prior_worker = str(replacement.get("worker_run_id") or "")
+    if prior_queue and prior_queue != queue_event_id:
+        return False
+    if prior_worker and prior_worker != worker_run_id:
+        return False
+    runtime_receipt["runtime_status"] = "materialized"
+    replacement["queue_event_id"] = queue_event_id
+    replacement["worker_run_id"] = worker_run_id
+    return True
+
+
 def _mark_worker_recovery_materialized_locked(
     config: dict[str, Any],
     *,
@@ -11450,10 +11620,22 @@ def _mark_worker_recovery_materialized_locked(
     receipt = _canonical_worker_recovery_receipt(status, task)
     if receipt is None or str(receipt.get("receipt_id") or "") != receipt_id:
         return False
+    if str(receipt.get("status") or "") not in {"reassigned", "materialized"}:
+        return False
     replacement = receipt.get("replacement")
     if not isinstance(replacement, Mapping):
         return False
     if int(replacement.get("task_generation") or 0) != expected_generation:
+        return False
+    replacement_owner = str(replacement.get("owner") or "").strip()
+    if replacement_owner and canonical_agent_name(config, replacement_owner) != canonical_agent_name(
+        config, str(task.get("owner") or "")
+    ):
+        return False
+    replacement_reviewer = str(replacement.get("reviewer") or "").strip()
+    if replacement_reviewer and canonical_agent_name(config, replacement_reviewer) != canonical_agent_name(
+        config, str(task.get("reviewer") or "")
+    ):
         return False
     prior_queue = str(replacement.get("queue_event_id") or "")
     prior_worker = str(replacement.get("worker_run_id") or "")
