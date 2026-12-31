@@ -1,0 +1,46 @@
+{
+  "task_id": "BFF-MGMT-PAPER-PAUSED-STALE-STATUS-20261230",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "change": [
+    "_pulse_performance: a present staleness block counts as expired unless it names no last_known_at, is not is_stale, and states a finite age below its threshold (the same reading as the independent witness).",
+    "_extract_known_ledger_observations: a marks_unavailable / missing_market_marks history entry is no longer a current failure when the latest verified sample of the same book (both binding ids stated, equal or in the paper-account lineage) is strictly later. Undated, unreadable, same-instant, unowned or newer entries stay, and _valuation_failure keeps precedence. No history is removed and no amount or time changes.",
+    "Review reopen at f80b8b7240: a dated marks_unavailable / missing_market_marks entry later than the snapshot is no longer collected for it. Same-instant (any offset spelling), undated, unreadable and in-snapshot failures are unchanged."
+  ],
+  "reproduced_before_fix": "With the two product files reverted, the new stale-block and marks-gap cases gave 24 failed (20 unfresh-block, 4 superseded-gap) and 19 passed; the two cross-page superseded-gap cases also failed.",
+  "verification": [
+    {
+      "head": "5a844f4213",
+      "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider acceptance/test_trading_pulse_operator.py services/control-plane/bff/tests/test_trading_performance_account_lineage.py services/control-plane/bff/tests/test_bff_pm12_persona_league.py",
+      "result": "1727 passed, exit 0"
+    },
+    {
+      "head": "5a844f4213",
+      "command": "same interpreter: scripts/test_probe_management_cross_page_invariants.py, scripts/test_run_dev_trading_pulse_readonly_qa.py, bff tests test_bff_b3_trading_pulse, test_trading_pulse_*, test_trading_performance_* (account_lineage is in the run above), test_portfolio_book_flat_exposure, test_strategy_metrics_truth, test_management_read_models_router, test_bff_management_cockpit",
+      "result": "980 passed, exit 0"
+    },
+    {
+      "head": "5a844f4213",
+      "command": "same interpreter: services/control-plane/bff/agora/performance/test_performance.py",
+      "result": "81 passed, exit 0"
+    },
+    {
+      "head": "5a844f4213",
+      "command": "same interpreter: all 11 services/control-plane/bff/tests/test_cockpit_*.py, two batches",
+      "result": "187 passed and 33 passed, exit 0"
+    }
+  ],
+  "not_verified": [
+    "One combined agora and cockpit run hit its time limit (exit 124) and is not counted. Its files were rerun in the batches above.",
+    "Hosted behaviour was not checked; it stays with the existing exact-pair acceptance."
+  ],
+  "residual": [
+    "The unfresh-block verdict is applied in the Trading Pulse projection (shared with the strategy list). _telemetry_is_explicitly_stale, used by the ledger projection behind League and Portfolio Book, is unchanged.",
+    "services/control-plane/bff/agora/performance/service.py has its own post-close marks_unavailable handling, outside this task's artifacts and not changed or separately reproduced.",
+    "A market-input-paused book whose history holds a known sample dated after the snapshot reads stale (ledger_book_unverified), with or without a marks gap. This comes from the paused-book proof, which this task did not change.",
+    "By code reading only: _valuation_failure is applied without comparing its time with the snapshot. Unchanged."
+  ],
+  "writes_and_schedules": "none added",
+  "manifest_sync_required": false,
+  "review_reopen_reproduced_before_fix": "With the new tests and the f80b8b7240 product code: 10 failed (8 lineage, 2 through _close_pulse), 11 passed."
+}
