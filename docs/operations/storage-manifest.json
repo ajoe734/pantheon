@@ -6747,7 +6747,7 @@
     },
     {
      "name": "keyed/tw_margin_short_balance partitions (official TWSE + TPEx daily rows)",
-     "task": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225",
+     "task": "MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225, TW-MARGIN-CHAIN-BLANK-ROWS-REFUSED-20261231",
      "owner": "market-data domain / source_ingestion",
      "writer": "services/source_ingestion/market_data_storage.py MarketDataStorageWriter.write_run via KeyedDatasetStore.write_records; scripts/backfill_keyed_aux_datasets.py --apply (operator-approved step of the original card, not run yet)",
      "register_class": "RC2",
@@ -6755,11 +6755,11 @@
      "kind": "jsonl",
      "cadence": "Existing official and collector ingest runs; one date partition per trading day. No new process, job, writer or cadence.",
      "count_at_hosted_scale": "One part file and one _manifest/date=YYYY-MM-DD.json per trading day; about 2,250 rows per full TWSE plus TPEx day (original card estimate from the 2026-12-23 normalized rows, not measured from a full keyed partition).",
-     "size": "ESTIMATE, not measured: about 440,000 B gzip per full day (original card, scaled from partial hosted keyed partitions of 2026-12-25).",
+     "size": "ESTIMATE, not measured: about 440,000 B gzip per full day (original card, scaled from partial hosted keyed partitions of 2026-12-25). TW-MARGIN-CHAIN-BLANK-ROWS-REFUSED-20261231 (#9610): each official TWSE row's session_chain gains one uncomparable_count integer, 23-26 B uncompressed per row (at most 34,346 B for one copy on 1,321 rows). Three offline TWSE-only 1,320-row parts grew 36-41 B gzip (129,237-129,320 B after). This is a local replay, not a hosted or full TWSE plus TPEx measurement; TPEx chains are unchanged.",
      "growth_per_day": "ESTIMATE, not measured: about 0.44 MB per trading day.",
      "growth_driver": "One record per (symbol, trade_date) key; unchanged re-deliveries write nothing.",
-     "cap": "day_budget_bytes=1,000,000 B gzip per date partition (the larger partition is not published; dual mode reports it in storage_refs.keyed_rejections, keyed_only mode raises). retention_days=2555 calendar days; at about 1,750 trading partitions the design total is <= 1.75 GB, excluding manifests and pin-kept partitions, and holds only when the retention sweeper runs in delete mode.",
-     "cleanup": "KeyedDatasetStore removes the superseded part-g*.jsonl.gz after each manifest swap. services/source_ingestion/retention.py plans deletion of partitions older than 2555 days with pin protection; it deletes only with SOURCE_INGEST_RETENTION_SWEEP_MODE=delete, and docker-compose.yml sets dry_run, so no date partition is expired under that setting.",
+     "cap": "day_budget_bytes=1,000,000 B gzip per date partition (the larger partition is not published; dual mode reports it in storage_refs.keyed_rejections, keyed_only mode raises). retention_days=2555 calendar days; at about 1,750 trading partitions the design total is <= 1.75 GB, excluding manifests and pin-kept partitions, and holds only when the retention sweeper applies deletions (mode enforce or delete).",
+     "cleanup": "KeyedDatasetStore removes the superseded part-g*.jsonl.gz after each manifest swap. services/source_ingestion/retention.py plans deletion of partitions older than 2555 days with pin protection and applies it in enforce or delete mode. docker-compose.yml sets SOURCE_INGEST_RETENTION_SWEEP_MODE=enforce (SOURCE-RETENTION-ENABLE-ENFORCE-20261226; hosted state not checked here). Nothing is deleted while pins are unresolved, and a run over the delete-share limit is refused without the override.",
      "readers": [
       "services/research/regime/features.py",
       "services/source_ingestion/feature_catalogue.py",
@@ -9586,6 +9586,80 @@
     "file": "services/source_ingestion/finmind_broker_backfill.py",
     "contains": "def _keep_damaged(self, manifest):"
    }
+  },
+  {
+   "name": "Dev Taiwan refresh lease non-acquisition outcome receipt (tw-refresh-outcome artifact)",
+   "kind": "runtime_budget",
+   "pattern": "${RUNNER_TEMP}/tw-refresh-outcome.json (uploaded in the GitHub Actions artifact tw-refresh-outcome)",
+   "owner": "source_ingestion (market-data) / release lease admission",
+   "writer": "scripts/tw_refresh_outcome_summary.py write_lease_outcome(), called from the lease step of .github/workflows/dev-tw-market-refresh.yml on non-acquisition only",
+   "task": "TW-MARKET-REFRESH-LEASE-NOT-RUN-L09-20261230",
+   "register_class": "RC1",
+   "bound_status": "bounded",
+   "cadence": "At most one final receipt per unacquired run of the existing workflow: 4 GitHub crons (Mon-Fri), 5 documented dev-host refresh timer slots and 2 broker timer slots (11 windows on a weekday, 2 pre-open slots on Saturday), plus manual dispatch. No new run or schedule.",
+   "count_at_hosted_scale": "One JSON file on the ephemeral GitHub runner per unacquired run; no file on the dev VM.",
+   "size": "725-1,007 B measured offline across the closed-schema variants (#9611); 737 B for the exit-79 rate-limit variant (#9620, same writer).",
+   "growth_driver": "One unacquired workflow run.",
+   "growth_per_day": "0 persistent hosted bytes. At most 11 x 4,096 = 45,056 B of receipt data in GitHub artifacts per weekday from scheduled windows, plus at most 4,096 B per unacquired manual run or re-run attempt.",
+   "cap": "LEASE_OUTCOME_MAX_BYTES = 4096 per receipt; write_lease_outcome() raises above it. The cap covers this receipt, not the other files in the same artifact or the total of retained artifacts.",
+   "cleanup": "Atomic temp sibling is renamed over the file (removed on failure); the runner copy is discarded with the GitHub-hosted runner. The upload step sets no retention-days, so the artifact follows the repository's GitHub Actions retention setting, whose value is not checked here.",
+   "readers": [
+    "scripts/tw_refresh_outcome_summary.py",
+    ".github/workflows/dev-tw-market-refresh.yml"
+   ],
+   "bound_proof": {
+    "file": "scripts/tw_refresh_outcome_summary.py",
+    "contains": "LEASE_OUTCOME_MAX_BYTES = 4096"
+   }
+  },
+  {
+   "name": "Registry regime evaluation normalized file cache (process memory)",
+   "kind": "in_process_cache",
+   "task": "REGIME-EVALUATE-REREADS-HISTORY-20261231",
+   "owner": "Registry regime evaluator",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "writer": "services/research/regime/features.py NormalizedFileCache.read (REGISTRY_FILE_CACHE, passed only by services/registry/regime/routes.py)",
+   "pattern": "Process-local dataset and normalized file path, device, inode, size, mtime_ns and ctime_ns",
+   "cadence": "On demand for existing POST /api/registry/regime/evaluate requests, normally three daily persona requests. No new timer or persistent writer.",
+   "count_at_hosted_scale": "One cache per Registry process, shared by all datasets. Hosted file count and bytes not measured.",
+   "size": "Offline generated replay: 10,403 retained entries, 10,850,329 charged bytes, 16.62 MiB added RSS including two results and transient allocator overhead. Not a hosted measurement.",
+   "growth_driver": "New or changed normalized input files. Repeated requests do not append history.",
+   "growth_per_day": "0 persistent bytes and 0 records per day. 0 retained growth for unchanged inputs. At most 40 MiB charged and 32768 entries per process from an empty cache.",
+   "cap": "MAX_FILES = 32768 and MAX_BYTES = 40 * 1024 * 1024 charged bytes (marshal payloads, tuple slots, path and error sizes, 512 B per entry). A file that does not fit is streamed and not admitted. The limit is on retained cache accounting, not process RSS or per-request working memory.",
+   "cleanup": "A scan of a dataset drops that dataset's entries for missing files and replaces changed ones (stat identity). Process exit drops everything. No stored file is deleted.",
+   "bound_proof": {
+    "file": "services/research/regime/features.py",
+    "contains": "MAX_BYTES = 40 * 1024 * 1024"
+   },
+   "readers": [
+    "services/registry/regime/routes.py"
+   ]
+  },
+  {
+   "task": "FIX-AGORA-VIZ-V22-RELEASE-DRIFT-20261226-FE-HISTORY",
+   "owner": "RC2 WP2.3 Dev State Probes",
+   "kind": "temporary_directory",
+   "pattern": "$RUNNER_TEMP/pantheon-fe-history-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT",
+   "cadence": "Once per state-probes job attempt: weekday 11:30 UTC cron, successful manually dispatched dev Nonprod Deploy completions, and manual Dev State dispatch. No new job.",
+   "count_at_hosted_scale": "At most one bare repository per attempt on an ephemeral GitHub-hosted runner (serialized concurrency group); none on the dev VM.",
+   "growth_per_day": "0 retained bytes. Transient use scales with attempts; each repository that is used is at most 67,108,864 apparent bytes.",
+   "cap": "timeout 90s with 5s kill-after bounds preparation time. ulimit -f 65536 limits each file to 64 MiB. The whole directory is checked against 64 MiB only after the clone, before use, so 64 MiB is an admission limit and not a ceiling on peak disk use during transfer.",
+   "cleanup": "A failed or timed-out preparation publishes no repo output; the job's final always() step removes the directory, including a partial clone. The runner is discarded after the job (60 minute job timeout). No cache or upload.",
+   "bound_status": "bounded",
+   "bound_proof": {
+    "file": ".github/workflows/dev-state-probes-acceptance.yml",
+    "contains": "(( commits > 0 && bytes > 0 && bytes <= 64 * 1024 * 1024 ))"
+   },
+   "name": "Dev State Probes runner-local frontend commit history (execute-plans dev, tree:0 bare clone)",
+   "writer": ".github/workflows/dev-state-probes-acceptance.yml step 'Prepare optional frontend history for Agora'",
+   "register_class": "RC2",
+   "size": "Offline 20,000-commit fixture: 10,092,244 apparent bytes, 10,203,136 allocated. The real repository was not measured.",
+   "growth_driver": "Frontend dev commit count, once per job attempt.",
+   "readers": [
+    "scripts/verify_agora_viz_v22_hosted_acceptance.py",
+    "scripts/run_agora_viz_v23_hosted_proof.py"
+   ]
   }
  ]
 }
