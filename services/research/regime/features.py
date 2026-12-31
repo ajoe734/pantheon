@@ -626,16 +626,17 @@ class NormalizedFileCache:
 REGISTRY_FILE_CACHE = NormalizedFileCache()
 
 
-def _normalized_rows(root: Path, dataset: str, note: dict[str, Any],
+def _normalized_rows(root: Path, logical_dataset: str, note: dict[str, Any],
                      cache: NormalizedFileCache | None) -> Iterable[dict[str, Any]]:
     from services.source_ingestion.market_data_storage import normalized_dataset_base
 
-    base = normalized_dataset_base(root, normalized_dataset_for(dataset))
+    dataset = normalized_dataset_for(logical_dataset)
+    base = normalized_dataset_base(root, dataset)
     if cache is not None:
-        yield from cache.read(dataset, base, note)
+        yield from cache.read(logical_dataset, base, note)
     elif base.is_dir():
         for path in sorted(base.rglob("*.jsonl*")):
-            yield from _file_inputs(path, dataset, note)
+            yield from _file_inputs(path, logical_dataset, note)
 
 
 def load_governed_observations(
