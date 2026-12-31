@@ -5487,6 +5487,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         ptrace = 1 << 19
         checkout = str(self.root / "leased")
         read_link, read_caps = os.readlink, worker_workspace._capability_set
+        read_dir = Path.iterdir
         for label, argv, theirs, ours, hidden in (
             ("extra capability", ["sh"], 0x400, 0, True),
             ("no extra capability", ["sh"], 0x400, 0x400, False),
@@ -5514,8 +5515,16 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                         return theirs
                     return ours if process.name == "self" else read_caps(process, name)
 
+                def iterdir(path):
+                    # The mocked reader rights would otherwise apply to the host's
+                    # own processes, and one of those may be refused first.
+                    if str(path) == "/proc":
+                        return iter([path / str(child.pid)])
+                    return read_dir(path)
+
                 with mock.patch.object(worker_workspace.os, "readlink", readlink), \
-                        mock.patch.object(worker_workspace, "_capability_set", capabilities):
+                        mock.patch.object(worker_workspace, "_capability_set", capabilities), \
+                        mock.patch.object(Path, "iterdir", iterdir):
                     scan = lambda: worker_workspace._scan_process_users(
                         (checkout,), prefix="checkout")
                     if hidden:

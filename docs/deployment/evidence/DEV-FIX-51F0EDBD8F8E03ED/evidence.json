@@ -293,5 +293,19 @@
       "R37-1: in a mixed unittest run that loads scripts.test_ai_status first, test_supervisor resolves to the same-named module under scripts; separate runs or CI order avoid it.",
       "R37-2: in the reviewer's sandbox the restart test could not write fake_worker_evidence.json (Errno 30), so it gave no child-process evidence."
     ]
+  },
+  "ci_return_9519_09fb23c4": {
+    "failed_head": "09fb23c4ac248be30a14eed82d04b4afeb3e2f75",
+    "ci_run": "52902769026",
+    "job": "163781734201",
+    "cause": "Test only. The 'reader may trace' case mocks the reader as holding CAP_SYS_PTRACE while the scan walked the host /proc, so a host process with an unreadable cwd (the runner's systemd, CapPrm 800000000) was refused before the test child (CapPrm 400).",
+    "fix": "test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities lists only its own child under /proc. The five cases and their expectations are unchanged; worker_workspace.py is unchanged.",
+    "validation": {
+      "reproduction": "An older harmless sibling with a mocked denied cwd and CapPrm 800000000: the old test fails with the CI assertion, the fixed test passes.",
+      "test_worker_workspace": "PYTHONPATH=.orchestrator pytest -n 4: 266 passed, 785 subtests passed, exit 0",
+      "ci_entry": "ci_test_inventory.run_one on this node: rc 0, 1 passed, 5 subtests passed",
+      "refusals_still_checked": "On a temporary copy, removing the ptrace override, the subset rule, the git name rule or the checkout-argument rule, or never granting hidden, each fails the test.",
+      "ci": "Same-head CI is required and had not run when this file was committed."
+    }
   }
 }
