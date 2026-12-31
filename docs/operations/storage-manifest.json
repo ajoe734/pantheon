@@ -6625,7 +6625,7 @@
      "bound_status": "bounded",
      "cadence": "Existing collector-tw-twse-index-breadth schedule every 86400 seconds plus one operator-approved backfill if authorized. No new job. Daily index and breadth run files follow the existing write mode.",
      "count_at_hosted_scale": "3660 dates, one TW row per date, 3660 gzip parts, 3660 manifests and one shared lock. Overlaps reuse the same partitions.",
-     "size": "Offline MI_INDEX replay measured 5664960 bytes across 7321 files, about 6 MB. This excludes the separate scheduled panel.",
+     "size": "Two offline MI_INDEX replays measured 5664960 and 5665412 bytes across 7321 files each, about 6 MB. This excludes the separate scheduled panel.",
      "growth_driver": "One new market date. Corrections retain earlier available_time versions inside the same compressed row.",
      "growth_per_day": "About 1548 bytes and two files per new trading day at replay density. Identical replay writes zero market data bytes. Backfill creates no raw, normalized or feature run files.",
      "cap": "10000 compressed bytes per date including revisions, enforced before commit, plus one manifest. At 3660 dates up to 36.6 MB of parts plus manifests. No aggregate date cap.",
