@@ -24,7 +24,9 @@ from services.memory.test_usefulness import auth, memory  # noqa: F401
 from services.memory.usefulness import usefulness_score
 from services.persona.case_file_outcomes import CaseFileOutcomes, OutcomeTrackingController, STATE_KEY
 from services.persona.cron_ooda_closure import append_ooda_packet
-from services.persona.persona_cycle_controller import _action_case_file, lesson_endorsement_waiting
+from services.persona.persona_cycle_controller import (
+    CaseFileProposal, _action_case_file, _advisory_cuts, check_proposal_citations, lesson_endorsement_waiting,
+)
 
 DECIDED = "2026-11-13T15:00:00+00:00"
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
@@ -107,9 +109,38 @@ def reviewed(o):
     return next(iter(o.tracker.reconcile("persona-1", o.packets)["decisions"].values()))
 
 
+EXPERIENCE = "persona_memory:pmem-shown"
+
+
+def _cite_experience(o, *, initial=1, revision=None, ref=EXPERIENCE):
+    cycle = o.packets["decision-packet"]["persona_cycle"]
+    decision = cycle["decisions"][0]
+    observe = cycle["observe_bundle"]
+    experiences = [{"canonical_ref": EXPERIENCE, "source_refs": ["persona_memory:nested"]},
+                   {"canonical_ref": "persona_memory:pmem-cut"}]
+    observe.update(persona_id="persona-1", tenant_id="tenant-a", tool_experiences=experiences)
+    for prefix, keep in (("", initial), ("revision_", revision)):
+        if keep is None:
+            continue
+        cycle[prefix + "turn"] = {"persona_id": "persona-1", "status": "completed"}
+        if keep < len(experiences):
+            shown = {"tool_experiences": experiences[:keep]} if keep else {}
+            cycle[prefix + "advisory_cuts"] = _advisory_cuts(observe, shown)
+    decision["cited_case_file_item_ids"].append(ref)
+    proposal = CaseFileProposal(kind=decision["kind"], reason="Remove loser", evidence_refs=[],
+                                case_file_item_ids=decision["cited_case_file_item_ids"])
+    cycle["output"] = {"proposals": [proposal.model_dump(mode="json")]}
+    return cycle
+
+
+@pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("returns,expected", [(-.01, "helped"), (.01, "hurt"), (0., "no_effect")])
-def test_real_pool_removal_routes_mark_cited_lesson_and_change_ranking(outcome, returns, expected):
+def test_real_pool_removal_routes_mark_cited_lesson_and_change_ranking(outcome, returns, expected, mixed):
     o = outcome
+    if mixed:
+        cycle = _cite_experience(o)
+        proposal = CaseFileProposal.model_validate(cycle["output"]["proposals"][0])
+        check_proposal_citations(proposal, next(iter(cycle["case_files"].values())), {EXPERIENCE})
     assert reviewed(o)["status"] == "pending"
     assert not o.sent
     before_score = usefulness_score(o.per.require(o.learned.memory_id))
@@ -128,6 +159,10 @@ def test_real_pool_removal_routes_mark_cited_lesson_and_change_ranking(outcome, 
     assert (usefulness_score(entry) < before_score) == (expected == "hurt")
     assert reviewed(o)["outcome"] == expected
     assert len(o.sent) == 1
+    mark, = o.sent[0]["marks"]
+    assert mark["entry_id"] == o.learned.memory_id
+    assert mark["mark"]["cited_item_ids"] == row["cited_item_ids"][:1]
+    assert entry.usefulness_marks == {row["decision_id"]: mark["mark"]}
     # Process replacement recovers the same stable decision and delivered receipt.
     o.tracker = CaseFileOutcomes(o.owner, o.pool, now=lambda: NOW, sender=o.tracker.sender)
     assert reviewed(o)["outcome"] == expected and len(o.sent) == 1

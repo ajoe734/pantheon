@@ -16,7 +16,10 @@ from heapq import nsmallest
 from typing import Callable
 from urllib.parse import quote
 
-from services.persona.persona_cycle_controller import PersonaCycleController, read_packets
+from services.knowledge import case_file as case_files
+from services.persona.persona_cycle_controller import (
+    CASE_FILE_DECISION_TYPE, PersonaCycleController, _shown_tool_experience_refs, read_packets,
+)
 
 STATE_KEY = "case_file_outcomes"
 OBSERVATION_TRADING_DAYS = 10
@@ -24,6 +27,7 @@ MISSING_OUTCOME_DEADLINE_DAYS = 30
 CRITERION = "frozen_pool_net_of_costs_daily_return_sum"
 ACTOR = "persona-svc"
 DELIVERY_LIMIT = 5
+BINDING_INVALID = "case_file_binding_invalid"
 
 
 def _time(value):
@@ -43,6 +47,48 @@ def _is_memory_entry(item):
     return (item.get("source_owner") == "memory" and bool(item.get("source_id"))
             and (item.get("group") == "lessons"
                  or (item.get("group") == "similar_history" and item.get("memory_layer") == "negative_memory")))
+
+
+def _experience_citations_bound(packet, index, case, row, extra):
+    """Only the final proposal at this index can use this packet's shown prefix."""
+    cycle = packet["persona_cycle"]
+    decision = cycle["decisions"][index]
+    observe = cycle.get("observe_bundle")
+    output = cycle.get("output")
+    proposals = output.get("proposals") if isinstance(output, dict) else None
+    if (packet.get("packet_id") != row["packet_id"] or not isinstance(observe, dict)
+            or observe.get("persona_id") != row["persona_id"] or observe.get("tenant_id") != row["tenant_id"]
+            or not isinstance(proposals, list) or index >= len(proposals)):
+        return False
+    proposal = proposals[index]
+    if (not isinstance(proposal, dict) or not decision.get("kind")
+            or proposal.get("kind") != decision["kind"]
+            or proposal.get("case_file_item_ids") != decision["cited_case_file_item_ids"]
+            or proposal.get("none_applicable_reason") or decision.get("none_applicable_reason")):
+        return False
+    # A revision can retain draft citations. Cut metadata alone never proves a turn.
+    experiences = observe.get("tool_experiences")
+    if not isinstance(experiences, list) or not experiences:
+        return False
+    removed = len(experiences)
+    for prefix in ("", "revision_") if "revision_turn" in cycle else ("",):
+        turn = cycle.get(prefix + "turn")
+        cuts = cycle.get(prefix + "advisory_cuts", {})
+        if (not isinstance(turn, dict) or turn.get("status") != "completed"
+                or turn.get("persona_id") != row["persona_id"] or not isinstance(cuts, dict)):
+            return False
+        cut = cuts.get("tool_experiences", {"removed": 0})
+        count = cut.get("removed") if isinstance(cut, dict) else None
+        if type(count) is not int or not 0 <= count <= len(experiences):
+            return False
+        removed = min(removed, count)
+    if not extra <= _shown_tool_experience_refs(observe, removed):
+        return False
+    # The legacy row retained the content-addressed id, not a separate digest.
+    digest = case_files._digest({k: v for k, v in case.items() if k not in {"case_file_id", "digest"}})
+    expected_type = CASE_FILE_DECISION_TYPE.get(decision["kind"])
+    return (case.get("digest") == digest and case.get("case_file_id") == row["case_file_id"] == "casefile-" + digest[:24]
+            and (not expected_type or case["subject"].get("decision_type") == expected_type))
 
 
 def _repair_targets(state):
@@ -115,7 +161,9 @@ class CaseFileOutcomes:
                     if not cited:
                         continue
                     identity = "case-decision-" + _id([persona.tenant_id, persona_id, pid, index])
-                    if identity in state["decisions"]:
+                    prior = state["decisions"].get(identity)
+                    if prior is not None and (prior["status"] != "pending" or BINDING_INVALID not in prior["checks"]
+                                              or identity in state["outbox"]):
                         continue
                     case = (cycle.get("case_files") or {}).get(decision.get("case_file_id")) or {}
                     items = {i["item_id"]: i for g in case.get("groups", {}).values() for i in g["items"]}
@@ -134,13 +182,17 @@ class CaseFileOutcomes:
                            "window_trading_days": OBSERVATION_TRADING_DAYS, "status": "pending",
                            "harness_version": cycle.get("harness_version"), "checks": []}
                     subject = case.get("subject") or {}
-                    if (set(cited) - items.keys() or case.get("digest") != decision.get("case_file_digest")
-                            or subject.get("tenant_id") != persona.tenant_id or subject.get("persona_id") != persona_id):
-                        row["checks"].append("case_file_binding_invalid")
+                    extra = set(cited) - items.keys()
+                    if (not case.get("digest") or case["digest"] != decision.get("case_file_digest")
+                            or subject.get("tenant_id") != persona.tenant_id or subject.get("persona_id") != persona_id
+                            or (extra and not _experience_citations_bound(packet, index, case, row, extra))):
+                        row["checks"].append(BINDING_INVALID)
+                    if prior is not None and (not extra or row["checks"]):
+                        continue
                     before = (cycle.get("observe_bundle") or {}).get("pool") or {}
                     receipt = (cycle.get("risk_result") or {}).get("receipt_ref", "")
                     row["owner_receipt"] = receipt
-                    if receipt and any(r.get("owner_receipt") == receipt for r in state["decisions"].values()):
+                    if prior is None and receipt and any(r.get("owner_receipt") == receipt for r in state["decisions"].values()):
                         # Several agent proposals may cite the same risk action.
                         # They are not independent measured decision outcomes.
                         row["checks"].append("owner_decision_already_attributed")
@@ -159,6 +211,13 @@ class CaseFileOutcomes:
                         row.update(before=canonical_before, after=after)
                     except (ValueError, KeyError, TypeError):
                         row["checks"].append("applied_pool_decision_unavailable")
+                    if prior is not None:
+                        # Compare all frozen fields, including lessons and pool versions.
+                        # Never replace the snapshot or discard an independent check.
+                        if ({**row, "checks": prior["checks"]} == prior
+                                and all(check in prior["checks"] for check in row["checks"])):
+                            prior["checks"].remove(BINDING_INVALID)
+                        continue
                     state["decisions"][identity] = row
             for identity, row in state["decisions"].items():
                 if row["status"] == "observed":
