@@ -627,6 +627,65 @@ def test_adapter_no_answer_turn_is_unavailable_with_its_own_reason_not_a_timeout
     assert not any("timeout:" in d for d in details), details
 
 
+def _adapter_replies(monkeypatch, *replies):
+    from unittest.mock import Mock
+    from services.source_ingestion import semantic_extraction_client as mod
+
+    http = Mock(side_effect=[(status, json.dumps(body).encode(), {}) for status, body in replies])
+    monkeypatch.setattr(mod, "_perform_http_request", http)
+    return http
+
+
+def test_interrupted_stream_502_waits_for_durable_retry_before_accepting_card(tmp_path, monkeypatch):
+    code = "OPENCLAW_RESPONSES_STREAM_INTERRUPTED"
+    interrupted = {"error_code": code, "message": "stream ended without a completion signal after partial output.",
+                   "data": _answer()}
+    http = _adapter_replies(monkeypatch, (502, interrupted), (200, {"data": _answer()}))
+    client_kw = {"adapter_url": "http://adapter.invalid"}
+    worker, queue, ledger, clock = _queue_worker(tmp_path, None, cap=2, client_kw=client_kw)
+    worker.enqueue_from_source_record(_source())
+    first = worker.run_pending()
+    job = queue.get("src-1")
+    assert first.extraction_retried == 1 and first.created == first.model_answer_shape_retried == 0
+    assert job.status == "retry_wait" and _epoch(job.next_attempt_at) == clock[0] + 5
+    assert job.error.startswith("hypothesis_extraction_unavailable: transport_error:") and code in job.error
+    (event,) = ledger.events("src-1")
+    assert event["outcome"] == "unavailable" and code in event["detail"]
+    assert ledger.get_card("src-1", job.source_digest) is None
+    assert ledger.summary()["unsent_calls"] == 0
+    assert http.call_count == ledger.calls_today() == ledger.record_attempts("src-1", job.source_digest)["total"] == 1
+
+    worker, queue, ledger, _ = _queue_worker(tmp_path, None, cap=2, clock=clock, client_kw=client_kw)
+    assert worker.run_pending().processed == 0 and http.call_count == 1
+    clock[0] = _epoch(job.next_attempt_at)
+    assert worker.run_pending().created == 1 and queue.get("src-1").status == "done"
+    assert http.call_count == ledger.calls_today() == ledger.record_attempts("src-1", job.source_digest)["total"] == 2
+    assert [e["outcome"] for e in ledger.events("src-1")] == ["unavailable", "card"]
+
+
+def test_adapter_tool_mismatch_502_remains_terminal(tmp_path, monkeypatch):
+    http = _adapter_replies(monkeypatch, (502, {"error_code": "OPENCLAW_TOOL_MISMATCH"}))
+    worker, queue, ledger, clock = _queue_worker(tmp_path, None, client_kw={"adapter_url": "http://adapter.invalid"})
+    worker.enqueue_from_source_record(_source())
+    assert worker.run_pending().skipped == 1
+    assert queue.get("src-1").skip_reason.startswith("hypothesis_extraction_failed: wrong_tool:")
+    clock[0] += 700
+    assert worker.run_pending().processed == 0 and http.call_count == ledger.calls_today() == 1
+
+
+def test_interrupted_stream_502_on_answer_shape_retry_closes_without_backoff(tmp_path, monkeypatch):
+    http = _adapter_replies(monkeypatch, (422, {"error_code": "OPENCLAW_TOOL_ARGS_INVALID_JSON"}),
+                            (502, {"error_code": "OPENCLAW_RESPONSES_STREAM_INTERRUPTED"}))
+    worker, queue, ledger, clock = _queue_worker(tmp_path, None, client_kw={"adapter_url": "http://adapter.invalid"})
+    worker.enqueue_from_source_record(_source())
+    assert worker.run_pending().skipped == 1
+    retry = worker.run_pending()
+    assert retry.model_answer_shape_retried == retry.skipped == 1 and retry.extraction_retried == 0
+    assert queue.get("src-1").skip_reason.startswith("hypothesis_extraction_unavailable: transport_error:")
+    clock[0] += 700
+    assert worker.run_pending().processed == 0 and http.call_count == ledger.calls_today() == 2
+
+
 def test_http_adapter_body_carries_the_deadline(monkeypatch):
     from services.source_ingestion import semantic_extraction_client as mod
 
