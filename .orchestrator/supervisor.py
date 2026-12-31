@@ -3882,7 +3882,8 @@ def start_worker_for_request(
             shared=True,
             nonblocking=False,
         ):
-            latest_task_map = task_index_from_status(config, load_status(config))
+            latest_status = load_status(config)
+            latest_task_map = task_index_from_status(config, latest_status)
             stale_message = stale_dispatch_skip_message(
                 config,
                 dict(dispatch_event),
@@ -3890,6 +3891,94 @@ def start_worker_for_request(
             )
             if stale_message:
                 raise StaleDispatchBeforeLaunch(stale_message)
+            pre_recovery_receipt_id = str(
+                request.metadata.get("recovery_receipt_id") or ""
+            ).strip()
+            if pre_recovery_receipt_id:
+                pre_task_id = str(request.task_id or "")
+                try:
+                    pre_task_gen = int(request.metadata.get("task_generation") or 0)
+                except (TypeError, ValueError):
+                    pre_task_gen = 0
+                pre_actor = _recovery_canonical_agent(
+                    config,
+                    request.metadata.get("logical_agent_id") or request.agent_id,
+                )
+                pre_role = _recovery_role_from_reason(request.reason)
+                pre_task = latest_task_map.get(pre_task_id)
+                pre_canonical_receipt = (
+                    _canonical_worker_recovery_receipt(latest_status, pre_task)
+                    if isinstance(pre_task, Mapping)
+                    else None
+                )
+                pre_queue_ok = _recovery_queue_identity_matches(
+                    config,
+                    state,
+                    receipt_id=pre_recovery_receipt_id,
+                    task_id=pre_task_id,
+                    task_generation=pre_task_gen,
+                    queue_event_id=str(queue_event_id or ""),
+                    worker_run_id=None,
+                    worker_agent=pre_actor,
+                    worker_role=pre_role,
+                )
+                pre_canonical_ok = (
+                    pre_canonical_receipt is not None
+                    and str(pre_canonical_receipt.get("receipt_id") or "")
+                    == pre_recovery_receipt_id
+                    and _recovery_replacement_identity_matches(
+                        pre_canonical_receipt,
+                        config=config,
+                        task_id=pre_task_id,
+                        task_generation=pre_task_gen,
+                        queue_event_id=str(queue_event_id or ""),
+                        worker_run_id=None,
+                        worker_agent=pre_actor,
+                        worker_role=pre_role,
+                        expected_owner=str(pre_task.get("owner") or "")
+                        if isinstance(pre_task, Mapping)
+                        else None,
+                        expected_reviewer=str(pre_task.get("reviewer") or "")
+                        if isinstance(pre_task, Mapping)
+                        else None,
+                        is_runtime=False,
+                    )
+                )
+                pre_runtime_receipts = state.get(WORKER_RECOVERY_RECEIPTS_KEY)
+                pre_runtime_receipt = (
+                    pre_runtime_receipts.get(pre_recovery_receipt_id)
+                    if isinstance(pre_runtime_receipts, Mapping)
+                    else None
+                )
+                pre_runtime_ok = (
+                    pre_runtime_receipt is None
+                    and not (
+                        isinstance(pre_runtime_receipts, Mapping)
+                        and pre_recovery_receipt_id in pre_runtime_receipts
+                    )
+                ) or _recovery_replacement_identity_matches(
+                    pre_runtime_receipt,
+                    config=config,
+                    task_id=pre_task_id,
+                    task_generation=pre_task_gen,
+                    queue_event_id=str(queue_event_id or ""),
+                    worker_run_id=None,
+                    worker_agent=pre_actor,
+                    worker_role=pre_role,
+                    expected_owner=str(pre_task.get("owner") or "")
+                    if isinstance(pre_task, Mapping)
+                    else None,
+                    expected_reviewer=str(pre_task.get("reviewer") or "")
+                    if isinstance(pre_task, Mapping)
+                    else None,
+                    is_runtime=True,
+                )
+                if not (pre_queue_ok and pre_canonical_ok and pre_runtime_ok):
+                    raise StaleDispatchBeforeLaunch(
+                        f"Skipped recovery dispatch for {pre_task_id}: "
+                        f"recovery receipt {pre_recovery_receipt_id} identity "
+                        "or existing binding conflicts."
+                    )
             delivery_invoked = True
             result = adapter.deliver(request)
     except BaseException:
@@ -4037,14 +4126,66 @@ def start_worker_for_request(
         q_record["processed_at"] = q_record.get("processed_at") or utc_now()
         if recovery_receipt_id:
             q_record["recovery_receipt_id"] = recovery_receipt_id
+    recovery_worker_actor = ""
+    recovery_worker_role = ""
+    recovery_can_materialize = False
     if recovery_receipt_id:
-        _apply_runtime_worker_recovery_materialized(
+        try:
+            recovery_task_gen = int(request.metadata.get("task_generation") or 0)
+        except (TypeError, ValueError):
+            recovery_task_gen = 0
+        recovery_worker_actor = _recovery_worker_actor(config, worker_record)
+        recovery_worker_role = _recovery_worker_role(
+            worker_record, dispatch_event.get("reason")
+        )
+        latest_recovery_task = (
+            latest_task_map.get(str(request.task_id or ""))
+            if isinstance(latest_task_map, Mapping)
+            else None
+        )
+        expected_owner = (
+            str(latest_recovery_task.get("owner") or "")
+            if isinstance(latest_recovery_task, Mapping)
+            else None
+        )
+        expected_reviewer = (
+            str(latest_recovery_task.get("reviewer") or "")
+            if isinstance(latest_recovery_task, Mapping)
+            else None
+        )
+        runtime_receipts_map = state.get(WORKER_RECOVERY_RECEIPTS_KEY)
+        has_runtime_receipt = (
+            isinstance(runtime_receipts_map, Mapping)
+            and recovery_receipt_id in runtime_receipts_map
+        )
+        queue_ok = _recovery_queue_identity_matches(
+            config,
             state,
             receipt_id=recovery_receipt_id,
             task_id=str(request.task_id or ""),
-            task_generation=int(request.metadata.get("task_generation") or 0),
+            task_generation=recovery_task_gen,
             queue_event_id=str(queue_event_id or ""),
             worker_run_id=str(worker_run_id),
+            worker_agent=recovery_worker_actor,
+            worker_role=recovery_worker_role,
+        )
+        runtime_materialized = False
+        if queue_ok and has_runtime_receipt:
+            runtime_materialized = _apply_runtime_worker_recovery_materialized(
+                state,
+                config=config,
+                receipt_id=recovery_receipt_id,
+                task_id=str(request.task_id or ""),
+                task_generation=recovery_task_gen,
+                queue_event_id=str(queue_event_id or ""),
+                worker_run_id=str(worker_run_id),
+                worker_agent=recovery_worker_actor,
+                worker_role=recovery_worker_role,
+                expected_owner=expected_owner,
+                expected_reviewer=expected_reviewer,
+            )
+        recovery_can_materialize = queue_ok and (
+            not has_runtime_receipt or runtime_materialized
         )
     record_worker_runtime_measurement(
         config,
@@ -4075,7 +4216,11 @@ def start_worker_for_request(
         save_runtime_state(config, state)
     else:
         _persist_runtime_phase_launch_receipt(config, state, worker_record)
-    if recovery_receipt_id and config.get("paths", {}).get("status_file"):
+    if (
+        recovery_receipt_id
+        and recovery_can_materialize
+        and config.get("paths", {}).get("status_file")
+    ):
         deferred_materializations = _DEFERRED_RECOVERY_MATERIALIZATIONS.get()
         if deferred_materializations is not None:
             deferred_materializations.append(
@@ -4085,6 +4230,8 @@ def start_worker_for_request(
                     "task_generation": int(request.metadata.get("task_generation") or 0),
                     "queue_event_id": str(queue_event_id or ""),
                     "worker_run_id": str(worker_run_id),
+                    "worker_agent": recovery_worker_actor,
+                    "worker_role": recovery_worker_role,
                 }
             )
         else:
@@ -4095,6 +4242,8 @@ def start_worker_for_request(
                 task_generation=int(request.metadata.get("task_generation") or 0),
                 queue_event_id=str(queue_event_id or ""),
                 worker_run_id=str(worker_run_id),
+                worker_agent=recovery_worker_actor,
+                worker_role=recovery_worker_role,
                 sync_projection=False,
             )
     write_activity_log(
@@ -7378,6 +7527,8 @@ def _flush_deferred_runtime_side_effects(
             task_generation=int(item.get("task_generation") or 0),
             queue_event_id=str(item.get("queue_event_id") or ""),
             worker_run_id=str(item.get("worker_run_id") or ""),
+            worker_agent=item.get("worker_agent"),
+            worker_role=item.get("worker_role"),
             sync_projection=False,
         ):
             materialization_applied = True
@@ -8046,7 +8197,8 @@ def _worker_record_from_runtime_launch_marker(
         "account": provider_account_id(config, provider),
         "task_id": task_id,
         "task_generation": snapshot.get("task_generation")
-        or metadata.get("task_generation"),
+        or metadata.get("task_generation")
+        or intent.get("task_generation"),
         "session_id": None,
         "mode": snapshot.get("delivery_mode"),
         "status": worker_status,
@@ -8337,6 +8489,90 @@ def _recover_runtime_phase_reservation(
         )
         if current_reservation is None:
             return False
+        worker_actor = _recovery_worker_actor(config, worker)
+        worker_role = _recovery_worker_role(worker, intent_event.get("reason"))
+        expected_owner: str | None = None
+        expected_reviewer: str | None = None
+        has_runtime_receipt = False
+        if recovery_receipt_id:
+            if not _recovery_queue_identity_matches(
+                config,
+                current,
+                receipt_id=recovery_receipt_id,
+                task_id=worker_task_id,
+                task_generation=worker_task_generation,
+                queue_event_id=event_id,
+                worker_run_id=run_id,
+                worker_agent=worker_actor,
+                worker_role=worker_role,
+            ):
+                return False
+            status_file = (
+                config.get("paths", {}).get("status_file")
+                if isinstance(config.get("paths"), Mapping)
+                else None
+            )
+            if status_file:
+                with canonical_task_state_lock_file(
+                    status_file,
+                    shared=True,
+                    nonblocking=False,
+                ):
+                    canonical_status = load_status(config)
+                    canonical_task = task_index_from_status(
+                        config, canonical_status
+                    ).get(worker_task_id)
+                    if (
+                        canonical_task is None
+                        or canonical_task.get("review_decision_intent")
+                        not in (None, {}, [])
+                        or task_generation(canonical_task) != worker_task_generation
+                    ):
+                        return False
+                    canonical_receipt = _canonical_worker_recovery_receipt(
+                        canonical_status, canonical_task
+                    )
+                    expected_owner = str(canonical_task.get("owner") or "")
+                    expected_reviewer = str(canonical_task.get("reviewer") or "")
+                    if (
+                        canonical_receipt is None
+                        or str(canonical_receipt.get("receipt_id") or "")
+                        != recovery_receipt_id
+                        or not _recovery_replacement_identity_matches(
+                            canonical_receipt,
+                            config=config,
+                            task_id=worker_task_id,
+                            task_generation=worker_task_generation,
+                            queue_event_id=event_id,
+                            worker_run_id=run_id,
+                            worker_agent=worker_actor,
+                            worker_role=worker_role,
+                            expected_owner=expected_owner,
+                            expected_reviewer=expected_reviewer,
+                            is_runtime=False,
+                        )
+                    ):
+                        return False
+            runtime_receipts = current.get(WORKER_RECOVERY_RECEIPTS_KEY)
+            has_runtime_receipt = (
+                isinstance(runtime_receipts, Mapping)
+                and recovery_receipt_id in runtime_receipts
+            )
+            if has_runtime_receipt and not _apply_runtime_worker_recovery_materialized(
+                current,
+                config=config,
+                receipt_id=recovery_receipt_id,
+                task_id=worker_task_id,
+                task_generation=worker_task_generation,
+                queue_event_id=event_id,
+                worker_run_id=run_id,
+                worker_agent=worker_actor,
+                worker_role=worker_role,
+                expected_owner=expected_owner,
+                expected_reviewer=expected_reviewer,
+                dry_run=True,
+            ):
+                return False
         current.setdefault("workers", {}).setdefault(run_id, deepcopy(worker))
         persisted_worker = current["workers"][run_id]
         queue_record = queue_status(current, event_id)
@@ -8362,14 +8598,20 @@ def _recover_runtime_phase_reservation(
             if not persisted_worker.get("recovery_receipt_id"):
                 persisted_worker["recovery_receipt_id"] = recovery_receipt_id
             queue_record["recovery_receipt_id"] = recovery_receipt_id
-            _apply_runtime_worker_recovery_materialized(
+            if has_runtime_receipt and not _apply_runtime_worker_recovery_materialized(
                 current,
+                config=config,
                 receipt_id=recovery_receipt_id,
                 task_id=worker_task_id,
                 task_generation=worker_task_generation,
                 queue_event_id=event_id,
                 worker_run_id=run_id,
-            )
+                worker_agent=worker_actor,
+                worker_role=worker_role,
+                expected_owner=expected_owner,
+                expected_reviewer=expected_reviewer,
+            ):
+                return False
         record_worker_runtime_measurement(
             config,
             current,
@@ -8422,6 +8664,8 @@ def _recover_runtime_phase_reservation(
                 task_generation=worker_task_generation,
                 queue_event_id=event_id,
                 worker_run_id=run_id,
+                worker_agent=worker_actor,
+                worker_role=worker_role,
                 sync_projection=False,
             )
         dispatch_synced = False
@@ -8836,6 +9080,91 @@ def _run_reserved_runtime_phase(
                             ):
                                 cas_matches = False
                                 break
+
+                if cas_matches and deferred_recovery_materializations:
+                    fresh_status = _safe_load_canonical_status(config)
+                    fresh_tasks = (
+                        task_index_from_status(config, fresh_status)
+                        if isinstance(fresh_status, Mapping)
+                        else {}
+                    )
+                    scratch_receipts = scratch.get(WORKER_RECOVERY_RECEIPTS_KEY)
+                    for item in deferred_recovery_materializations:
+                        item_receipt_id = str(item.get("receipt_id") or "")
+                        item_task_id = str(item.get("task_id") or "")
+                        try:
+                            item_gen = int(item.get("task_generation") or 0)
+                        except (TypeError, ValueError):
+                            cas_matches = False
+                            break
+                        item_queue = str(item.get("queue_event_id") or "")
+                        item_worker = str(item.get("worker_run_id") or "")
+                        item_agent = item.get("worker_agent")
+                        item_role = item.get("worker_role")
+                        fresh_task = fresh_tasks.get(item_task_id)
+                        if (
+                            fresh_task is None
+                            or fresh_task.get("review_decision_intent")
+                            not in (None, {}, [])
+                            or task_generation(fresh_task) != item_gen
+                        ):
+                            cas_matches = False
+                            break
+                        fresh_receipt = _canonical_worker_recovery_receipt(
+                            fresh_status, fresh_task
+                        )
+                        exp_owner = str(fresh_task.get("owner") or "")
+                        exp_reviewer = str(fresh_task.get("reviewer") or "")
+                        if (
+                            fresh_receipt is None
+                            or str(fresh_receipt.get("receipt_id") or "")
+                            != item_receipt_id
+                            or not _recovery_replacement_identity_matches(
+                                fresh_receipt,
+                                config=config,
+                                task_id=item_task_id,
+                                task_generation=item_gen,
+                                queue_event_id=item_queue,
+                                worker_run_id=item_worker,
+                                worker_agent=item_agent,
+                                worker_role=item_role,
+                                expected_owner=exp_owner,
+                                expected_reviewer=exp_reviewer,
+                                is_runtime=False,
+                            )
+                            or not _recovery_queue_identity_matches(
+                                config,
+                                scratch,
+                                receipt_id=item_receipt_id,
+                                task_id=item_task_id,
+                                task_generation=item_gen,
+                                queue_event_id=item_queue,
+                                worker_run_id=item_worker,
+                                worker_agent=item_agent,
+                                worker_role=item_role,
+                            )
+                        ):
+                            cas_matches = False
+                            break
+                        if (
+                            isinstance(scratch_receipts, Mapping)
+                            and item_receipt_id in scratch_receipts
+                            and not _recovery_replacement_identity_matches(
+                                scratch_receipts.get(item_receipt_id),
+                                config=config,
+                                task_id=item_task_id,
+                                task_generation=item_gen,
+                                queue_event_id=item_queue,
+                                worker_run_id=item_worker,
+                                worker_agent=item_agent,
+                                worker_role=item_role,
+                                expected_owner=exp_owner,
+                                expected_reviewer=exp_reviewer,
+                                is_runtime=True,
+                            )
+                        ):
+                            cas_matches = False
+                            break
 
                 if cas_matches:
                     phase_reservations = (
@@ -11556,6 +11885,288 @@ def persist_task_reassignment(
     return sync_status_pipeline(config)
 
 
+def _recovery_canonical_agent(
+    config: Mapping[str, Any] | None,
+    value: Any,
+) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if isinstance(config, Mapping):
+        return canonical_agent_name(dict(config), raw)
+    return raw
+
+
+def _recovery_role_from_reason(reason: Any) -> str:
+    return (
+        "reviewer"
+        if str(reason or "").strip() == REASON_REVIEW_READY
+        else "owner"
+    )
+
+
+def _recovery_receipt_role(
+    receipt: Mapping[str, Any],
+    replacement: Mapping[str, Any],
+) -> str:
+    raw = str(
+        replacement.get("role") or receipt.get("recovery_role") or "owner"
+    ).strip().lower()
+    return "reviewer" if raw == "reviewer" else "owner"
+
+
+def _recovery_worker_actor(
+    config: Mapping[str, Any] | None,
+    worker: Mapping[str, Any],
+) -> str:
+    return _recovery_canonical_agent(
+        config,
+        worker.get("logical_agent_id")
+        or worker.get("agent_id")
+        or worker.get("provider"),
+    )
+
+
+def _recovery_worker_role(
+    worker: Mapping[str, Any],
+    fallback_reason: Any = None,
+) -> str:
+    snapshot = worker.get("request_snapshot")
+    reason = (
+        snapshot.get("reason")
+        if isinstance(snapshot, Mapping)
+        else None
+    ) or fallback_reason
+    return _recovery_role_from_reason(reason)
+
+
+def _recovery_replacement_identity_matches(
+    receipt: Any,
+    *,
+    config: Mapping[str, Any] | None,
+    task_id: str,
+    task_generation: int,
+    queue_event_id: str,
+    worker_run_id: str | None = None,
+    worker_agent: str | None = None,
+    worker_role: str | None = None,
+    expected_owner: str | None = None,
+    expected_reviewer: str | None = None,
+    is_runtime: bool = False,
+) -> bool:
+    if not isinstance(receipt, Mapping):
+        return False
+    if str(receipt.get("task_id") or "") != task_id:
+        return False
+    raw_status = str(receipt.get("status") or "").strip()
+    if raw_status and raw_status not in {"reassigned", "materialized"}:
+        return False
+    replacement = receipt.get("replacement")
+    if not isinstance(replacement, Mapping):
+        return False
+    try:
+        replacement_generation = int(replacement.get("task_generation") or 0)
+        expected_gen = int(task_generation or 0)
+    except (TypeError, ValueError):
+        return False
+    if expected_gen <= 0 or replacement_generation != expected_gen:
+        return False
+    role = _recovery_receipt_role(receipt, replacement)
+    if worker_role is not None and role != str(worker_role).strip().lower():
+        return False
+    rep_owner = _recovery_canonical_agent(config, replacement.get("owner"))
+    rep_reviewer = _recovery_canonical_agent(config, replacement.get("reviewer"))
+    rep_agent = _recovery_canonical_agent(config, replacement.get("agent"))
+    if rep_agent:
+        expected_rep_role_actor = rep_reviewer if role == "reviewer" else rep_owner
+        if (
+            expected_rep_role_actor
+            and rep_agent.casefold() != expected_rep_role_actor.casefold()
+        ):
+            return False
+    exp_owner = _recovery_canonical_agent(config, expected_owner)
+    exp_reviewer = _recovery_canonical_agent(config, expected_reviewer)
+    if exp_owner and rep_owner and rep_owner.casefold() != exp_owner.casefold():
+        return False
+    if (
+        exp_reviewer
+        and rep_reviewer
+        and rep_reviewer.casefold() != exp_reviewer.casefold()
+    ):
+        return False
+    exp_role_actor = exp_reviewer if role == "reviewer" else exp_owner
+    if (
+        rep_agent
+        and exp_role_actor
+        and rep_agent.casefold() != exp_role_actor.casefold()
+    ):
+        return False
+    if worker_agent is not None:
+        act_agent = _recovery_canonical_agent(config, worker_agent)
+        target = rep_agent or (rep_reviewer if role == "reviewer" else rep_owner)
+        if target and act_agent and target.casefold() != act_agent.casefold():
+            return False
+        if (
+            exp_role_actor
+            and act_agent
+            and exp_role_actor.casefold() != act_agent.casefold()
+        ):
+            return False
+    prior_queue = str(replacement.get("queue_event_id") or "").strip()
+    prior_worker = str(replacement.get("worker_run_id") or "").strip()
+    req_queue = str(queue_event_id or "").strip()
+    req_worker = str(worker_run_id).strip() if worker_run_id is not None else ""
+    if req_queue and prior_queue and prior_queue != req_queue:
+        return False
+    if req_worker and prior_worker and prior_worker != req_worker:
+        return False
+    if is_runtime:
+        rt_status = str(receipt.get("runtime_status") or "").strip()
+        if worker_run_id is None:
+            if rt_status == "materialized" or prior_worker:
+                return False
+        elif rt_status == "materialized" and prior_worker != req_worker:
+            return False
+    else:
+        if worker_run_id is None:
+            if raw_status == "materialized" or prior_worker:
+                return False
+        elif raw_status == "materialized" and (
+            prior_worker != req_worker or prior_queue != req_queue
+        ):
+            return False
+    return True
+
+
+def _recovery_queue_identity_matches(
+    config: Mapping[str, Any] | None,
+    state: Mapping[str, Any],
+    *,
+    receipt_id: str,
+    task_id: str,
+    task_generation: int,
+    queue_event_id: str,
+    worker_run_id: str | None = None,
+    worker_agent: str | None = None,
+    worker_role: str | None = None,
+) -> bool:
+    queue_record = (
+        ((state.get("queue") or {}).get("events") or {}).get(queue_event_id)
+        if isinstance(state, Mapping)
+        else None
+    )
+    if not isinstance(queue_record, Mapping):
+        return True
+    q_receipt_id = str(queue_record.get("recovery_receipt_id") or "").strip()
+    if q_receipt_id and q_receipt_id != receipt_id:
+        return False
+    q_run_id = str(queue_record.get("run_id") or "").strip()
+    q_lease_owner = str(queue_record.get("lease_owner") or "").strip()
+    if worker_run_id is None:
+        if q_run_id or q_lease_owner:
+            return False
+    else:
+        req_worker = str(worker_run_id).strip()
+        if q_run_id and q_run_id != req_worker:
+            return False
+        if q_lease_owner and q_lease_owner != req_worker:
+            return False
+    intent = queue_record.get("intent")
+    if isinstance(intent, Mapping):
+        i_task_id = str(intent.get("task_id") or "").strip()
+        if i_task_id and i_task_id != task_id:
+            return False
+        i_receipt_id = str(intent.get("recovery_receipt_id") or "").strip()
+        if i_receipt_id and i_receipt_id != receipt_id:
+            return False
+        if intent.get("task_generation") is not None:
+            try:
+                if int(intent.get("task_generation")) != int(task_generation or 0):
+                    return False
+            except (TypeError, ValueError):
+                return False
+        i_target = _recovery_canonical_agent(config, intent.get("target_agent"))
+        act_agent = _recovery_canonical_agent(config, worker_agent)
+        if i_target and act_agent and i_target.casefold() != act_agent.casefold():
+            return False
+        i_reason = intent.get("reason")
+        if i_reason and worker_role is not None:
+            if _recovery_role_from_reason(i_reason) != str(worker_role).strip().lower():
+                return False
+    return True
+
+
+def _runtime_recovery_receipt_conflicts_with_canonical(
+    existing: Mapping[str, Any],
+    canonical: Mapping[str, Any],
+) -> bool:
+    e_task = str(existing.get("task_id") or "").strip()
+    c_task = str(canonical.get("task_id") or "").strip()
+    if e_task and c_task and e_task != c_task:
+        return True
+    e_rep = existing.get("replacement")
+    c_rep = canonical.get("replacement")
+    e_rt_status = str(existing.get("runtime_status") or "").strip()
+    c_status = str(canonical.get("status") or "").strip()
+    e_worker = (
+        str(e_rep.get("worker_run_id") or "").strip()
+        if isinstance(e_rep, Mapping)
+        else ""
+    )
+    e_queue = (
+        str(e_rep.get("queue_event_id") or "").strip()
+        if isinstance(e_rep, Mapping)
+        else ""
+    )
+    c_worker = (
+        str(c_rep.get("worker_run_id") or "").strip()
+        if isinstance(c_rep, Mapping)
+        else ""
+    )
+    c_queue = (
+        str(c_rep.get("queue_event_id") or "").strip()
+        if isinstance(c_rep, Mapping)
+        else ""
+    )
+    if e_rt_status == "materialized" or e_worker:
+        if c_status == "pending":
+            return True
+        if isinstance(c_rep, Mapping):
+            if c_worker and e_worker and c_worker != e_worker:
+                return True
+            if c_queue and e_queue and c_queue != e_queue:
+                return True
+            if c_status == "materialized" and e_worker != c_worker:
+                return True
+    if isinstance(e_rep, Mapping) and isinstance(c_rep, Mapping):
+        try:
+            e_gen = int(e_rep.get("task_generation") or 0)
+            c_gen = int(c_rep.get("task_generation") or 0)
+        except (TypeError, ValueError):
+            return True
+        if e_gen > 0 and c_gen > 0:
+            if e_gen > c_gen:
+                return True
+            if e_gen == c_gen:
+                if _recovery_receipt_role(existing, e_rep) != _recovery_receipt_role(
+                    canonical, c_rep
+                ):
+                    return True
+                for key in ("agent", "owner", "reviewer"):
+                    e_val = str(e_rep.get(key) or "").strip()
+                    c_val = str(c_rep.get(key) or "").strip()
+                    if e_val and c_val and e_val.casefold() != c_val.casefold():
+                        return True
+                if e_queue and c_queue and e_queue != c_queue:
+                    return True
+                if e_worker and c_worker and e_worker != c_worker:
+                    return True
+            else:
+                if e_rt_status == "materialized" or e_worker:
+                    return True
+    return False
+
+
 def _apply_runtime_worker_recovery_materialized(
     state: dict[str, Any],
     *,
@@ -11564,34 +12175,37 @@ def _apply_runtime_worker_recovery_materialized(
     task_generation: int,
     queue_event_id: str,
     worker_run_id: str,
+    config: Mapping[str, Any] | None = None,
+    worker_agent: str | None = None,
+    worker_role: str | None = None,
+    expected_owner: str | None = None,
+    expected_reviewer: str | None = None,
+    dry_run: bool = False,
 ) -> bool:
     if not all((receipt_id, task_id, queue_event_id, worker_run_id)):
         return False
     runtime_receipt = state.setdefault(
         WORKER_RECOVERY_RECEIPTS_KEY, {}
     ).get(receipt_id)
-    if not isinstance(runtime_receipt, dict):
+    if not _recovery_replacement_identity_matches(
+        runtime_receipt,
+        config=config,
+        task_id=task_id,
+        task_generation=task_generation,
+        queue_event_id=queue_event_id,
+        worker_run_id=worker_run_id,
+        worker_agent=worker_agent,
+        worker_role=worker_role,
+        expected_owner=expected_owner,
+        expected_reviewer=expected_reviewer,
+        is_runtime=True,
+    ):
         return False
-    if str(runtime_receipt.get("task_id") or "") != task_id:
-        return False
-    replacement = runtime_receipt.get("replacement")
-    if not isinstance(replacement, dict):
-        return False
-    try:
-        replacement_generation = int(replacement.get("task_generation") or 0)
-    except (TypeError, ValueError):
-        return False
-    if replacement_generation != int(task_generation or 0):
-        return False
-    prior_queue = str(replacement.get("queue_event_id") or "")
-    prior_worker = str(replacement.get("worker_run_id") or "")
-    if prior_queue and prior_queue != queue_event_id:
-        return False
-    if prior_worker and prior_worker != worker_run_id:
-        return False
-    runtime_receipt["runtime_status"] = "materialized"
-    replacement["queue_event_id"] = queue_event_id
-    replacement["worker_run_id"] = worker_run_id
+    if not dry_run:
+        runtime_receipt["runtime_status"] = "materialized"
+        replacement = runtime_receipt["replacement"]
+        replacement["queue_event_id"] = queue_event_id
+        replacement["worker_run_id"] = worker_run_id
     return True
 
 
@@ -11603,6 +12217,8 @@ def _mark_worker_recovery_materialized_locked(
     expected_generation: int,
     queue_event_id: str,
     worker_run_id: str,
+    worker_agent: str | None = None,
+    worker_role: str | None = None,
 ) -> bool:
     """Backfill replacement lineage after the runtime launch receipt is durable."""
 
@@ -11620,29 +12236,23 @@ def _mark_worker_recovery_materialized_locked(
     receipt = _canonical_worker_recovery_receipt(status, task)
     if receipt is None or str(receipt.get("receipt_id") or "") != receipt_id:
         return False
-    if str(receipt.get("status") or "") not in {"reassigned", "materialized"}:
-        return False
-    replacement = receipt.get("replacement")
-    if not isinstance(replacement, Mapping):
-        return False
-    if int(replacement.get("task_generation") or 0) != expected_generation:
-        return False
-    replacement_owner = str(replacement.get("owner") or "").strip()
-    if replacement_owner and canonical_agent_name(config, replacement_owner) != canonical_agent_name(
-        config, str(task.get("owner") or "")
+    if not _recovery_replacement_identity_matches(
+        receipt,
+        config=config,
+        task_id=task_id,
+        task_generation=expected_generation,
+        queue_event_id=queue_event_id,
+        worker_run_id=worker_run_id,
+        worker_agent=worker_agent,
+        worker_role=worker_role,
+        expected_owner=str(task.get("owner") or ""),
+        expected_reviewer=str(task.get("reviewer") or ""),
+        is_runtime=False,
     ):
         return False
-    replacement_reviewer = str(replacement.get("reviewer") or "").strip()
-    if replacement_reviewer and canonical_agent_name(config, replacement_reviewer) != canonical_agent_name(
-        config, str(task.get("reviewer") or "")
-    ):
-        return False
+    replacement = receipt["replacement"]
     prior_queue = str(replacement.get("queue_event_id") or "")
     prior_worker = str(replacement.get("worker_run_id") or "")
-    if prior_queue and prior_queue != queue_event_id:
-        return False
-    if prior_worker and prior_worker != worker_run_id:
-        return False
     if (
         str(receipt.get("status") or "") == "materialized"
         and prior_queue == queue_event_id
@@ -11689,6 +12299,8 @@ def mark_worker_recovery_materialized(
     task_generation: int,
     queue_event_id: str,
     worker_run_id: str,
+    worker_agent: str | None = None,
+    worker_role: str | None = None,
     sync_projection: bool = True,
 ) -> bool:
     if not all((receipt_id, task_id, queue_event_id, worker_run_id)):
@@ -11706,6 +12318,8 @@ def mark_worker_recovery_materialized(
             expected_generation=task_generation,
             queue_event_id=queue_event_id,
             worker_run_id=worker_run_id,
+            worker_agent=worker_agent,
+            worker_role=worker_role,
         )
     if not applied:
         return False
@@ -15092,31 +15706,41 @@ def _adopt_worker_recovery_receipt(
     receipts = state.setdefault(WORKER_RECOVERY_RECEIPTS_KEY, {})
     normalized = deepcopy(dict(receipt))
     existing = receipts.get(receipt_id)
-    # Runtime reservation fields are a projection of the exact canonical
-    # reassignment, not competing authority. Preserve them while receipt,
-    # replacement identity, and generation still match so every poll does not
-    # erase and recreate the same queue reservation.
-    if (
-        isinstance(existing, Mapping)
-        and str(normalized.get("status") or "") == "reassigned"
-        and str(existing.get("status") or "") == "reassigned"
-    ):
-        canonical_replacement = normalized.get("replacement")
-        runtime_replacement = existing.get("replacement")
+    if isinstance(existing, Mapping):
+        if _runtime_recovery_receipt_conflicts_with_canonical(existing, normalized):
+            return False
+        # Runtime reservation fields are a projection of the exact canonical
+        # reassignment, not competing authority. Preserve them while receipt,
+        # replacement identity, and generation still match so every poll does not
+        # erase and recreate the same queue reservation.
         if (
-            isinstance(canonical_replacement, dict)
-            and isinstance(runtime_replacement, Mapping)
-            and all(
-                canonical_replacement.get(key) == runtime_replacement.get(key)
-                for key in ("agent", "owner", "reviewer", "task_generation")
-            )
+            str(normalized.get("status") or "") == "reassigned"
+            and str(existing.get("status") or "") == "reassigned"
         ):
-            queue_event_id = str(runtime_replacement.get("queue_event_id") or "")
-            if queue_event_id and not canonical_replacement.get("queue_event_id"):
-                canonical_replacement["queue_event_id"] = queue_event_id
-            runtime_status = str(existing.get("runtime_status") or "")
-            if runtime_status:
-                normalized["runtime_status"] = runtime_status
+            canonical_replacement = normalized.get("replacement")
+            runtime_replacement = existing.get("replacement")
+            if (
+                isinstance(canonical_replacement, dict)
+                and isinstance(runtime_replacement, Mapping)
+                and all(
+                    canonical_replacement.get(key) == runtime_replacement.get(key)
+                    for key in ("agent", "owner", "reviewer", "task_generation")
+                )
+            ):
+                queue_event_id = str(runtime_replacement.get("queue_event_id") or "")
+                if queue_event_id and not canonical_replacement.get("queue_event_id"):
+                    canonical_replacement["queue_event_id"] = queue_event_id
+                worker_run_id = str(runtime_replacement.get("worker_run_id") or "")
+                if worker_run_id and not canonical_replacement.get("worker_run_id"):
+                    canonical_replacement["worker_run_id"] = worker_run_id
+                runtime_status = str(existing.get("runtime_status") or "")
+                if runtime_status:
+                    normalized["runtime_status"] = runtime_status
+        elif (
+            str(normalized.get("status") or "") == "materialized"
+            and str(existing.get("runtime_status") or "") == "materialized"
+        ):
+            normalized["runtime_status"] = "materialized"
     if existing == normalized:
         return False
     receipts[receipt_id] = normalized
@@ -15165,6 +15789,26 @@ def reserve_worker_recovery_replacement(
     )
     if not target_agent:
         return False
+    runtime_receipts = state.get(WORKER_RECOVERY_RECEIPTS_KEY)
+    runtime_receipt = (
+        runtime_receipts.get(receipt_id)
+        if isinstance(runtime_receipts, Mapping)
+        else None
+    )
+    if isinstance(runtime_receipt, Mapping):
+        if _runtime_recovery_receipt_conflicts_with_canonical(runtime_receipt, receipt):
+            return False
+        rt_rep = runtime_receipt.get("replacement")
+        rt_worker = (
+            str(rt_rep.get("worker_run_id") or "").strip()
+            if isinstance(rt_rep, Mapping)
+            else ""
+        )
+        if (
+            str(runtime_receipt.get("runtime_status") or "").strip() == "materialized"
+            or rt_worker
+        ):
+            return False
     task_map = task_index_from_status(config, status)
     resolver = task_resolver_for_config(config, task_map)
     candidate = task_execution_dispatch_candidate(
@@ -15895,7 +16539,21 @@ def reconcile_pending_worker_recoveries(
                 receipt_id = str(receipt.get("receipt_id") or "")
                 task_id = str(task.get("id") or "")
                 generation = task_generation(task)
+                runtime_receipts = state.get(WORKER_RECOVERY_RECEIPTS_KEY)
+                runtime_receipt = (
+                    runtime_receipts.get(receipt_id)
+                    if isinstance(runtime_receipts, Mapping)
+                    else None
+                )
+                if isinstance(
+                    runtime_receipt, Mapping
+                ) and _runtime_recovery_receipt_conflicts_with_canonical(
+                    runtime_receipt, receipt
+                ):
+                    continue
                 replacement_worker = None
+                replacement_worker_actor = ""
+                replacement_worker_role = ""
                 for worker in (state.get("workers") or {}).values():
                     if not isinstance(worker, Mapping):
                         continue
@@ -15904,6 +16562,7 @@ def reconcile_pending_worker_recoveries(
                     except (TypeError, ValueError):
                         continue
                     worker_queue_event_id = str(worker.get("queue_event_id") or "")
+                    worker_run_id = str(worker.get("run_id") or "")
                     queue_record = (
                         (state.get("queue") or {}).get("events") or {}
                     ).get(worker_queue_event_id)
@@ -15918,7 +16577,7 @@ def reconcile_pending_worker_recoveries(
                         )
                     except (AttributeError, TypeError, ValueError):
                         continue
-                    if (
+                    if not (
                         str(worker.get("recovery_receipt_id") or "") == receipt_id
                         and str(worker.get("task_id") or "") == task_id
                         and worker_generation == generation
@@ -15928,10 +16587,59 @@ def reconcile_pending_worker_recoveries(
                         and str(queue_intent.get("task_id") or "") == task_id
                         and queue_generation == generation
                         and worker_queue_event_id
-                        and str(worker.get("run_id") or "")
+                        and worker_run_id
                     ):
-                        replacement_worker = worker
-                        break
+                        continue
+                    candidate_actor = _recovery_worker_actor(config, worker)
+                    candidate_role = _recovery_worker_role(
+                        worker, queue_intent.get("reason")
+                    )
+                    if not _recovery_queue_identity_matches(
+                        config,
+                        state,
+                        receipt_id=receipt_id,
+                        task_id=task_id,
+                        task_generation=generation,
+                        queue_event_id=worker_queue_event_id,
+                        worker_run_id=worker_run_id,
+                        worker_agent=candidate_actor,
+                        worker_role=candidate_role,
+                    ):
+                        continue
+                    if not _recovery_replacement_identity_matches(
+                        receipt,
+                        config=config,
+                        task_id=task_id,
+                        task_generation=generation,
+                        queue_event_id=worker_queue_event_id,
+                        worker_run_id=worker_run_id,
+                        worker_agent=candidate_actor,
+                        worker_role=candidate_role,
+                        expected_owner=str(task.get("owner") or ""),
+                        expected_reviewer=str(task.get("reviewer") or ""),
+                        is_runtime=False,
+                    ):
+                        continue
+                    if isinstance(
+                        runtime_receipt, Mapping
+                    ) and not _recovery_replacement_identity_matches(
+                        runtime_receipt,
+                        config=config,
+                        task_id=task_id,
+                        task_generation=generation,
+                        queue_event_id=worker_queue_event_id,
+                        worker_run_id=worker_run_id,
+                        worker_agent=candidate_actor,
+                        worker_role=candidate_role,
+                        expected_owner=str(task.get("owner") or ""),
+                        expected_reviewer=str(task.get("reviewer") or ""),
+                        is_runtime=True,
+                    ):
+                        continue
+                    replacement_worker = worker
+                    replacement_worker_actor = candidate_actor
+                    replacement_worker_role = candidate_role
+                    break
                 if replacement_worker is not None and mark_worker_recovery_materialized(
                     config,
                     receipt_id=receipt_id,
@@ -15939,6 +16647,8 @@ def reconcile_pending_worker_recoveries(
                     task_generation=generation,
                     queue_event_id=str(replacement_worker.get("queue_event_id") or ""),
                     worker_run_id=str(replacement_worker.get("run_id") or ""),
+                    worker_agent=replacement_worker_actor,
+                    worker_role=replacement_worker_role,
                     sync_projection=False,
                 ):
                     backfill_projection_pending = True
@@ -15955,6 +16665,20 @@ def reconcile_pending_worker_recoveries(
                         changed = _adopt_worker_recovery_receipt(state, refreshed) or changed
                     changed = True
                     continue
+
+                if isinstance(runtime_receipt, Mapping):
+                    rt_rep = runtime_receipt.get("replacement")
+                    rt_worker = (
+                        str(rt_rep.get("worker_run_id") or "").strip()
+                        if isinstance(rt_rep, Mapping)
+                        else ""
+                    )
+                    if (
+                        str(runtime_receipt.get("runtime_status") or "").strip()
+                        == "materialized"
+                        or rt_worker
+                    ):
+                        continue
 
                 replacement_records: list[tuple[str, dict[str, Any]]] = []
                 for raw_event_id, raw_record in (
@@ -18255,10 +18979,25 @@ def reserve_dispatch_plan(
                     WORKER_RECOVERY_RECEIPTS_KEY, {}
                 ).get(recovery_receipt_id)
                 if isinstance(runtime_receipt, dict):
-                    runtime_receipt["runtime_status"] = "queued"
-                    replacement = runtime_receipt.get("replacement")
-                    if isinstance(replacement, dict):
-                        replacement["queue_event_id"] = queued_event_id
+                    try:
+                        ev_gen = int(event.get("task_generation") or 0)
+                    except (TypeError, ValueError):
+                        ev_gen = 0
+                    if _recovery_replacement_identity_matches(
+                        runtime_receipt,
+                        config=config,
+                        task_id=task_id,
+                        task_generation=ev_gen,
+                        queue_event_id=str(queued_event_id),
+                        worker_run_id=None,
+                        worker_agent=str(event.get("target_agent") or ""),
+                        worker_role=_recovery_role_from_reason(event.get("reason")),
+                        is_runtime=True,
+                    ):
+                        runtime_receipt["runtime_status"] = "queued"
+                        replacement = runtime_receipt.get("replacement")
+                        if isinstance(replacement, dict):
+                            replacement["queue_event_id"] = queued_event_id
                 break
         pending_keys.add(event_key)
         pending_task_ids.add(task_id)
