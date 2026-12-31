@@ -1,0 +1,240 @@
+{
+  "task_id": "RC3-PAPER-PERF-OUTBOX-STARTUP-20261231",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "problem_register_class": "RC3 WP3.1",
+  "addressed_residual": "paper-runtime-init-sweeps-valid-temp",
+  "source_prs": [
+    9532,
+    9570,
+    7807
+  ],
+  "delivery_state": "source_ready_for_review",
+  "delivery_boundary": "Source fix and offline isolated verification only. No SSH, VM, hosted runtime, external service, real data, credentials, trading, or capital action performed. Code merge and hosted deployment/acceptance remain separate.",
+  "manifest_sync_required": true,
+  "storage_manifest_touched": false,
+  "artifact_contract_note": "On 2026-12-31T04:43:05Z Human/Ops added services/foundation/reliable_delivery.py via artifact-contract so the minimal default-off preserve_existing_temp guard lives inside the single existing atomic_write_text under its directory flock (preserving B1 interleaving line anchors and avoiding a forked writer).",
+  "pre_fix_reproduction": {
+    "base_commit": "846e94fed71b40c9b876c7dcbbc84b269eb0868f",
+    "method": "Isolated TemporaryDirectory reproduction matching services/paper_fleet_reconciler/test_paper_fleet_reconciler.py:2657 using LifecycleTelemetryOutbox.admit and mint_trade_envelope. Built valid state A (1 pending event) and valid state B (event A plus 1 extra unique pending event); both passed LifecycleTelemetryOutbox._validate_state. Offline synthetic data only; does not claim prior hosted data loss.",
+    "state_a_bytes": 1687,
+    "state_a_sha256": "594d598c8856580df6598aa8d8ca79269d97af66024568a20b2c467cdd7e80ac",
+    "state_b_bytes": 3274,
+    "state_b_sha256": "178712614e8068f393eb161296f43dee6e32908b9d7f2e02fb3561409b8efaed",
+    "startup_matrix_deleted_count": 8,
+    "startup_matrix_total_cases": 8,
+    "unrelated_siblings_kept": 4,
+    "unrelated_siblings_total": 4,
+    "cases": [
+      {
+        "target_state": "present_A",
+        "name_kind": "fixed_atomic_temp",
+        "age_label": "newer_30s",
+        "temp_deleted": true,
+        "loaded_pending_count": 1
+      },
+      {
+        "target_state": "present_A",
+        "name_kind": "fixed_atomic_temp",
+        "age_label": "older_48h",
+        "temp_deleted": true,
+        "loaded_pending_count": 1
+      },
+      {
+        "target_state": "present_A",
+        "name_kind": "legacy_33333333",
+        "age_label": "newer_30s",
+        "temp_deleted": true,
+        "loaded_pending_count": 1
+      },
+      {
+        "target_state": "present_A",
+        "name_kind": "legacy_33333333",
+        "age_label": "older_48h",
+        "temp_deleted": true,
+        "loaded_pending_count": 1
+      },
+      {
+        "target_state": "absent",
+        "name_kind": "fixed_atomic_temp",
+        "age_label": "newer_30s",
+        "temp_deleted": true,
+        "loaded_pending_count": 0
+      },
+      {
+        "target_state": "absent",
+        "name_kind": "fixed_atomic_temp",
+        "age_label": "older_48h",
+        "temp_deleted": true,
+        "loaded_pending_count": 0
+      },
+      {
+        "target_state": "absent",
+        "name_kind": "legacy_33333333",
+        "age_label": "newer_30s",
+        "temp_deleted": true,
+        "loaded_pending_count": 0
+      },
+      {
+        "target_state": "absent",
+        "name_kind": "legacy_33333333",
+        "age_label": "older_48h",
+        "temp_deleted": true,
+        "loaded_pending_count": 0
+      }
+    ],
+    "post_init_verify_writable_overwrote_fixed_temp": true,
+    "post_init_verify_writable_target_pending_count": 1,
+    "post_init_admit_overwrote_fixed_temp": true,
+    "post_init_admit_target_pending_count": 2
+  },
+  "changes": [
+    {
+      "path": "services/foundation/reliable_delivery.py",
+      "lines": "1709-1792",
+      "summary": "Added optional keyword-only preserve_existing_temp: Callable[[Path], bool] | None = None parameter to atomic_write_text (default None preserves exact prior behavior for all existing callers). Shared the single write/flush/fsync block between both modes under the existing _atomic_write_dir_guard directory flock: when supplied, lstats existing temp, raises FileExistsError(errno.EEXIST, ...) untouched for non-regular, preserved, or stat-changed files, unlinks only when safe and unchanged, creates the new temp via os.open(O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0o666), and gates finally cleanup on should_cleanup_temp so only a temp created by this call can be unlinked. Preserved exact trace target lines ('os.replace(temporary, target)', 'temporary.unlink(missing_ok=True)', and 'fcntl.flock(directory_fd, mode)')."
+    },
+    {
+      "path": "services/execution/lean_runtime/paper_runtime.py",
+      "lines": "48-55, 9553-9590, 9772-9786",
+      "summary": "Replaced bare sweep_stale_temp_siblings(self._path) in LifecycleTelemetryOutbox.__init__ with _sweep_startup_temps(), which reuses atomic_write_guard(self._path, blocking=True) and calls sweep_stale_temp_siblings(self._path, reclaim_corrupt_older_than_seconds=0) only when the lock is acquired (skipping safely with WARNING if the guard is unavailable or raises OSError, ignoring FileNotFoundError when the parent directory does not yet exist, and creating 0 lock files). Removed the custom ~140-line scan/unlink loop and removed preserved_temp_paths/preserved_temp_count caching and snapshot fields so snapshot() matches origin/dev exactly and relies on WARNING logs, last_error, and status='degraded'. LifecycleTelemetryOutbox._write_state passes preserve_existing_temp=self._preserve_existing_temp (using streaming classify_json_object_file and files_byte_identical) to atomic_write_text so verify_writable, admit, admit_many, release_batch, and acknowledge_many fail closed with LifecycleTelemetryOutboxError instead of truncating or deleting a preserved fixed-name temp. No auto-adoption, auto-merge, or auto-send."
+    },
+    {
+      "path": "services/execution/lean_runtime/test_paper_runtime.py",
+      "lines": "2778-3338, 12388-12392",
+      "summary": "Forwarded **kwargs in _fail_ledger_write wrapper for atomic_write_text mock compatibility. Updated regression tests to assert no preserved_temp_count/preserved_temp_paths snapshot keys, WARNING logging on services.foundation.reliable_delivery, 0 .lock files created, and clean recovery after removing a preserved legacy .33333333.tmp or when the parent path is a regular file. Added coverage for missing parent directory at startup, guard unavailable (yield False / OSError), post-init corrupt/identical fixed temp replacement, default atomic_write_text overwrite behavior, and deterministic unreadable-temp patching of both reliable_delivery and paper_runtime. Replaced time.time_ns() with fixed synthetic past epoch base_ns = 1_700_000_000 * 10**9 (2023-11-14T22:13:20Z) in test_lifecycle_outbox_startup_preserves_differing_valid_temps while preserving relative mtime ordering (target -1h, newer_30s -30s, older_48h -48h) and all original assertions."
+    }
+  ],
+  "review_reopen_response": {
+    "pr": 9596,
+    "previous_head": "498ad0b4e8ef61af60a6a44a098167315e7797c9",
+    "reviewer": "Codex",
+    "addressed_items": [
+      "Removed preserved_temp_paths, preserved_temp_count, and FileExistsError filename caching from LifecycleTelemetryOutbox so removing a preserved .33333333.tmp or hitting a regular file at the parent directory path never reports stale/false temp entries; existing WARNING logs, last_error, and status='degraded' remain the visibility channel.",
+      "Replaced the custom startup scan/unlink loop in paper_runtime.py with reuse of atomic_write_guard(self._path, blocking=True) + sweep_stale_temp_siblings(self._path, reclaim_corrupt_older_than_seconds=0), keeping safe skip behavior when the guard is unavailable or the parent directory is missing/non-directory, with zero lock files created.",
+      "Shared the single write/flush/fsync block inside reliable_delivery.atomic_write_text while preserving default-off preserve_existing_temp=None, single-lock inspection/exclusive creation, should_cleanup_temp finally cleanup guard, and exact B1 trace anchors."
+    ]
+  },
+  "ci_wall_clock_reopen_response": {
+    "pr": 9596,
+    "previous_head": "6837acee8c133e55a31257e7c8de9052f8fc67db",
+    "ci_run_id": 52907540451,
+    "ci_job_id": 163797285017,
+    "ci_job_url": "https://github.com/ajoe734/pantheon/actions/runs/52907540451/job/163797285017",
+    "ci_check": "Test inventory guard (scripts/check_test_wall_clock.py check)",
+    "reproduced_violation": "services/execution/lean_runtime/test_paper_runtime.py:2862 in PaperRuntimeServiceTest.test_lifecycle_outbox_startup_preserves_differing_valid_temps (st_mtime_ns equality assertion derived from time.time_ns() at line 2821)",
+    "fix_summary": "Replaced time.time_ns() with fixed synthetic past epoch base_ns = 1_700_000_000 * 10**9 (2023-11-14T22:13:20Z) keeping target_mtime_ns = base_ns - 3600 * 10**9, newer_30s = base_ns - 30 * 10**9, and older_48h = base_ns - 48 * 3600 * 10**9 with all original assertions intact. Zero edits to production code, wall-clock baselines, guard scripts, or docs/operations/storage-manifest.json."
+  },
+  "validation": {
+    "interpreter": ".venv-pantheon/bin/python3 (provisioned from $PANTHEON_DEPENDENCY_PYTHON)",
+    "commands": [
+      {
+        "command": "python3 -c 'from pathlib import Path; from scripts.check_test_wall_clock import flagged_in_source; hits = flagged_in_source(Path(\"services/execution/lean_runtime/test_paper_runtime.py\").read_text(encoding=\"utf-8\")); print(\"flagged_in_source:\", hits); assert hits == []'",
+        "exit_code": 0,
+        "result": "flagged_in_source: []"
+      },
+      {
+        "command": "python3 scripts/check_test_wall_clock.py check",
+        "exit_code": 0,
+        "result": "test wall-clock check: ok"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k \"outbox or state_writers or corporate_action_staging\"",
+        "exit_code": 0,
+        "result": "14 passed, 195 deselected, 36 subtests passed in 7.04s"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/foundation/tests/test_reliable_delivery.py services/foundation/test_reliable_delivery.py services/incidents/test_stale_temp_sweep.py",
+        "exit_code": 0,
+        "result": "57 passed, 8 warnings in 17.35s"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py -k \"mutual_exclusion_interleavings or sweeps_safe_temps_for_retired_binding or stale_temp or temp\"",
+        "exit_code": 0,
+        "result": "10 passed, 120 deselected, 4 subtests passed in 9.77s"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_paper_ledger_published_book.py services/execution/lean_runtime/test_paper_runtime_smoke.py services/execution/lean_runtime/test_paper_submission_no_trade_status.py",
+        "exit_code": 0,
+        "result": "258 passed, 44 warnings, 143 subtests passed in 54.30s"
+      }
+    ],
+    "diff_budget_vs_origin_dev": {
+      "base": "846e94fed71b40c9b876c7dcbbc84b269eb0868f",
+      "production_paper_runtime_py": "+38 / -2 (net +36)",
+      "production_reliable_delivery_py": "+61 / -7 (net +54)",
+      "production_net_total": "+90 (reduced from +224 at 498ad0b4e8)",
+      "test_net_total": "+561 (+563 / -2)",
+      "note": "Exact git diff --numstat origin/dev values recorded prior to committing new head."
+    },
+    "scope_note": "Offline unit and concurrency-interleaving tests using local TemporaryDirectory fixtures only. Does not test live containers, cross-host filesystems, or hosted deployment.",
+    "remaining_risks": [
+      "A non-cooperating external process that ignores atomic_write_guard could still race between unlink and O_EXCL open; O_EXCL + should_cleanup_temp=False ensures the external file is neither overwritten nor deleted.",
+      "When a differing valid fixed-name temp exists for an active binding, LifecycleTelemetryOutbox intentionally fails closed (degraded) and refuses new writes until disposed via the existing operator reconciliation path (#9532 scripts/reconcile_paper_outbox_temp.py or explicit operator review); this trades temporary write availability to prevent silent pending-event loss.",
+      "Other non-outbox callers of sweep_stale_temp_siblings and atomic_write_text keep their existing default behavior (preserve_existing_temp=None)."
+    ]
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "new_lock_files": 0,
+    "cadence": "Unchanged: startup sweep runs once per LifecycleTelemetryOutbox.__init__; write protection runs inline on existing _write_state calls (verify_writable, admit, admit_many, release_batch, acknowledge_many). Directory flock uses existing parent directory fd without creating any .lock inode.",
+    "size_and_count": "Unchanged steady-state: 0 retained .tmp files per healthy binding outbox after normal write. Fault case: at most 1 deterministic <target>.tmp per binding outbox (created by hard-kill or fault before replace) plus any pre-#7807 legacy random-name siblings already on disk. No new snapshot cache or fields added.",
+    "growth_per_day": "0 B/day steady-state. Under a preserved-temp fault, repeated failed writes do not create additional temp files or grow disk usage because atomic_write_text raises FileExistsError before os.open.",
+    "cap": "At most 1 deterministic <target>.tmp per binding outbox (writes fail closed rather than creating extra random-name siblings). No new writer, queue, table, cache, or schedule added.",
+    "cleanup": "Safe corrupt/truncated/empty/non-object and byte-identical temps are removed at startup via sweep_stale_temp_siblings(..., reclaim_corrupt_older_than_seconds=0) under atomic_write_guard and replaced under the same lock on write. Failed writer-owned temp writes still unlink their own temp in finally. Differing valid or unreadable preserved temps remain visible in WARNING logs, last_error, and status='degraded', and follow the existing disposition path: Dev Storage Budget detection (>86400 s) plus explicit operator reconciliation via scripts/reconcile_paper_outbox_temp.py (#9532)."
+  },
+  "proposed_manifest_entries": {
+    "target_file": "docs/operations/storage-manifest.json",
+    "target_section": "runtime_budgets",
+    "entries": [
+      {
+        "kind": "runtime_budget",
+        "task": "RC3-PAPER-PERF-OUTBOX-STARTUP-20261231",
+        "register_class": "RC3",
+        "name": "LifecycleTelemetryOutbox preserved temp sibling protection (fault-only retention)",
+        "pattern": "/data/runtime/paper-performance/*.lifecycle-outbox.json.tmp (plus pre-#7807 legacy siblings)",
+        "owner": "execution.paper_runtime (LifecycleTelemetryOutbox)",
+        "bound_status": "bounded",
+        "writer": "Existing atomic_write_text with preserve_existing_temp=LifecycleTelemetryOutbox._preserve_existing_temp (0 new writers, 0 new lock inodes)",
+        "cadence": "Inline on existing LifecycleTelemetryOutbox.__init__ and existing _write_state calls; 0 scheduled jobs",
+        "count_at_hosted_scale": "0 retained temps per healthy binding; in a hard-kill/fault case at most 1 deterministic <target>.tmp per binding outbox plus any pre-#7807 legacy siblings",
+        "size": "Up to one outbox snapshot size per faulted binding (previously observed hosted max ~17.4 MB in #9517/#9570); 0 B steady-state",
+        "growth_driver": "Hard-kill between temp write and os.replace or external placement of differing/non-regular file; repeated writes fail closed without creating additional temps",
+        "growth_per_day": "0 B/day steady-state",
+        "cap": "At most 1 deterministic <target>.tmp per binding outbox; no new random-name sibling created on preserved-temp failure",
+        "retention": "Until safe startup sweep (corrupt/identical) or existing operator reconciliation (#9532 scripts/reconcile_paper_outbox_temp.py)",
+        "cleanup": "Safe corrupt/identical temps removed via sweep_stale_temp_siblings(..., reclaim_corrupt_older_than_seconds=0) under atomic_write_guard on startup or replaced on write; differing/unreadable temps surfaced in WARNING logs, last_error, and status='degraded', flagged by Dev Storage Budget (>86400 s), and disposed via #9532 CLI",
+        "readers": [
+          "services/execution/lean_runtime/paper_runtime.py",
+          "services/foundation/reliable_delivery.py"
+        ],
+        "bound_proof": {
+          "file": "services/execution/lean_runtime/paper_runtime.py",
+          "contains": "preserve_existing_temp=self._preserve_existing_temp"
+        }
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "storage-manifest-sync-pending-outbox-startup",
+      "register_class": "RC3 WP3.1",
+      "owner": "serialized storage-manifest sync task",
+      "finding": "docs/operations/storage-manifest.json was intentionally left untouched because it is outside this task's initial artifact contract. manifest_sync_required=true: register proposed_manifest_entries under runtime_budgets in the single serialized storage-manifest sync task (alongside pending #9532 entries)."
+    },
+    {
+      "id": "outbox-startup-hosted-deploy-and-acceptance-pending",
+      "register_class": "RC3 WP3.1",
+      "owner": "release pipeline / paper fleet acceptance",
+      "finding": "Source fix and offline tests only. After PR merge and dev deployment of a release containing this commit, verify healthy steady-service rollout separately; do not treat merged source as hosted accepted."
+    },
+    {
+      "id": "other-sweep-stale-temp-siblings-callers-default-behavior",
+      "register_class": "RC3 WP3.1",
+      "owner": "coordinator classification (out of scope for RC3-PAPER-PERF-OUTBOX-STARTUP-20261231)",
+      "finding": "Other callers of sweep_stale_temp_siblings and atomic_write_text (including PaperExecutionAlgorithm._state_path at paper_runtime.py:1190/8868 and other stores using default preserve_existing_temp=None) were intentionally left unchanged per task scope. Evaluate separately if any other store needs valid-temp preservation on startup or next write."
+    }
+  ]
+}
