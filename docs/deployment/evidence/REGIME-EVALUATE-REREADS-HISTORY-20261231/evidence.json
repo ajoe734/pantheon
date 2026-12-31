@@ -4,8 +4,8 @@
   "reviewer": "Claude",
   "register_class": "RC3 full rereads of normalized regime inputs",
   "evidence_type": "functional",
-  "source_base": "75f0996b6dc2e63ad8e537b1d29330372127535d",
-  "source_commit": "52a7b6c92796ccfd31d4e55797e41ce46049d1a0",
+  "source_base": "64782b5e46d62c34a01568433b8ca77c11daed2c",
+  "source_commit": "d68c258e313b013c6e78d6ebd9b58451319adc77",
   "scope": "Local generated data only. Base includes #9608. No hosted access, deployment, source writer change, data migration or removal of existing history. Operator acceptance covers hosted verification.",
   "acceptance": {
     "file_opens": {
@@ -21,7 +21,12 @@
     "concurrency": "Two simultaneous POSTs enter a barrier after preflight, return revision 2 and reopen zero inputs. Both match streaming. Mutating an index value and nested TAIFEX constituent list in one result leaves the other and a later preflight unchanged.",
     "limits_and_errors": "test_cache_limits_deletion_and_failed_parse checks a one-file limit, pruning, gzip hits and failed parsing, retry and byte-limit fallback. test_cache_keeps_errors_and_rechecks_taifex_cutoffs replays a missing-ingest error and three decision cutoffs with a separate digest cutoff.",
     "timeout": "test_cycle_only_extends_evaluate_timeout_and_continues_on_expiry intercepts urlopen in the configured persona transport. Evaluate POST uses 90 s, active and market-state GETs use 20 s, and a plain http_transport still gives evaluate 20 s. A simulated TimeoutError records registry_unavailable:TimeoutError:evaluate and leaves cycle failure_reason null.",
-    "existing_assertions_changed": 0
+    "existing_assertions_changed": 0,
+    "ci_repair": {
+      "previous_head": "784d55a08de9b99812eb65b42476c148d1589dd3",
+      "reader": "Resolve the physical dataset through the catalogue before normalized_dataset_base(root, dataset). Pass the logical name to the cache and streaming filters. This keeps the reader visible to the cleanup safety check and preserves aliases such as tw_macro_ndc to tw_macro_series.",
+      "assertion_change": "No assertions from dev changed. The manual benchmark added by this PR now reports elapsed times for a separate evidence check because the repository forbids assertions on measured clock time in test sources. The two-second target and the wall-clock baseline are unchanged. Retain equality, file count, row count and RSS checks and additionally require 10403 then zero normalized JSONL opens."
+    }
   },
   "scale_replay": {
     "command": "python -c 'from services.registry.regime.tests.test_routes import measure_history_preflight; measure_history_preflight()'",
@@ -33,20 +38,25 @@
       "rows": 79651,
       "bytes": 224620690,
       "seconds": [
-        14.052415722049773,
-        0.6668204989982769
+        8.06585177197121,
+        0.4117688570404425
       ],
-      "rss_before_kib": 181772,
+      "file_opens": [
+        10403,
+        0
+      ],
+      "rss_before_kib": 181728,
       "rss_after_kib": [
-        196680,
-        198448
+        195792,
+        198744
       ],
-      "added_mib": 16.28515625,
-      "charged_bytes": 10839926,
+      "added_mib": 16.6171875,
+      "charged_bytes": 10850329,
       "observations": 3666
     },
     "second_limit_seconds": 2,
-    "added_rss_limit_mib": 64
+    "added_rss_limit_mib": 64,
+    "budget_check": "Checked the emitted JSON after the fresh process exited successfully. The second preflight took 0.412 s (< 2 s) with zero file opens. Added RSS was 16.62 MiB (< 64 MiB)."
   },
   "fit_reader": {
     "method": "Separate fresh interpreters in the baseline and task trees. Call load_governed_observations without a cache on the same _write_taiex_store(n=3650,seed=0,stay=0.992) fixture. Measure child_peak_rss_bytes immediately before and after the load. Hash json.dumps([obs, notes], sort_keys=True).",
@@ -60,7 +70,8 @@
       140152832,
       140152832
     ],
-    "task_cache_entries": 0
+    "task_cache_entries": 0,
+    "recheck": "Repeated the uncached read after the directory mapping repair. Same digest and 3650 observations, zero cache entries. Peak RSS stayed at 180035584 bytes before and after this load."
   },
   "manifest_sync_required": true,
   "runtime_budget": {
@@ -75,7 +86,7 @@
       "pattern": "Process-local dataset and normalized file path, device, inode, size, mtime_ns and ctime_ns",
       "cadence": "On demand for existing POST /api/registry/regime/evaluate requests, normally three daily persona requests. No new timer or persistent writer.",
       "count_at_hosted_scale": "One cache per Registry process. 10403 retained file entries for the measured index workload. All datasets share the same limits.",
-      "size": "10839926 charged bytes in the generated index replay. Added RSS 16.29 MiB including two results and transient allocator overhead.",
+      "size": "10850329 charged bytes in the generated index replay. Added RSS 16.62 MiB including two results and transient allocator overhead.",
       "growth_driver": "New or changed normalized input files. Repeated requests do not append history.",
       "growth_per_day": "0 persistent bytes and 0 records per day. 0 retained growth for unchanged inputs. At most 40 MiB charged and 32768 entries per process from an empty cache.",
       "cap": "MAX_FILES = 32768 and MAX_BYTES = 40 * 1024 * 1024 across datasets. Includes encoded rows, tuple slots, path and error sizes and 512 bytes per entry for metadata. Overflow streams from source without admitting a partial file.",
@@ -89,9 +100,14 @@
   "validation": [
     "Checkout-scoped provision_python_distribution.py environment under TMPDIR. OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 for scale and suite runs.",
     "python -m pytest -q services/persona/test_persona_cycle_controller.py services/persona/test_regime_originals.py --disable-warnings (exit 0, 299 passed, 5 warnings)",
-    "python -m pytest -q services/registry/regime/tests services/research/regime/tests/test_features.py services/research/tests/test_regime_research_route.py::test_regime_fit_runs_in_child_process_without_importing_training_libraries --disable-warnings (exit 0, 98 passed, 1 skipped, 1 warning). Optional PostgreSQL round-trip skipped because REGIME_TEST_POSTGRES_DSN was unset.",
-    "Scale replay exited 0. No timeouts or partial batches counted as passing.",
-    "Rebased from #9608 to #9609, which only added unrelated storage manifest and evidence changes. git diff --exit-code against the tested services tree and git diff --check origin/dev both passed."
+    "python -m pytest -q services/registry/regime/tests services/research/regime/tests/test_features.py services/research/tests/test_regime_research_route.py::test_regime_fit_runs_in_child_process_without_importing_training_libraries --disable-warnings -rs (exit 0, 98 passed, 1 skipped, 1 warning). Optional PostgreSQL round-trip skipped because REGIME_TEST_POSTGRES_DSN was unset.",
+    "python -m pytest -q scripts/test_cleanup_market_run_files.py scripts/test_check_test_wall_clock.py --disable-warnings (exit 0, 86 passed, including test_known_readers_list_matches_the_code)",
+    "python -m pytest -q services/source_ingestion/tests/test_datasets_keyed_write.py::test_regime_observations_equal_from_run_files_and_keyed_store --disable-warnings (exit 0, 1 passed)",
+    "python scripts/ci_test_inventory.py check (exit 0, test inventory ok)",
+    "python scripts/check_test_wall_clock.py check (exit 0, test wall-clock check ok)",
+    "Scale replay and external budget comparison both exited 0. git diff --check origin/dev passed.",
+    "Full local validation started at e2f087b064. Merging #9607 left services/persona, services/research, services/registry and scripts byte-identical. Rechecked both changed adapter test files with flagged_in_source (no hits).",
+    "python -m pytest -q services/persona/test_persona_cycle_controller.py -k 'extends_evaluate or cron_dispatched_cycle_turn or daily_brokered_turn or ordinary_case_file_prompt or meeting_action_segment_citation or model_visible_mixed_research_receipts' --disable-warnings (exit 0, 6 passed after #9607)"
   ],
   "residual_findings": []
 }
