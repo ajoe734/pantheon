@@ -250,41 +250,6 @@
         "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
         "exit_code": 0,
         "summary": "production +5825/-1688 (net +4137), test +7165/-1 (net +7164), docs/evidence +219/-0 (net +219) prior to Round 9 evidence.json update"
-      },
-      {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -v .orchestrator/test_supervisor_recovery_process_e2e.py::SupervisorRecoveryCommitProcessE2ETests -k \"direct_launch_workspace_lease_conflicts_rejected_before_spawn or reserved_phase_launch_adoption_rejects_workspace_lease_conflicts\" (standalone #9594)",
-        "exit_code": 0,
-        "summary": "2 passed, 22 deselected, 24 subtests passed in 4.54s; TARGETED_RC=0; SUPERVISOR_DIFF=EMPTY (blob 5014a76fe7e9085cb0eb7cf7e3b9e4d8d6ccddf2)"
-      },
-      {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -v .orchestrator/test_supervisor_recovery_process_e2e.py (standalone #9594, with sleep-300 PID check)",
-        "exit_code": 0,
-        "summary": "29 passed, 123 subtests passed in 99.20s; BEFORE_PIDS=[] AFTER_PIDS=[]; STANDALONE_E2E_RC=0"
-      },
-      {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_recovery_contract_boundaries.py (standalone #9594)",
-        "exit_code": 0,
-        "summary": "45 passed, 112 subtests passed in 12.51s; BOUNDARY_RC=0"
-      },
-      {
-        "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor_recovery_process_e2e.py && python3 scripts/check_test_wall_clock.py check && git diff --check",
-        "exit_code": 0,
-        "summary": "test wall-clock check: ok; HYGIENE_RC=0"
-      },
-      {
-        "command": "Isolated $TMPDIR #9594 (fafac7e614) + #9605 (28b8ab64e418) combo (RUNTIME_STATE_FILE verified inside $COMBO_DIR/.orchestrator/runtime_state.py): targeted 2 tests, WorkerWorktreesCacheValidationTests, full test_runtime_state.py, and full test_supervisor_recovery_process_e2e.py (with sleep-300 PID check)",
-        "exit_code": 0,
-        "summary": "targeted 2 passed/24 subtests (5.04s, COMBO_TARGETED_RC=0); WorkerWorktreesCacheValidationTests 5 passed/25 subtests (1.31s, COMBO_WW_RC=0); full test_runtime_state.py 49 passed/60 subtests (3.21s, COMBO_RT_RC=0); full test_supervisor_recovery_process_e2e.py 29 passed/123 subtests (107.04s, COMBO_BEFORE_PIDS=[] COMBO_AFTER_PIDS=[], COMBO_E2E_RC=0)"
-      },
-      {
-        "command": "Post-sync direct check on merged HEAD 5db5b92165 (origin/dev c95f667a986e, tree 6eb31512a9d2a1d1769f0be156f52bf4fc626340): targeted 2 tests + WorkerWorktreesCacheValidationTests",
-        "exit_code": 0,
-        "summary": "targeted 2 passed/22 deselected/24 subtests (4.40s); WorkerWorktreesCacheValidationTests 5 passed/25 subtests (0.86s); MERGED_CHECK_RC=0"
-      },
-      {
-        "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
-        "exit_code": 0,
-        "summary": "production +5825/-1688 (net +4137), test +7330/-1 (net +7329), docs/evidence +238/-0 (net +238) prior to Round 10 evidence.json update"
       }
     ],
     "round_10_post_fix_commands": [
@@ -325,71 +290,19 @@
       }
     ],
     "round_11_post_fix_commands": [
-      {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ai_status.py -k EngineeringResumeWorktreeTests",
-        "exit_code": 0,
-        "summary": "9 passed, 595 deselected, 10 subtests passed in 78.85s (0:01:18); POST_FIX_AI_STATUS_RC=0"
-      },
-      {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py (parallel batch; task-244)",
-        "exit_code": 1,
-        "summary": "4 failed, 600 passed, 571 subtests passed in 259.64s (0:04:19); 1 failure was parallel /proc git contention and 3 were stray host /tmp/.git tripping task_archive.py:949 (re-verified individually below)."
-      },
-      {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py -k test_completed_without_release_refuses_until_finalized (isolated; task-389)",
-        "exit_code": 0,
-        "summary": "1 passed, 603 deselected in 14.18s; TEST_20_RC=0"
-      },
-      {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py (3 task_archive.py tests in clean ephemeral /var/tmp TMPDIR)",
-        "exit_code": 0,
-        "summary": "3 passed, 601 deselected in 3.95s; THREE_ARCHIVE_TESTS_RC=0"
-      },
-      {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"test_branch_switched_after_restore_keeps_the_untracked_source or test_malformed_records_refuse_or_are_ignored_without_raising or test_every_worker_layer_names_task_and_checkout or test_events_and_workers_of_the_checkout_are_judged_together or test_clean_checkout_with_a_possible_writer_is_not_launched or test_cross_layer_identity_and_lease_occupancy_refuse or test_worker_intent_lease_metadata_and_nested_live_worker_refuse or test_lease_layers_occupancy_attribution_and_bidirectional_links\"",
-        "exit_code": 0,
-        "summary": "8 passed, 258 deselected, 96 subtests passed in 61.43s (0:01:01)"
-      },
-      {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py (full isolated run; task-859)",
-        "exit_code": 0,
-        "summary": "266 passed, 785 subtests passed in 1069.56s (0:17:49)"
-      },
-      {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_runtime_state.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_recovery_contract_boundaries.py",
-        "exit_code": 0,
-        "summary": "94 passed, 172 subtests passed in 12.73s; RT_RECOVERY_RC=0"
-      },
-      {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_promote_supervisor_runtime.py -k \"reservation or recovery or drain\"",
-        "exit_code": 0,
-        "summary": "80 passed, 94 deselected in 7.63s; PROMOTE_RC=0"
-      },
-      {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_stale_zero_index_lock_recovery.py",
-        "exit_code": 0,
-        "summary": "7 passed, 158 subtests passed in 71.04s (0:01:11); STALE_LOCK_RC=0"
-      },
-      {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py -k \"SupervisorRecoveryDispatchCostTests or DurableWorkerRecoveryTests or RuntimeAdmissionReentryTests or test_lost_reserved_phase or test_spawn_boundary or test_promotion_launch_guard or test_boot_reconciliation or test_reserved_phase_can_publish_launch_intent or test_p1_differential_malformed_launch_receipt_metadata_does_not_starve_independent_task_b\"",
-        "exit_code": 0,
-        "summary": "90 passed, 434 deselected, 41 subtests passed in 56.72s; SUPERVISOR_RC=0"
-      },
-      {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -v .orchestrator/test_supervisor_recovery_process_e2e.py (plus pgrep -fa '[s]leep 300')",
-        "exit_code": 0,
-        "summary": "29 passed, 123 subtests passed in 161.18s (0:02:41); E2E_RC=0; LEAKED_SLEEP_300=[]"
-      },
-      {
-        "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor_recovery_process_e2e.py scripts/test_ai_status.py .orchestrator/rewrite/test_worker_workspace.py && python3 scripts/check_test_wall_clock.py check && git diff --check",
-        "exit_code": 0,
-        "summary": "test wall-clock check: ok"
-      },
-      {
-        "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
-        "exit_code": 0,
-        "summary": "production +5825/-1688 (net +4137), test +7430/-16 (net +7414), docs/evidence +343/-0 (net +343) prior to Round 11 evidence.json update"
-      }
+      "./.venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ai_status.py -k EngineeringResumeWorktreeTests => exit 0: 9 passed, 595 deselected, 10 subtests passed in 78.85s (0:01:18); POST_FIX_AI_STATUS_RC=0",
+      "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py (parallel batch; task-244) => exit 1: 4 failed, 600 passed, 571 subtests passed in 259.64s (0:04:19); 1 failure was parallel /proc git contention and 3 were stray host /tmp/.git tripping task_archive.py:949 (re-verified individually below).",
+      "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py -k test_completed_without_release_refuses_until_finalized (isolated; task-389) => exit 0: 1 passed, 603 deselected in 14.18s; TEST_20_RC=0",
+      "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py (3 task_archive.py tests in clean ephemeral /var/tmp TMPDIR) => exit 0: 3 passed, 601 deselected in 3.95s; THREE_ARCHIVE_TESTS_RC=0",
+      "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"test_branch_switched_after_restore_keeps_the_untracked_source or test_malformed_records_refuse_or_are_ignored_without_raising or test_every_worker_layer_names_task_and_checkout or test_events_and_workers_of_the_checkout_are_judged_together or test_clean_checkout_with_a_possible_writer_is_not_launched or test_cross_layer_identity_and_lease_occupancy_refuse or test_worker_intent_lease_metadata_and_nested_live_worker_refuse or test_lease_layers_occupancy_attribution_and_bidirectional_links\" => exit 0: 8 passed, 258 deselected, 96 subtests passed in 61.43s (0:01:01)",
+      "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py (full isolated run; task-859) => exit 0: 266 passed, 785 subtests passed in 1069.56s (0:17:49)",
+      "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_runtime_state.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_recovery_contract_boundaries.py => exit 0: 94 passed, 172 subtests passed in 12.73s; RT_RECOVERY_RC=0",
+      "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_promote_supervisor_runtime.py -k \"reservation or recovery or drain\" => exit 0: 80 passed, 94 deselected in 7.63s; PROMOTE_RC=0",
+      "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_stale_zero_index_lock_recovery.py => exit 0: 7 passed, 158 subtests passed in 71.04s (0:01:11); STALE_LOCK_RC=0",
+      "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py -k \"SupervisorRecoveryDispatchCostTests or DurableWorkerRecoveryTests or RuntimeAdmissionReentryTests or test_lost_reserved_phase or test_spawn_boundary or test_promotion_launch_guard or test_boot_reconciliation or test_reserved_phase_can_publish_launch_intent or test_p1_differential_malformed_launch_receipt_metadata_does_not_starve_independent_task_b\" => exit 0: 90 passed, 434 deselected, 41 subtests passed in 56.72s; SUPERVISOR_RC=0",
+      "./.venv-pantheon/bin/python3 -m pytest -v .orchestrator/test_supervisor_recovery_process_e2e.py (plus pgrep -fa '[s]leep 300') => exit 0: 29 passed, 123 subtests passed in 161.18s (0:02:41); E2E_RC=0; LEAKED_SLEEP_300=[]",
+      "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor_recovery_process_e2e.py scripts/test_ai_status.py .orchestrator/rewrite/test_worker_workspace.py && python3 scripts/check_test_wall_clock.py check && git diff --check => exit 0: test wall-clock check: ok",
+      "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD => exit 0: production +5825/-1688 (net +4137), test +7430/-16 (net +7414), docs/evidence +343/-0 (net +343) prior to Round 11 evidence.json update"
     ]
   },
   "residual_findings": [
