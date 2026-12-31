@@ -761,7 +761,8 @@ class SemanticExtractionClient:
                     adapter_error = json.loads(err_body)
                 except (ValueError, TypeError):
                     adapter_error = {}
-                if isinstance(adapter_error, dict) and adapter_error.get("error_code") == "OPENCLAW_STRUCTURED_POLICY_UNAVAILABLE":
+                error_code = adapter_error.get("error_code") if isinstance(adapter_error, dict) else None
+                if error_code == "OPENCLAW_STRUCTURED_POLICY_UNAVAILABLE":
                     raise SemanticExtractionClientError(
                         err_body, ExtractionFailureCode.TRANSPORT_ERROR, status,
                         unsent_reason="adapter_policy_unavailable",
@@ -776,7 +777,9 @@ class SemanticExtractionClient:
                     )
                 if status == 504:
                     raise SemanticExtractionClientError(err_body, ExtractionFailureCode.TIMEOUT, 504)
-                if status == 502:
+                # A truncated stream is a sent transport failure, even with partial output.
+                # Keep all other 502s terminal, including genuine tool mismatches.
+                if status == 502 and error_code != "OPENCLAW_RESPONSES_STREAM_INTERRUPTED":
                     raise SemanticExtractionClientError(err_body, ExtractionFailureCode.WRONG_TOOL, 502)
                 raise SemanticExtractionClientError(err_body, ExtractionFailureCode.TRANSPORT_ERROR, status)
             except (TimeoutError, socket.timeout) as exc:
