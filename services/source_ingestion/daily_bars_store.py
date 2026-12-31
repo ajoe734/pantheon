@@ -1921,7 +1921,7 @@ KEYED_DATASETS: dict[str, DatasetKeyDeclaration] = {d.dataset: d for d in (
     _decl("tw_index_ohlc_daily", ("index_code", "trade_date"), (("index_code", "index_id", "symbol_canonical", "symbol"), _DATE_ALIASES),
           budget=int(0.1 * _MB), readers=("services/source_ingestion/connectors/collector_bundle.py", "services/research/regime/features.py")),
     _decl("tw_market_breadth_daily", ("market", "trade_date"), (("market", "exchange", "venue"), _DATE_ALIASES),
-          budget=10_000, readers=("services/research/regime/features.py", "services/source_ingestion/feature_catalogue.py")),
+          retention=None, budget=10_000, readers=("services/research/regime/features.py", "services/source_ingestion/feature_catalogue.py")),
     _decl("tw_institutional_flow", ("symbol", "trade_date", "investor_class"),
           (_OFFICIAL_SYMBOL_ALIASES, _DATE_ALIASES, ("investor_class", "institution", "investor_type")),
           # MARKET-KEYED-FLOW-MARGIN-DAY-BUDGET-20261225: a full TWSE plus TPEx day is about 0.5 MB (flow) and
