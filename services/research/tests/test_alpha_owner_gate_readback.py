@@ -78,13 +78,18 @@ def produce_experiment(tmp_path, monkeypatch, *, reject=False):
     """Use the worker and HTTP authority with isolated Registry and protocol replay."""
     env = OwnerEnvironment(tmp_path, monkeypatch)
 
-    def transport(method, path, body):
-        response = env.research_client.request(method, path, json=body)
+    def transport(method, path, body, *, headers=None):
+        response = env.research_client.request(method, path, json=body, headers=headers)
         response.raise_for_status()
         return response.json()
 
-    authority = ResearchAuthorityHttpClient("http://research", actor_id="alpha-revalidation-worker",
-                                            transport=transport)
+    authority = ResearchAuthorityHttpClient(
+        "http://research",
+        actor_id="alpha-revalidation-worker",
+        transport=transport,
+        auth_token=env.registry_headers(TENANT)["Authorization"],
+        tenant_id=TENANT,
+    )
     queue, worker = _worker(env.data_dir, authority)
     payload = _queue_payload()
     spec = _strategy_spec()

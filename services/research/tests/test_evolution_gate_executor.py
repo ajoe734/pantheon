@@ -128,7 +128,10 @@ def _dispatch(research, action, decision_id, children=None):
         "actor_id": "evolution-dispatch-worker", "idempotency_key": f"run-{decision_id}"}).json()
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
-        got = client.get(f"/api/research-orchestrator/runs/{run['run_id']}").json()
+        got = client.get(
+            f"/api/research-orchestrator/runs/{run['run_id']}",
+            headers={"Authorization": "Bearer gate-reader:viewer", "X-Tenant-Id": TENANT},
+        ).json()
         if got["status"] in {"completed", "failed"}:
             return got, client.get(f"/api/research-orchestrator/tasks/{task['task_id']}").json()
         time.sleep(0.1)

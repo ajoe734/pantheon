@@ -146,7 +146,7 @@ def test_orchestrator_cancel_run_and_cancellation_fence(research_client: TestCli
     # 1. Create a task and a run
     task_resp = research_client.post(
         "/api/research-orchestrator/tasks",
-        json={"title": "Test momentum strategy", "objective": "Alpha validation", "actor_id": "researcher-1"},
+        json={"title": "Test momentum strategy", "objective": "Alpha validation", "actor_id": "researcher-1", "constraints": {"tenant_id": "tenant-dev"}},
     )
     assert task_resp.status_code == 201
     task_id = task_resp.json()["task_id"]
@@ -171,7 +171,8 @@ def test_orchestrator_cancel_run_and_cancellation_fence(research_client: TestCli
     fence_time = cancel_data["cancellation_fence"]
 
     # 3. Readback confirms canceled status and cancellation_fence
-    status_resp = research_client.get(f"/api/research-orchestrator/runs/{run_id}")
+    read_headers = {"Authorization": "Bearer operator-1:operator", "X-Tenant-Id": "tenant-dev"}
+    status_resp = research_client.get(f"/api/research-orchestrator/runs/{run_id}", headers=read_headers)
     assert status_resp.status_code == 200
     assert status_resp.json()["status"] == "canceled"
     assert status_resp.json()["cancellation_fence"] == fence_time
@@ -189,14 +190,14 @@ def test_orchestrator_cancel_run_and_cancellation_fence(research_client: TestCli
     assert "fenced" in late_complete_resp.json()["detail"].lower()
 
     # 5. Status remains canceled (not overwritten)
-    final_status = research_client.get(f"/api/research-orchestrator/runs/{run_id}").json()
+    final_status = research_client.get(f"/api/research-orchestrator/runs/{run_id}", headers=read_headers).json()
     assert final_status["status"] == "canceled"
 
 
 def test_orchestrator_cancel_conflict_when_already_terminal(research_client: TestClient) -> None:
     task_resp = research_client.post(
         "/api/research-orchestrator/tasks",
-        json={"title": "Test terminal cancel", "objective": "Terminal cancel validation", "actor_id": "researcher-1"},
+        json={"title": "Test terminal cancel", "objective": "Terminal cancel validation", "actor_id": "researcher-1", "constraints": {"tenant_id": "tenant-dev"}},
     )
     assert task_resp.status_code == 201
     task_id = task_resp.json()["task_id"]
@@ -230,7 +231,7 @@ def test_orchestrator_retry_run_creates_linked_attempt_lineage(
 ) -> None:
     task_resp = research_client.post(
         "/api/research-orchestrator/tasks",
-        json={"title": "Test retry lineage", "objective": "Retry lineage validation", "actor_id": "researcher-1"},
+        json={"title": "Test retry lineage", "objective": "Retry lineage validation", "actor_id": "researcher-1", "constraints": {"tenant_id": "tenant-dev"}},
     )
     assert task_resp.status_code == 201
     task_id = task_resp.json()["task_id"]
@@ -273,7 +274,10 @@ def test_orchestrator_retry_run_creates_linked_attempt_lineage(
     assert run2_data["task_id"] == task_id
 
     # Original run1 status and evidence are preserved
-    run1_readback = research_client.get(f"/api/research-orchestrator/runs/{run1_id}").json()
+    run1_readback = research_client.get(
+        f"/api/research-orchestrator/runs/{run1_id}",
+        headers=retry_headers,
+    ).json()
     assert run1_readback["status"] == "canceled"
     assert run1_readback["attempt_number"] == 1
 
@@ -449,7 +453,7 @@ def test_jobs_retry_recovers_committed_attempt_after_timeout(
 
     class Reads:
         def get_job_bff(self, jid):
-            return {"job_id": jid, **research_client.get(parent_path).json()}
+            return {"job_id": jid, **research_client.get(parent_path, headers=headers).json()}
 
     reads = Reads()
     store = CommandStore(str(tmp_path / "commands.jsonl"))
