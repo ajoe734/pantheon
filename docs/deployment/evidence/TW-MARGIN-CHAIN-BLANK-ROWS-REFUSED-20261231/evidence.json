@@ -1,0 +1,49 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "TW-MARGIN-CHAIN-BLANK-ROWS-REFUSED-20261231",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "register_class": "RC2 market data refresh",
+  "base": "995c15d752527910e0cdacc39667b0b537fbe19b",
+  "repairs_pr": 9453,
+  "scope": "Functional verification only. The tests reconstruct the supplied December row distributions locally. No hosted data inspection, deployment or hosted acceptance was performed.",
+  "acceptance": {
+    "1": "test_twse_legacy_quota_rows_read_back_from_both_lookups_and_receipts writes a keyed 12/30 seed with 1321 symbols, 66 quota-only, 518 margin-only and a legacy 1319/2 chain naming 2887 and 6108. Both lookups return the same 1321 balances. Receipt verification passes for blank 0057 and numbered 2887 with the real storage manifest.",
+    "2": "test_twse_quota_rows_do_not_mask_one_sided_mismatches_or_thin_overlap verifies 1254 numeric matches, then 1252 matches plus two named mismatches, one in each direction. The 66 shared empty pairs contribute to neither count. Rows outside the anchor still use the existing overlap and missing-balance checks.",
+    "3": "The default adapter stores the 12/21 revision distribution (1154 equal, 100 revised, 66 blank) in a simulated 12/31 batch. The legacy 1220/100 claim for that shape and the new 1154/100 claim both pass. The previous-balance match rate is 1154/1254.",
+    "4": "The same market shape refuses the repeat, one-session lead, 155/1321 current balances, 126 one-sided mismatches, 584/1320 overlap and 1321 comparisons for 1320 rows. After removing 66 historical blank matches, 1129/1254 passes and 1128/1254 fails. Sparse anchors and invalid nonnumeric values retain their refusal tests.",
+    "5": "test_twse_default_chain_stores_two_dateless_sessions_after_legacy_batch uses chip_profile_provider with its default lookup and MarketDataStorageWriter in an isolated keyed_only store. Only the 12/30 seed has its chain populated with legacy counts. The 12/31 and 01/04 sessions are inferred, persisted and read back with 1154/100 and 1254/0 respectively.",
+    "6": "Production changes are confined to margin_chain_claim_error and verify_margin_session_chain. TWSE alone handles shared blanks specially. The 0.90 ratio, 0.50 overlap threshold, replay and Last-Modified checks and TPEx rules are unchanged.",
+    "7": "No existing test or assertion was changed. All new tests are appended."
+  },
+  "verification": [
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_tw_official_chip_full_market.py -k twse_default_chain_stores_two_dateless_sessions --tb=short",
+      "base_with_new_test": "995c15d752",
+      "exit": 1,
+      "result": "Expected regression reproduced before production edits. Previous session 2026-12-30 compares 1321 rows but only 1255 carry a previous balance."
+    },
+    {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_{chip_publication_schedule,tw_margin_session_chain_wired,tw_official_chip_full_market,provider_adapter_chip_session_and_bounds,controller_worker_dlq_backlog}.py --tb=short",
+      "exit": 0,
+      "result": "533 passed, one Starlette TestClient deprecation warning"
+    },
+    {
+      "command": "python -m pytest -q scripts/test_dev_tw_market_refresh.py -k 'margin or r7_preserved_keyed_partition' --tb=short",
+      "exit": 0,
+      "result": "82 passed, 572 deselected"
+    }
+  ],
+  "runtime": "Only in-memory evidence validation changes. No writer, schedule, storage layout, record fields, row limits or retention policy changed.",
+  "manifest_sync_required": false,
+  "residual_findings": [
+    {
+      "id": "RESIDUAL-MARGIN-STALL-AFTER-MISSING-SESSION",
+      "summary": "Inherited from PR #9453. An actual missing prior session still prevents dating the next batch. The operator acceptance task must check 12/31 storage before the TWSE endpoint replaces it. Deployment target is before 2027-01-04T12:00Z."
+    },
+    {
+      "id": "RESIDUAL-MARGIN-AGGREGATE-COUNTS",
+      "summary": "Historical counts do not identify which symbols were blank matches. Readback conservatively discounts comparisons exceeding the number of rows with previous balances. It cannot reconstruct the exact pairs from a hand-edited chain."
+    }
+  ]
+}
