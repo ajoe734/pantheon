@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
-from services.research.alpha_replication.admission import ReplicationAdmissionStore
+from services.research.alpha_replication.admission import CardSpecAdmissionOwner, ReplicationAdmissionStore
 from services.research.alpha_replication.controller_state import (
     ControllerState,
     ControllerStateStore,
@@ -207,3 +208,19 @@ def test_card_admission_owner_refuses_unwired_spec_and_same_principals(tmp_path)
                                       proposer_id="x", gate_id="x")
     with pytest.raises(CardAdmissionError):
         CardSpecAdmissionOwner(registrar=same, store=store, matcher=lambda e, d: True)
+
+
+@pytest.mark.parametrize("artifact", [None, "not-a-mapping", ["x"]])
+def test_card_admission_holds_a_malformed_artifact_with_a_readable_reason(tmp_path, artifact) -> None:
+    def no_write(**kw):
+        raise AssertionError("no owner call")
+
+    registrar = SimpleNamespace(proposer_id="a", gate_id="b", owner_call=no_write, _read_optional=no_write)
+    owner = CardSpecAdmissionOwner(registrar=registrar, store=ReplicationAdmissionStore(tmp_path),
+                                   matcher=lambda e, d: True)
+    entry = {"registry_id": "r", "artifact_type": "strategy_spec", "strategy_id": "s",
+             "metadata": {"tenant_id": "t", "strategy_spec": {"strategy_id": "s", "metadata": {
+                 "card_wiring": {"status": "gate_ready"}, "strategy_artifact": artifact}}}}
+    out = owner.admit(entry, [{"tenant_id": "t", "demand_id": "d", "persona_id": "p"}])
+    assert out["status"] == "held" and out["reason"].startswith("card_identity"), out
+    assert owner._store.list_admissions() == []
