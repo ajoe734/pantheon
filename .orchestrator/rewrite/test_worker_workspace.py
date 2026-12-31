@@ -2538,7 +2538,57 @@ class CleanupFinalJudgmentTests(unittest.TestCase):
                     self.assertEqual((summary["archived"], summary["removed"]), (0, 0), summary)
                     self.assertEqual((workspace / draft).read_text(encoding="utf-8"), "only copy\n")
 
-    def test_unleased_checkout_is_judged_again_before_removal(self) -> None:
+    def test_card_named_like_a_numbered_gitdir_does_not_hide_the_first(self) -> None:
+        draft = Path("docs/evidence/approval-notes.md")
+        for other, branch, kept in (
+            (None, "task/TASK-11", True),
+            ("done", "task/TASK-11", True),
+            ("in_progress", "task/TASK-11", True),
+            ("done", "task/OTHER-111", True),
+            ("done", "task/TASK-11", False),  # nothing to lose: still removed
+        ):
+            with self.subTest(other=other, branch=branch, kept=kept):
+                fixture, task, state, workspace = self._unleased(
+                    status="in_progress", dirty=False,
+                )
+                task["artifacts"] = [f"pantheon:{draft}"]
+                cards = [task]
+                if other:
+                    cards.append(dict(
+                        task, id="TASK-11", status=other, artifacts=["pantheon:other.py"],
+                    ))
+                status = {"tasks": cards, "blockers": [], "handoffs": []}
+                self.integration.supervisor.rewrite_task_state_store.append_state_commit(
+                    Path(fixture.config["task_state_store"]["event_log"]),
+                    status, source="test-seed",
+                )
+                self.integration.supervisor.write_json(
+                    Path(fixture.config["paths"]["status_file"]), status)
+                # The default path again: Git numbers the new private gitdir.
+                repo = Path(fixture._git(
+                    workspace, "rev-parse", "--path-format=absolute", "--git-common-dir")).parent
+                prior = workspace.with_name("prior")
+                fixture._git(repo, "worktree", "move", str(workspace), str(prior))
+                fixture._git(prior, "switch", "-q", "--detach")
+                fixture._git(repo, "worktree", "add", "-q", str(workspace), f"task/{task['id']}")
+                gitdir = Path(fixture._git(workspace, "rev-parse", "--absolute-git-dir"))
+                self.assertEqual(gitdir.name, "task-11")
+                if kept:
+                    (workspace / draft).parent.mkdir(parents=True, exist_ok=True)
+                    (workspace / draft).write_text("only copy\n", encoding="utf-8")
+                    exclude = Path(fixture._git(workspace, "rev-parse", "--git-path", "info/exclude"))
+                    with (workspace / exclude).open("a", encoding="utf-8") as handle:
+                        handle.write(f"{draft}\n")
+                fixture._git(workspace, "switch", "-qc", branch)
+                moved = workspace.with_name("moved")
+                fixture._git(repo, "worktree", "move", str(workspace), str(moved))
+                summary = self._prune(fixture, state)
+                if kept:
+                    self.assertEqual((moved / draft).read_text(encoding="utf-8"), "only copy\n")
+                else:
+                    self.assertFalse(moved.exists(), summary)
+
+
         for change in ("unreadable", "card_appears", "leased"):
             with self.subTest(change):
                 fixture, task, state, workspace = self._unleased(status="done")
@@ -4338,7 +4388,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 self.assertEqual(launches, [1], state["queue"]["events"])
 
     def test_writer_under_a_numbered_gitdir_of_the_card_blocks_dispatch(self) -> None:
-        def numbered(*, writer=True):
+        def numbered(*, writer=True, branch=None):
             def corrupt(state):
                 self._git(self.worktree, "stash", "push", "-u")
                 self._git(self.worktree, "switch", "-q", "--detach")
@@ -4353,7 +4403,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 self.assertEqual(gitdir.name, f"{slug}1")
                 if writer:
                     self._hold_wip_writer(cwd=default)
-                self._git(default, "switch", "-qc", "task/OTHER-111")
+                self._git(default, "switch", "-qc", branch or "task/OTHER-111")
                 self._git(self.repo, "worktree", "move", str(default), str(
                     default.with_name("moved")))
                 state["workers"].clear()
@@ -4372,6 +4422,21 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 numbered(writer=False), lease_kept=False,
             )
             self.assertEqual(launches, [1], state["queue"]["events"])
+        # The branch of a card called <slug>1 proves nothing about the writer.
+        for requeue, suffix in ((False, "1"), (True, "1-v2")):
+            with self.subTest("branch named like the gitdir", requeue=requeue):
+                launches, _, _ = self._planned_exit_resume(
+                    lambda state: numbered(branch=self.source_branch + suffix)(state),
+                    requeue=requeue, lease_kept=False,
+                )
+                self.assertEqual(launches, [])
+            with self.subTest("no writer on that branch", requeue=requeue):
+                launches, _, state = self._planned_exit_resume(
+                    lambda state: numbered(
+                        writer=False, branch=self.source_branch + suffix)(state),
+                    requeue=requeue, lease_kept=False,
+                )
+                self.assertEqual(launches, [1], state["queue"]["events"])
 
     def _at_archive_compare(self, call, action):
         real, calls = worker_workspace._owner_archive_matches, []

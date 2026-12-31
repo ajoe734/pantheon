@@ -3552,15 +3552,12 @@ def _other_tree_writer_refusal(
         if target is None or target == selected.resolve():
             continue
         current = head.removeprefix("ref: refs/heads/")
-        # A numbered name that is the own name of the card on that branch is
-        # that card's (DEV-11), not a second gitdir of this one (DEV-1).
-        other_card = current.startswith("task/") and admin.name not in names and (
-            admin.name == _task_id_slug(re.sub(r"-v\d+$", "", current[len("task/"):]))
-        )
+        # A numbered name (<slug>1) stays this card's even where another card
+        # is called exactly that: neither branch nor card list tells them apart.
         if not (
             task_branch_matches(current, branch)
             or target in paths
-            or (_gitdir_named_for(admin.name, names) and not other_card)
+            or _gitdir_named_for(admin.name, names)
             or not current.startswith("task/")
         ):
             continue
@@ -6559,24 +6556,27 @@ def _has_ignored_artifact_wip(worktree_path: Path, artifacts: Any) -> bool:
 def _checkout_claimed_elsewhere(
     wt_path: Path, task_id: str, tasks: Mapping[str, Any],
 ) -> bool:
-    """True if a live card other than task_id is named by this path or gitdir.
+    """True if a live card other than task_id may own what is in this checkout.
 
-    Both survive a branch switch, so the branch alone never settles ownership.
+    Path and gitdir names survive a branch switch, so the branch alone never
+    settles ownership. A numbered gitdir that is also another card's own name
+    settles nothing either way: it is held only while it has something to lose.
     """
     gitdir = Path(_index_git(wt_path, "rev-parse", "--absolute-git-dir").strip()).name
     slugs = {str(card): _task_id_slug(str(card)) for card in tasks}
-    taken = set(slugs.values())
-    claimants = {
-        card for card, slug in slugs.items()
-        if str(_layer(tasks[card]).get("status") or "") not in _TERMINAL_TASK_STATUSES
-        and (
-            wt_path.name == slug
-            or gitdir == slug
-            # A numbered gitdir that is another card's own name is that card's.
-            or (gitdir not in taken and _gitdir_named_for(gitdir, {slug}))
-        )
-    }
-    return bool(claimants - {task_id})
+    for card, slug in slugs.items():
+        row = _layer(tasks[card])
+        if card == task_id or str(row.get("status") or "") in _TERMINAL_TASK_STATUSES:
+            continue
+        if wt_path.name == slug or gitdir == slug:
+            return True
+        if _gitdir_named_for(gitdir, {slug}) and (
+            gitdir not in slugs.values()
+            or _classify_worktree_path_dirt(wt_path)[0] == "real"
+            or _has_ignored_artifact_wip(wt_path, row.get("artifacts"))
+        ):
+            return True
+    return False
 
 
 def _cleanup_worktree_protection(
