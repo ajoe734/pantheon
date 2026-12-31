@@ -1420,3 +1420,33 @@ def test_twse_quota_rows_cannot_date_wrong_or_depleted_batches(legacy_twse_store
         row["融資今日餘額"] = row["融券今日餘額"] = ""
     with pytest.raises(SourceEvidenceError, match="balances on only 155 of 1321"):
         fetch(depleted, "2027-01-01")
+
+
+@pytest.mark.parametrize("new_balances,one_sided", [(1, 0), (6, 0), (0, 6)])
+def test_twse_revisions_at_threshold_survive_readback_and_next_session(
+    legacy_twse_store, new_balances, one_sided
+):
+    from services.source_ingestion import chip_publication_schedule as schedule
+
+    fetch, store, _, _ = legacy_twse_store
+    revised = _twse_quota_batch(200, 300, numbered=1254, revisions=125)
+    following = _twse_quota_batch(300, 400, numbered=1254)
+    for row in revised[:one_sided]:
+        row["融資前日餘額"] = ""  # Already a mismatch, never a legacy blank match.
+    for i in range(1254, 1254 + new_balances):
+        revised[i]["融資今日餘額"] = following[i]["融資前日餘額"] = "1"
+        following[i]["融資今日餘額"] = "2"
+
+    records = fetch(revised, "2027-01-01")
+    chain = records[0].metadata["normalized_row"]["session_chain"]
+    assert (chain["status"], chain["matched_count"], chain["mismatched_count"]) == ("chain_verified", 1129, 125)
+    store(records, "revised")
+    session = date(2026, 12, 31)
+    stored = schedule.stored_margin_session_lookup()(TWSE_MARGIN, session)
+    assert len(stored) == 1320
+    assert schedule.stored_margin_earlier_sessions_lookup()(TWSE_MARGIN, session)[0] == (session, stored)
+
+    records = fetch(following, "2027-01-05")
+    assert records[0].metadata["normalized_row"]["session_chain"]["matched_count"] == 1254 + new_balances
+    store(records, "following")
+    assert len(schedule.stored_margin_session_lookup()(TWSE_MARGIN, date(2027, 1, 4))) == 1320
