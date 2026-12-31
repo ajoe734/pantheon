@@ -6,7 +6,9 @@ This is source integration evidence, not hosted or performance evidence.
 """
 import asyncio
 import copy
+import json
 import sys
+import uuid
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from pathlib import Path
@@ -17,11 +19,12 @@ from services.control_plane.persona.test_persona_strategy_pool import (
     CHECKSUM, _auth, _decision, _member, _post, env,  # noqa: F401
 )
 from services.knowledge import case_file as cf
-from services.memory.test_hindsight_index import persona
+from services.memory.test_hindsight_index import institution, persona
 from services.memory.test_usefulness import auth, memory  # noqa: F401
 from services.memory.usefulness import usefulness_score
 from services.persona.case_file_outcomes import CaseFileOutcomes, OutcomeTrackingController, STATE_KEY
 from services.persona.cron_ooda_closure import append_ooda_packet
+from services.persona.persona_cycle_controller import _action_case_file, lesson_endorsement_waiting
 
 DECIDED = "2026-11-13T15:00:00+00:00"
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
@@ -289,3 +292,179 @@ def test_concurrent_writer_is_retried_never_overwritten(outcome):
     reviewed(o)
     metadata = o.owner.get("persona-1").metadata
     assert metadata["other"] == "kept" and metadata[STATE_KEY]["decisions"]
+
+
+def _cite_candidates(o, count=1, *, mixed=False, extra_items=(), shared_id=False):
+    cycle = o.packets["decision-packet"]["persona_cycle"]
+    decision = cycle["decisions"][0]
+    case = cycle["case_files"].pop(decision["case_file_id"])
+    for item in extra_items:
+        case["groups"][item["group"]]["items"].append(item)
+    candidates = [{"lesson_candidate_id": str(uuid.uuid4()), "status": "skipped",
+                   "reason": "human_endorsement_required"} for _ in range(count)]
+    if shared_id:
+        candidates[0]["lesson_candidate_id"] = o.learned.memory_id
+    waiting = lesson_endorsement_waiting({"status": "completed", "results": candidates}, "prior-packet")
+    case = _action_case_file(case, {"lesson_endorsement_waiting": waiting})
+    cycle["case_files"][case["case_file_id"]] = case
+    statuses = [i["item_id"] for i in case["groups"]["facts"]["items"] if i["kind"] == "lesson_candidate_status"]
+    assert len(statuses) == count
+    citations = decision["cited_case_file_item_ids"] if mixed else []
+    decision.update(case_file_id=case["case_file_id"], case_file_digest=case["digest"],
+                    cited_case_file_item_ids=citations + statuses)
+    return decision
+
+
+def _controller(o):
+    for packet in o.packets.values():
+        append_ooda_packet(o.path, packet)
+    registrar = SimpleNamespace(reconcile_daily_cycles=lambda p: {"jobs": {}, "failures": []},
+                                _get_runtime=lambda: None)
+    owners = SimpleNamespace(persona_owner=o.owner, pool_store=o.pool,
+                             personas=lambda: [o.owner.get("persona-1").model_dump()])
+    controller = OutcomeTrackingController(registrar, owners, store_path=o.path)
+    controller.outcomes.now = o.tracker.now
+    controller.outcomes.sender = o.tracker.sender
+    return controller
+
+
+def _state(o):
+    return o.owner.get("persona-1").metadata[STATE_KEY]
+
+
+def test_mixed_citations_only_mark_the_lesson_once(outcome):
+    o = outcome
+    cited = _cite_candidates(o, mixed=True)["cited_case_file_item_ids"]
+    window(o)
+    controller = _controller(o)
+    for _ in range(3):
+        assert controller.reconcile_once()["failures"] == []
+    row, = _state(o)["decisions"].values()
+    assert row["cited_item_ids"] == cited
+    assert row["lessons"] == [{"layer": "persona", "entry_id": o.learned.memory_id, "item_ids": cited[:1]}]
+    payload, = o.sent
+    mark, = payload["marks"]
+    assert mark["mark"]["cited_item_ids"] == cited[:1]
+    assert o.per.require(o.learned.memory_id).usefulness_marks == {row["decision_id"]: mark["mark"]}
+
+
+def test_negative_history_keeps_institutional_writeback(outcome, memory):
+    o = outcome
+    store = memory[1][0]
+    entry = store.create(institution(tenant_id="tenant-a", content={
+        "headline": "Avoid momentum exposure", "body": "Reduce exposure after a reversal",
+        "tags": ["family:momentum", "negative_memory"]}))
+    item = cf._memory_item("similar_history", {"entry": entry.to_dict()}, cf.Budgets(), "negative_memory", {})
+    decision = _cite_candidates(o, extra_items=[item])
+    decision["cited_case_file_item_ids"].append(item["item_id"])
+    window(o)
+    row = reviewed(o)
+    assert row["lessons"] == [{"layer": "institutional", "entry_id": entry.entry_id, "item_ids": [item["item_id"]]}]
+    assert store.require(entry.entry_id).usefulness_marks[row["decision_id"]]["cited_item_ids"] == [item["item_id"]]
+
+
+@pytest.mark.parametrize("count", [4, 5, 2])
+def test_controller_observes_candidate_only_without_sending(outcome, count):
+    o = outcome
+    cited = _cite_candidates(o, count)["cited_case_file_item_ids"]
+    window(o)
+    assert _controller(o).reconcile_once()["failures"] == []
+    row, = _state(o)["decisions"].values()
+    assert row["status"] == "observed" and row["cited_item_ids"] == cited
+    assert row["lessons"] == [] and _state(o)["outbox"] == {} and not o.sent
+
+
+def _record_responses(o):
+    codes = []
+
+    def send(payload):
+        o.sent.append(payload)
+        response = o.memory_client.post("/api/memory/writebacks/learn-feedback", json=payload, headers=auth())
+        codes.append(response.status_code)
+        response.raise_for_status()
+        return response.json()
+
+    o.tracker.sender = send
+    return codes
+
+
+@pytest.mark.parametrize("stage", ["pending", "outbox"])
+@pytest.mark.parametrize("mixed,shared_id", [(False, False), (True, False), (True, True)])
+def test_repair_previous_targets(outcome, monkeypatch, stage, mixed, shared_id):
+    o = outcome
+    cited = _cite_candidates(o, mixed=mixed, shared_id=shared_id)["cited_case_file_item_ids"]
+    codes = _record_responses(o)
+    if stage == "outbox":
+        window(o)
+    # Persist the original producer's rows, with its owner-only eligibility rule.
+    with monkeypatch.context() as old:
+        old.setattr("services.persona.case_file_outcomes._is_memory_entry",
+                    lambda item: item.get("source_owner") == "memory" and item.get("source_id"))
+        original = reviewed(o)
+    assert [i for target in original["lessons"] for i in target["item_ids"]] == cited
+    if shared_id and stage == "outbox":
+        # Same entry id made this legacy mixed mark deliverable. Its receipt is final.
+        assert codes == [201]
+        delivered = _state(o)["outbox"]
+        assert _controller(o).reconcile_once()["failures"] == []
+        assert codes == [201] and _state(o)["outbox"] == delivered
+        return
+    assert codes == ([422] if stage == "outbox" else [])
+    assert not o.per.require(o.learned.memory_id).usefulness_marks
+    if not shared_id:
+        del o.packets["decision-packet"]
+    before = _state(o)
+    if stage == "pending":
+        repaired = reviewed(o)
+        assert repaired["status"] == "pending" and len(repaired["lessons"]) == int(mixed)
+        assert len(json.dumps(_state(o))) < len(json.dumps(before))
+        window(o)
+    codes.clear()
+    controller = _controller(o)
+    assert controller.reconcile_once()["failures"] == []
+    state = _state(o)
+    row = state["decisions"][original["decision_id"]]
+    assert row["status"] == "observed" and row["cited_item_ids"] == cited
+    assert len(row["lessons"]) == int(mixed)
+    if mixed:
+        intent, = state["outbox"].values()
+        mark, = intent["payload"]["marks"]
+        assert mark["mark"]["cited_item_ids"] == cited[:1]
+        assert intent["status"] == "delivered" and intent["attempts"] == (2 if stage == "outbox" else 1)
+        assert len(o.per.require(o.learned.memory_id).usefulness_marks) == 1
+    else:
+        assert state["outbox"] == {}
+    for _ in range(2):
+        assert controller.reconcile_once()["failures"] == []
+    assert codes == ([201] if mixed else [])
+    assert _state(o) == state
+
+
+def test_four_real_refusals_allow_fifth_delivery_and_bounded_fair_retries(outcome, monkeypatch):
+    o = outcome
+    entries = [persona(tenant_id="tenant-a", persona_id="persona-1") for _ in range(7)]
+    items = [cf._memory_item("lessons", {"entry": e.to_dict()}, cf.Budgets(), "committee_shared", {})
+             for e in entries]
+    decision = _cite_candidates(o, extra_items=items)
+    cycle = o.packets["decision-packet"]["persona_cycle"]
+    cycle["decisions"] = [dict(decision, cited_case_file_item_ids=[i["item_id"]]) for i in items]
+    window(o)
+    with monkeypatch.context() as seed:
+        seed.setattr(o.tracker, "deliver", lambda pid: [])
+        reviewed(o)
+    # The owner store sorts keys. Only the fifth persisted target exists in Memory.
+    outbox = _state(o)["outbox"]
+    ids = list(outbox)
+    valid = outbox[ids[4]]["payload"]["marks"][0]["entry_id"]
+    o.per.create(next(e for e in entries if e.memory_id == valid))
+    codes = _record_responses(o)
+    controller = _controller(o)
+    assert controller.reconcile_once()["failures"] == [
+        {"persona_id": "persona-1", "reason": "case_file_outcome:ValueError"}]
+    assert codes == [422, 422, 422, 422, 201]
+    assert [p["source_event_id"] for p in o.sent] == ids[:5]
+    assert list(o.per.require(valid).usefulness_marks) == [ids[4]]
+    assert controller.reconcile_once()["failures"]
+    assert codes[5:] == [422] * 5
+    assert [p["source_event_id"] for p in o.sent[5:7]] == ids[5:]
+    assert _state(o)["outbox"][ids[4]]["attempts"] == 1
