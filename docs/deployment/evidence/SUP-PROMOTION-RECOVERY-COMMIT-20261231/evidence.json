@@ -1,0 +1,143 @@
+{
+  "task_id": "SUP-PROMOTION-RECOVERY-COMMIT-20261231",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "phase": "RC4 WP4.3",
+  "delivery_state": "in_review_candidate",
+  "base_sha": "846e94fed71b40c9b876c7dcbbc84b269eb0868f",
+  "code_commit_sha": "2684ec255f0c328393cc71e1106354de561870e5",
+  "blob_shas": {
+    ".orchestrator/supervisor.py": "ebc8a110a6a39d2c01c1bd58a03a1c8a8d61b2c2",
+    ".orchestrator/test_supervisor_recovery_process_e2e.py": "5d29a455298a67d858944967f2fb5cc0e3790854"
+  },
+  "related_work_packages": [
+    "RC4 WP4.3 promotion drain / worker recovery",
+    "SUP-PROMOTION-CLEANUP-R2-20261230 (PR #9573)",
+    "INTEGRATION-UNBLOCK-OPS-SUPERVISOR-PROMOTION-DRAIN-FENCE-001-CI-RED-32855B0F8136 (PR #5764)"
+  ],
+  "problem_register_unchanged": true,
+  "storage_manifest_unchanged": true,
+  "host_modified": false,
+  "live_runtime_modified": false,
+  "journal_modified": false,
+  "manual_redispatch_performed": false,
+  "permissions_or_checks_relaxed": false,
+  "manifest_sync_required": false,
+  "runtime_budget": {
+    "manifest_sync_required": false,
+    "new_persistent_writers": 0,
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_services": 0,
+    "new_schedules": 0,
+    "new_storage_files": 0,
+    "new_long_scans": 0,
+    "notes": "Fix uses existing _run_reserved_runtime_phase ContextVars, existing locks, existing canonical TaskStore outbox, and existing runtime_phase_reservations / worker_recovery_receipts records. No new persistent state or background cadence."
+  },
+  "incident_20261231": {
+    "date_utc": "2026-12-31",
+    "runtime_sha": "b1f69b8c",
+    "task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
+    "generation_sequence": "14 -> 15 -> 16",
+    "event_id": "evt-20261231T040418Z-e332ae18",
+    "timeline_utc": [
+      "04:04:59 recovery replacement marked materialized before reserved-phase CAS commit",
+      "04:05:02 process_queue discarded with runtime_digest_or_reservation_changed",
+      "04:06:32 retry on same event committed a different run"
+    ],
+    "live_pid_check": "8/8",
+    "live_executor_count": 1,
+    "duplicate_execution_evidence": false,
+    "mismatch_surface": "TaskStore and runtime recovery receipt bound to discarded run instead of committed run",
+    "live_system_touched": false,
+    "isolated_pre_fix_evidence_digest_sha256": "58a25a6248fa6fad5f690591308f751fcc1bbb919696e67f37f379cb783474f2"
+  },
+  "root_cause": {
+    "summary": "Inside _run_reserved_runtime_phase(config, 'process_queue', ...), start_worker_for_request called mark_worker_recovery_materialized immediately after _persist_runtime_phase_launch_receipt, before the reserved phase validated and committed scratch via its whole-state CAS. When another writer updated runtime state (e.g. last_heartbeat_at) before the final CAS lock, the uncommitted process was terminated and scratch was discarded, but canonical TaskStore already recorded materialized with the discarded worker_run_id. On retry, mark_worker_recovery_materialized rejected the new worker_run_id because prior_worker != worker_run_id.",
+    "secondary_gap": "Crash/promotion reservation adoption (_recover_runtime_phase_reservation) and marker reconstruction (_worker_record_from_runtime_launch_marker / _persist_runtime_phase_launch_intent) did not carry recovery_receipt_id or materialize canonical/runtime recovery receipts upon committing the adopted worker."
+  },
+  "changes": [
+    "Added _DEFERRED_RECOVERY_MATERIALIZATIONS ContextVar so reserved runtime phases defer canonical mark_worker_recovery_materialized until whole-state CAS commit succeeds.",
+    "Added _apply_runtime_worker_recovery_materialized enforcing task_id, task_generation, and prior queue_event_id/worker_run_id identity consistency before mutating runtime recovery receipts.",
+    "Strengthened _mark_worker_recovery_materialized_locked to reject statuses outside {'reassigned', 'materialized'} and verify owner/reviewer match task canonical names when present in replacement, while refusing to overwrite different prior queue_event_id/worker_run_id bindings.",
+    "Updated promotion_launch_guard and start_worker_for_request so direct callers retain immediate save + mark_worker_recovery_materialized while reserved runtime phases append deferred materialization entries and let _run_reserved_runtime_phase own scheduling projection sync.",
+    "Updated _flush_deferred_runtime_side_effects and _run_reserved_runtime_phase to apply deferred materializations only on committed=True (before dispatch batch sync), drop them on CAS conflict while terminating uncommitted processes by PID generation, and keep projection sync pending on launch_recovery_pending exceptions without prematurely materializing TaskStore.",
+    "Updated _persist_runtime_phase_launch_intent, _worker_record_from_runtime_launch_marker, and _recover_runtime_phase_reservation to propagate recovery_receipt_id, apply runtime receipt binding under lock, and materialize canonical TaskStore receipt after adoption (safe for both restart and promotion-drain runtime_admission_locked=True without spawning subprocesses under lock).",
+    "Added SupervisorRecoveryCommitProcessE2ETests in .orchestrator/test_supervisor_recovery_process_e2e.py covering 1_task/2_tasks x 0/1/2 conflict rounds with real ProcessE2EAdapter subprocesses, restart and promotion-drain crash adoption, idempotency, and mismatch preservation."
+  ],
+  "verification": {
+    "python_interpreter": "/tmp/pantheon-worker-worktrees/pantheon/sup-promotion-recovery-commit-20261231/.venv-pantheon/bin/python3",
+    "pre_fix_reproduction": {
+      "command": "$PANTHEON_PY -m pytest -v --tb=short .orchestrator/test_supervisor_recovery_process_e2e.py -k \"test_reserved_process_queue_cas_conflict or test_reserved_recovery_crash_adoption\"",
+      "exit_code": 1,
+      "summary": "7 failed, 1 passed, 12 deselected in 6.22s",
+      "failures": [
+        "1_task conflict_rounds=1: AssertionError: 'materialized' != 'reassigned' : round 0: task pointer prematurely left reassigned",
+        "1_task conflict_rounds=2: AssertionError: 'materialized' != 'reassigned' : round 0: task pointer prematurely left reassigned",
+        "2_tasks conflict_rounds=1: AssertionError: 'materialized' != 'reassigned' : round 0: task pointer prematurely left reassigned",
+        "2_tasks conflict_rounds=2: AssertionError: 'materialized' != 'reassigned' : round 0: task pointer prematurely left reassigned",
+        "test_reserved_recovery_crash_adoption_materializes_receipt_once_for_restart_and_promotion: AssertionError: 'materialized' != 'reassigned'",
+        "1_task/2_tasks conflict_rounds=0: AttributeError: module 'supervisor' has no attribute '_apply_runtime_worker_recovery_materialized' (helper introduced by fix)"
+      ]
+    },
+    "post_fix_commands": [
+      {
+        "command": "$PANTHEON_PY -m pytest -v .orchestrator/test_supervisor_recovery_process_e2e.py",
+        "exit_code": 0,
+        "summary": "7 passed, 6 subtests passed in 60.03s (0:01:00)"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q .orchestrator/test_supervisor.py -k \"SupervisorRecoveryDispatchCostTests or DurableWorkerRecoveryTests or RuntimeAdmissionReentryTests or test_lost_reserved_phase or test_spawn_boundary or test_promotion_launch_guard\"",
+        "exit_code": 0,
+        "summary": "84 passed, 440 deselected, 41 subtests passed in 53.59s"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q .orchestrator/test_recovery_contract_boundaries.py",
+        "exit_code": 0,
+        "summary": "26 passed in 12.61s"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q scripts/test_promote_supervisor_runtime.py -k \"reservation or recovery or drain\"",
+        "exit_code": 0,
+        "summary": "80 passed, 94 deselected in 15.12s"
+      },
+      {
+        "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor_recovery_process_e2e.py",
+        "exit_code": 0,
+        "summary": "PY_COMPILE_OK"
+      },
+      {
+        "command": "python3 scripts/check_test_wall_clock.py check",
+        "exit_code": 0,
+        "summary": "test wall-clock check: ok"
+      },
+      {
+        "command": "git diff --check",
+        "exit_code": 0,
+        "summary": "DIFF_CHECK_OK"
+      }
+    ],
+    "note_on_test_collection": "An intermediate run of test_supervisor_recovery_process_e2e.py accidentally duplicate-collected SupervisorRecoveryDispatchCostTests from test_supervisor without its setUpModule env stripping, producing Read-only file system errors on supervisor.pid while both new E2E tests and all 5 original E2E tests passed. Fixed by importing test_supervisor as a module and isolating PANTHEON_* env vars in SupervisorRecoveryCommitProcessE2ETests.setUp; final run collected exactly 7 tests and passed 7/7 with 6 subtests."
+  },
+  "residual_findings": [
+    {
+      "id": "RESIDUAL-PROBLEM-REGISTER-9453",
+      "disposition": "coordinator_followup",
+      "detail": "docs/operations/problem-register.md was intentionally left untouched because it is occupied by PR #9453. The RC4 WP4.3 incident (2026-12-31 UTC, b1f69b8c, TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2, evt-20261231T040418Z-e332ae18) and pre-existing receipt mismatch residual are recorded in this evidence manifest for coordinator attachment."
+    },
+    {
+      "id": "RESIDUAL-HISTORICAL-LIVE-BINDING",
+      "disposition": "preserved_no_unsafe_overwrite",
+      "detail": "Pre-existing mismatched recovery receipts (such as the historical live binding on TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2) are preserved as residual and handed off rather than forcibly overwritten without complete safe authority. The fix refuses to overwrite different worker_run_id/queue_event_id/owner/reviewer/generation bindings or forge history."
+    },
+    {
+      "id": "RESIDUAL-LIVE-ACTIVATION-PENDING",
+      "disposition": "coordinator_promotion_required",
+      "detail": "Source merge alone does not update the live supervisor runtime; activation requires merge via the canonical integrator followed by coordinator-owned native runtime promotion."
+    }
+  ],
+  "independent_review": {
+    "status": "pending_codex_review",
+    "reviewer": "Codex"
+  }
+}
