@@ -1,0 +1,126 @@
+{
+  "schema_version": "task_evidence.v1",
+  "task_id": "TW-MARKET-REFRESH-LEASE-L09-RATE-LIMIT-20261231",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "register_class": "RC1 L09: docs/operations/problem-register.md:1312 (Scheduled workflows start hours late) and docs/operations/problem-register.md:1315 (A Taiwan refresh can take the shared lease)",
+  "base_dev_sha": "147966e5661fe9e30dcd63d27353bc4d9405a399",
+  "delivery_state": "source_and_tests_ready_for_exact_head_review",
+  "independent_review": {
+    "status": "pending",
+    "reviewer": "Codex",
+    "authority": "Owner evidence manifest only; canonical exact-head handoff, independent Codex approval, required CI checks, and supervisor merge are required. Not merged, deployed, or hosted-accepted."
+  },
+  "pre_fix_reproduction": {
+    "reproduced_on_commit": "46c64cce4843dcd0118991f83189676f510131f4",
+    "command": ".venv-pantheon/bin/python3 -c 'import json, tempfile; ... acquire_refresh_lease(schedule=\"broker_window\", 25 active deploy polls for 52950934142, then acquire returns exit 79 wait 42.7s remaining 0.0s)'",
+    "result": "{\"acquires\": 1, \"blocker\": {\"cli_exit_code\": 79, \"kind\": \"lease_cli_error\"}, \"deploys\": 26, \"rc\": 79, \"receipt_bytes\": 737, \"receipt_reason\": \"lease_cli_error\", \"receipt_status\": \"failed\", \"sleeps\": 25, \"summary\": \"Broker collection lease not acquired (exit 79): lease CLI failed (cli_exit_code=79); next window resumes from durable cursor.\"}",
+    "historical_incident_not_post_fix_proof": {
+      "run_id": 52956638799,
+      "job_id": 163959185010,
+      "schedule_slot": "broker_window",
+      "window_utc": "2026-12-31T11:30:00Z",
+      "blocking_deploy_run_id": 52950934142,
+      "deploy_wait_checks": 25,
+      "last_deploy_elapsed": "1471/3600s",
+      "acquire_started_utc": "2026-12-31T11:56:15Z",
+      "pinned_controller_sha": "6619ff9c08273afc72fbf1984106b488ba9b2741",
+      "cli_reason": "rate_limited_rollback_pending (reset wait 42.7s, inner budget 0.0s, exit 79)",
+      "prior_offline_repro_output_sha256": "0dcdf2fe3ef4ad62e0a5c263fa3787877c5d9360a52dadb3c0a201cd6efd9d2c"
+    }
+  },
+  "changes": {
+    "modified_files": [
+      "scripts/tw_refresh_outcome_summary.py",
+      "scripts/test_dev_tw_market_refresh.py",
+      "docs/deployment/evidence/TW-MARKET-REFRESH-LEASE-L09-RATE-LIMIT-20261231/evidence.json"
+    ],
+    "summary": [
+      "Added LEASE_CLI_RATE_LIMIT_EXIT_CODE = 79, anchored _LEASE_ACQUIRE_RATE_LIMIT_RE, _RATE_LIMIT_DURATION_RE, and pure helper _parse_pinned_acquire_rate_limit() in scripts/tw_refresh_outcome_summary.py to strictly recognize pinned zero-wait (remaining lease budget 0.0s) HTTP 403/429 acquire rate-limit stderr for the exact expected owner without scanning or echoing untrusted trailing text.",
+      "Computed required_wait_seconds as max(reported_wait, max(0.0, (reset_at - now_utc).total_seconds())) for ISO UTC reset timestamps (rejecting stale deltas < -300s) or matching duration strings (within 0.11s), respecting both X-RateLimit-Reset and Retry-After.",
+      "Integrated exit-79 wait into the existing single polling loop of acquire_refresh_lease() while keeping inner CLI --wait-seconds 0: refuses retry if os.path.lexists(lease_state_file) or if stderr is ambiguous/conflicting/non-matching, sleeps max(effective_poll, required_wait_seconds) (>= 60s) only when within deadline_mono (checked before timedelta to prevent overflow) and dedicated broker 22:20:00Z quiet cutoff, logs a redacted rate-limit line with no raw stderr or 'rollback' wording, and re-checks quiet cutoff, deadline, and active deploy state on the next iteration before retrying acquire.",
+      "Preserved exit-79 failed/lease_cli_error receipt semantics when rate-limit recovery cannot fit in remaining budget, hits quiet cutoff, encounters a pre-existing state file, receives ambiguous stderr, or oversleeps/overshoots during post-sleep check_deploy() I/O.",
+      "Added 27 deterministic offline tests in scripts/test_dev_tw_market_refresh.py covering exact 52956638799 broker_window recovery, non-broker 1800s recovery and ceilings (including tail overflow, immediate overflow, huge wait, zero wait, repeated 79 poll caps), quiet cutoffs, new active deploy blocking retry, post-sleep I/O overshoot, pre-existing state file refusal (regular, empty, dangling symlink), 14 ambiguous/spoofed stderr variants, secret redaction and evaluate() regression, exit 2/78/75/0 regressions, and two offline loopback proofs executing the real pinned scripts/dev_environment_lease.py CLI against HTTP 403 (X-RateLimit-Reset) and HTTP 429 (Retry-After: 90)."
+    ],
+    "explicitly_unchanged": [
+      "Pinned lease controller commit 6619ff9c08273afc72fbf1984106b488ba9b2741 and scripts/dev_environment_lease.py / scripts/run_with_dev_environment_lease.sh checksums (81dcaf21c3c0751aed5569ce172e2956c5717a625717f5513df22c04ea8f35c6 / cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9)",
+      "Inner lease CLI --wait-seconds 0 delegation",
+      ".github/workflows/dev-tw-market-refresh.yml, tokens, TTL (300s), schedules, deploy/restore scripts",
+      "tw_refresh_lease_outcome.v1 receipt schema, LEASE_OUTCOME_MAX_BYTES = 4096, format_lease_cli_error_summary(), evaluate()",
+      "docs/operations/storage-manifest.json and scripts/test_dev_tw_market_refresh_workflow.py"
+    ]
+  },
+  "manifest_sync_required": false,
+  "manifest_sync_note": "Zero new or changed writers, schedules, or retention surfaces. The tw-refresh-outcome lease non-acquisition receipt writer and proposed storage-manifest entry were already recorded by upstream PR #9611 (TW-MARKET-REFRESH-LEASE-NOT-RUN-L09-20261230).",
+  "runtime_budget": {
+    "delta": "zero_new_writers_zero_new_schedules_zero_increased_caps",
+    "cadence": "Unchanged 11 scheduled windows/weekday (4 GitHub crons + 5 dev-host refresh timer slots + 2 dev-host broker timer slots) plus existing manual workflow_dispatch. Poll cadence remains >= 60s.",
+    "poll_cap": "Unchanged: <= 31 polls/non-broker window (1800s max wait) and <= 61 polls/broker window (3600s max wait).",
+    "measured_exit_79_receipt_bytes": 737,
+    "per_window_cap_bytes": 4096,
+    "additional_growth_per_weekday_cap_bytes": 45056,
+    "additional_growth_per_weekday_note": "Unchanged from PR #9611: at most 1 receipt <= 4096 B per unacquired run (up to 44 KiB/weekday across 11 scheduled windows, 0 persistent hosted bytes/day).",
+    "cleanup_and_retention": "Unchanged: ephemeral ${RUNNER_TEMP}/tw-refresh-outcome.json cleaned by GitHub runner; tw-refresh-outcome artifact expires under existing GitHub Actions artifact retention.",
+    "storage_manifest_check": {
+      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output \"$TMPDIR/storage-manifest-report.json\"",
+      "entries": 408,
+      "failures": [],
+      "passed": true,
+      "waivers": 4,
+      "bound_status": {
+        "bounded": 52,
+        "unbounded": 22,
+        "unreviewed": 334
+      }
+    }
+  },
+  "validation": [
+    {
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'workflow_file or workflow_triggers or finmind or broker or dispatch or summary_step_reason or lease_wait_seconds or lease_busy or acquire_dedicated_broker or acquire_refresh_lease or parse_active_dev_deploy or fetch_active_dev_deploy or evaluate_rejects_failed_lease or summary_cli_requires_explicit_broker_completion_proof or lease_outcome or lease_identity or calendar_coverage or rate_limit' --disable-warnings",
+      "result": "233 passed, 450 deselected, 1 warning in 133.09s (0:02:13)",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'rate_limit_79' --disable-warnings (post ff-only onto 147966e5661fe9e30dcd63d27353bc4d9405a399)",
+      "result": "27 passed, 656 deselected in 9.65s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
+      "result": "118 passed in 328.44s (0:05:28)",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checkout_is_an_exact_immutable_separate_trust_root scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files scripts/test_dev_environment_lease_deploy_contract.py::test_every_clean_heartbeat_environment_preserves_only_the_actual_runner_marker scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller",
+      "result": "4 passed in 5.78s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_deploy_nonprod_vm.py -k 'tw_refresh_outcome_summary or broker or outcome_summary or test_controller'",
+      "result": "7 passed, 358 deselected in 27.86s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_deploy_nonprod_vm.py::test_nonprod_deploy_and_refresh_workflows_separate_twse_and_taifex_bounded_runs scripts/test_intraday_refresh_deadline_alignment.py scripts/test_source_ingest_deploy_diagnostics_contract.py::test_workflows_dispatch_taifex_ssf_contracts_as_separate_bounded_run_after_twse scripts/test_source_ingest_deploy_diagnostics_contract.py::test_regression_no_wildcard_no_host_widening_and_never_merged_host_lists",
+      "result": "22 passed in 12.45s",
+      "exit_code": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output \"$TMPDIR/storage-manifest-report.json\"; sha256sum scripts/dev_environment_lease.py scripts/run_with_dev_environment_lease.sh; python3 -m py_compile scripts/tw_refresh_outcome_summary.py scripts/test_dev_tw_market_refresh.py; exit-79 receipt byte check; git diff --check",
+      "result": "entries=408, failures=[], passed=true, waivers=4; pinned SHA-256 unchanged (81dcaf21c3c0751aed5569ce172e2956c5717a625717f5513df22c04ea8f35c6 / cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9); py_compile ok; exit-79 receipts 724-737 B (<= 4096 B); git diff --check exit 0",
+      "exit_code": 0
+    }
+  ],
+  "residual_findings": [
+    {
+      "class": "RC1 L09: docs/operations/problem-register.md:1312 (Scheduled workflows start hours late) and :1315 (A Taiwan refresh can take the shared lease)",
+      "finding": "Hosted real-window acceptance remains pending after merge and deploy. Historical run 52956638799 (job 163959185010, deploy 52950934142) is pre-fix evidence only; no manual rerun is performed here.",
+      "disposition": "Retained as non-blocking post-merge/deploy natural-window verification under L09 AC4 and No Natural-Event Waiting Gates; not claimed hosted-accepted."
+    },
+    {
+      "class": "Shared storage-manifest registration (upstream PR #9611 manifest_sync_required=true)",
+      "finding": "PR #9611 (TW-MARKET-REFRESH-LEASE-NOT-RUN-L09-20261230) left docs/operations/storage-manifest.json untouched and flagged manifest_sync_required=true for the tw-refresh-outcome receipt entry. This task adds zero new/changed writers and leaves that pending serialized registration unchanged.",
+      "disposition": "Remains tracked by PR #9611 evidence for the serialized storage-manifest sync task."
+    }
+  ]
+}

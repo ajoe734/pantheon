@@ -6524,6 +6524,902 @@ def test_lease_identity_verification_and_redacted_formatters(tmp_path: Path):
     assert rec["blocker"]["detail_code"] == "invalid_deploy_identity"
 
 
+def _rate_limit_79_stderr(
+    *,
+    owner: str,
+    reset_desc: str = "2026-12-31T11:56:56Z",
+    wait_seconds: str = "42.7",
+    remaining_budget: str = "0.0",
+    phase: str = "acquire",
+    http_status: str = "403",
+    message: str = "API rate limit exceeded",
+) -> str:
+    return (
+        "environment lease rate_limited_rollback_pending: "
+        "rate_limited_rollback_pending: "
+        f"GitHub API rate limit reset ({reset_desc}, wait {wait_seconds}s) "
+        f"exceeds remaining lease budget ({remaining_budget}s) "
+        f"during {phase} for {owner}: "
+        f"GitHub API {http_status}: {message}\n"
+    )
+
+
+def test_acquire_refresh_lease_rate_limit_79_recovers_52956638799_in_broker_window(tmp_path: Path, capsys):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    owner = "pantheon:ajoe734/pantheon:52956638799:1"
+    clock = [datetime(2026, 12, 31, 11, 30, 0, tzinfo=timezone.utc)]
+    mono = [0.0]
+    sleeps: list[float] = []
+    events: list[str] = []
+    deploys = [0]
+    acquire_cmds: list[list[str]] = []
+    out_file = tmp_path / "tw-refresh-outcome.json"
+
+    def sleep_fn(sec: float) -> None:
+        sleeps.append(sec)
+        events.append(f"sleep:{sec:.1f}")
+        mono[0] += sec
+        clock[0] += timedelta(seconds=sec)
+
+    def check_deploy():
+        events.append("deploy")
+        deploys[0] += 1
+        if deploys[0] <= 25:
+            return {
+                "id": "52950934142",
+                "status": "in_progress",
+                "html_url": "https://github.com/ajoe734/pantheon/actions/runs/52950934142",
+            }
+        return None
+
+    def run_acquire(cmd: list[str]) -> tuple[int, str]:
+        events.append("acquire")
+        acquire_cmds.append(cmd)
+        if len(acquire_cmds) == 1:
+            reset_iso = (clock[0] + timedelta(seconds=42)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return 79, _rate_limit_79_stderr(owner=owner, reset_desc=reset_iso, wait_seconds="42.7")
+        return 0, ""
+
+    rc, line = summary.acquire_refresh_lease(
+        schedule=summary.BROKER_WINDOW_SLOT,
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner=owner,
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52956638799",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: clock[0],
+        monotonic_fn=lambda: mono[0],
+        sleep_fn=sleep_fn,
+        check_deploy_fn=check_deploy,
+        acquire_cli_fn=run_acquire,
+        outcome_out=out_file,
+        run_id="52956638799",
+        run_attempt="1",
+    )
+    assert rc == 0 and line == ""
+    assert not out_file.exists()
+    assert deploys[0] == 27
+    assert sleeps == [60.0] * 26
+    assert len(acquire_cmds) == 2
+    assert all(cmd[cmd.index("--wait-seconds") + 1] == "0" for cmd in acquire_cmds)
+    assert events[-5:] == ["deploy", "acquire", "sleep:60.0", "deploy", "acquire"]
+    err = capsys.readouterr().err
+    assert "rate-limited" in err and "HTTP 403" in err and "next poll 60.0s" in err
+    assert "rollback" not in err.lower()
+
+
+@pytest.mark.parametrize("slot", ["", "0 7 * * 1-5"])
+@pytest.mark.parametrize(
+    ("http_status", "wait_seconds", "expected_sleep"),
+    [
+        ("403", "42.7", 60.0),
+        ("429", "95.3", 95.3),
+    ],
+)
+def test_acquire_refresh_lease_rate_limit_79_non_broker_recovers_respecting_wait_and_poll(
+    tmp_path: Path, slot: str, http_status: str, wait_seconds: str, expected_sleep: float
+):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    owner = "pantheon:ajoe734/pantheon:52960000001:1"
+    clock = [datetime(2026, 12, 31, 7, 0, 0, tzinfo=timezone.utc)]
+    mono = [0.0]
+    sleeps: list[float] = []
+    events: list[str] = []
+    acquires: list[list[str]] = []
+    out_file = tmp_path / "tw-refresh-outcome.json"
+
+    def sleep_fn(sec: float) -> None:
+        sleeps.append(sec)
+        events.append(f"sleep:{sec:.1f}")
+        mono[0] += sec
+        clock[0] += timedelta(seconds=sec)
+
+    def check_deploy():
+        events.append("deploy")
+        return None
+
+    def run_acquire(cmd: list[str]) -> tuple[int, str]:
+        events.append("acquire")
+        acquires.append(cmd)
+        if len(acquires) == 1:
+            if http_status == "429":
+                reset_desc = f"{wait_seconds}s"
+            else:
+                reset_desc = (clock[0] + timedelta(seconds=42)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return 79, _rate_limit_79_stderr(
+                owner=owner,
+                reset_desc=reset_desc,
+                wait_seconds=wait_seconds,
+                http_status=http_status,
+            )
+        return 0, ""
+
+    rc, line = summary.acquire_refresh_lease(
+        schedule=slot,
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner=owner,
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52960000001",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: clock[0],
+        monotonic_fn=lambda: mono[0],
+        sleep_fn=sleep_fn,
+        check_deploy_fn=check_deploy,
+        acquire_cli_fn=run_acquire,
+        outcome_out=out_file,
+        run_id="52960000001",
+        run_attempt="1",
+    )
+    assert rc == 0 and line == ""
+    assert not out_file.exists()
+    assert sleeps == [expected_sleep]
+    assert events == ["deploy", "acquire", f"sleep:{expected_sleep:.1f}", "deploy", "acquire"]
+    assert all(cmd[cmd.index("--wait-seconds") + 1] == "0" for cmd in acquires)
+
+
+def test_acquire_refresh_lease_rate_limit_79_enforces_wait_ceilings_and_poll_caps(tmp_path: Path):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    def _run_case(
+        name: str,
+        *,
+        schedule: str,
+        start_iso: str,
+        max_wait_seconds: int | None,
+        wait_seq: list[str],
+    ) -> tuple[int, str, list[float], int, dict[str, Any]]:
+        owner = "pantheon:ajoe734/pantheon:52960000002:1"
+        clock = [datetime.fromisoformat(start_iso.replace("Z", "+00:00"))]
+        mono = [0.0]
+        sleeps: list[float] = []
+        acquires = [0]
+        out_file = tmp_path / f"{name}.json"
+
+        def sleep_fn(sec: float) -> None:
+            sleeps.append(sec)
+            mono[0] += sec
+            clock[0] += timedelta(seconds=sec)
+
+        def run_acquire(_cmd: list[str]) -> tuple[int, str]:
+            acquires[0] += 1
+            idx = min(acquires[0] - 1, len(wait_seq) - 1)
+            w = wait_seq[idx]
+            return 79, _rate_limit_79_stderr(owner=owner, reset_desc=f"{w}s", wait_seconds=w, http_status="429")
+
+        rc, line = summary.acquire_refresh_lease(
+            schedule=schedule,
+            lease_cli=tmp_path / "dev_environment_lease.py",
+            lease_repository="ajoe734/execute-plans",
+            lease_branch="environment-coordination",
+            lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+            lease_resource="pantheon-dev-environment",
+            lease_mode="deployment",
+            lease_owner=owner,
+            lease_ttl_seconds=300,
+            lease_state_file=tmp_path / f"missing-{name}.json",
+            lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52960000002",
+            deploy_repository="ajoe734/pantheon",
+            max_wait_seconds=max_wait_seconds,
+            now_fn=lambda: clock[0],
+            monotonic_fn=lambda: mono[0],
+            sleep_fn=sleep_fn,
+            check_deploy_fn=lambda: None,
+            acquire_cli_fn=run_acquire,
+            outcome_out=out_file,
+            run_id="52960000002",
+            run_attempt="1",
+        )
+        raw = out_file.read_text(encoding="utf-8")
+        assert len(raw.encode("utf-8")) <= summary.LEASE_OUTCOME_MAX_BYTES
+        rec = json.loads(raw)
+        assert rec["status"] == "failed"
+        assert rec["reason"] == "lease_cli_error"
+        assert rec["exit_code"] == 79
+        assert rec["lease_acquired"] is False
+        assert rec["data_written"] is False
+        assert rec["source_freshness_verified"] is False
+        assert rec["blocker"] == {"kind": "lease_cli_error", "cli_exit_code": 79}
+        assert "rollback" not in line.lower()
+        return rc, line, sleeps, acquires[0], rec
+
+    # 1. After 29 sleeps (1740s), wait 90.0s would cross 1800s -> no sleep past ceiling.
+    rc1, _, sleeps1, acq1, rec1 = _run_case(
+        "non_broker_tail_overflow",
+        schedule="",
+        start_iso="2026-12-31T07:00:00Z",
+        max_wait_seconds=None,
+        wait_seq=["42.7"] * 29 + ["90.0"],
+    )
+    assert rc1 == 79 and acq1 == 30 and sleeps1 == [60.0] * 29 and rec1["poll_count"] == 30
+
+    # 2. Wait 1801.0s at t=0 exceeds 1800s -> zero sleeps, immediate 79 receipt.
+    rc2, _, sleeps2, acq2, _ = _run_case(
+        "non_broker_immediate_overflow",
+        schedule="0 7 * * 1-5",
+        start_iso="2026-12-31T07:00:00Z",
+        max_wait_seconds=None,
+        wait_seq=["1801.0"],
+    )
+    assert rc2 == 79 and acq2 == 1 and sleeps2 == []
+
+    # 3. Huge wait value must not trigger timedelta OverflowError.
+    rc3, _, sleeps3, acq3, _ = _run_case(
+        "non_broker_huge_wait",
+        schedule="",
+        start_iso="2026-12-31T07:00:00Z",
+        max_wait_seconds=None,
+        wait_seq=["99999999999999999999.0"],
+    )
+    assert rc3 == 79 and acq3 == 1 and sleeps3 == []
+
+    # 4. Explicit zero-wait budget refuses sleep and returns 79 receipt.
+    rc4, _, sleeps4, acq4, _ = _run_case(
+        "non_broker_zero_wait",
+        schedule="",
+        start_iso="2026-12-31T07:00:00Z",
+        max_wait_seconds=0,
+        wait_seq=["42.7"],
+    )
+    assert rc4 == 79 and acq4 == 1 and sleeps4 == []
+
+    # 5. Repeated 79s to exhaustion respect poll caps: non-broker <= 31 polls / 30 sleeps.
+    rc5, _, sleeps5, acq5, rec5 = _run_case(
+        "non_broker_repeated_79",
+        schedule="",
+        start_iso="2026-12-31T07:00:00Z",
+        max_wait_seconds=None,
+        wait_seq=["42.7"],
+    )
+    assert rc5 == 79 and acq5 == 31 and sleeps5 == [60.0] * 30 and rec5["poll_count"] == 31
+
+    # 6. Repeated 79s to exhaustion in broker window: <= 61 polls / 60 sleeps.
+    rc6, _, sleeps6, acq6, rec6 = _run_case(
+        "broker_repeated_79",
+        schedule=summary.BROKER_WINDOW_SLOT,
+        start_iso="2026-12-31T11:30:00Z",
+        max_wait_seconds=None,
+        wait_seq=["42.7"],
+    )
+    assert rc6 == 79 and acq6 == 61 and sleeps6 == [60.0] * 60 and rec6["poll_count"] == 61
+
+    # 7. Dedicated broker quiet cutoff refuses sleep when next poll or reset wait crosses 22:20:00Z.
+    rc7, _, sleeps7, acq7, _ = _run_case(
+        "broker_quiet_cutoff_60s",
+        schedule=summary.BROKER_WINDOW_SLOT,
+        start_iso="2026-12-31T22:19:10Z",
+        max_wait_seconds=None,
+        wait_seq=["42.7"],
+    )
+    assert rc7 == 79 and acq7 == 1 and sleeps7 == []
+
+    rc8, _, sleeps8, acq8, _ = _run_case(
+        "broker_quiet_cutoff_150s",
+        schedule=summary.BROKER_WINDOW_SLOT,
+        start_iso="2026-12-31T22:18:00Z",
+        max_wait_seconds=None,
+        wait_seq=["150.0"],
+    )
+    assert rc8 == 79 and acq8 == 1 and sleeps8 == []
+
+
+def test_acquire_refresh_lease_rate_limit_79_new_active_deploy_blocks_retry_and_oversleep(tmp_path: Path):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    owner = "pantheon:ajoe734/pantheon:52960000003:1"
+    new_deploy = {
+        "id": "52960000999",
+        "status": "in_progress",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/52960000999",
+    }
+
+    # Subcase A: after 79 wait, poll #2 sees a new deploy (must NOT acquire); poll #3 clears -> acquires.
+    clock_a = [datetime(2026, 12, 31, 11, 30, 0, tzinfo=timezone.utc)]
+    mono_a = [0.0]
+    sleeps_a: list[float] = []
+    events_a: list[str] = []
+    deploys_a = [0]
+    acquires_a = [0]
+
+    def sleep_a(sec: float) -> None:
+        sleeps_a.append(sec)
+        events_a.append(f"sleep:{sec:.1f}")
+        mono_a[0] += sec
+        clock_a[0] += timedelta(seconds=sec)
+
+    def check_a():
+        events_a.append("deploy")
+        deploys_a[0] += 1
+        return new_deploy if deploys_a[0] == 2 else None
+
+    def acq_a(_cmd: list[str]) -> tuple[int, str]:
+        events_a.append("acquire")
+        acquires_a[0] += 1
+        if acquires_a[0] == 1:
+            return 79, _rate_limit_79_stderr(owner=owner, reset_desc="42.7s", wait_seconds="42.7", http_status="429")
+        return 0, ""
+
+    rc_a, line_a = summary.acquire_refresh_lease(
+        schedule=summary.BROKER_WINDOW_SLOT,
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner=owner,
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state-a.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52960000003",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: clock_a[0],
+        monotonic_fn=lambda: mono_a[0],
+        sleep_fn=sleep_a,
+        check_deploy_fn=check_a,
+        acquire_cli_fn=acq_a,
+        run_id="52960000003",
+        run_attempt="1",
+    )
+    assert rc_a == 0 and line_a == ""
+    assert sleeps_a == [60.0, 60.0]
+    assert acquires_a[0] == 2
+    assert events_a == ["deploy", "acquire", "sleep:60.0", "deploy", "sleep:60.0", "deploy", "acquire"]
+
+    # Subcase B: new deploy stays active until budget expires -> exit 75 not_run/active_deploy, no retry acquire.
+    clock_b = [datetime(2026, 12, 31, 7, 0, 0, tzinfo=timezone.utc)]
+    mono_b = [0.0]
+    sleeps_b: list[float] = []
+    deploys_b = [0]
+    acquires_b = [0]
+    out_b = tmp_path / "b.json"
+
+    def sleep_b(sec: float) -> None:
+        sleeps_b.append(sec)
+        mono_b[0] += sec
+        clock_b[0] += timedelta(seconds=sec)
+
+    def check_b():
+        deploys_b[0] += 1
+        return None if deploys_b[0] == 1 else new_deploy
+
+    def acq_b(_cmd: list[str]) -> tuple[int, str]:
+        acquires_b[0] += 1
+        return 79, _rate_limit_79_stderr(owner=owner, reset_desc="42.7s", wait_seconds="42.7", http_status="429")
+
+    rc_b, line_b = summary.acquire_refresh_lease(
+        schedule="",
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner=owner,
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state-b.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52960000003",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: clock_b[0],
+        monotonic_fn=lambda: mono_b[0],
+        sleep_fn=sleep_b,
+        check_deploy_fn=check_b,
+        acquire_cli_fn=acq_b,
+        outcome_out=out_b,
+        run_id="52960000003",
+        run_attempt="1",
+    )
+    assert rc_b == 75 and acquires_b[0] == 1 and sleeps_b == [60.0] * 30
+    assert "52960000999" in line_b
+    rec_b = json.loads(out_b.read_text(encoding="utf-8"))
+    assert rec_b["status"] == "not_run" and rec_b["reason"] == "lease_blocked_by_active_deploy"
+
+    # Subcase C: slow check_deploy I/O overshoot after a 79 wait still returns exit 79 failed/lease_cli_error.
+    clock_c = [datetime(2026, 12, 31, 7, 0, 0, tzinfo=timezone.utc)]
+    mono_c = [0.0]
+    sleeps_c: list[float] = []
+    deploys_c = [0]
+    acquires_c = [0]
+    out_c = tmp_path / "c.json"
+
+    def sleep_c(sec: float) -> None:
+        sleeps_c.append(sec)
+        mono_c[0] += sec
+        clock_c[0] += timedelta(seconds=sec)
+
+    def check_c():
+        deploys_c[0] += 1
+        if deploys_c[0] == 2:
+            mono_c[0] += 120.0
+            clock_c[0] += timedelta(seconds=120.0)
+        return None
+
+    rc_c, _ = summary.acquire_refresh_lease(
+        schedule="",
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner=owner,
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state-c.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52960000003",
+        deploy_repository="ajoe734/pantheon",
+        max_wait_seconds=120,
+        now_fn=lambda: clock_c[0],
+        monotonic_fn=lambda: mono_c[0],
+        sleep_fn=sleep_c,
+        check_deploy_fn=check_c,
+        acquire_cli_fn=lambda _cmd: (
+            acquires_c.__setitem__(0, acquires_c[0] + 1)
+            or (79, _rate_limit_79_stderr(owner=owner, reset_desc="42.7s", wait_seconds="42.7", http_status="429"))
+        ),
+        outcome_out=out_c,
+        run_id="52960000003",
+        run_attempt="1",
+    )
+    assert rc_c == 79 and acquires_c[0] == 1 and sleeps_c == [60.0]
+    rec_c = json.loads(out_c.read_text(encoding="utf-8"))
+    assert rec_c["status"] == "failed" and rec_c["reason"] == "lease_cli_error" and rec_c["exit_code"] == 79
+
+
+@pytest.mark.parametrize(
+    "state_kind",
+    ["regular_file", "empty_file", "dangling_symlink"],
+)
+def test_acquire_refresh_lease_rate_limit_79_refuses_preexisting_state_file(tmp_path: Path, state_kind: str):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    owner = "pantheon:ajoe734/pantheon:52960000004:1"
+    state_file = tmp_path / f"state-{state_kind}.json"
+    if state_kind == "regular_file":
+        state_file.write_text('{"leaseId":"existing"}\n', encoding="utf-8")
+    elif state_kind == "empty_file":
+        state_file.write_text("", encoding="utf-8")
+    else:
+        state_file.symlink_to(tmp_path / "does-not-exist.json")
+
+    sleeps: list[float] = []
+    acquires = [0]
+    out_file = tmp_path / f"{state_kind}.json"
+    rc, line = summary.acquire_refresh_lease(
+        schedule=summary.BROKER_WINDOW_SLOT,
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner=owner,
+        lease_ttl_seconds=300,
+        lease_state_file=state_file,
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52960000004",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: datetime(2026, 12, 31, 11, 30, 0, tzinfo=timezone.utc),
+        monotonic_fn=lambda: 0.0,
+        sleep_fn=sleeps.append,
+        check_deploy_fn=lambda: None,
+        acquire_cli_fn=lambda _cmd: (
+            acquires.__setitem__(0, acquires[0] + 1)
+            or (79, _rate_limit_79_stderr(owner=owner, reset_desc="42.7s", wait_seconds="42.7", http_status="429"))
+        ),
+        outcome_out=out_file,
+        run_id="52960000004",
+        run_attempt="1",
+    )
+    assert rc == 79 and acquires[0] == 1 and sleeps == []
+    assert "rollback" not in line.lower()
+    rec = json.loads(out_file.read_text(encoding="utf-8"))
+    assert rec["status"] == "failed" and rec["reason"] == "lease_cli_error" and rec["blocker"]["cli_exit_code"] == 79
+
+
+@pytest.mark.parametrize(
+    ("case_name", "bad_stderr"),
+    [
+        ("empty", ""),
+        ("wrong_phase_verify", _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", phase="verify")),
+        (
+            "predecessor_handoff",
+            "environment lease rate_limited_rollback_pending: rate_limited_rollback_pending: "
+            "predecessor heartbeat lost due to rate_limited and reset (2026-12-31T11:56:56Z, wait 42.7s) "
+            "exceeds remaining rollback lease budget (0.0s) for pantheon:ajoe734/pantheon:52960000005:1\n",
+        ),
+        (
+            "no_budget_rollback",
+            "environment lease rate_limited_rollback_pending: rate_limited_rollback_pending: "
+            "no budget for fresh rollback lease\n",
+        ),
+        ("owner_rollback_suffix", _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1:rollback")),
+        ("owner_wrong_run", _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:99999999999:1")),
+        ("nonzero_inner_budget", _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", remaining_budget="5.0")),
+        ("http_500", _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", http_status="500")),
+        ("malformed_reset_desc", _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", reset_desc="soon")),
+        (
+            "contradictory_duration",
+            _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", reset_desc="10.0s", wait_seconds="42.7"),
+        ),
+        (
+            "stale_reset_year",
+            _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", reset_desc="2020-01-01T00:00:00Z"),
+        ),
+        (
+            "multiline_second_lease",
+            _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", reset_desc="42.7s", http_status="429")
+            + "environment lease failed: ambiguous\n",
+        ),
+        (
+            "multiline_traceback",
+            _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", reset_desc="42.7s", http_status="429")
+            + "Traceback (most recent call last):\n",
+        ),
+        (
+            "multiline_json_leaseid",
+            _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", reset_desc="42.7s", http_status="429")
+            + '{"leaseId": "abc"}\n',
+        ),
+    ],
+)
+def test_acquire_refresh_lease_rate_limit_79_refuses_ambiguous_stderr(tmp_path: Path, case_name: str, bad_stderr: str):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    owner = "pantheon:ajoe734/pantheon:52960000005:1"
+    sleeps: list[float] = []
+    acquires = [0]
+    out_file = tmp_path / f"{case_name}.json"
+    rc, line = summary.acquire_refresh_lease(
+        schedule=summary.BROKER_WINDOW_SLOT,
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner=owner,
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / f"missing-{case_name}.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52960000005",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: datetime(2026, 12, 31, 11, 56, 15, tzinfo=timezone.utc),
+        monotonic_fn=lambda: 0.0,
+        sleep_fn=sleeps.append,
+        check_deploy_fn=lambda: None,
+        acquire_cli_fn=lambda _cmd: (acquires.__setitem__(0, acquires[0] + 1) or (79, bad_stderr)),
+        outcome_out=out_file,
+        run_id="52960000005",
+        run_attempt="1",
+    )
+    assert rc == 79 and acquires[0] == 1 and sleeps == []
+    assert "rollback" not in line.lower()
+    rec = json.loads(out_file.read_text(encoding="utf-8"))
+    assert rec["status"] == "failed"
+    assert rec["reason"] == "lease_cli_error"
+    assert rec["exit_code"] == 79
+    assert rec["blocker"] == {"kind": "lease_cli_error", "cli_exit_code": 79}
+
+
+def test_acquire_refresh_lease_rate_limit_79_redacts_secrets_and_preserves_other_errors(tmp_path: Path, capsys):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    sentinel = "FINMIND_API_TOKEN=secret_rl79_sentinel"
+    owner = "pantheon:ajoe734/pantheon:52960000006:1"
+
+    # 1. Recoverable 79 with sentinel in trailing message never leaks sentinel anywhere.
+    rec_attempts = [0]
+    rc_ok, line_ok = summary.acquire_refresh_lease(
+        schedule=summary.BROKER_WINDOW_SLOT,
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner=owner,
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state-ok.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52960000006",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: datetime(2026, 12, 31, 11, 30, 0, tzinfo=timezone.utc),
+        monotonic_fn=lambda: 0.0,
+        sleep_fn=lambda _s: None,
+        check_deploy_fn=lambda: None,
+        acquire_cli_fn=lambda _cmd: (
+            rec_attempts.__setitem__(0, rec_attempts[0] + 1)
+            or (
+                (79, _rate_limit_79_stderr(owner=owner, reset_desc="42.7s", http_status="429", message=sentinel))
+                if rec_attempts[0] == 1
+                else (0, "")
+            )
+        ),
+        run_id="52960000006",
+        run_attempt="1",
+    )
+    err_ok = capsys.readouterr().err
+    assert rc_ok == 0 and line_ok == ""
+    assert sentinel not in err_ok and "secret_rl79_sentinel" not in err_ok
+
+    # 2. Unrecoverable 79 with sentinel keeps receipt <= 4096 B, redacts everywhere, and evaluate() fails cleanly.
+    eval_dir = tmp_path / "eval_rl79"
+    eval_dir.mkdir()
+    out_fail = eval_dir / "tw-refresh-outcome.json"
+    rc_fail, line_fail = summary.acquire_refresh_lease(
+        schedule="",
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner=owner,
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state-fail.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52960000006",
+        deploy_repository="ajoe734/pantheon",
+        max_wait_seconds=0,
+        now_fn=lambda: datetime(2026, 12, 31, 7, 0, 0, tzinfo=timezone.utc),
+        monotonic_fn=lambda: 0.0,
+        sleep_fn=lambda _s: pytest.fail("zero wait must not sleep"),
+        check_deploy_fn=lambda: None,
+        acquire_cli_fn=lambda _cmd: (
+            79,
+            _rate_limit_79_stderr(owner=owner, reset_desc="42.7s", http_status="429", message=sentinel),
+        ),
+        outcome_out=out_fail,
+        run_id="52960000006",
+        run_attempt="1",
+    )
+    err_fail = capsys.readouterr().err
+    raw_fail = out_fail.read_text(encoding="utf-8")
+    assert rc_fail == 79
+    assert len(raw_fail.encode("utf-8")) <= summary.LEASE_OUTCOME_MAX_BYTES
+    rows, failures = summary.evaluate(
+        {"lease": "failure", "refresh": "skipped", "steady_check": "skipped"},
+        eval_dir,
+    )
+    rendered = summary.render(rows, failures)
+    for text in (err_fail, line_fail, raw_fail, rendered):
+        assert sentinel not in text and "secret_rl79_sentinel" not in text
+        assert "rollback" not in text.lower()
+    assert failures
+    assert "**Result: all statuses passing**" not in rendered
+    assert "| refresh_execution | check | failed | lease_cli_error: cli_exit_code=79" in rendered
+
+    # 3. Other non-75/non-79 CLI errors (exit 2, 78) still fail immediately with 0 sleeps.
+    for other_rc in (2, 78):
+        sleeps_other: list[float] = []
+        acquires_other = [0]
+        out_other = tmp_path / f"other-{other_rc}.json"
+        rc_o, _ = summary.acquire_refresh_lease(
+            schedule="",
+            lease_cli=tmp_path / "dev_environment_lease.py",
+            lease_repository="ajoe734/execute-plans",
+            lease_branch="environment-coordination",
+            lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+            lease_resource="pantheon-dev-environment",
+            lease_mode="deployment",
+            lease_owner=owner,
+            lease_ttl_seconds=300,
+            lease_state_file=tmp_path / f"state-{other_rc}.json",
+            lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52960000006",
+            deploy_repository="ajoe734/pantheon",
+            now_fn=lambda: datetime(2026, 12, 31, 7, 0, 0, tzinfo=timezone.utc),
+            monotonic_fn=lambda: 0.0,
+            sleep_fn=sleeps_other.append,
+            check_deploy_fn=lambda: None,
+            acquire_cli_fn=lambda _cmd, r=other_rc: (acquires_other.__setitem__(0, acquires_other[0] + 1) or (r, "boom\n")),
+            outcome_out=out_other,
+            run_id="52960000006",
+            run_attempt="1",
+        )
+        assert rc_o == other_rc and acquires_other[0] == 1 and sleeps_other == []
+        rec_o = json.loads(out_other.read_text(encoding="utf-8"))
+        assert rec_o["status"] == "failed" and rec_o["reason"] == "lease_cli_error"
+        assert rec_o["blocker"] == {"kind": "lease_cli_error", "cli_exit_code": other_rc}
+
+    # 4. Standard exit-75 busy holder still waits on 60s cadence and acquires once cleared.
+    busy_attempts = [0]
+    busy_sleeps: list[float] = []
+    busy_mono = [0.0]
+    rc_b, line_b = summary.acquire_refresh_lease(
+        schedule="",
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner=owner,
+        lease_ttl_seconds=300,
+        lease_state_file=tmp_path / "state-busy.json",
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52960000006",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: datetime(2026, 12, 31, 7, 0, 0, tzinfo=timezone.utc),
+        monotonic_fn=lambda: busy_mono[0],
+        sleep_fn=lambda s: (busy_sleeps.append(s) or busy_mono.__setitem__(0, busy_mono[0] + s)),
+        check_deploy_fn=lambda: None,
+        acquire_cli_fn=lambda _cmd: (
+            busy_attempts.__setitem__(0, busy_attempts[0] + 1)
+            or (
+                (75, "environment lease busy: dev environment is leased by pantheon:ajoe734/pantheon:52960000009:1 (deployment) until 2026-12-31T07:05:00Z\n")
+                if busy_attempts[0] == 1
+                else (0, "")
+            )
+        ),
+        run_id="52960000006",
+        run_attempt="1",
+    )
+    assert rc_b == 0 and line_b == "" and busy_attempts[0] == 2 and busy_sleeps == [60.0]
+
+
+@pytest.mark.parametrize("limit_kind", ["primary_403", "secondary_429"])
+def test_acquire_refresh_lease_rate_limit_79_real_pinned_cli_loopback(tmp_path: Path, limit_kind: str):
+    """Exercise the real scripts/dev_environment_lease.py CLI against an offline loopback GitHub stub."""
+    import email.utils
+    from scripts import tw_refresh_outcome_summary as summary
+
+    pinned_cli = ROOT / "scripts" / "dev_environment_lease.py"
+    owner = "pantheon:ajoe734/pantheon:52960000007:1"
+    state_file = tmp_path / f"real-state-{limit_kind}.json"
+    out_file = tmp_path / f"real-outcome-{limit_kind}.json"
+    base_now = datetime(2026, 12, 31, 11, 56, 15, tzinfo=timezone.utc)
+    clock = [base_now]
+    mono = [0.0]
+    sleeps: list[float] = []
+    events: list[str] = []
+    state = {"contents_calls": 0}
+
+    class _StubGitHub(BaseHTTPRequestHandler):
+        def _send(self, code: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Date", email.utils.format_datetime(clock[0], usegmt=True))
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if "/git/ref/" in self.path:
+                self._send(200, {"object": {"sha": "a" * 40}})
+                return
+            if "/contents/" in self.path:
+                state["contents_calls"] += 1
+                if state["contents_calls"] == 1:
+                    if limit_kind == "primary_403":
+                        reset_epoch = int((clock[0] + timedelta(seconds=41)).timestamp())
+                        self._send(
+                            403,
+                            {"message": "API rate limit exceeded"},
+                            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(reset_epoch)},
+                        )
+                    else:
+                        self._send(
+                            429,
+                            {"message": "You have exceeded a secondary rate limit"},
+                            {"Retry-After": "90"},
+                        )
+                    return
+                self._send(404, {"message": "Not Found"})
+                return
+            self._send(404, {"message": "Not Found"})
+
+        def do_PUT(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            self._send(201, {"content": {"sha": "b" * 40}})
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), _StubGitHub)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        def sleep_fn(sec: float) -> None:
+            sleeps.append(sec)
+            events.append(f"sleep:{sec:.1f}")
+            mono[0] += sec
+            clock[0] += timedelta(seconds=sec)
+
+        def check_deploy():
+            events.append("deploy")
+            return None
+
+        def run_real_cli(cmd: list[str]) -> tuple[int, str]:
+            events.append("acquire")
+            assert cmd[cmd.index("--wait-seconds") + 1] == "0"
+            child_env = dict(os.environ)
+            child_env.pop("GITHUB_TOKEN", None)
+            child_env["PANTHEON_ENVIRONMENT_LEASE_TOKEN"] = "offline-dummy-lease-token"
+            proc = subprocess.run(
+                [*cmd, "--api-url", f"http://127.0.0.1:{port}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=child_env,
+                timeout=20,
+            )
+            return proc.returncode, proc.stderr
+
+        rc, line = summary.acquire_refresh_lease(
+            schedule=summary.BROKER_WINDOW_SLOT,
+            lease_cli=pinned_cli,
+            lease_repository="ajoe734/execute-plans",
+            lease_branch="environment-coordination",
+            lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+            lease_resource="pantheon-dev-environment",
+            lease_mode="deployment",
+            lease_owner=owner,
+            lease_ttl_seconds=300,
+            lease_state_file=state_file,
+            lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52960000007",
+            deploy_repository="ajoe734/pantheon",
+            now_fn=lambda: clock[0],
+            monotonic_fn=lambda: mono[0],
+            sleep_fn=sleep_fn,
+            check_deploy_fn=check_deploy,
+            acquire_cli_fn=run_real_cli,
+            outcome_out=out_file,
+            run_id="52960000007",
+            run_attempt="1",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert rc == 0 and line == ""
+    assert not out_file.exists()
+    assert state_file.is_file()
+    persisted = json.loads(state_file.read_text(encoding="utf-8"))
+    assert persisted["owner"] == owner
+    assert len(sleeps) == 1
+    if limit_kind == "primary_403":
+        assert sleeps[0] == 60.0
+    else:
+        assert 90.0 <= sleeps[0] <= 93.0
+    assert events[0:2] == ["deploy", "acquire"]
+    assert events[2].startswith("sleep:")
+    assert events[3:] == ["deploy", "acquire"]
+
+
 def _deploy_script_real_preflight_without_readback(tmp_path: Path) -> Path:
     """Copy of deploy_nonprod_vm.sh keeping REAL preflight & binding, skipping only post-run readback."""
     scripts = tmp_path / "scripts-real-preflight"
