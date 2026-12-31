@@ -5,9 +5,10 @@
   "manifest_sync_required": false,
   "rule": "BundleWriter.write_bundle: a complete run whose items all carry trade_date and match, per date, the (item_id, content_sha256) set of the newest complete bundle that stored that date writes nothing while the source's newest published bundle is under 3/4 cadence old; otherwise it writes a bundle and hard-links every raw file the kept bundle of that date already holds loose.",
   "interpretation_for_review": [
-    "Acceptance 1 (no new raw files) and 3 (status stays current, hosted unchanged) conflict when a day stays unchanged for over 48 hours (weekends, holidays): hosted requires status.last_run_at to equal a published bundle's finished_at and be under twice the cadence old. A bundle is therefore republished about once a day with hard-linked raw files: a new manifest.json and items.jsonl, no new raw file.",
+    "Acceptance 1 (no new raw files) and 3 (status stays current, hosted unchanged) conflict when a day stays unchanged for over 48 hours (weekends, holidays): hosted requires status.last_run_at to equal a published bundle's finished_at and be under twice the cadence old. A bundle is therefore republished once the newest is 18 hours old (also on a trading day, usually at the next morning's 06:15Z run) with hard-linked raw files: a new manifest.json and items.jsonl, no new raw file.",
     "A kept bundle already packed into raw.zip (older than 30 days) cannot be linked; such a republish writes raw files again.",
-    "The check of a skipped run is recorded in collector-state.json kept_bundles (checked_at, checked_run_count)."
+    "The check of a skipped run is recorded in collector-state.json kept_bundles (checked_at, checked_run_count).",
+    "Hosted consumes a republished bundle like any new bundle: it returns the same record ids again, as every scheduled run did before. A connector test asserts healthy, complete and identical ids."
   ],
   "offline_replay_2026_12_29": {
     "status": "not_done_missing_input",
@@ -37,7 +38,6 @@
       "two_full_distinct_copies": 169574400,
       "basis": "one 4 KiB block per raw file of about 1 KB"
     },
-    "daily_content_byte_growth_after": "not measured; manifest.json and items.jsonl bytes per TPEx run are unknown",
     "projected_inodes_exhausted": {
       "before": "2027-01-23 (card: 01-23 to 01-26)",
       "after_two_full_distinct_copies": "2027-02-23",
@@ -49,12 +49,39 @@
       "no relief from packing or pruning",
       "TWSE calendar from tw_exchange_holidays.json"
     ],
-    "kept_bundles_state": "271 B per trade date per source, capped at 1,000 dates per source"
+    "kept_bundles_state": "271 B per trade date per source, capped at 1,000 dates per source",
+    "byte_growth_offline_estimate": {
+      "not_host_measured": true,
+      "method": "TpexDailyPriceHistorySpider through CollectorRunner on tests/fixtures/tpex_daily_quotes_20261110.json (2 rows); per-row bytes scaled to 13,800 rows",
+      "per_row_bytes": {
+        "manifest_json": 409,
+        "items_jsonl": 1176,
+        "raw_file": 784,
+        "raw_dir_entry": 80
+      },
+      "tpex_metadata_bytes_per_bundle": 21873000,
+      "tpex_bundles_per_trading_day": {
+        "before": 5,
+        "after_all_copies_identical": 2,
+        "after_one_changed_copy": 3,
+        "note": "after includes one 18 h hard-linked republish"
+      },
+      "tpex_metadata_bytes_per_trading_day": {
+        "before": 109365000,
+        "after": [
+          43746000,
+          65619000
+        ]
+      },
+      "tpex_bundles_per_non_trading_day_after": "about 1.33 (one per 18 h), 29 MB of metadata; 4 runs a day before",
+      "host_disk_bytes_per_trading_day_after": "about 214 to 292 MB: the 506 MB/day baseline (12-15..12-22, storage manifest) less TPEx raw blocks (170 to 226 MB) and metadata (44 to 66 MB); other sources assumed unchanged"
+    },
+    "republish_inodes": "4 per republish (run directory, raw directory, manifest.json, items.jsonl); hard links use none. Within the rounding of the per-day inode figures"
   },
   "storage_manifest": "updated: entry 'Collector host bundles' and new entry for kept_bundles",
   "verification": {
-    "deploy/collector: pytest tests": "875 passed, 8 skipped",
-    "pytest services/source_ingestion/tests/test_collector_*.py": "616 passed, 4 skipped (run before the threshold change from 1/2 to 3/4 cadence)",
+    "deploy/collector: pytest tests": "880 passed, 8 skipped (final code)",
+    "pytest services/source_ingestion/tests/test_collector_*.py": "616 passed, 4 skipped (final code)",
     "pytest test_collector_bundle_connector.py -k unchanged_trade_day": "1 passed (final code)",
     "scripts/check_storage_manifest.py": "passed, 0 failures",
     "python -m unittest scripts.test_check_storage_manifest": "11 tests OK"

@@ -283,8 +283,10 @@ Applies to every run whose items all carry `trade_date` (no source list, no sett
   that stored it (`kept_bundles` in `state/collector-state.json`, at most 1,000 dates per source).
 - When every date of a complete run is unchanged, no bundle is written. The check is recorded (`checked_at`,
   `checked_run_count`), and `status.json` keeps naming the newest published bundle so hosted can still verify it.
-- Once that bundle is 3/4 of a cadence old (18 hours for daily data, for example over a weekend) a bundle is
-  published again so hosted does not judge the source stale. Its unchanged raw files are hard links.
+- Once that bundle is 3/4 of a cadence old (18 hours for daily data) a bundle is published again so hosted does
+  not judge the source stale: on a trading day this is usually the next morning's 06:15Z run, over a weekend about
+  every 18 hours. Its unchanged raw files are hard links; `manifest.json` and `items.jsonl` are new (about 22 MB
+  for one TPEx price day, offline estimate).
 - A changed date writes a bundle. Rows identical to the kept copy of that date are hard links too.
 - A kept bundle that is already packed (`raw.zip`) cannot be linked, so its raw files are written again.
 - Requests, schedules, spacing and retention are unchanged. Copying the data directory needs `cp -a` or
