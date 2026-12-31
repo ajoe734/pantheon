@@ -6337,8 +6337,9 @@ def test_twse_margin_stored_empty_date_shape_shared_helper_and_missing_fields_er
     """
     script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     assert script.count("def derive_chip_record_provider_session(") == 1
-    assert script.count("def finmind_record_run_id(") == 1
-    assert script.count("def finmind_coverage(") == 1
+    finmind = (DEPLOY_SCRIPT.parents[1] / "services/source_ingestion/connectors/finmind_taiwan.py").read_text(encoding="utf-8")
+    for name in ("finmind_record_run_id", "finmind_coverage"):
+        assert (script + finmind).count(f"def {name}(") == 1
     assert script.count("# --- BEGIN_SHARED_TW_REFRESH_HELPERS ---") == 1
     assert "_deploy_script_path" not in script
     assert "co_filename" not in script

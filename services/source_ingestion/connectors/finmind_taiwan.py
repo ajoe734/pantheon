@@ -19,7 +19,7 @@ import time as _time_mod
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import date, date as _date_cls, datetime, time, timedelta, timezone
+from datetime import date, date as _date_cls, date as _sd, datetime, datetime as _sdt, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from email.utils import parsedate_to_datetime
@@ -316,6 +316,124 @@ def broker_stated_date_conflicts(holders: Sequence[Any], day: str) -> list[str]:
         return date.fromisoformat(iso) if iso else _parse_strict_tw_date(value)
 
     return stated_row_date_conflicts(holders, date.fromisoformat(day), also_keys=frozenset({"mdate"}), parse=parse)
+
+
+def finmind_bare_symbol(value):
+    text = str(value).strip().upper()
+    for suffix in (".TWSE", ".TPEX", ".TWO", ".TW"):
+        if text.endswith(suffix):
+            return text[: -len(suffix)]
+    return text
+
+
+def finmind_record_run_id(record):
+    if not isinstance(record, dict):
+        return ""
+    prov = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
+    meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    row = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), dict) else {}
+    ids = {str(x.get("source_ingest_run_id") or "").strip() for x in (prov, meta, row)} - {""}
+    return ids.pop() if len(ids) == 1 else ""
+
+
+def finmind_batch_storage_error(record, receipts, session, freshness=None, latest_record=None, records=()):
+    from ..chip_publication_schedule import chip_receipt_storage_error
+
+    # A source record is not a stored row: its batch receipt must prove the write of this session.
+    rid, lid = finmind_record_run_id(record), finmind_record_run_id(latest_record)
+    count = lambda run_id: next((r.get("normalized_count") for r in reversed(receipts) if isinstance(r, dict) and r.get("ingest_run_id") == run_id), None)
+    job = lambda rec: ((rec.get("metadata") or {}).get("ingest_job") or {}).get("symbols")
+    # Judge the whole batch, old or latest: its stocks need stored rows and its records name one job.
+    peers = [(x, covered) for x in records if x.get("connector_id") == record.get("connector_id") and finmind_record_run_id(x) == rid
+    for covered in [finmind_coverage([x], (), accept=lambda _: True, expected_date=session)[2]] if covered]
+    stocks = {s for _, covered in peers for s in covered}
+    if stocks and (type(count(rid)) is not int or len(stocks) > count(rid)):
+        return f"batch {rid!r} claims {len(stocks)} stocks but stored {count(rid)!r} rows"
+    if any(job(x) != job(record) for x, _ in peers):
+        return f"records of batch {rid!r} disagree on its job symbols"
+    state = freshness if isinstance(freshness, dict) else {}
+    latest, run = (state.get(k) if isinstance(state.get(k), dict) else {} for k in ("latest_receipt", "latest_run"))
+    check = lambda rec, run_id, last_run, fresh: chip_receipt_storage_error(
+    "tw-finmind-broker-daily-report", "tw_broker_top", receipts, run_id, session, count(run_id), rec.get("metadata"), last_run, fresh, rec)
+    # An older batch rests on its own receipts. The latest one (every caller also passes latest_record itself) is judged by
+    # the real readback: latest record, run and receipt must name one batch that has a stored receipt.
+    if rid != lid:
+        return check(record, rid, {"ingest_run_id": rid, "normalized_count": count(rid), "status": "completed"}, None)
+    if not lid or latest.get("ingest_run_id") != lid or run.get("ingest_run_id") != lid or count(lid) is None:
+        return f"latest_source_record/latest_run/latest_receipt are not one receipted batch: {lid!r}/{run.get('ingest_run_id')!r}/{latest.get('ingest_run_id')!r}"
+    if not finmind_coverage([latest_record], (), accept=lambda _: True, expected_date=session)[0]:
+        return f"latest_source_record does not state its batch, stock and session {session!r} consistently"
+    if job(record) != job(latest_record):
+        return f"records of batch {rid!r} disagree on its job symbols: {job(record)!r} != {job(latest_record)!r}"
+    return check(latest_record, lid, run, freshness) or check(record, rid, run, freshness)
+
+
+def finmind_selected_batch_error(run_id, receipts, records, attribute):
+    # Every receipt of a batch this refresh ran must be a success, and a selected batch must own at least one stock.
+    found = [r for r in receipts if isinstance(r, dict) and r.get("ingest_run_id") == run_id and r.get("connector_id") == "tw-finmind-broker-daily-report"]
+    for r in found:
+        stored = r.get("normalized_count")
+        refused = (r.get("storage_refs") or {}).get("keyed_rejections")
+        if r.get("status") != "completed" or r.get("typed_failure") is not None or r.get("rejected_count") not in (None, 0) or r.get("raw_count") not in (None, stored) or refused:
+            return f"storage evidence for batch {run_id!r}: receipt status={r.get('status')!r} rejected_count={r.get('rejected_count')!r} keyed_rejections={refused!r}"
+    if not found or (attribute and not any(finmind_record_run_id(x) == run_id for x in records)):
+        return f"storage evidence for batch {run_id!r}: no receipt or no proven source record of this session"
+    return None
+
+
+def finmind_coverage(records, expected, *, accept, expected_date=None):
+    import re as _fre
+    covd,pm,seen=set(),set(),False
+    wanted=[finmind_bare_symbol(x) for x in expected]
+    exp_d=""
+    if expected_date is not None and str(expected_date).strip():
+        _re_e=str(expected_date).strip()
+        try:
+            if not _fre.fullmatch(r"\d{4}-\d{2}-\d{2}",_re_e):raise ValueError(_re_e)
+            exp_d=_sd.fromisoformat(_re_e).isoformat()
+        except ValueError:return False,list(dict.fromkeys(wanted)),[],[]
+    for rec in records:
+        if not isinstance(rec,dict) or not accept(rec):continue
+        m=rec.get("metadata") if isinstance(rec.get("metadata"),dict) else {}
+        p=rec.get("provenance") if isinstance(rec.get("provenance"),dict) else {}
+        rw=m.get("normalized_row") if isinstance(m.get("normalized_row"),dict) else {}
+        cv=m.get("refresh_coverage")
+        if cv is not None and not isinstance(cv,dict):continue
+        sp=str(rec.get("source_id") or "").strip().split(":")
+        ok_s=len(sp)>=4 and sp[0]=="finmind-broker-top"
+        ss,sd=(sp[1].strip(),sp[2].strip()) if ok_s else("","")
+        holders=[h for x in(m,p,rw) for h in _broker_holders(x)]
+        dr=[x.get(k) for x in holders for k in("trade_date","date","mdate","Date","as_of_date","event_time")]+[sd]
+        if isinstance(cv,dict) and cv.get("trade_date") not in(None,""):dr.append(cv.get("trade_date"))
+        ds,bad=set(),False
+        for v in dr:
+            if v is None:continue
+            if not isinstance(v,str):bad=True;break
+            t=v.strip()
+            if not t:continue
+            try:
+                if _fre.fullmatch(r"\d{4}-\d{2}-\d{2}",t):ds.add(_sd.fromisoformat(t).isoformat())
+                elif _fre.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?",t):ds.add(_sdt.fromisoformat(t.replace("Z","+00:00")).date().isoformat())
+                else:raise ValueError(t)
+            except ValueError:bad=True;break
+        if bad or len(ds)!=1:continue
+        rd=next(iter(ds))
+        # The write's rule over every date layer (price_date, trading_date, payload_raw_dates, ...).
+        if(exp_d and rd!=exp_d) or broker_stated_date_conflicts((m,p,rw),rd):continue
+        if len({str(x.get("source_ingest_run_id") or "").strip() for x in(p,m,rw)}-{""})>1:continue
+        sy={_broker_symbol(v) for v in[x.get(k) for x in holders for k in("symbol","stock_id","data_id","stock_code")]+[ss] if not _broker_absent(v)}
+        if len(sy)!=1 or None in sy:continue
+        rs=next(iter(sy))
+        if isinstance(cv,dict):
+            cc={finmind_bare_symbol(x) for x in(cv.get("covered_symbols") or []) if str(x or "").strip()}
+            gone={finmind_bare_symbol(x) for x in(cv.get("missing_symbols") or [])}
+            pm.update(gone)
+            # A stated list is binding, even an empty one: the stock must be covered and not declared missing.
+            if("covered_symbols" in cv and rs not in cc) or rs in gone:continue
+        job=m.get("ingest_job")
+        if isinstance(job,dict) and job.get("symbols") is not None and rs not in{finmind_bare_symbol(x) for x in job["symbols"]}:continue
+        seen=True;covd.add(rs)
+    return seen,[x for x in dict.fromkeys(wanted) if x not in covd],sorted(covd),sorted(pm)
 
 
 _BROKER_RANK_RE = re.compile(r"[1-9][0-9]{0,3}")

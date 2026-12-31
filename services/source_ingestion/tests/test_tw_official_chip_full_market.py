@@ -346,7 +346,7 @@ def test_readback_coverage_helper_handles_old_image_record_shape() -> None:
 
     script = (Path(__file__).parents[3] / "scripts" / "deploy_nonprod_vm.sh").read_text(encoding="utf-8")
     start = script.index("FULL_MARKET_CHIP_CONNECTOR_IDS = frozenset")
-    end = script.index("def finmind_bare_symbol", start)
+    end = script.index("def load_monitored_close_snapshots", start)
     ns: dict = {}
     exec(script[start:end], ns)
     assert ns["FULL_MARKET_CHIP_CONNECTOR_IDS"] == FULL_MARKET_CHIP_CONNECTORS
