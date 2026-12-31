@@ -4,12 +4,13 @@
   "reviewer": "Codex",
   "phase": "RC4 WP4.3",
   "delivery_state": "in_review_candidate",
-  "base_sha": "846e94fed71b40c9b876c7dcbbc84b269eb0868f",
-  "code_commit_sha": "1d947e837ee0f9d5aed60423430a3b5e306d04e2",
-  "previous_reviewed_head_sha": "90141d501f76825b67ece61314f46a79d976926e",
+  "base_sha": "a3f7bedd114c17b8930de976a4f147e1abeff475",
+  "code_commit_sha": "e77ab160e5fadc17fd2febefa31f402e3df54baa",
+  "round_3_fix_commit_sha": "04c522400e54394a4ce25bce2356bfada515aad0",
+  "previous_reviewed_head_sha": "2d2b82c52f2af74b1b6e72b2671e526115ed223e",
   "blob_shas": {
-    ".orchestrator/supervisor.py": "d9545c01246a9f5343a45eb0096a76c799a2700b",
-    ".orchestrator/test_supervisor_recovery_process_e2e.py": "9b08adef59872b020043b7739cff0a5eaf5bb056"
+    ".orchestrator/supervisor.py": "985de923018cdeb69ebebbd34daed736f4bdcbf2",
+    ".orchestrator/test_supervisor_recovery_process_e2e.py": "1a0bc983b8356f46a6713c4ba91482b29f258b25"
   },
   "related_work_packages": [
     "RC4 WP4.3 promotion drain / worker recovery",
@@ -43,7 +44,7 @@
     "event_id": "evt-20261231T040418Z-e332ae18",
     "timeline_utc": [
       "04:04:59 recovery replacement marked materialized before reserved-phase CAS commit",
-      "04:05:02 process_queue discarded with runtime_digest_or_reservation_changed",
+      "04:05:02 process_queue runtime_digest_or_reservation_changed",
       "04:06:32 retry on same event committed a different run"
     ],
     "live_pid_check": "8/8",
@@ -58,61 +59,65 @@
     "secondary_gap": "Crash/promotion reservation adoption (_recover_runtime_phase_reservation) and marker reconstruction did not propagate or materialize recovery receipts, and receipt identity checks were incomplete across runtime, queue, worker, and canonical TaskStore paths."
   },
   "changes": [
-    "Added _DEFERRED_RECOVERY_MATERIALIZATIONS ContextVar so reserved runtime phases defer canonical mark_worker_recovery_materialized until whole-state CAS commit succeeds.",
-    "Added shared identity/conflict helpers (_recovery_canonical_agent, _recovery_role_from_reason, _recovery_receipt_role, _recovery_worker_actor, _recovery_worker_role, _recovery_replacement_identity_matches, _recovery_queue_identity_matches, _runtime_recovery_receipt_conflicts_with_canonical).",
-    "Enforced full worker/queue/runtime/canonical identity checks in start_worker_for_request (pre-spawn StaleDispatchBeforeLaunch and post-spawn return-value gating), _flush_deferred_runtime_side_effects, _run_reserved_runtime_phase CAS commit validation, _apply_runtime_worker_recovery_materialized (with dry_run support), _mark_worker_recovery_materialized_locked, and mark_worker_recovery_materialized.",
-    "Fixed _recover_runtime_phase_reservation to validate queue, canonical receipt (under canonical shared lock), and runtime receipt (dry_run) before mutating runtime state or popping the reservation; returns False fail-closed on conflict without publishing or re-dispatching.",
-    "Fixed _worker_record_from_runtime_launch_marker to fall back to intent.get('task_generation').",
-    "Fixed _adopt_worker_recovery_receipt to refuse conflicting runtime/canonical receipts and preserve worker_run_id/queue_event_id/runtime_status when compatible.",
-    "Fixed reserve_worker_recovery_replacement, reserve_dispatch_plan, and reconcile_pending_worker_recoveries to preserve conflicting or already-materialized runtime bindings (status or runtime_status == materialized, or prior-worker) without backfilling, rearming, resetting queue records, or re-dispatching.",
-    "Separated historical worker_recovery pointer on dispatch task payloads from active recovery_receipt_id launch binding in build_dispatch_event, added task-pointer continuation lookup in build_request, added _is_historical_materialized_recovery_handoff in start_worker_for_request so legitimate subsequent handoffs proceed without touching old bindings (same-event replay still blocked), and respected explicit worker recovery_receipt_id keys (including None) in _recover_runtime_phase_reservation.",
-    "Added _persisted_worker_matches_reservation_identity check in _recover_runtime_phase_reservation so pre-existing foreign workers[run_id] records fail closed before mutating runtime state or popping the reservation across restart and promotion adoption."
+    "Deferred canonical mark_worker_recovery_materialized via _DEFERRED_RECOVERY_MATERIALIZATIONS ContextVar until reserved runtime phase whole-state CAS commit succeeds.",
+    "Added shared identity/conflict helpers and enforced worker/queue/runtime/canonical identity checks across start_worker_for_request, _run_reserved_runtime_phase CAS, _apply_runtime_worker_recovery_materialized (with dry_run), _mark_worker_recovery_materialized_locked, mark_worker_recovery_materialized, reserve_worker_recovery_replacement, reserve_dispatch_plan, and reconcile_pending_worker_recoveries.",
+    "Normalized agent/owner/reviewer/role/generation matching in _adopt_worker_recovery_receipt (accepting empty existing status and keeping the original 2-arg signature) with a fail-closed non-downgrade guard preserving bound worker_run_id, queue_event_id, and materialized status.",
+    "Added _recovery_queue_record_has_protected_lease so reconcile_pending_worker_recoveries never resets or rearms a replacement queue record that still has an unsettled worker, live PID/marker, or unexpired/malformed/owner-bound started lease.",
+    "Enforced inner/outer receipt_id match via expected_receipt_id in _recovery_replacement_identity_matches and _runtime_recovery_receipt_conflicts_with_canonical (plus pre-queue runtime check in reserve_dispatch_plan).",
+    "Distinguished historical materialized recovery handoffs before writing launch intents (_persist_runtime_phase_launch_intent / start_worker_for_request) and during marker reconstruction in _recover_runtime_phase_reservation while keeping same-event replay fail-closed."
   ],
   "rework_after_reopen": {
     "reopened_pr": 9594,
     "round_1_reopened_head_sha": "36c20fa766445421ef3e4b7f0d499b70ebb609d1",
-    "reopened_head_sha": "90141d501f76825b67ece61314f46a79d976926e",
+    "round_2_reopened_head_sha": "90141d501f76825b67ece61314f46a79d976926e",
+    "round_3_reopened_head_sha": "2d2b82c52f2af74b1b6e72b2671e526115ed223e",
     "reviewer": "Codex",
-    "round_1_summary": "Enforced full worker/queue/runtime/canonical identity validation across pre/post-spawn, reserved-phase CAS, crash/promotion adoption, and backfill; introduced _case_env() and _ScopedProcessE2EAdapter so every subprocess is reaped and asserted dead.",
-    "p1_1_handoff_vs_replay": "build_dispatch_event emits top-level recovery_receipt_id only for active reassigned launches matching task generation while preserving task.worker_recovery history; build_request reads continuation text from task pointer when absent; start_worker_for_request uses _is_historical_materialized_recovery_handoff to allow subsequent lifecycle handoffs (including legacy-queued review_ready_dispatch events) without altering prior bindings while blocking same-event replays; _recover_runtime_phase_reservation honors explicit recovery_receipt_id=None on workers.",
-    "p1_2_runtime_both_materialized": "_recovery_replacement_identity_matches, _runtime_recovery_receipt_conflicts_with_canonical, reserve_worker_recovery_replacement, and reconcile_pending_worker_recoveries now treat runtime status==materialized and runtime_status==materialized identically, preserving evt-restore-1/prior-worker bindings without downgrade or redispatch.",
-    "p1_3_foreign_worker_collision": "_recover_runtime_phase_reservation validates any pre-existing workers[run_id] via _persisted_worker_matches_reservation_identity before mutating current or popping the reservation, failing closed on foreign task/generation/agent/receipt collisions for both restart and promotion.",
-    "added_tests": "Added test_materialized_recovery_allows_subsequent_review_handoff_and_blocks_same_event_replay, test_runtime_status_and_receipt_status_both_materialized_preserved_without_redispatch, and test_crash_adoption_refuses_foreign_persisted_worker_collision_for_restart_and_promotion in SupervisorRecoveryCommitProcessE2ETests."
+    "round_3_p1_fixes": {
+      "p1_1_adopt_normalization_and_non_downgrade": "_adopt_worker_recovery_receipt now normalizes agent/owner/reviewer/role/generation consistently, allows existing_status in {'', 'reassigned'}, preserves original 2-arg signature for existing test mocks, and enforces a fail-closed non-downgrade guard so bound worker_run_id, queue_event_id, and materialized status are never dropped or downgraded.",
+      "p1_2_protected_started_queue_lease": "Added _recovery_queue_record_has_protected_lease; reconcile_pending_worker_recoveries skips both alternate-lane rearm and _reset_queue_record_for_redispatch when any replacement queue record has an unsettled worker, live PID, live runner marker, or unexpired/malformed/owner-bound started lease.",
+      "p1_3_receipt_inner_outer_id_match": "Added expected_receipt_id to _recovery_replacement_identity_matches (passed at all 10 call sites) and _runtime_recovery_receipt_conflicts_with_canonical, rejecting missing/mismatched inner receipt_id, unknown status, or missing replacement on materialized/bound receipts; added pre-queue validation in reserve_dispatch_plan.",
+      "p1_4_marker_reconstruction_historical_handoff": "Updated _persist_runtime_phase_launch_intent to accept recovery_receipt_id and review_requeue_intent_id and strip recovery_receipt_id from snapshot metadata when cleared; start_worker_for_request checks _is_historical_materialized_recovery_handoff before writing launch_intent; _recover_runtime_phase_reservation distinguishes historical materialized handoffs on marker-reconstructed workers (reconstructed_from_marker) before active-receipt validation while keeping same-event replay fail-closed."
+    },
+    "added_tests_round_3": [
+      "test_adopt_recovery_receipt_preserves_materialized_binding_across_case_and_missing_status",
+      "test_reconcile_preserves_started_queue_with_valid_lease_and_respects_lost_lease_path",
+      "test_runtime_receipt_inner_outer_id_mismatch_blocks_launch_adoption_and_overwrite",
+      "test_legacy_queued_review_handoff_spawn_crash_marker_adoption_restart_and_promotion"
+    ],
+    "upstream_base_refresh": "Merged origin/dev a3f7bedd114c17b8930de976a4f147e1abeff475 (PRs #9593, #9595) cleanly with zero overlap in the 3 declared task artifacts."
   },
   "verification": {
     "python_interpreter": "/tmp/pantheon-worker-worktrees/pantheon/sup-promotion-recovery-commit-20261231/.venv-pantheon/bin/python3",
     "pre_fix_reproduction": {
       "original_cas_conflict": "7 failed, 1 passed, 12 deselected in 6.22s",
-      "round_2_p1_reproduction": {
-        "p1_1_and_p1_2": "P1 #1 planned_handoff failed ('recovery_receipt_id' unexpectedly found), legacy_queued_review_handoff failed (launched=False); P1 #2 reconcile_and_process_queue failed (launched=True), crash_adopt_restart and crash_adopt_promotion failed ('reassigned' != 'materialized').",
-        "p1_3": "With matching evt-other queue record on the foreign worker fixture, both mode='restart' and mode='promotion' failed with AssertionError: True is not false (foreign worker adopted)."
-      }
+      "round_2_p1_reproduction": "P1 #1 planned_handoff and legacy_queued_review_handoff failed; P1 #2 reconcile_and_process_queue and crash_adopt failed; P1 #3 both restart and promotion failed.",
+      "round_3_p1_reproduction": "11 failed, 4 passed, 11 deselected, 3 subtests passed in 8.56s (all 4 P1 subtest families failed pre-fix; planned_handoff and both same_event_replay_blocked controls passed)."
     },
     "post_fix_commands": [
       {
-        "command": "$PANTHEON_PY -m pytest -v .orchestrator/test_supervisor_recovery_process_e2e.py (with pgrep -f 'import time; time\\.sleep\\(300\\)' before/after)",
+        "command": "$PANTHEON_PY -m pytest -v .orchestrator/test_supervisor_recovery_process_e2e.py (with pgrep BEFORE/AFTER)",
         "exit_code": 0,
-        "summary": "11 passed, 21 subtests passed in 68.75s (0:01:08); BEFORE_SLEEP_PIDS= AFTER_SLEEP_PIDS="
+        "summary": "15 passed, 35 subtests passed in 83.37s (0:01:23); BEFORE_PIDS= AFTER_PIDS="
       },
       {
         "command": "$PANTHEON_PY -m pytest -q .orchestrator/test_supervisor.py -k \"SupervisorRecoveryDispatchCostTests or DurableWorkerRecoveryTests or RuntimeAdmissionReentryTests or test_lost_reserved_phase or test_spawn_boundary or test_promotion_launch_guard\"",
         "exit_code": 0,
-        "summary": "84 passed, 440 deselected, 41 subtests passed in 51.29s"
+        "summary": "84 passed, 440 deselected, 41 subtests passed in 43.86s"
       },
       {
         "command": "$PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_worker_recovery.py",
         "exit_code": 0,
-        "summary": "19 passed, 112 subtests passed in 6.54s"
+        "summary": "19 passed, 112 subtests passed in 6.36s"
       },
       {
         "command": "$PANTHEON_PY -m pytest -q .orchestrator/test_recovery_contract_boundaries.py",
         "exit_code": 0,
-        "summary": "26 passed in 9.21s"
+        "summary": "26 passed in 8.11s"
       },
       {
         "command": "$PANTHEON_PY -m pytest -q scripts/test_promote_supervisor_runtime.py -k \"reservation or recovery or drain\"",
         "exit_code": 0,
-        "summary": "80 passed, 94 deselected in 11.15s"
+        "summary": "80 passed, 94 deselected in 10.04s"
       },
       {
         "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor_recovery_process_e2e.py",
