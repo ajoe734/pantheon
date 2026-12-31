@@ -1,0 +1,135 @@
+{
+  "task_id": "SUP-WORKER-STORAGE-MANIFEST-SYNC-20261230",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "base": "0f32facd0d94f86f5f57798e4e12985802f43192",
+  "manifest": "docs/operations/storage-manifest.json",
+  "manifest_blob": "1cad97f3c5b06adef62ffa22785ef7b64ad09a4b",
+  "manifest_sync_required": false,
+  "scope": "Serialized registration only. No new writer, schedule, permissions, deployed change, hosted access or runtime data mutation.",
+  "source_check": "Each first-parent merge and base have identical docs/deployment/evidence/<task>/evidence.json blobs. #9429 and #9502 withdrawn. #9590 source and test SHA256 match its evidence.",
+  "sources": [
+    {
+      "pr": 9461,
+      "merge": "8eb0c5d2f699c761fcec019311bb43293d009788",
+      "task": "DEV-FIX-EE94F995ACA5847D",
+      "evidence_blob": "ab9b0ff78eccf4b8f9c16e5c016481fc978d0534",
+      "destination": "archives.review_index"
+    },
+    {
+      "pr": 9519,
+      "merge": "0af3715f22a4bbc52a633408260a722864e669d1",
+      "task": "DEV-FIX-51F0EDBD8F8E03ED",
+      "evidence_blob": "52ccf916a109ad5e7e0fb0e1ae06edb5eb639215",
+      "destination": "archives.owner_wip_resume_preserve, recovery quarantine and hold"
+    },
+    {
+      "pr": 9370,
+      "merge": "d741abeb6fd3f3bfab7391bffcbfa5e1c86c49a5",
+      "task": "ORCH-REVIEW-ECD7B53BB6AE",
+      "evidence_blob": "5ad2a66fb062eb09ab423570a8db3f25a86186f2",
+      "destination": "delivery_health"
+    },
+    {
+      "pr": 9574,
+      "merge": "db030ad81dacfd9b81ec4aec5fefd8c1ae0c955e",
+      "task": "OPS-HEALTH-AFTER-PRUNE-R2-20261230",
+      "evidence_blob": "c92ace2a01a65cea709f849f9d6a788af16e673e",
+      "destination": "delivery_health"
+    },
+    {
+      "pr": 9422,
+      "merge": "316aca58246dd67d45c2901569b32506c13e3b14",
+      "task": "GITHUB-API-QUOTA-BUDGET-20261227",
+      "evidence_blob": "c7f6883f62a84f507aa0a7831f256a066e754111",
+      "destination": "auto-integrator-pr-cache"
+    },
+    {
+      "pr": 9531,
+      "merge": "0693aaedb812bbe240407de5b9cc194aef9ab503",
+      "task": "AUTO-INTEGRATOR-WORKFLOW-LOOKUP-QUOTA-RESILIENCE-20261230",
+      "evidence_blob": "5d6003b0000efc635d751575476492cd2674f683",
+      "destination": "auto-integrator-pr-cache"
+    },
+    {
+      "pr": 9384,
+      "merge": "a4a78ca963fdf0469929a6cde1064c03547a5b66",
+      "task": "NATIVE-ROLLOUT-STARVED-AND-VN-BRANCH-20261226",
+      "evidence_blob": "cdfc5014680e51249064de82040cdad7ff023376",
+      "destination": "wait.json (already registered)"
+    },
+    {
+      "pr": 9565,
+      "merge": "a0baaf6b4e5bef71b227191141952e73c3759d4a",
+      "task": "PERSONA-TOOL-R1-STORAGE-MANIFEST-SYNC-20261227",
+      "evidence_blob": "40af8e118e2e4fef2164911f0233a62a004fb53f",
+      "destination": "retained tool_experience, wait.json and queue alarm"
+    },
+    {
+      "pr": 9578,
+      "merge": "0be8537aad9a183e42226a52a935ea9d76bc484b",
+      "task": "PERSONA-USEFULNESS-LESSON-ONLY-20261230",
+      "evidence_blob": "c15e316690826d2f95aa9b68ee28150424362bc4",
+      "destination": "persona.personas case_file_outcomes"
+    },
+    {
+      "pr": 9590,
+      "merge": "4d9779aeb1e994136167dc8d7ebf5e4597fe514b",
+      "task": "PERSONA-P3B-CASE-OUTCOME-20261231",
+      "evidence_blob": "b954249d9967d0fa18a78ada754bd7af99650c84",
+      "destination": "persona.personas case_file_outcomes"
+    }
+  ],
+  "dispatch_reference": "persona-p3b-case-52874471741.json SHA256 25a4a43f5149d0f6bd64d701ecfea56cffbf888f9b96f3ff5c2697de205751f5 supplied in brief. No independent hosted measurement. Persona sizes use #9590 local fixtures.",
+  "before": {
+    "entries": 408,
+    "runtime_budgets": 102,
+    "waivers": 4
+  },
+  "after": {
+    "entries": 408,
+    "runtime_budgets": 105,
+    "waivers": 4
+  },
+  "comparison": "Only persona.personas readers and case_file_outcomes changed in entries. One archive budget amended, three runtime budgets appended. Unique archive, hold, delivery_health, PR cache and wait paths. All five affected bound_proof snippets found. All waivers, tool_experience, wait.json and queue thresholds unchanged. #9565 reported exceeded_size at 121241600 B vs 100000000 B.",
+  "implementation": [
+    "worker_workspace.py and host_storage.py with .orchestrator/config.json. Disposal passes max_total_bytes, owner resume also bounds patches, quarantine passes only max_file_bytes. The archive root as a whole is unbounded because protected receipt archives are excluded from both sweep limits.",
+    "supervisor.py shares the four-target refresh budget before and after pruning. scripts/git/auto_integrator.py enforces one combined byte cap in _prune_and_encode. scripts/native_rollout/rollout.py already covered.",
+    "case_file_outcomes.py, persona_cycle_controller.py and memory/usefulness.py separate delivery limits from historical retention. The 30-day deadline governs observation only."
+  ],
+  "validation": [
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit": 0,
+      "entries": 408,
+      "bounded": 52,
+      "unbounded": 22,
+      "unreviewed": 334,
+      "waivers": 4,
+      "failures": []
+    },
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider scripts/test_check_storage_manifest.py scripts/test_ci_docs_only_change.py scripts/git/test_diff_budget.py --tb=short --durations=3",
+      "exit": 0,
+      "passed": 143,
+      "subtests_passed": 2
+    },
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider scripts/test_measure_hosted_storage.py scripts/test_dev_storage_budget_workflow.py --tb=short --durations=3",
+      "exit": 0,
+      "passed": 75,
+      "subtests_passed": 15
+    },
+    {
+      "command": "git diff --check origin/dev",
+      "exit": 0
+    }
+  ],
+  "validation_note": "The initial combined 90 s batch timed out (124). Results above are full reruns in separate batches. Run python3 scripts/git/diff_budget.py --base origin/dev --head HEAD on the committed pair.",
+  "residual_findings": [
+    "RC3 WP3.1 retains recovery receipts and their archive bindings. No aggregate quarantine cap or verified recovery ref expiry. Interrupted review scratch may persist. Unresolved holds block their checkout and may contain the only draft. No global hold count or byte ceiling.",
+    "RC3 WP3.1 delivery_health follows topology without a byte cap. #9574 separately reported that an exception in prune_orphan_worktrees can skip inactive cleanup and disk refresh.",
+    "RC3 WP3.1 and RC2 WP2.3 have no verified history quota or TTL for case decisions, receipts and Memory marks. #9578 reported a separate Knowledge fact identity issue. Delivery caps do not bound retention.",
+    "The existing source-ingest queue size alarm remains outstanding in #9565 evidence. No new hosted sample or alert change here."
+  ]
+}

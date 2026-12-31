@@ -5958,7 +5958,8 @@
     "services/control-plane/persona/persona_policy_resolver.py",
     "services/persona/tool_usage_measurements.py",
     "services/persona/tool_experience.py",
-    "services/persona/tool_lifecycle_governance.py"
+    "services/persona/tool_lifecycle_governance.py",
+    "services/persona/case_file_outcomes.py"
    ],
    "register_class": "RC3",
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
@@ -5983,6 +5984,20 @@
      "growth_per_day": "About 0.68–8.8 KB/day at 3–24 queued events before filling.",
      "cap": "40 tool_experience_queued events per persona.",
      "cleanup": "Drop oldest queued events on write. Preserve other harness history."
+    }
+   },
+   "case_file_outcomes": {
+    "task": "PERSONA-USEFULNESS-LESSON-ONLY-20261230, PERSONA-P3B-CASE-OUTCOME-20261231",
+    "writer": "OutcomeTrackingController calls CaseFileOutcomes.reconcile on metadata.case_file_outcomes.{decisions,outbox} in existing Persona rows. The case_file_usefulness emitter sends lesson marks to Memory. Only Memory writes persona and institutional marks.",
+    "cadence": "After each pass the controller waits PANTHEON_PERSONA_CYCLE_POLL_SECONDS (default 120 s, minimum 1 s). Evaluate after 10 reported trading dates or record missing data at the 30-day deadline. Neither expires history.",
+    "count_at_hosted_scale": "Three active paper personas. Per persona per pass, at most one changed reconciliation CAS and five delivery updates. Up to 15 HTTP attempts per pass or 10800/day at 720 nominal passes without restarts. Unchanged idle state skips writes. No extra rows, queues or jobs.",
+    "size": "Local compact UTF-8 sample with one decision, one target and one delivery. Mixed versus control was 5696 vs 5643 B of Persona state, 737 vs 695 B per HTTP payload and 418 vs 376 B per Memory mark. At 15 mixed sends this is about 11055 B of payload per pass. Excludes database and transport overhead.",
+    "growth_per_day": "At one daily run each and up to 20 proposals per run, budget up to 60 new decisions/day. One mixed correction per persona daily adds 159 B of Persona state, 126 B of separate Memory marks and 126 B in transit before retries versus the control. Candidate removal saves about 1.66 KB once for 11 targets. Actual history grows with decisions, payloads and receipts.",
+    "cap": "deliver selects up to five pending decisions per persona per pass by fewest attempts, once each. Memory accepts up to 100 marks/request and 100 cited IDs/mark. No verified whole-history count or byte ceiling.",
+    "cleanup": "_repair_targets removes candidate statuses from pending targets and marks and drops empty unsent intents. Recheck eligible pending mixed citations in place against available packets. Retries replace fields on the same intent. Preserve observed outcomes and delivered receipts for replay. No verified TTL or purge for decision, receipt or mark histories.",
+    "bound_proof": {
+     "file": "services/persona/case_file_outcomes.py",
+     "contains": "DELIVERY_LIMIT = 5"
     }
    }
   },
