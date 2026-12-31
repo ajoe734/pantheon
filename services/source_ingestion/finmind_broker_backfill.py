@@ -1449,14 +1449,20 @@ def run_whole_market_session(
     report = FinMindTaiwanBrokerDailyReportAdapter(max_rank=max_rank)
     batch: list[dict[str, Any]] = []
     batch_symbols = 0
+    batch_ranked = 0  # symbols whose ranked rows are in ``batch`` and not yet known to be written
     stopped = "window_exhausted"
     provider_status: str | None = None
     next_request = monotonic()
 
     def checkpoint() -> None:
-        nonlocal batch, batch_symbols
+        nonlocal batch, batch_symbols, batch_ranked
         if batch:
-            store.write_records(batch, ingest_run_id=run_id)
+            written = store.write_records(batch, ingest_run_id=run_id)
+            # Counted here, once: a raised write keeps the batch for a retry, a preserved partition takes no rows.
+            if not written["partitions_preserved"]:
+                outcomes["stored"] += batch_ranked
+                outcomes["not_written"] -= batch_ranked
+            batch_ranked = 0
         cursor.update(attempted_symbols=sorted(attempted), updated_at=now().isoformat(), complete=False)
         _save_cursor(path, cursor)
         batch, batch_symbols = [], 0
@@ -1467,7 +1473,8 @@ def run_whole_market_session(
     receipt.update(transient_failures=0, transient_skipped=0,
                    transient_stop_bound=WHOLE_MARKET_MAX_CONSECUTIVE_TRANSIENT)
     # This window's answered requests, one fixed kind each; no payload or symbol is kept.
-    outcomes = dict.fromkeys(("stored", "empty", "unreadable", "identity_rejected", "unranked"), 0)
+    outcomes = dict.fromkeys(
+        ("stored", "not_written", "empty", "unreadable", "identity_rejected", "unranked"), 0)
     receipt["response_outcomes"] = outcomes
 
     def symbol_queue() -> Iterable[tuple[str, bool]]:
@@ -1534,7 +1541,8 @@ def run_whole_market_session(
                 rows = report.top_rows_from_payload(
                     data_rows, symbol=symbol, trade_date=trade_date, available_time=stamp.isoformat()
                 )
-                outcome = "stored" if rows else "unranked"  # unranked: no broker name or no net side
+                outcome = "not_written" if rows else "unranked"  # unranked: no broker name or no net side
+                batch_ranked += bool(rows)
             outcomes[outcome] += 1
             batch.extend(report.compact_keyed_records(rows, run_id=run_id))
             if empty or rows:
