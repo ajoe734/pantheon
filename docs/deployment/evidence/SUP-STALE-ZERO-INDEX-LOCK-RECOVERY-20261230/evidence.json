@@ -3,36 +3,16 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "problem_register_class": "RC4 WP4.2",
-  "prerequisite": {
-    "task_id": "DEV-FIX-51F0EDBD8F8E03ED",
-    "pr": 9519,
-    "merge_commit": "0af3715f22a4bbc52a633408260a722864e669d1"
-  },
+  "prerequisite": {"task_id": "DEV-FIX-51F0EDBD8F8E03ED", "pr": 9519, "merge_commit": "0af3715f22a4bbc52a633408260a722864e669d1"},
   "baseline_sha": "0af3715f22a4bbc52a633408260a722864e669d1",
-  "synced_dev_sha": "75f0996b6dc2e63ad8e537b1d29330372127535d",
+  "synced_dev_sha": "147966e5661fe9e30dcd63d27353bc4d9405a399",
   "scope": "Development tooling and tests only (.orchestrator/rewrite/worker_workspace.py, .orchestrator/rewrite/test_worker_workspace.py, and this evidence file). Isolated linked Git worktrees and temporary TaskStore; no live workspace, service, queue, or source task was touched.",
   "incident_context": "Around index_lock_no_parent_split in .orchestrator/rewrite/worker_workspace.py, an orphaned 0-byte index.lock on a clean unowned review worktree blocked evt-20261230T140601Z-7a8a4e4b (PR #9530) for 1h16m.",
   "reproduction": {
     "entry": "prepare_worker_workspace via ReviewIndexLockTests.prepare",
     "setup": "Clean review worktree on committed HEAD (git read-tree HEAD) with a regular 0-byte index.lock aged 300s (threshold) or 4560s (1h16m) via mocked worker_workspace.time.time_ns, valid review delivery binding, and prior owner lease (evt-lost-1).",
-    "before": {
-      "ok": false,
-      "error": "Cannot lease isolated worker worktree for TASK-1: worktree <tmp>/worker-worktrees/pantheon/task-1 refresh failed (index_lock_no_parent_split).",
-      "lock_exists": true,
-      "lock_size_bytes": 0,
-      "workspace_path_assigned": false,
-      "lease_last_queue_event_id": "evt-lost-1"
-    },
-    "after": {
-      "ok": true,
-      "refresh_status": "stale_zero_index_lock_removed",
-      "lock_exists": false,
-      "index_unchanged": true,
-      "head_unchanged": true,
-      "archive_created": false,
-      "lease_last_queue_event_id": "evt-review",
-      "replay_after_started": "refused with review_workspace_already_leased"
-    }
+    "before": {"ok": false, "error": "Cannot lease isolated worker worktree for TASK-1: worktree <tmp>/worker-worktrees/pantheon/task-1 refresh failed (index_lock_no_parent_split).", "lock_exists": true, "lock_size_bytes": 0, "workspace_path_assigned": false, "lease_last_queue_event_id": "evt-lost-1"},
+    "after": {"ok": true, "refresh_status": "stale_zero_index_lock_removed", "lock_exists": false, "index_unchanged": true, "head_unchanged": true, "archive_created": false, "lease_last_queue_event_id": "evt-review", "replay_after_started": "refused with review_workspace_already_leased"}
   },
   "behaviour": [
     "New helper _is_stale_zero_index_lock checks lock_id[2] == 0 and requires max(st_mtime_ns, st_ctime_ns) to be finite, positive, not in the future, and at least _STALE_ZERO_INDEX_LOCK_MIN_AGE_SECONDS (300s) old. Invalid min_age_seconds (bool, non-numeric, NaN, inf, <=0, overflow) raises index_lock_invalid_stale_age.",
@@ -54,122 +34,37 @@
     "Timing risk 1 fix (process scan moved close to release): moved the final _scan_process_users(prefix='index_lock') strictly after both pre-rename _authorize_state_only calls (which may block on TaskStore shared flock) and added verify_processes inside _release_verified_stale_lock before unlinking moved (ignoring benign hidden=True after the pre-rename re-lease while still rejecting any visible or non-dumpable git user).",
     "Timing risk 2 fix (new external hardlinks covered by transient inode watches pre-rename through release): _index_matches_parent(..., regular_paths=...) collects tracked regular file paths (100644/100755) while iterating ls-tree -rz, _walk_and_stamp_tree records lstat stamps for non-skipped regular files, and _ScopedTreeWatch.pin_tracked_files freezes tracked regular files and gitdir regular files (excluding lock/index). assert_pinned_files_unchanged() arms a transient IN_WATCH_MUTATIONS inotify watch strictly BEFORE os.lstat on each pinned file, strictly BEFORE the bounded pre-rename barrier and os.rename(lock, moved). Any new external hardlink (IN_ATTRIB) or write via that alias (IN_MODIFY/IN_CLOSE_WRITE) after a file is watched/statted or after rename is caught by assert_events_unchanged() before unlink. Pre-existing external hardlinks (st_nlink > 1 at Walk #2) remain watched from Walk #2 through release.",
     "Timing risk 3 fix (post-rename competing lock writer and hold cleanup): _release_verified_stale_lock catches FileExistsError on os.link(moved, lock, follow_symlinks=False) in finally, never overwriting a new writer's lock, and unlinks moved (allowing hold_dir.rmdir() to remove stale-lock-*) only when _is_verified_unused_stale_moved() confirms moved is still our verified, unused, stale 0-byte inode with intact F_WRLCK lease. In a double race where moved is a foreign replacement inode and another writer also occupies index.lock, moved stays preserved under stale-lock-*/index.lock so neither writer's data is lost.",
-    "Non-empty locks, symlinks, hardlinks, active leases/workers/PIDs, unexpired lease_expires_at, foreign leases/events, live processes (including external --git-dir=/--work-tree=/-C/GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE, symlink+.. paths, late git processes started during private-index status or state-only authorize/release verify_authority, and mid-walk git update-ref transactions in 6,500-ignored-file trees), non-dumpable git processes, in-progress git ops (including HEAD.lock and common-gitdir current-branch ref .lock transactions), scratch-only or dirty trees, mode-only changes, hidden index flags, dirty submodules, behind_base, owner dispatches, late inode replacements (including during final authorize and post-rename xb writers), late authority/worktree mutations (including mid-walk writes to already-scanned tracked or ignored files, writes via pre-existing or newly created external hardlinks, and mutations right before release rename), inotify ENOSPC/Q_OVERFLOW fail-closed errors, lease breaks, authority drift, and unlink errors all fail closed."
+    "Non-empty locks, symlinks, hardlinks, active leases/workers/PIDs, unexpired lease_expires_at, foreign leases/events, live processes (including external --git-dir=/--work-tree=/-C/GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE, symlink+.. paths, late git processes started during private-index status or state-only authorize/release verify_authority, and mid-walk git update-ref transactions in 6,500-ignored-file trees), non-dumpable git processes, in-progress git ops (including HEAD.lock and common-gitdir current-branch ref .lock transactions), scratch-only or dirty trees, mode-only changes, hidden index flags, dirty submodules, behind_base, owner dispatches, late inode replacements (including during final authorize and post-rename xb writers), late authority/worktree mutations (including mid-walk writes to already-scanned tracked or ignored files, writes via pre-existing or newly created external hardlinks, and mutations right before release rename), inotify ENOSPC/Q_OVERFLOW fail-closed errors, lease breaks, authority drift, and unlink errors all fail closed.",
+    "Fix (PR #9602 @0be46879 — centralized Git 2.43 symbolic HEAD parsing and authorized-branch validation): added _GIT_SPACE_BYTES (b' \\t\\r\\n'), _parse_git_symref_target, _is_valid_git_oid_bytes, and _gitdir_ref_file_path. _resolve_gitdir_head_refs accepts valid Git 2.43 symref spacing (space, tab, none, multiple), fails closed on NUL/control bytes, cycles, symlinks, oversized files, non-OID targets, or unauthorized branches (expected_ref=f'refs/heads/{branch}' threaded through _check_head_ref_lock, _gitdir_ref_stamp, _check_stale_lock_clean_state, _release_verified_stale_lock, _recover_stale_zero_index_lock, and _refresh_reused_worker_worktree).",
+    "Fix (PR #9602 @0be46879 — centralized Git 2.43 gitfile parsing preserving raw path bytes): added _parse_gitfile_target_bytes matching exact b'gitdir: ' prefix, stripping only trailing CR/LF and truncating at NUL without lstrip or discarding embedded newlines. _resolve_gitfile_targets removes '\\n' rejection and pre-stats via os.stat (S_ISREG, size 9..65536) before os.open so non-regular files (dirs/FIFOs/devices/sockets) are never opened. _discover_git_dotgit_targets and refers() in _scan_process_users also drop '\\n' rejection so embedded-newline symlink targets resolve physically.",
+    "Fix (PR #9602 @0be46879 — gitfile opening restricted to genuine Git directory options, GIT_DIR, and .git discovery): _extract_cmdline_path_candidates takes is_git_proc, stops global-option parsing at the first non-option subcommand or '--', and returns (candidates, gitdir_candidates, effective_base). _scan_process_users calls refers_gitfile only on global --git-dir=/--git-dir option candidates and GIT_DIR env vars, and _discover_git_dotgit_targets only when is_git_proc=True, preventing arbitrary argv (e.g. git update-ref --stdin -m note) from being opened or breaking unrelated F_WRLCK leases."
   ],
   "scan_and_resource_measurements": {
-    "before_7c4a40ec": {
-      "worktree_walks_in_recover": 3,
-      "gitdir_walks_in_recover": 3,
-      "full_tree_walks_after_final_process_scan": 1
-    },
-    "after_this_head": {
-      "worktree_walks_in_recover": 2,
-      "gitdir_walks_in_recover": 2,
-      "pinned_lstat_passes_in_recover": 1,
-      "pinned_lstat_passes_post_rename": 0,
-      "full_tree_walks_after_final_process_scan_hidden_false": 0,
-      "hidden_true_behavior": "Re-leases worktree/gitdir and immediately re-runs _scan_process_users before zero-walk checks."
-    },
-    "pantheon_worktree_readonly_probe": {
-      "tracked_regular_files_pinned": 19772,
-      "gitdir_regular_files_pinned": 8,
-      "max_user_watches": 389628,
-      "watch_count": 24786,
-      "watch_share_pct": 6.36,
-      "worktree_dir_watches": 5003,
-      "worktree_file_watches": 19772,
-      "gitdir_dir_watches": 2,
-      "ref_parent_watches": 1,
-      "walk_watch_ms": 1210.192,
-      "pin_ms": 402.108,
-      "assert_pinned_files_ms": 321.228,
-      "assert_events_ms": 0.066,
-      "close_ms": 37.336,
-      "transient_resources": "1 inotify fd (IN_NONBLOCK|IN_CLOEXEC) + 24786 watch descriptors (6.36% of host max_user_watches=389628; dirs + tracked regular files + gitdir regular files + 1 filtered ref-parent watch) + in-memory pinned lstat tuples for 19772 tracked and 8 gitdir regular files; ignored files consume 0 file watches",
-      "fd_counts": { "before": 6, "during": 7, "after": 6, "leaked": 0 },
-      "real_proc_probe": {
-        "total_pids_visible": 6,
-        "same_uid_pids_visible": 6,
-        "passes": 2,
-        "hidden": false,
-        "scan_ms": 35.141,
-        "note": "Worker runs inside an isolated PID namespace (bwrap --unshare-pid) seeing only 6 PIDs; 2 passes = Pass 0 inspection + Pass 1 zero-pending convergence. Fixture/namespace timings (e.g. 9.8ms rename-to-unlink) cannot represent a full host /proc with hundreds of same-UID processes (where Codex observed ~280ms rename-to-unlink on prior single-pass head 490c7b1c98)."
-      }
-    },
-    "bulk_12500_tracked_files_probe": {
-      "positive_control": {
-        "ok": true,
-        "watch_count": 12517,
-        "pinned_watch_and_lstat_ms": 200.7,
-        "pre_rename_events_ms": 0.057,
-        "rename_to_unlink_ms": 9.775,
-        "release_events_ms": 0.056,
-        "verify_processes_ms": 0.344,
-        "verify_processes_to_unlink_ms": 3.803,
-        "lock_exists_after": false,
-        "stale_dirs_after": 0
-      },
-      "real_thread_hardlink_during_pinned_lstat": {
-        "ok": false,
-        "error_class": "index_lock_worktree_changed",
-        "renamed": false,
-        "lock_ino_unchanged": true,
-        "thread_done_after_pinned_start_ms": 0.777,
-        "pinned_watch_and_lstat_ms": 254.125,
-        "note": "Thread woke immediately after self.source was watched and lstat'd (no pause on recovery), ran os.link + write_bytes via external alias while zzbulk was still checked; refused pre-rename with original lock inode preserved."
-      },
-      "proc_namespace_note": "Fixture/PID-namespace rename_to_unlink_ms (~9.8ms with 6 PIDs) is an unloaded lower bound and does NOT represent a full host /proc (Codex observed ~280ms rename-to-unlink on real host /proc with prior single-pass head 490c7b1c98). Release verify_watch remains O(1) in repo file count (0.056ms, zero tracked-file os.lstat or inotify_add_watch calls)."
-    },
-    "bulk_6500_ignored_files_test": {
-      "worktree_walks": 2,
-      "gitdir_walks": 2,
-      "fd_delta_on_success_and_refusal": 0,
-      "persistent_watchers_services_schedules_or_config": 0
-    }
+    "before_7c4a40ec": {"worktree_walks_in_recover": 3, "gitdir_walks_in_recover": 3, "full_tree_walks_after_final_process_scan": 1},
+    "after_this_head": {"worktree_walks_in_recover": 2, "gitdir_walks_in_recover": 2, "pinned_lstat_passes_in_recover": 1, "pinned_lstat_passes_post_rename": 0, "full_tree_walks_after_final_process_scan_hidden_false": 0, "hidden_true_behavior": "Re-leases worktree/gitdir and immediately re-runs _scan_process_users before zero-walk checks."},
+    "pantheon_worktree_readonly_probe": {"tracked_regular_files_pinned": 19772, "gitdir_regular_files_pinned": 8, "max_user_watches": 389628, "watch_count": 24786, "watch_share_pct": 6.36, "worktree_dir_watches": 5003, "worktree_file_watches": 19772, "gitdir_dir_watches": 2, "ref_parent_watches": 1, "walk_watch_ms": 1210.192, "pin_ms": 402.108, "assert_pinned_files_ms": 321.228, "assert_events_ms": 0.066, "close_ms": 37.336, "transient_resources": "1 inotify fd (IN_NONBLOCK|IN_CLOEXEC) + 24786 watch descriptors (6.36% of host max_user_watches=389628; dirs + tracked regular files + gitdir regular files + 1 filtered ref-parent watch) + in-memory pinned lstat tuples for 19772 tracked and 8 gitdir regular files; ignored files consume 0 file watches", "fd_counts": {"before": 6, "during": 7, "after": 6, "leaked": 0}, "real_proc_probe": {"total_pids_visible": 6, "same_uid_pids_visible": 6, "passes": 2, "hidden": false, "scan_ms": 35.141, "note": "Worker runs inside an isolated PID namespace (bwrap --unshare-pid) seeing only 6 PIDs; 2 passes = Pass 0 inspection + Pass 1 zero-pending convergence. Fixture/namespace timings (e.g. 9.8ms rename-to-unlink) cannot represent a full host /proc with hundreds of same-UID processes (where Codex observed ~280ms rename-to-unlink on prior single-pass head 490c7b1c98)."}},
+    "bulk_12500_tracked_files_probe": {"positive_control": {"ok": true, "watch_count": 12517, "pinned_watch_and_lstat_ms": 200.7, "pre_rename_events_ms": 0.057, "rename_to_unlink_ms": 9.775, "release_events_ms": 0.056, "verify_processes_ms": 0.344, "verify_processes_to_unlink_ms": 3.803, "lock_exists_after": false, "stale_dirs_after": 0}, "real_thread_hardlink_during_pinned_lstat": {"ok": false, "error_class": "index_lock_worktree_changed", "renamed": false, "lock_ino_unchanged": true, "thread_done_after_pinned_start_ms": 0.777, "pinned_watch_and_lstat_ms": 254.125, "note": "Thread woke immediately after self.source was watched and lstat'd (no pause on recovery), ran os.link + write_bytes via external alias while zzbulk was still checked; refused pre-rename with original lock inode preserved."}, "proc_namespace_note": "Fixture/PID-namespace rename_to_unlink_ms (~9.8ms with 6 PIDs) is an unloaded lower bound and does NOT represent a full host /proc (Codex observed ~280ms rename-to-unlink on real host /proc with prior single-pass head 490c7b1c98). Release verify_watch remains O(1) in repo file count (0.056ms, zero tracked-file os.lstat or inotify_add_watch calls).", "standalone_candidate_run": {"command": ".venv-pantheon/bin/python3 -m pytest -vv .orchestrator/rewrite/test_worker_workspace.py -k \"test_stale_zero_index_lock_12500_tracked_files_bounded_release_tail\" --durations=10", "result": "1 passed, 284 deselected, 5 subtests passed in 34.55s", "exit_code": 0, "overlap_assertion": "action_done_ns > 0 and action_done_ns < prepare_done_ns enforced on all 4 concurrent thread subtests", "failure_path_lease_restoration": {"forced": "assertLess(tail_ms, 50.0) in positive_control_and_bounded_tail (actual 11.41ms)", "tests_run": 1, "failures": 1, "errors": 0, "subsequent_4_subtests_passed": true}}},
+    "bulk_6500_ignored_files_test": {"worktree_walks": 2, "gitdir_walks": 2, "fd_delta_on_success_and_refusal": 0, "persistent_watchers_services_schedules_or_config": 0}
   },
   "validation": {
-    "py_compile": {
-      "command": ".venv-pantheon/bin/python3 -m py_compile .orchestrator/rewrite/worker_workspace.py .orchestrator/rewrite/test_worker_workspace.py",
-      "exit_code": 0
-    },
-    "focused_review_and_rc4": {
-      "command": "timeout 540 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"ReviewIndexLockTests or test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities or test_process_exiting_during_the_scan_is_not_a_user\" --tb=short",
-      "result": "57 passed, 233 deselected, 196 subtests passed in 283.90s (0:04:43)",
-      "exit_code": 0
-    },
-    "module_and_clean_retry": {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"WorkerWorkspaceModuleTests or RecoveryWorktreeCleanRetryTests\" --tb=short",
-      "result": "10 passed, 280 deselected, 4 subtests passed in 43.67s",
-      "exit_code": 0
-    },
-    "host_storage_and_worker_recovery": {
-      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py --tb=short",
-      "result": "36 passed, 112 subtests passed in 15.41s",
-      "exit_code": 0
-    },
-    "supervisor_workspace": {
-      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py -k \"LostLeaseWorkspaceRecoveryTests or LostLeaseWorktreeRecoveryEligibilityTests or CrossRepositoryWorkerWorkspaceTests\" --tb=short",
-      "result": "31 passed, 493 deselected, 27 subtests passed in 109.93s (0:01:49)",
-      "exit_code": 0
-    },
-    "runtime_mirror_guard": {
-      "command": "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status",
-      "result": "MIRROR_GUARD_OK",
-      "exit_code": 0
-    },
-    "diff_budget": {
-      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
-      "result": "Verified exit 0 after commit",
-      "exit_code": 0
-    },
-    "interpreter": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py using $PANTHEON_DEPENDENCY_PYTHON (Python 3.12.3, pytest 9.2.0)"
+    "py_compile": {"command": ".venv-pantheon/bin/python3 -m py_compile .orchestrator/rewrite/worker_workspace.py .orchestrator/rewrite/test_worker_workspace.py", "exit_code": 0},
+    "focused_review_and_rc4": {"command": "timeout 540 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"ReviewIndexLockTests or test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities or test_process_exiting_during_the_scan_is_not_a_user\" --tb=short", "result": "57 passed, 233 deselected, 196 subtests passed in 283.90s (0:04:43)", "exit_code": 0},
+    "module_and_clean_retry": {"command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"WorkerWorkspaceModuleTests or RecoveryWorktreeCleanRetryTests\" --tb=short", "result": "10 passed, 280 deselected, 4 subtests passed in 43.67s", "exit_code": 0},
+    "host_storage_and_worker_recovery": {"command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py --tb=short", "result": "36 passed, 112 subtests passed in 15.41s", "exit_code": 0},
+    "supervisor_workspace": {"command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py -k \"LostLeaseWorkspaceRecoveryTests or LostLeaseWorktreeRecoveryEligibilityTests or CrossRepositoryWorkerWorkspaceTests\" --tb=short", "result": "31 passed, 493 deselected, 27 subtests passed in 109.93s (0:01:49)", "exit_code": 0},
+    "runtime_mirror_guard": {"command": "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status", "stdout": "", "exit_code": 0},
+    "diff_budget": {"command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "result": "Verified exit 0 after commit", "exit_code": 0},
+    "interpreter": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py using $PANTHEON_DEPENDENCY_PYTHON (Python 3.12.3, pytest 9.2.0)",
+    "full_test_worker_workspace": {"command": ".venv-pantheon/bin/python3 -m pytest -x -vv .orchestrator/rewrite/test_worker_workspace.py --durations=25", "result": "285 passed, 950 subtests passed in 1397.19s (0:23:17)", "tests_passed": 285, "subtests_passed": 950, "elapsed_s": 1397.19, "exit_code": 0, "slowest_25": ["78.26s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_transient_prelaunch_retry_backoff_launches_once_and_rejects_cleared_or_unknown", "53.49s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_consecutive_prelaunch_failures_and_pending_waits_launch_once", "52.51s call     .orchestrator/rewrite/test_worker_workspace.py::CleanupFinalJudgmentTests::test_checkout_changed_while_the_final_card_is_read_is_kept", "52.09s call     .orchestrator/rewrite/test_worker_workspace.py::ReviewIndexLockTests::test_stale_zero_index_lock_refuses_late_replacement_and_races", "51.69s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_writer_appearing_inside_the_last_scan_is_not_leased", "37.10s call     .orchestrator/rewrite/test_worker_workspace.py::CleanupFinalJudgmentTests::test_writer_appearing_inside_the_last_scan_keeps_the_checkout", "33.78s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_activity_appearing_during_any_checkout_look_is_not_leased", "28.45s call     .orchestrator/rewrite/test_worker_workspace.py::ReviewIndexLockTests::test_stale_zero_index_lock_12500_tracked_files_bounded_release_tail", "28.10s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_done_cleanup_keeps_tree_on_late_change_wrong_branch_or_lost_link", "23.56s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_cleanup_protects_resumable_holders_and_vanished_versioned_lease", "22.47s call     .orchestrator/rewrite/test_worker_workspace.py::CleanupFinalJudgmentTests::test_card_named_like_a_numbered_gitdir_does_not_hide_the_first", "22.34s call     .orchestrator/rewrite/test_worker_workspace.py::CleanupFinalJudgmentTests::test_finished_card_ignored_draft_survives_both_cleanup_entries", "20.79s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_new_and_previous_delivery_identity_must_agree", "20.33s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_lost_lease_keeps_declared_review_notes_and_cleans_undeclared", "20.23s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_authority_or_writer_changed_after_context_is_not_leased", "19.54s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_leased_checkout_is_verified_before_any_other_tree", "17.16s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_lease_changed_during_handover_is_not_overwritten", "16.97s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_cross_layer_identity_and_lease_occupancy_refuse", "16.86s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_malformed_records_refuse_or_are_ignored_without_raising", "16.02s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_moved_or_rebranched_original_is_never_replaced", "15.09s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_linked_lease_occupancy_cross_layer_run_evidence_and_future_release_refuse", "14.26s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_in_scope_rename_resumes_and_restores_with_default_git_config", "14.26s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_writer_in_another_checkout_of_the_card_blocks_dispatch", "14.14s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_in_flight_delivery_of_unknown_task_refuses", "14.07s call     .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_present_original_lease_is_checked_before_any_other_tree"]},
+    "baseline_comparison": {"origin_dev_sha": "64782b5e46d62c34a01568433b8ca77c11daed2c", "baseline_tests": 266, "candidate_tests": 285, "command": "timeout 610 $BASE_WT/.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py --durations=15", "exit_code": 124, "elapsed_s": 610, "progress_before_timeout": "158/266 passed (59%), 0 failures before timeout", "environment": "Sequential same-host run (nproc=12) in isolated $TMPDIR git clone --shared --no-checkout with its own provisioned .venv-pantheon (shared .git/worktrees/ is read-only in sandbox).", "rc1_note": "Out of scope for this task: unmodified origin/dev (266 tests) already exceeds the 600s CI shard budget (exit 124 at 610s with 158/266 passed), consistent with #9613 run 52955048773. CI workflow untouched."},
+    "git_diff_check": {"command": "git diff --check origin/dev", "exit_code": 0}
   },
   "manifest_sync_required": false,
   "runtime_budget": {
     "new_recurring_jobs": 0,
     "new_emitters": 0,
     "new_persistent_writers": 0,
-    "notes": "Only unlinks an existing confirmed-stale 0-byte index.lock file in the linked worktree gitdir via a transient mkdtemp hold dir (stale-lock-*), snapshots index into a transient $TMPDIR dir (stale-lock-idx-*), and holds one transient ExitStack-scoped Linux inotify fd (IN_NONBLOCK|IN_CLOEXEC) with directory watches, st_nlink>1 file watches, transient file watches on tracked regular (100644/100755) and gitdir regular files (excl. lock/index; 24786 total = 6.36% of host max_user_watches=389628 on Pantheon worktree), and one non-recursive filtered ref-parent watch per symbolic-ref hop plus in-memory pinned lstat tuples; all transient resources are cleaned up/closed before returning (~37ms close, fd delta 0, except the documented double-race hold preservation case). _scan_process_users runs at most _SCAN_PROCESS_USERS_MAX_PASSES=8 passes over same-UID /proc entries (in-memory dict and per-pass gitfile/dotgit caches, bounded, no persistent cache); _check_index_operation performs read-only bounded scans of the target gitdir root and private ref/log subdirectories. Creates no archive directory, cache, queue, table, persistent watcher, service, schedule, config, or persistent file. Reuses the existing worker_worktree_refreshed activity log entry. docs/operations/storage-manifest.json is unchanged."
+    "notes": "No new scanners, daemons, recurring jobs, emitters, persistent writers, or compatibility layers. Only unlinks an existing confirmed-stale 0-byte index.lock file in the linked worktree gitdir via a transient mkdtemp hold dir (stale-lock-*), snapshots index into a transient $TMPDIR dir (stale-lock-idx-*), and holds one transient ExitStack-scoped Linux inotify fd (IN_NONBLOCK|IN_CLOEXEC) with directory watches, st_nlink>1 file watches, transient file watches on tracked regular (100644/100755) and gitdir regular files (excl. lock/index; 24786 total = 6.36% of host max_user_watches=389628 on Pantheon worktree), and one non-recursive filtered ref-parent watch per symbolic-ref hop plus in-memory pinned lstat tuples; all transient resources are cleaned up/closed before returning (~37ms close, fd delta 0, except the documented double-race hold preservation case). _scan_process_users runs at most _SCAN_PROCESS_USERS_MAX_PASSES=8 passes over same-UID /proc entries (in-memory dict and per-pass gitfile/dotgit caches, bounded, no persistent cache); _check_index_operation performs read-only bounded scans of the target gitdir root and private ref/log subdirectories. Creates no archive directory, cache, queue, table, persistent watcher, service, schedule, config, or persistent file. Reuses the existing worker_worktree_refreshed activity log entry. docs/operations/storage-manifest.json is unchanged."
   },
   "limits": [
     "Source-level proof only. The live Supervisor runtime is unchanged until the governed runtime promotion process promotes the merged commit.",
@@ -178,11 +73,44 @@
     "Tracked regular files (100644/100755) and gitdir regular files (excluding lock/index) receive transient IN_WATCH_MUTATIONS inotify watches immediately before os.lstat in assert_pinned_files_unchanged() (O(N_tracked + N_gitdir_reg)) strictly BEFORE the bounded pre-rename barrier and os.rename(lock, moved), covering new external hardlinks (IN_ATTRIB) and alias writes (IN_MODIFY/IN_CLOSE_WRITE) through release. Pre-rename and post-rename assert_events_unchanged() remain O(1) in repo tracked file count with zero per-file os.lstat or inotify_add_watch calls. Ignored files outside Git's tracked set do not receive file watches.",
     "_scan_process_users covers same-UID /proc PIDs visible in the caller's PID namespace via bounded delta-rescan (up to _SCAN_PROCESS_USERS_MAX_PASSES=8 passes tracking (st_uid, st_ino, st_ctime_ns, raw_cmdline_or_sentinel)). On this worker's isolated PID namespace (6 PIDs) Pass 0 + Pass 1 took 35.1ms; on a full host /proc with hundreds of same-UID processes, Codex observed ~280ms rename-to-unlink on prior single-pass head 490c7b1c98, and the new convergence pass adds one extra stat+cmdline check over unchanged same-UID PIDs (plus full inspection only for newly spawned or cmdline-changed PIDs). Unbounded churn fails closed with index_lock_process_view_unknown: process churn during scan.",
     "packed-refs.lock is intentionally not rejected globally so unrelated packed-branch deletions are not falsely refused; packed-refs itself remains stamped in _gitdir_ref_stamp.",
-    "In _release_verified_stale_lock, if a competing writer creates a new index.lock after os.rename(lock, moved), the new lock is never overwritten and moved is unlinked (cleaning stale-lock-*) only when moved is still our verified, unused, stale 0-byte inode with intact F_WRLCK lease. In a double race where moved is a foreign replacement inode while a second writer also occupies index.lock, stale-lock-*/index.lock is intentionally left in place to avoid losing either writer's data."
+    "In _release_verified_stale_lock, if a competing writer creates a new index.lock after os.rename(lock, moved), the new lock is never overwritten and moved is unlinked (cleaning stale-lock-*) only when moved is still our verified, unused, stale 0-byte inode with intact F_WRLCK lease. In a double race where moved is a foreign replacement inode while a second writer also occupies index.lock, stale-lock-*/index.lock is intentionally left in place to avoid losing either writer's data.",
+    "Test runtime observation: test_stale_zero_index_lock_refuses_late_replacement_and_races[write_lock_nonempty] waited ~45s in kernel break_lease (cat /proc/sys/fs/lease-break-time=45) while writing self.lock synchronously under its own held F_WRLCK lease."
   ],
   "residual_findings": [
     "Out of scope (parent-split archive recovery from DEV-FIX-51F0EDBD8F8E03ED / PR #9519): _restore_reused_index_split in .orchestrator/rewrite/worker_workspace.py:2493-2496 still performs stat-then-unlink (_index_identity(lock) != lock_id followed by lock.unlink()) rather than moving into a private hold and unlinking the verified moved inode. Not modified here; flagged for follow-up under the owning RC4 class.",
     "Intentional safety cleanup limit (double race in _release_verified_stale_lock): if writer #1 replaces index.lock before os.rename(lock, moved) and writer #2 creates a new index.lock via O_CREAT|O_EXCL after os.rename, both writers are preserved (writer #2 at index.lock, writer #1 at stale-lock-*/index.lock). Normal single post-rename writer races verify moved as our unused stale 0-byte inode and remove both moved and stale-lock-* cleanly.",
     "Minimal non-atomizable final syscall interval (without cross-process transactions/locks): between the final verification syscalls inside _release_verified_stale_lock (converged _scan_process_users pass, _verify_moved_and_index_identity(), _check_index_operation(), _check_head_ref_lock(), F_GETLEASE, O(1) assert_events_unchanged(), _gitdir_ref_stamp(), os.path.lexists(lock)) and moved.unlink(), a concurrent writer or a brand-new external git process spawning strictly after the final /proc convergence pass returned and before moved.unlink() executes cannot be eliminated without cross-process locking or transactions. Newly created external hardlinks targeting tracked regular files and gitdir regular files are now watched from assert_pinned_files_unchanged() through release via transient inotify watches; tracked as residual under RC4 WP4.5 rather than introducing cross-process locking or persistent watchers."
-  ]
+  ],
+  "counterexample_verification": {
+    "git_version": "git version 2.43.0",
+    "unfiltered_proc": true,
+    "setup": "Clean linked worktree, 4560s aged 0-byte index.lock, real Git 2.43 subprocesses, ReviewIndexLockTests fixture with Path.iterdir restored for unfiltered /proc.",
+    "symref_tab": {"head": "ref:\\trefs/heads/task/TASK-1\\n", "git_rc": 0, "ref_lock_exists": true, "before_0be46879": {"ok": true, "lock_exists": false, "workspace_assigned": true, "lease": "evt-review"}, "after": {"ok": false, "error": "index_lock_git_operation_in_progress: refs/heads/task/TASK-1.lock", "lock_ino_unchanged": true, "index_unchanged": true, "workspace_assigned": false, "lease": "evt-lost-1", "stale_dirs": 0}},
+    "symref_nospace": {"head": "ref:refs/heads/task/TASK-1\\n", "git_rc": 0, "ref_lock_exists": true, "before_0be46879": {"ok": true, "lock_exists": false, "workspace_assigned": true, "lease": "evt-review"}, "after": {"ok": false, "error": "index_lock_git_operation_in_progress: refs/heads/task/TASK-1.lock", "lock_ino_unchanged": true, "index_unchanged": true, "workspace_assigned": false, "lease": "evt-lost-1", "stale_dirs": 0}},
+    "symref_space_control": {"head": "ref: refs/heads/task/TASK-1\\n", "git_rc": 0, "ref_lock_exists": true, "before_0be46879": {"ok": false, "error": "index_lock_git_operation_in_progress", "lock_ino_unchanged": true, "lease": "evt-lost-1"}, "after": {"ok": false, "error": "index_lock_git_operation_in_progress: refs/heads/task/TASK-1.lock", "lock_ino_unchanged": true, "index_unchanged": true, "workspace_assigned": false, "lease": "evt-lost-1", "stale_dirs": 0}},
+    "gitfile_leading_space": {"ptr": "gitdir:  admin\\n", "symlink": " admin", "samefile_gitdir": true, "before_0be46879": {"ok": true, "lock_exists": false, "workspace_assigned": true, "lease": "evt-review"}, "after": {"ok": false, "error": "index_lock_in_use", "lock_ino_unchanged": true, "index_unchanged": true, "workspace_assigned": false, "lease": "evt-lost-1", "stale_dirs": 0}},
+    "gitfile_embedded_newline": {"ptr": "gitdir: admin\\ndir\\n", "symlink": "admin\\ndir", "samefile_gitdir": true, "before_0be46879": {"ok": true, "lock_exists": false, "workspace_assigned": true, "lease": "evt-review"}, "after": {"ok": false, "error": "index_lock_in_use", "lock_ino_unchanged": true, "index_unchanged": true, "workspace_assigned": false, "lease": "evt-lost-1", "stale_dirs": 0}},
+    "gitfile_plain_control": {"ptr": "gitdir: admin\\n", "symlink": "admin", "samefile_gitdir": true, "before_0be46879": {"ok": false, "error": "index_lock_in_use", "lock_ino_unchanged": true, "lease": "evt-lost-1"}, "after": {"ok": false, "error": "index_lock_in_use", "lock_ino_unchanged": true, "index_unchanged": true, "workspace_assigned": false, "lease": "evt-lost-1", "stale_dirs": 0}},
+    "unrelated_m_note_lease": {"cmd": "git update-ref --stdin -m note", "setup": "F_SETSIG(SIGURG)+F_SETLEASE(F_WRLCK) on unrelated repo note", "before_0be46879": {"f_wrlck": 1, "before": 1, "after_without": 1, "after_with": 0, "preserved": false, "sigio_note": "Without F_SETSIG(SIGURG), SIGIO killed probe (exit 157) when _scan_process_users opened note."}, "after": {"f_wrlck": 1, "note_content": "gitdir: <target_gitdir>\\n", "before": 1, "after_without": 1, "after_with": 1, "preserved": true}}
+  },
+  "real_proc_18ms_race_probe": {
+    "unfiltered_proc": true,
+    "overlap_criterion": "hold_lock_exists_at_start_ok == True (stale-lock-*/index.lock present when git update-ref --stdin prints 'start: ok'). Post-release starts are classified separately and never counted as overlap success.",
+    "trials": [{"trial": 1, "start_ok_ms": 21.37, "hold_gone_ms": 40.71, "hold_lock_exists_at_start_ok": true, "class": "real_overlap", "ok": false, "error": "index_lock_in_use", "lock_ino_unchanged": true, "workspace_assigned": false, "lease": "evt-lost-1"}, {"trial": 2, "start_ok_ms": 21.76, "hold_gone_ms": 49.45, "hold_lock_exists_at_start_ok": true, "class": "real_overlap", "ok": false, "error": "index_lock_in_use", "lock_ino_unchanged": true, "workspace_assigned": false, "lease": "evt-lost-1"}, {"trial": 3, "start_ok_ms": 21.4, "hold_gone_ms": 45.67, "hold_lock_exists_at_start_ok": true, "class": "real_overlap", "ok": false, "error": "index_lock_in_use", "lock_ino_unchanged": true, "workspace_assigned": false, "lease": "evt-lost-1"}],
+    "real_overlap_count": 3,
+    "real_overlap_refused_count": 3,
+    "post_release_start_count": 0
+  },
+  "checklist_coverage": {
+    "clean_unowned_zero_byte_recovery": "PASS",
+    "nonempty_active_lease_in_progress_refused": "PASS",
+    "symbolic_head_tab_nospace_standard_with_same_branch_tx": "PASS (incl. detached/malformed/wrong-branch fail-closed)",
+    "gitfile_leading_space_and_embedded_newline_with_live_git": "PASS (--git-dir=, GIT_DIR=, cwd .git discovery)",
+    "unrelated_m_note_f_wrlck_preserved": "PASS (plain and gitdir:-prefixed note)",
+    "private_refs_orig_head_hardlinks_18ms_race": "PASS (3/3 real_overlap refused with lock inode unchanged)",
+    "bulk_12500_timing_and_failure_lease_restoration": "PASS (34.55s standalone, 11.41ms tail, forced failure restored lease)",
+    "full_test_worker_workspace_exit_0": "PASS (285 passed, 950 subtests passed in 1397.19s, exit 0)",
+    "fixture_consolidation": "PASS (290 -> 285 tests, zero subtests/assertions dropped)",
+    "out_of_scope_rc1_ci_shard_timeout": "OUT OF SCOPE (#9613 run 52955048773 pre-existing 600s budget; CI untouched)"
+  }
 }

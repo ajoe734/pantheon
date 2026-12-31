@@ -1156,14 +1156,25 @@ def _capability_set(process: Path, name: str) -> int:
     raise PermissionError(errno.EACCES, f"no {name} in process status", str(process))
 
 
+_GIT_SPACE_BYTES = b" \t\r\n"
+_GIT_GLOBAL_OPTS_WITH_ARG = frozenset({
+    "-C", "-c", "--config-env", "--git-dir", "--work-tree",
+    "--namespace", "--super-prefix", "--attr-source",
+})
+
+
 def _extract_cmdline_path_candidates(
-    args: Sequence[str], *, cwd: str | None = None,
-) -> tuple[list[tuple[str, bool]], str | None]:
-    """Extract (path, explicit) candidates from Git option forms and raw args."""
+    args: Sequence[str], *, cwd: str | None = None, is_git_proc: bool = False,
+) -> tuple[list[tuple[str, bool]], list[str], str | None]:
+    """Extract (path, explicit) candidates, gitdir option candidates, and effective base."""
     effective_base = cwd if (cwd and os.path.isabs(cwd)) else None
     raw_items: list[tuple[str, bool, str | None]] = []
+    raw_gitdir_items: list[tuple[str, str | None]] = []
     expect_path = False
     expect_base = False
+    expect_gitdir = False
+    expect_other_opt_val = False
+    in_global_opts = True
     after_ddash = False
 
     def advance_base(raw_base: str) -> None:
@@ -1175,26 +1186,49 @@ def _extract_cmdline_path_candidates(
         elif effective_base is not None:
             effective_base = os.path.join(effective_base, raw_base)
 
-    for arg in args:
+    start_index = 1 if is_git_proc else 0
+    if is_git_proc and args:
+        raw_items.append((args[0], False, effective_base))
+
+    for arg in args[start_index:]:
+        if not after_ddash and expect_other_opt_val:
+            raw_items.append((arg, False, effective_base))
+            expect_other_opt_val = False
+            continue
         if not after_ddash and expect_path:
             base_before = effective_base
             raw_items.append((arg, True, base_before))
+            if expect_gitdir:
+                raw_gitdir_items.append((arg, base_before))
             if expect_base:
                 advance_base(arg)
             expect_path = False
             expect_base = False
+            expect_gitdir = False
             continue
         if not after_ddash and arg == "--":
             after_ddash = True
+            in_global_opts = False
             continue
-        if not after_ddash:
+        if not after_ddash and in_global_opts:
+            if is_git_proc and (not arg.startswith("-") or arg == "-"):
+                in_global_opts = False
+                raw_items.append((arg, False, effective_base))
+                continue
             if arg.startswith("--git-dir="):
-                raw_items.append((arg[len("--git-dir="):], True, effective_base))
+                value = arg[len("--git-dir="):]
+                raw_items.append((value, True, effective_base))
+                if is_git_proc:
+                    raw_gitdir_items.append((value, effective_base))
                 continue
             if arg.startswith("--work-tree="):
                 raw_items.append((arg[len("--work-tree="):], True, effective_base))
                 continue
-            if arg in ("--git-dir", "--work-tree"):
+            if arg == "--git-dir":
+                expect_path = True
+                expect_gitdir = is_git_proc
+                continue
+            if arg == "--work-tree":
                 expect_path = True
                 continue
             if arg.startswith("-C") and len(arg) > 2:
@@ -1206,21 +1240,32 @@ def _extract_cmdline_path_candidates(
                 expect_path = True
                 expect_base = True
                 continue
+            if is_git_proc and arg in _GIT_GLOBAL_OPTS_WITH_ARG:
+                expect_other_opt_val = True
+                continue
         raw_items.append((arg, False, effective_base))
+
+    def resolve_items(items: Sequence[tuple[str, str | None]]) -> list[str]:
+        resolved: list[str] = []
+        for raw, base_for_item in items:
+            if not raw:
+                continue
+            if os.path.isabs(raw):
+                resolved.append(raw)
+            else:
+                seen_bases: list[str] = []
+                for base in (base_for_item, effective_base, cwd):
+                    if base and os.path.isabs(base) and base not in seen_bases:
+                        seen_bases.append(base)
+                        resolved.append(os.path.join(base, raw))
+        return resolved
 
     candidates: list[tuple[str, bool]] = []
     for raw, explicit, base_for_item in raw_items:
-        if not raw:
-            continue
-        if os.path.isabs(raw):
-            candidates.append((raw, explicit))
-        else:
-            seen_bases: list[str] = []
-            for base in (base_for_item, effective_base, cwd):
-                if base and os.path.isabs(base) and base not in seen_bases:
-                    seen_bases.append(base)
-                    candidates.append((os.path.join(base, raw), explicit))
-    return candidates, effective_base
+        for resolved in resolve_items([(raw, base_for_item)]):
+            candidates.append((resolved, explicit))
+    gitdir_candidates = resolve_items(raw_gitdir_items)
+    return candidates, gitdir_candidates, effective_base
 
 
 _SCAN_PROCESS_USERS_MAX_PASSES = 8
@@ -1230,13 +1275,23 @@ _GITFILE_MAX_HOPS = 4
 _GIT_DISCOVERY_MAX_DEPTH = 128
 
 
+def _parse_gitfile_target_bytes(raw: bytes) -> bytes | None:
+    """Parse Git 2.43 gitfile contents (`gitdir: <path>`), preserving raw path bytes."""
+    if not raw.startswith(b"gitdir: "):
+        return None
+    target_bytes = raw[len(b"gitdir: "):].rstrip(b"\r\n")
+    if b"\0" in target_bytes:
+        target_bytes = target_bytes.split(b"\0", 1)[0]
+    return target_bytes or None
+
+
 def _resolve_gitfile_targets(
     path: str,
     *,
     cache: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[str, ...]:
     """Safely resolve a Git pointer file (`gitdir: ...`) without blocking or loops."""
-    if not path or not os.path.isabs(path) or "\0" in path or "\n" in path or len(path) > 4096:
+    if not path or not os.path.isabs(path) or "\0" in path or len(path) > 4096:
         return ()
     if cache is not None and path in cache:
         return cache[path]
@@ -1246,19 +1301,19 @@ def _resolve_gitfile_targets(
     queue: list[tuple[str, int]] = [(path, 0)]
     while queue:
         current, hop = queue.pop(0)
-        if (
-            not current
-            or not os.path.isabs(current)
-            or "\0" in current
-            or "\n" in current
-            or len(current) > 4096
-        ):
+        if not current or not os.path.isabs(current) or "\0" in current or len(current) > 4096:
+            continue
+        try:
+            st_pre = os.stat(current)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st_pre.st_mode) or st_pre.st_size < 9 or st_pre.st_size > 65536:
             continue
         fd = -1
         try:
             fd = os.open(current, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size < 8 or st.st_size > 65536:
+            if not stat.S_ISREG(st.st_mode) or st.st_size < 9 or st.st_size > 65536:
                 continue
             inode_key = (st.st_dev, st.st_ino)
             if inode_key in seen_inodes:
@@ -1282,15 +1337,8 @@ def _resolve_gitfile_targets(
             if fd >= 0:
                 with suppress(OSError):
                     os.close(fd)
-        if not raw.startswith(b"gitdir:"):
-            continue
-        target_bytes = raw[len(b"gitdir:"):].rstrip(b"\r\n").lstrip(b" \t")
-        if (
-            not target_bytes
-            or b"\0" in target_bytes
-            or b"\n" in target_bytes
-            or b"\r" in target_bytes
-        ):
+        target_bytes = _parse_gitfile_target_bytes(raw)
+        if target_bytes is None:
             continue
         target = os.fsdecode(target_bytes)
         if os.path.isabs(target):
@@ -1323,13 +1371,7 @@ def _discover_git_dotgit_targets(
     gitfile_cache: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[str, ...]:
     """Discover `.git` upward from start_dir and resolve pointer files without blocking."""
-    if (
-        not start_dir
-        or not os.path.isabs(start_dir)
-        or "\0" in start_dir
-        or "\n" in start_dir
-        or len(start_dir) > 4096
-    ):
+    if not start_dir or not os.path.isabs(start_dir) or "\0" in start_dir or len(start_dir) > 4096:
         return ()
     try:
         cur = os.path.realpath(start_dir)
@@ -1412,7 +1454,6 @@ def _scan_process_users(
             if (
                 resolve_symlinks
                 and "\0" not in value
-                and "\n" not in value
                 and len(value) <= 4096
             ):
                 with suppress(OSError):
@@ -1539,7 +1580,9 @@ def _scan_process_users(
                     argv0_base = os.path.basename(args[0]) if args else b""
                     is_git_proc = argv0_base == b"git" or argv0_base.startswith(b"git-")
                     decoded_args = [os.fsdecode(arg) for arg in args if arg]
-                    abs_candidates, abs_effective_base = _extract_cmdline_path_candidates(decoded_args)
+                    abs_candidates, abs_gitdir_candidates, abs_effective_base = _extract_cmdline_path_candidates(
+                        decoded_args, is_git_proc=is_git_proc,
+                    )
                     checked_abs: dict[str, bool] = {}
                     checked_gitfile: set[str] = set()
                     checked_discovery: set[str] = set()
@@ -1547,12 +1590,12 @@ def _scan_process_users(
                         resolve_symlinks = explicit or "/" in cand
                         if refers(cand, resolve_symlinks=resolve_symlinks):
                             raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
-                        if explicit or is_git_proc:
-                            checked_gitfile.add(cand)
-                            if refers_gitfile(cand):
-                                raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
                         checked_abs[cand] = checked_abs.get(cand, False) or resolve_symlinks
-                    if abs_effective_base:
+                    for cand in abs_gitdir_candidates:
+                        checked_gitfile.add(cand)
+                        if refers_gitfile(cand):
+                            raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                    if is_git_proc and abs_effective_base:
                         checked_discovery.add(abs_effective_base)
                         if refers_discovered_gitdir(abs_effective_base):
                             raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
@@ -1587,8 +1630,8 @@ def _scan_process_users(
                     if refers(cwd, resolve_symlinks=True):
                         raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
                     clean_cwd = cwd.removesuffix(" (deleted)")
-                    cmd_candidates, effective_base = _extract_cmdline_path_candidates(
-                        decoded_args, cwd=clean_cwd,
+                    cmd_candidates, cmd_gitdir_candidates, effective_base = _extract_cmdline_path_candidates(
+                        decoded_args, cwd=clean_cwd, is_git_proc=is_git_proc,
                     )
                     env_bases = tuple(
                         dict.fromkeys(
@@ -1597,11 +1640,12 @@ def _scan_process_users(
                             if base and os.path.isabs(base)
                         )
                     )
-                    for base in env_bases:
-                        if base not in checked_discovery:
-                            checked_discovery.add(base)
-                            if refers_discovered_gitdir(base):
-                                raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                    if is_git_proc:
+                        for base in env_bases:
+                            if base not in checked_discovery:
+                                checked_discovery.add(base)
+                                if refers_discovered_gitdir(base):
+                                    raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
                     real_bases: dict[str, str] = {}
                     for cand, explicit in cmd_candidates:
                         resolve_symlinks = explicit or "/" in cand
@@ -1614,7 +1658,8 @@ def _scan_process_users(
                                 known_bases=env_bases,
                             ):
                                 raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
-                        if (explicit or is_git_proc) and cand not in checked_gitfile:
+                    for cand in cmd_gitdir_candidates:
+                        if cand not in checked_gitfile:
                             checked_gitfile.add(cand)
                             if refers_gitfile(cand):
                                 raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
@@ -2042,59 +2087,104 @@ def _lease_every_file(
     )
 
 
-def _resolve_gitdir_head_refs(gitdir: Path) -> tuple[Path, tuple[str, ...]]:
+def _parse_git_symref_target(raw: bytes) -> str | None:
+    """Parse Git 2.43 symbolic ref content (`ref:<space*><refname>`), failing closed."""
+    if b"\0" in raw:
+        raise RuntimeError("index_lock_candidate_changed")
+    if not raw.startswith(b"ref:"):
+        return None
+    target_bytes = raw[4:].lstrip(_GIT_SPACE_BYTES).rstrip(_GIT_SPACE_BYTES)
+    if not target_bytes or any(b <= 0x20 or b == 0x7f for b in target_bytes):
+        raise RuntimeError("index_lock_candidate_changed")
+    ref_name = target_bytes.decode("utf-8", "surrogateescape")
+    if (
+        os.path.isabs(ref_name)
+        or ref_name.startswith("/")
+        or ref_name.endswith("/")
+        or "\\" in ref_name
+        or "//" in ref_name
+        or ".." in Path(ref_name).parts
+    ):
+        raise RuntimeError("index_lock_candidate_changed")
+    return ref_name
+
+
+def _is_valid_git_oid_bytes(raw: bytes) -> bool:
+    """True only for a SHA-1 (40 hex) or SHA-256 (64 hex) object id."""
+    text = raw.rstrip(_GIT_SPACE_BYTES)
+    return len(text) in (40, 64) and all(
+        (0x30 <= b <= 0x39) or (0x41 <= b <= 0x46) or (0x61 <= b <= 0x66)
+        for b in text
+    )
+
+
+def _gitdir_ref_file_path(gitdir: Path, common_dir: Path, ref_name: str) -> Path:
+    """Return the per-worktree or common-dir path for `ref_name`."""
+    if (
+        ref_name == "HEAD"
+        or ref_name.startswith(("refs/worktree/", "refs/bisect/", "refs/rewritten/"))
+        or not ref_name.startswith("refs/")
+    ):
+        return gitdir / ref_name
+    return common_dir / ref_name
+
+
+def _resolve_gitdir_head_refs(
+    gitdir: Path, *, expected_ref: str | None = None,
+) -> tuple[Path, tuple[str, ...]]:
     """Resolve common gitdir and the chain of symbolic refs starting at HEAD."""
     head_bytes = read_regular_file_bytes(gitdir / "HEAD", source="review HEAD")
     commondir_path = gitdir / "commondir"
     if os.path.lexists(commondir_path):
-        rel = read_regular_file_bytes(commondir_path, source="review commondir").decode("utf-8").strip()
-        if not rel:
+        rel_bytes = read_regular_file_bytes(commondir_path, source="review commondir").rstrip(b"\r\n")
+        if not rel_bytes or b"\0" in rel_bytes:
             raise RuntimeError("index_lock_candidate_changed")
-        common_dir = (gitdir / rel).resolve()
+        common_dir = (gitdir / os.fsdecode(rel_bytes)).resolve()
     else:
         common_dir = gitdir.resolve()
     refs: list[str] = []
     seen: set[str] = set()
     current_bytes = head_bytes
     for _ in range(8):
-        text = current_bytes.decode("utf-8", "surrogateescape").strip()
-        if not text.startswith("ref: "):
+        ref_name = _parse_git_symref_target(current_bytes)
+        if ref_name is None:
+            if not _is_valid_git_oid_bytes(current_bytes):
+                raise RuntimeError("index_lock_candidate_changed")
             break
-        ref_name = text[5:].strip()
-        if (
-            not ref_name
-            or "\0" in ref_name
-            or os.path.isabs(ref_name)
-            or ref_name.startswith("/")
-            or ".." in Path(ref_name).parts
-            or ref_name in seen
-        ):
+        if ref_name in seen:
             raise RuntimeError("index_lock_candidate_changed")
         seen.add(ref_name)
         refs.append(ref_name)
-        ref_path = common_dir / ref_name
+        ref_path = _gitdir_ref_file_path(gitdir, common_dir, ref_name)
         try:
             ref_info = ref_path.lstat()
         except FileNotFoundError:
             break
         if not stat.S_ISREG(ref_info.st_mode) or ref_info.st_size > 4096:
-            break
+            raise RuntimeError("index_lock_candidate_changed")
         current_bytes = read_regular_file_bytes(ref_path, source="review HEAD ref")
     else:
-        next_text = current_bytes.decode("utf-8", "surrogateescape").strip()
-        if next_text.startswith("ref: "):
+        if _parse_git_symref_target(current_bytes) is not None:
             raise RuntimeError("index_lock_candidate_changed")
+    if expected_ref is not None and (not refs or refs[-1] != expected_ref):
+        raise RuntimeError("index_lock_candidate_changed")
     return common_dir, tuple(refs)
 
 
-def _check_head_ref_lock(gitdir: Path) -> None:
+def _check_head_ref_lock(gitdir: Path, *, expected_ref: str | None = None) -> None:
     """Refuse an active lock on the current branch ref (or symbolic-ref target)."""
-    common_dir, refs = _resolve_gitdir_head_refs(gitdir)
+    common_dir, refs = _resolve_gitdir_head_refs(gitdir, expected_ref=expected_ref)
     resolved_gitdir = gitdir.resolve()
     for ref_name in refs:
-        candidates = [common_dir / f"{ref_name}.lock"]
+        candidates = [_gitdir_ref_file_path(gitdir, common_dir, ref_name).with_name(
+            Path(ref_name).name + ".lock"
+        )]
         if resolved_gitdir != common_dir:
-            candidates.append(gitdir / f"{ref_name}.lock")
+            alt_common = common_dir / f"{ref_name}.lock"
+            alt_wt = gitdir / f"{ref_name}.lock"
+            for alt in (alt_common, alt_wt):
+                if alt not in candidates:
+                    candidates.append(alt)
         for lock_path in candidates:
             try:
                 lock_path.lstat()
@@ -2103,12 +2193,12 @@ def _check_head_ref_lock(gitdir: Path) -> None:
             raise RuntimeError(f"index_lock_git_operation_in_progress: {ref_name}.lock")
 
 
-def _gitdir_ref_stamp(gitdir: Path) -> tuple[Any, ...]:
+def _gitdir_ref_stamp(gitdir: Path, *, expected_ref: str | None = None) -> tuple[Any, ...]:
     """Stamp HEAD, packed-refs, and resolved symbolic refs/locks without running Git."""
     head_path = gitdir / "HEAD"
     head_bytes = read_regular_file_bytes(head_path, source="review HEAD")
     commondir_path = gitdir / "commondir"
-    common_dir, refs = _resolve_gitdir_head_refs(gitdir)
+    common_dir, refs = _resolve_gitdir_head_refs(gitdir, expected_ref=expected_ref)
     resolved_gitdir = gitdir.resolve()
     entries: list[Any] = [
         _path_stamp(head_path),
@@ -2117,9 +2207,11 @@ def _gitdir_ref_stamp(gitdir: Path) -> tuple[Any, ...]:
         _path_stamp(common_dir / "packed-refs"),
     ]
     for ref_name in refs:
-        entries.append(_path_stamp(common_dir / ref_name))
-        entries.append(_path_stamp(common_dir / f"{ref_name}.lock"))
+        ref_path = _gitdir_ref_file_path(gitdir, common_dir, ref_name)
+        entries.append(_path_stamp(ref_path))
+        entries.append(_path_stamp(ref_path.with_name(ref_path.name + ".lock")))
         if resolved_gitdir != common_dir:
+            entries.append(_path_stamp(common_dir / f"{ref_name}.lock"))
             entries.append(_path_stamp(gitdir / f"{ref_name}.lock"))
     return tuple(entries)
 
@@ -2426,6 +2518,7 @@ def _release_verified_stale_lock(
     lock_id: tuple[int, ...],
     index_id: tuple[int, ...],
     min_age_seconds: float,
+    expected_ref: str | None = None,
     verify_authority: Callable[[], bool] | None = None,
     verify_processes: Callable[[], None] | None = None,
     verify_watch: Callable[[str, str], None] | None = None,
@@ -2480,14 +2573,14 @@ def _release_verified_stale_lock(
         if verify_authority is not None and not verify_authority():
             raise RuntimeError("index_lock_authority_changed")
         _check_index_operation(index.parent)
-        _check_head_ref_lock(index.parent)
+        _check_head_ref_lock(index.parent, expected_ref=expected_ref)
         if any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leases):
             raise RuntimeError("index_lock_in_use: lease break requested")
         if verify_processes is not None:
             verify_processes()
         _verify_moved_and_index_identity()
         _check_index_operation(index.parent)
-        _check_head_ref_lock(index.parent)
+        _check_head_ref_lock(index.parent, expected_ref=expected_ref)
         if any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leases):
             raise RuntimeError("index_lock_in_use: lease break requested")
         if verify_watch is not None:
@@ -2529,6 +2622,7 @@ def _check_stale_lock_clean_state(
     head: str,
     index_copy: Path | None = None,
     tracked_regular_paths: list[str] | None = None,
+    expected_ref: str | None = None,
 ) -> None:
     if (
         Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()) != index.parent
@@ -2549,7 +2643,7 @@ def _check_stale_lock_clean_state(
     ):
         raise RuntimeError("index_lock_worktree_changed")
     _check_index_operation(index.parent)
-    _check_head_ref_lock(index.parent)
+    _check_head_ref_lock(index.parent, expected_ref=expected_ref)
 
 
 def _recover_stale_zero_index_lock(
@@ -2560,6 +2654,7 @@ def _recover_stale_zero_index_lock(
     authorize: Callable[[str], str] | None,
     lock_id: tuple[int, ...],
     index_id: tuple[int, ...],
+    branch: str | None = None,
     min_age_seconds: float = _STALE_ZERO_INDEX_LOCK_MIN_AGE_SECONDS,
 ) -> str:
     """Remove a confirmed-stale 0-byte index.lock on a clean authorized review worktree."""
@@ -2569,14 +2664,15 @@ def _recover_stale_zero_index_lock(
         raise RuntimeError("index_lock_nonempty")
     if not _is_stale_zero_index_lock(lock_id, min_age_seconds=min_age_seconds):
         raise RuntimeError("index_lock_not_stale")
+    expected_ref = f"refs/heads/{branch}" if branch else None
     _check_index_operation(index.parent)
-    _check_head_ref_lock(index.parent)
+    _check_head_ref_lock(index.parent, expected_ref=expected_ref)
     lock = index.with_name("index.lock")
 
     authority = authorize(head)
     with ExitStack() as guards:
         _check_index_users(worktree_path, index, guards)
-    _check_stale_lock_clean_state(worktree_path, index=index, head=head)
+    _check_stale_lock_clean_state(worktree_path, index=index, head=head, expected_ref=expected_ref)
     if _index_identity(index) != index_id or _index_identity(lock) != lock_id:
         raise RuntimeError("index_lock_identity_changed")
     if authorize(head) != authority:
@@ -2593,11 +2689,11 @@ def _recover_stale_zero_index_lock(
                 raise RuntimeError("index_lock_authority_changed")
             tree_watch = _ScopedTreeWatch(guards)
             leases = _check_index_users(worktree_path, index, guards, tree_watch)
-            common_dir, head_refs = _resolve_gitdir_head_refs(index.parent)
+            common_dir, head_refs = _resolve_gitdir_head_refs(index.parent, expected_ref=expected_ref)
             for ref_name in head_refs:
-                tree_watch.watch_ref_parent(common_dir / ref_name)
-            _check_head_ref_lock(index.parent)
-            before_ref_stamp = _gitdir_ref_stamp(index.parent)
+                tree_watch.watch_ref_parent(_gitdir_ref_file_path(index.parent, common_dir, ref_name))
+            _check_head_ref_lock(index.parent, expected_ref=expected_ref)
+            before_ref_stamp = _gitdir_ref_stamp(index.parent, expected_ref=expected_ref)
             if authorize(head) != authority:
                 raise RuntimeError("index_lock_authority_changed")
             # Revalidate strict clean state on private_index so tracked edits, untracked
@@ -2606,7 +2702,7 @@ def _recover_stale_zero_index_lock(
             tracked_regular_paths: list[str] = []
             _check_stale_lock_clean_state(
                 worktree_path, index=index, head=head, index_copy=private_index,
-                tracked_regular_paths=tracked_regular_paths,
+                tracked_regular_paths=tracked_regular_paths, expected_ref=expected_ref,
             )
             tree_watch.pin_tracked_files(worktree_path, tracked_regular_paths)
             if _index_identity(private_index) != private_index_id:
@@ -2621,7 +2717,7 @@ def _recover_stale_zero_index_lock(
             if _authorize_state_only(authorize, head) != authority:
                 raise RuntimeError("index_lock_authority_changed")
             _check_index_operation(index.parent)
-            _check_head_ref_lock(index.parent)
+            _check_head_ref_lock(index.parent, expected_ref=expected_ref)
             if (
                 _index_identity(index) != index_id
                 or _index_identity(lock) != lock_id
@@ -2650,14 +2746,14 @@ def _recover_stale_zero_index_lock(
                 _lease_every_file(index.parent, prefix="index_lock", skip=(lock, index))
                 _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
             tree_watch.assert_events_unchanged()
-            _check_head_ref_lock(index.parent)
-            if _gitdir_ref_stamp(index.parent) != before_ref_stamp:
+            _check_head_ref_lock(index.parent, expected_ref=expected_ref)
+            if _gitdir_ref_stamp(index.parent, expected_ref=expected_ref) != before_ref_stamp:
                 raise RuntimeError("index_lock_candidate_changed")
 
             def verify_release_watch(hold_dir_name: str, lock_name: str) -> None:
                 tree_watch.assert_events_unchanged(allowed_release_events=(hold_dir_name, lock_name))
-                _check_head_ref_lock(index.parent)
-                if _gitdir_ref_stamp(index.parent) != before_ref_stamp:
+                _check_head_ref_lock(index.parent, expected_ref=expected_ref)
+                if _gitdir_ref_stamp(index.parent, expected_ref=expected_ref) != before_ref_stamp:
                     raise RuntimeError("index_lock_candidate_changed")
 
             def verify_release_processes() -> None:
@@ -2670,6 +2766,7 @@ def _recover_stale_zero_index_lock(
                 lock_id=lock_id,
                 index_id=index_id,
                 min_age_seconds=min_age_seconds,
+                expected_ref=expected_ref,
                 verify_authority=lambda: _authorize_state_only(authorize, head) == authority,
                 verify_processes=verify_release_processes,
                 verify_watch=verify_release_watch,
@@ -2983,6 +3080,7 @@ def _refresh_reused_worker_worktree(
                 authorize=authorize_index_lock,
                 lock_id=lock_id,
                 index_id=index_id,
+                branch=branch,
                 min_age_seconds=stale_lock_min_age_seconds,
             )
             if (
@@ -2999,6 +3097,7 @@ def _refresh_reused_worker_worktree(
             try:
                 _check_stale_lock_clean_state(
                     worktree_path, index=index, head=head,
+                    expected_ref=f"refs/heads/{branch}" if branch else None,
                 )
             except (OSError, RuntimeError) as exc:
                 return False, f"index_lock_postcondition_failed: {exc}"
