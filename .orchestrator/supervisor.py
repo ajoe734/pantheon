@@ -4171,6 +4171,94 @@ def _workspace_paths_overlap(path_a: str, path_b: str) -> bool:
     return pa == pb or pa in pb.parents or pb in pa.parents
 
 
+def _normalize_workspace_branch(branch: Any) -> str:
+    raw = str(branch or "").strip()
+    if raw.startswith("refs/heads/"):
+        return raw[len("refs/heads/") :]
+    return raw
+
+
+def _workspace_lease_other_key_conflict(
+    committed_leases: Mapping[str, Any],
+    *,
+    workspace_task_id: str,
+    task_id: str,
+    queue_event_id: str = "",
+    prep_path: str = "",
+    prep_branch: str = "",
+    prep_repo: str = "",
+    prep_mode: str = "",
+    prep_source_root: str = "",
+    prep_status_root: str = "",
+) -> str | None:
+    norm_prep_path = (
+        os.path.normpath(str(prep_path or "").strip())
+        if str(prep_path or "").strip()
+        else ""
+    )
+    norm_prep_branch = _normalize_workspace_branch(prep_branch)
+    shared_roots = {
+        os.path.normpath(str(p).strip())
+        for p in (prep_status_root, prep_source_root)
+        if str(p or "").strip()
+    }
+    check_isolated_path = bool(
+        norm_prep_path
+        and str(prep_mode or "").strip().lower() != "shared"
+        and norm_prep_path not in shared_roots
+    )
+    for other_key, other_lease in committed_leases.items():
+        if workspace_task_id and other_key == workspace_task_id:
+            continue
+        if not isinstance(other_lease, Mapping):
+            return (
+                f"Skipped launch for {task_id or queue_event_id}: "
+                f"committed workspace lease {other_key} is malformed."
+            )
+        other_tid = str(other_lease.get("task_id") or "").strip()
+        other_wtid = str(other_lease.get("workspace_task_id") or "").strip()
+        if (
+            (workspace_task_id and workspace_task_id in {other_tid, other_wtid})
+            or (task_id and task_id in {other_tid, other_wtid})
+        ):
+            return (
+                f"Skipped launch for {task_id or queue_event_id}: "
+                f"foreign workspace lease {other_key} already binds "
+                f"{workspace_task_id or task_id}."
+            )
+        if check_isolated_path:
+            other_path = str(other_lease.get("path") or "").strip()
+            if other_path:
+                norm_other_path = os.path.normpath(other_path)
+                other_shared_roots = {
+                    os.path.normpath(str(p).strip())
+                    for p in (
+                        other_lease.get("status_root"),
+                        other_lease.get("source_root"),
+                    )
+                    if str(p or "").strip()
+                }
+                if (
+                    norm_other_path == norm_prep_path
+                    or norm_other_path not in other_shared_roots
+                ) and _workspace_paths_overlap(prep_path, other_path):
+                    return (
+                        f"Skipped launch for {task_id or queue_event_id}: "
+                        f"isolated workspace path {prep_path} overlaps lease {other_key}."
+                    )
+        if norm_prep_branch:
+            other_branch = _normalize_workspace_branch(other_lease.get("branch"))
+            other_repo = str(other_lease.get("repository_id") or "").strip()
+            if other_branch == norm_prep_branch and (
+                not prep_repo or not other_repo or other_repo == prep_repo
+            ):
+                return (
+                    f"Skipped launch for {task_id or queue_event_id}: "
+                    f"workspace branch {norm_prep_branch} collides with lease {other_key}."
+                )
+    return None
+
+
 def _direct_launch_workspace_lease_check_and_extract(
     config: dict[str, Any],
     committed_state: Mapping[str, Any],
@@ -4280,12 +4368,21 @@ def _direct_launch_workspace_lease_check_and_extract(
             ("branch", "workspace_branch"),
             ("repository_id", "workspace_repository_id"),
             ("source_root", "workspace_source_root"),
+            ("status_root", "status_root"),
         ):
             l_val = str(prepared_lease.get(lease_key) or "").strip()
             m_val = str(req_meta.get(meta_key) or "").strip()
             if l_val and m_val:
-                if lease_key in {"path", "source_root"}:
+                if lease_key in {"path", "source_root", "status_root"}:
                     if os.path.normpath(l_val) != os.path.normpath(m_val):
+                        return (
+                            workspace_task_id,
+                            None,
+                            f"Skipped direct launch for {task_id or queue_event_id}: "
+                            f"prepared workspace lease {lease_key} mismatches request {meta_key}.",
+                        )
+                elif lease_key == "branch":
+                    if _normalize_workspace_branch(l_val) != _normalize_workspace_branch(m_val):
                         return (
                             workspace_task_id,
                             None,
@@ -4301,7 +4398,10 @@ def _direct_launch_workspace_lease_check_and_extract(
                     )
         lease_q = str(prepared_lease.get("last_queue_event_id") or "").strip()
         if queue_event_id and lease_q and lease_q != queue_event_id:
-            if prior_workspace_lease is not _UNSET_WORKSPACE_LEASE:
+            if (
+                prior_workspace_lease is not _UNSET_WORKSPACE_LEASE
+                and prepared_lease != prior_workspace_lease
+            ):
                 return (
                     workspace_task_id,
                     None,
@@ -4348,12 +4448,28 @@ def _direct_launch_workspace_lease_check_and_extract(
                         f"Skipped direct launch for {task_id or queue_event_id}: "
                         f"committed workspace lease for {workspace_task_id} has mismatched task identity.",
                     )
-                for lease_key in ("path", "branch", "repository_id", "source_root"):
+                for lease_key in (
+                    "path",
+                    "branch",
+                    "repository_id",
+                    "source_root",
+                    "status_root",
+                ):
                     c_val = str(committed_cur.get(lease_key) or "").strip()
                     p_val = str(prepared_lease.get(lease_key) or "").strip()
                     if c_val and p_val:
-                        if lease_key in {"path", "source_root"}:
+                        if lease_key in {"path", "source_root", "status_root"}:
                             if os.path.normpath(c_val) != os.path.normpath(p_val):
+                                return (
+                                    workspace_task_id,
+                                    None,
+                                    f"Skipped direct launch for {task_id or queue_event_id}: "
+                                    f"committed workspace lease {lease_key} conflicts with prepared lease.",
+                                )
+                        elif lease_key == "branch":
+                            if _normalize_workspace_branch(
+                                c_val
+                            ) != _normalize_workspace_branch(p_val):
                                 return (
                                     workspace_task_id,
                                     None,
@@ -4431,46 +4547,313 @@ def _direct_launch_workspace_lease_check_and_extract(
         and norm_prep_path not in shared_roots
     )
 
-    for other_key, other_lease in committed_leases.items():
-        if workspace_task_id and other_key == workspace_task_id:
-            continue
-        if not isinstance(other_lease, Mapping):
-            continue
-        other_tid = str(other_lease.get("task_id") or "").strip()
-        other_wtid = str(other_lease.get("workspace_task_id") or "").strip()
-        if (
-            (workspace_task_id and workspace_task_id in {other_tid, other_wtid})
-            or (task_id and task_id in {other_tid, other_wtid})
-        ):
-            return (
-                workspace_task_id,
-                None,
-                f"Skipped direct launch for {task_id or queue_event_id}: "
-                f"foreign workspace lease {other_key} already binds {workspace_task_id or task_id}.",
-            )
-        if check_isolated_path:
-            other_path = str(other_lease.get("path") or "").strip()
-            if other_path and _workspace_paths_overlap(prep_path, other_path):
-                return (
-                    workspace_task_id,
-                    None,
-                    f"Skipped direct launch for {task_id or queue_event_id}: "
-                    f"isolated workspace path {prep_path} overlaps lease {other_key}.",
-                )
-        if prep_branch:
-            other_branch = str(other_lease.get("branch") or "").strip()
-            other_repo = str(other_lease.get("repository_id") or "").strip()
-            if other_branch == prep_branch and (
-                not prep_repo or not other_repo or other_repo == prep_repo
-            ):
-                return (
-                    workspace_task_id,
-                    None,
-                    f"Skipped direct launch for {task_id or queue_event_id}: "
-                    f"workspace branch {prep_branch} collides with lease {other_key}.",
-                )
+    other_key_conflict = _workspace_lease_other_key_conflict(
+        committed_leases,
+        workspace_task_id=workspace_task_id,
+        task_id=task_id,
+        queue_event_id=queue_event_id,
+        prep_path=prep_path,
+        prep_branch=prep_branch,
+        prep_repo=prep_repo,
+        prep_mode=prep_mode,
+        prep_source_root=prep_source_root,
+        prep_status_root=prep_status_root,
+    )
+    if other_key_conflict:
+        return workspace_task_id, None, other_key_conflict
 
     return workspace_task_id, prepared_lease, None
+
+
+def _build_reservation_workspace_lease_record(
+    config: dict[str, Any],
+    committed_state: Mapping[str, Any],
+    scratch_state: Mapping[str, Any],
+    *,
+    task_id: str,
+    queue_event_id: str,
+    request: DeliveryRequest | None = None,
+    prior_workspace_lease: Any = _UNSET_WORKSPACE_LEASE,
+) -> tuple[dict[str, Any] | None, str | None]:
+    workspace_task_id, prepared_lease, lease_conflict = (
+        _direct_launch_workspace_lease_check_and_extract(
+            config,
+            committed_state,
+            caller_state=scratch_state,
+            task_id=task_id,
+            queue_event_id=queue_event_id,
+            request=request,
+            prior_workspace_lease=prior_workspace_lease,
+        )
+    )
+    if lease_conflict:
+        return None, lease_conflict
+    if not workspace_task_id or not isinstance(prepared_lease, Mapping):
+        return None, None
+    committed_leases, committed_ok = _direct_launch_runtime_leases(committed_state)
+    if not committed_ok or committed_leases is None:
+        return (
+            None,
+            f"Skipped launch for {task_id or queue_event_id}: "
+            "committed worker_worktrees is malformed.",
+        )
+    prior_present = workspace_task_id in committed_leases
+    prior_raw = committed_leases.get(workspace_task_id) if prior_present else None
+    if prior_present and not isinstance(prior_raw, Mapping):
+        return (
+            None,
+            f"Skipped launch for {task_id or queue_event_id}: "
+            f"committed workspace lease for {workspace_task_id} is malformed.",
+        )
+    return (
+        {
+            "schema_version": 1,
+            "task_id": str(task_id or ""),
+            "workspace_task_id": workspace_task_id,
+            "queue_event_id": str(queue_event_id or "") or None,
+            "lease": deepcopy(dict(prepared_lease)),
+            "prior_lease_present": prior_present,
+            "prior_lease": deepcopy(dict(prior_raw)) if prior_present else None,
+        },
+        None,
+    )
+
+
+def _validate_reservation_workspace_lease_for_adoption(
+    current: Mapping[str, Any],
+    reservation: Mapping[str, Any],
+    *,
+    worker: Mapping[str, Any],
+    intent: Mapping[str, Any],
+    task_id: str,
+    queue_event_id: str,
+    recovery_receipt_id: str,
+) -> tuple[bool, str | None, dict[str, Any] | None]:
+    committed_leases, committed_ok = _direct_launch_runtime_leases(current)
+    if not committed_ok or committed_leases is None:
+        return False, None, None
+
+    raw_intent = reservation.get("launch_intent")
+    raw_receipt = reservation.get("launch_receipt")
+    intent_ws_raw = (
+        raw_intent.get("workspace_lease") if isinstance(raw_intent, Mapping) else None
+    )
+    receipt_ws_raw = (
+        raw_receipt.get("workspace_lease") if isinstance(raw_receipt, Mapping) else None
+    )
+    if intent_ws_raw is not None and not isinstance(intent_ws_raw, Mapping):
+        return False, None, None
+    if receipt_ws_raw is not None and not isinstance(receipt_ws_raw, Mapping):
+        return False, None, None
+    intent_ws_present = isinstance(intent_ws_raw, Mapping)
+    receipt_ws_present = isinstance(receipt_ws_raw, Mapping)
+    if intent_ws_present and receipt_ws_present and dict(intent_ws_raw) != dict(receipt_ws_raw):
+        return False, None, None
+    ws_record = (
+        receipt_ws_raw
+        if receipt_ws_present
+        else (intent_ws_raw if intent_ws_present else None)
+    )
+
+    worker_metadata = (
+        worker.get("metadata") if isinstance(worker.get("metadata"), Mapping) else {}
+    )
+    worker_snapshot = (
+        worker.get("request_snapshot")
+        if isinstance(worker.get("request_snapshot"), Mapping)
+        else {}
+    )
+    worker_snapshot_meta = (
+        worker_snapshot.get("metadata")
+        if isinstance(worker_snapshot.get("metadata"), Mapping)
+        else {}
+    )
+    intent_snapshot = (
+        intent.get("request_snapshot")
+        if isinstance(intent.get("request_snapshot"), Mapping)
+        else {}
+    )
+    intent_snapshot_meta = (
+        intent_snapshot.get("metadata")
+        if isinstance(intent_snapshot.get("metadata"), Mapping)
+        else {}
+    )
+
+    def _lease_field_matches(lease_key: str, left: str, right: str) -> bool:
+        if lease_key in {"path", "source_root", "status_root"}:
+            return os.path.normpath(left) == os.path.normpath(right)
+        if lease_key == "branch":
+            return _normalize_workspace_branch(left) == _normalize_workspace_branch(
+                right
+            )
+        return left == right
+
+    def _meta_matches_lease(lease_map: Mapping[str, Any]) -> bool:
+        field_pairs = (
+            ("path", "workspace_path"),
+            ("branch", "workspace_branch"),
+            ("repository_id", "workspace_repository_id"),
+            ("source_root", "workspace_source_root"),
+            ("status_root", "status_root"),
+        )
+        sources = (worker, worker_snapshot_meta, intent_snapshot_meta)
+        for lease_key, meta_key in field_pairs:
+            l_val = str(lease_map.get(lease_key) or "").strip()
+            if not l_val:
+                continue
+            for src in sources:
+                m_val = str(src.get(meta_key) or "").strip()
+                if m_val and not _lease_field_matches(lease_key, l_val, m_val):
+                    return False
+        return True
+
+    def _extract_meta_value(meta_key: str, fallback: str = "") -> str:
+        for src in (worker, worker_metadata, worker_snapshot_meta, intent_snapshot_meta):
+            val = str(src.get(meta_key) or "").strip()
+            if val:
+                return val
+        return fallback
+
+    if ws_record is not None:
+        ws_task_id = str(ws_record.get("workspace_task_id") or "").strip()
+        if not ws_task_id:
+            return False, None, None
+        rec_task_id = str(ws_record.get("task_id") or "").strip()
+        if rec_task_id and task_id and rec_task_id != task_id:
+            return False, None, None
+        if task_id and ws_task_id != task_id:
+            return False, None, None
+        for src in (worker_metadata, worker_snapshot_meta, intent_snapshot_meta):
+            declared_wtid = str(src.get("workspace_task_id") or "").strip()
+            if declared_wtid and declared_wtid != ws_task_id:
+                return False, None, None
+        rec_queue_event_id = str(ws_record.get("queue_event_id") or "").strip()
+        if rec_queue_event_id and queue_event_id and rec_queue_event_id != queue_event_id:
+            return False, None, None
+        prepared_lease = ws_record.get("lease")
+        if not isinstance(prepared_lease, Mapping) or not prepared_lease:
+            return False, None, None
+        if "prior_lease" not in ws_record:
+            return False, None, None
+        prior_present = ws_record.get("prior_lease_present")
+        if not isinstance(prior_present, bool):
+            return False, None, None
+        prior_lease = ws_record.get("prior_lease")
+        if prior_present:
+            if not isinstance(prior_lease, Mapping):
+                return False, None, None
+        elif prior_lease is not None:
+            return False, None, None
+
+        prep_tid = str(prepared_lease.get("task_id") or "").strip()
+        if prep_tid and task_id and prep_tid != task_id:
+            return False, None, None
+        prep_wtid = str(prepared_lease.get("workspace_task_id") or "").strip()
+        if prep_wtid and prep_wtid != ws_task_id:
+            return False, None, None
+        prep_q = str(prepared_lease.get("last_queue_event_id") or "").strip()
+        if prep_q and queue_event_id and prep_q != queue_event_id:
+            return False, None, None
+        prep_rcpt = str(prepared_lease.get("recovery_receipt_id") or "").strip()
+        if prep_rcpt and recovery_receipt_id and prep_rcpt != recovery_receipt_id:
+            return False, None, None
+        if not _meta_matches_lease(prepared_lease):
+            return False, None, None
+
+        committed_present = ws_task_id in committed_leases
+        committed_cur = (
+            committed_leases.get(ws_task_id) if committed_present else None
+        )
+        if committed_present and not isinstance(committed_cur, Mapping):
+            return False, None, None
+        if prior_present:
+            if not committed_present or (
+                committed_cur != prior_lease and committed_cur != prepared_lease
+            ):
+                return False, None, None
+        else:
+            if committed_present and committed_cur != prepared_lease:
+                return False, None, None
+
+        other_conflict = _workspace_lease_other_key_conflict(
+            committed_leases,
+            workspace_task_id=ws_task_id,
+            task_id=task_id,
+            queue_event_id=queue_event_id,
+            prep_path=str(
+                prepared_lease.get("path")
+                or _extract_meta_value("workspace_path")
+            ),
+            prep_branch=str(
+                prepared_lease.get("branch")
+                or _extract_meta_value("workspace_branch")
+            ),
+            prep_repo=str(
+                prepared_lease.get("repository_id")
+                or _extract_meta_value("workspace_repository_id")
+            ),
+            prep_mode=_extract_meta_value("workspace_mode"),
+            prep_source_root=str(
+                prepared_lease.get("source_root")
+                or _extract_meta_value("workspace_source_root")
+            ),
+            prep_status_root=str(
+                prepared_lease.get("status_root")
+                or _extract_meta_value("status_root")
+            ),
+        )
+        if other_conflict:
+            return False, None, None
+        return True, ws_task_id, deepcopy(dict(prepared_lease))
+
+    # Legacy reservation without workspace_lease: never fabricate a lease,
+    # still reject same-key and cross-key workspace lease conflicts.
+    legacy_ws_task_id = _extract_meta_value("workspace_task_id", str(task_id or "").strip())
+    if legacy_ws_task_id and legacy_ws_task_id in committed_leases:
+        committed_cur = committed_leases.get(legacy_ws_task_id)
+        if not isinstance(committed_cur, Mapping):
+            return False, None, None
+        cur_tid = str(committed_cur.get("task_id") or "").strip()
+        cur_wtid = str(committed_cur.get("workspace_task_id") or "").strip()
+        if (cur_tid and task_id and cur_tid != task_id) or (
+            cur_wtid and cur_wtid != legacy_ws_task_id
+        ):
+            return False, None, None
+        if not _meta_matches_lease(committed_cur):
+            return False, None, None
+        cur_q = str(committed_cur.get("last_queue_event_id") or "").strip()
+        if cur_q and queue_event_id and cur_q != queue_event_id:
+            committed_events = (
+                (current.get("queue") or {}).get("events") or {}
+            )
+            cur_q_record = (
+                committed_events.get(cur_q)
+                if isinstance(committed_events, Mapping)
+                else None
+            )
+            cur_q_status = (
+                str(cur_q_record.get("status") or "").strip().lower()
+                if isinstance(cur_q_record, Mapping)
+                else ""
+            )
+            if cur_q_status not in {"completed", "failed"}:
+                return False, None, None
+
+    other_conflict = _workspace_lease_other_key_conflict(
+        committed_leases,
+        workspace_task_id=legacy_ws_task_id,
+        task_id=task_id,
+        queue_event_id=queue_event_id,
+        prep_path=_extract_meta_value("workspace_path"),
+        prep_branch=_extract_meta_value("workspace_branch"),
+        prep_repo=_extract_meta_value("workspace_repository_id"),
+        prep_mode=_extract_meta_value("workspace_mode"),
+        prep_source_root=_extract_meta_value("workspace_source_root"),
+        prep_status_root=_extract_meta_value("status_root"),
+    )
+    if other_conflict:
+        return False, None, None
+    return True, None, None
 
 
 def _direct_launch_runtime_conflict_reason(
@@ -4920,6 +5303,7 @@ def start_worker_for_request(
             dispatch_event.get("review_requeue_intent_id") or ""
         ).strip()
         or None,
+        prior_workspace_lease=prior_workspace_lease,
     )
     delivery_invoked = False
     direct_workspace_task_id = ""
@@ -5763,19 +6147,17 @@ def process_queue(
         request = build_request(config, event, agent_id_override=endpoint_id)
         ws_task_id = worker_workspace_task_id(request) or task_id
         prior_ws_lease_present = False
-        prior_ws_lease: Any = _UNSET_WORKSPACE_LEASE
-        if _RUNTIME_PHASE_RESERVATION.get() is None:
-            ws_bucket = state.get("worker_worktrees")
-            ws_leases = (
-                ws_bucket.get("leases")
-                if isinstance(ws_bucket, Mapping)
-                else None
-            )
-            if isinstance(ws_leases, Mapping) and ws_task_id in ws_leases:
-                prior_ws_lease_present = True
-                prior_ws_lease = deepcopy(ws_leases[ws_task_id])
-            else:
-                prior_ws_lease = None
+        ws_bucket = state.get("worker_worktrees")
+        ws_leases = (
+            ws_bucket.get("leases")
+            if isinstance(ws_bucket, Mapping)
+            else None
+        )
+        if isinstance(ws_leases, Mapping) and ws_task_id in ws_leases:
+            prior_ws_lease_present = True
+            prior_ws_lease = deepcopy(ws_leases[ws_task_id])
+        else:
+            prior_ws_lease = None
         workspace_ok, workspace_message = prepare_worker_workspace(
             config,
             state,
@@ -8838,6 +9220,7 @@ def _persist_runtime_phase_launch_intent(
     activity_message: str | None,
     recovery_receipt_id: str | None = None,
     review_requeue_intent_id: str | None = None,
+    prior_workspace_lease: Any = _UNSET_WORKSPACE_LEASE,
 ) -> None:
     """Publish an exact-token intent before an adapter may create a process."""
 
@@ -8917,6 +9300,21 @@ def _persist_runtime_phase_launch_intent(
             raise RuntimeError(
                 "runtime phase changed before durable worker launch intent"
             )
+        ws_lease_record, ws_lease_conflict = (
+            _build_reservation_workspace_lease_record(
+                config,
+                current,
+                scratch,
+                task_id=str(request.task_id or ""),
+                queue_event_id=str(queue_event_id or ""),
+                request=request,
+                prior_workspace_lease=prior_workspace_lease,
+            )
+        )
+        if ws_lease_conflict:
+            raise RuntimeError(ws_lease_conflict)
+        if ws_lease_record is not None:
+            intent["workspace_lease"] = deepcopy(ws_lease_record)
         reservation["launch_intent"] = deepcopy(intent)
         save_runtime_state(config, current)
         context["expected_digest"] = _runtime_state_cas_digest(current)
@@ -9021,9 +9419,52 @@ def _persist_runtime_phase_launch_receipt(
             if task_generation_conflict:
                 conflict = True
             else:
-                reservation["launch_receipt"] = deepcopy(receipt)
-                save_runtime_state(config, current)
-                context["expected_digest"] = _runtime_state_cas_digest(current)
+                existing_intent = reservation.get("launch_intent")
+                if isinstance(existing_intent, Mapping):
+                    intent_ws_raw = existing_intent.get("workspace_lease")
+                    if intent_ws_raw is not None:
+                        if not isinstance(intent_ws_raw, Mapping):
+                            conflict = True
+                        else:
+                            ws_tid = str(
+                                intent_ws_raw.get("workspace_task_id") or ""
+                            ).strip()
+                            scratch_leases, scratch_ok = (
+                                _direct_launch_runtime_leases(scratch)
+                            )
+                            if (
+                                not scratch_ok
+                                or scratch_leases is None
+                                or (
+                                    ws_tid
+                                    and ws_tid in scratch_leases
+                                    and scratch_leases.get(ws_tid)
+                                    != intent_ws_raw.get("lease")
+                                )
+                            ):
+                                conflict = True
+                            else:
+                                receipt["workspace_lease"] = deepcopy(
+                                    dict(intent_ws_raw)
+                                )
+                else:
+                    ws_lease_record, ws_lease_conflict = (
+                        _build_reservation_workspace_lease_record(
+                            config,
+                            current,
+                            scratch,
+                            task_id=str(worker.get("task_id") or ""),
+                            queue_event_id=str(worker.get("queue_event_id") or ""),
+                        )
+                    )
+                    if ws_lease_conflict:
+                        conflict = True
+                    elif ws_lease_record is not None:
+                        receipt["workspace_lease"] = deepcopy(ws_lease_record)
+                if not conflict:
+                    reservation["launch_receipt"] = deepcopy(receipt)
+                    save_runtime_state(config, current)
+                    context["expected_digest"] = _runtime_state_cas_digest(current)
 
     if conflict:
         # The detached snapshot no longer has commit authority. Termination is
@@ -9925,6 +10366,19 @@ def _recover_runtime_phase_reservation(
                 dry_run=True,
             ):
                 return False
+        ws_ok, adopted_ws_task_id, adopted_ws_lease = (
+            _validate_reservation_workspace_lease_for_adoption(
+                current,
+                current_reservation,
+                worker=worker,
+                intent=intent,
+                task_id=worker_task_id,
+                queue_event_id=event_id,
+                recovery_receipt_id=recovery_receipt_id,
+            )
+        )
+        if not ws_ok:
+            return False
         current.setdefault("workers", {}).setdefault(run_id, deepcopy(worker))
         persisted_worker = current["workers"][run_id]
         queue_record = queue_status(current, event_id)
@@ -9968,6 +10422,10 @@ def _recover_runtime_phase_reservation(
             queue_record.pop("recovery_receipt_id", None)
             if isinstance(queue_record.get("intent"), dict):
                 queue_record["intent"].pop("recovery_receipt_id", None)
+        if adopted_ws_task_id and isinstance(adopted_ws_lease, Mapping):
+            current.setdefault("worker_worktrees", {}).setdefault("leases", {})[
+                adopted_ws_task_id
+            ] = deepcopy(adopted_ws_lease)
         record_worker_runtime_measurement(
             config,
             current,

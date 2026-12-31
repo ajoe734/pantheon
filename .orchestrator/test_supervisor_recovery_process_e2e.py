@@ -5505,6 +5505,15 @@ class SupervisorRecoveryCommitProcessE2ETests(unittest.TestCase):
                 self.assertEqual(
                     c_rcpt2["replacement"]["queue_event_id"], "evt-restore-2"
                 )
+                final_leases = (rt_final.get("worker_worktrees") or {}).get(
+                    "leases"
+                ) or {}
+                self.assertIn("TASK-1", final_leases)
+                self.assertIn("TASK-2", final_leases)
+                self.assertEqual(final_leases["TASK-1"]["task_id"], "TASK-1")
+                self.assertEqual(final_leases["TASK-2"]["task_id"], "TASK-2")
+                self.assertEqual(final_leases["TASK-1"]["path"], str(self.root))
+                self.assertEqual(final_leases["TASK-2"]["path"], str(self.root))
 
         with (
             self.subTest(
@@ -5885,6 +5894,1118 @@ class SupervisorRecoveryCommitProcessE2ETests(unittest.TestCase):
                     ]["worker_run_id"],
                     run2,
                 )
+                final_leases = (rt_final.get("worker_worktrees") or {}).get(
+                    "leases"
+                ) or {}
+                self.assertIn("TASK-1", final_leases)
+                self.assertIn("TASK-2", final_leases)
+                self.assertEqual(final_leases["TASK-1"]["task_id"], "TASK-1")
+                self.assertEqual(final_leases["TASK-2"]["task_id"], "TASK-2")
+                self.assertEqual(final_leases["TASK-1"]["path"], str(self.root))
+                self.assertEqual(final_leases["TASK-2"]["path"], str(self.root))
+
+    def _make_isolated_prepare_fixture(
+        self,
+        *,
+        task_id: str = "TASK-1",
+        path: Path | None = None,
+        branch: str | None = None,
+        queue_event_id: str = "evt-restore-1",
+        captured_leases: dict[str, dict[str, object]] | None = None,
+    ):
+        root = self.root
+        wt_path = str(path or (root / f"wt-{task_id.lower()}"))
+        wt_branch = branch or f"task/{task_id}"
+
+        def _prepare(config, state, request, **_kwargs):
+            req_tid = str(request.task_id or "")
+            cur_path = wt_path if req_tid == task_id else str(root / f"wt-{req_tid.lower()}")
+            Path(cur_path).mkdir(parents=True, exist_ok=True)
+            cur_branch = wt_branch if req_tid == task_id else f"task/{req_tid}"
+            cur_event = _kwargs.get("queue_event_id") or queue_event_id
+            request.metadata["workspace_mode"] = "worktree"
+            request.metadata["workspace_path"] = cur_path
+            request.metadata["workspace_branch"] = cur_branch
+            request.metadata["workspace_repository_id"] = "pantheon"
+            request.metadata["status_root"] = str(root)
+            lease = {
+                "task_id": req_tid,
+                "workspace_task_id": req_tid,
+                "status_root": str(root),
+                "repository_id": "pantheon",
+                "path": cur_path,
+                "branch": cur_branch,
+                "last_queue_event_id": str(cur_event or ""),
+            }
+            state.setdefault("worker_worktrees", {}).setdefault("leases", {})[
+                req_tid
+            ] = copy.deepcopy(lease)
+            if captured_leases is not None:
+                captured_leases[req_tid] = copy.deepcopy(lease)
+            return True, None
+
+        return _prepare
+
+    def _make_intent_only_crash_adapter_factory(
+        self,
+        wrapper: Path,
+        case_processes: list[subprocess.Popen[bytes]],
+        run_id_holder: list[str],
+    ):
+        from adapters.base import BaseAdapter, DeliveryCapability
+
+        outer = self
+
+        class _SpawnCrashRunnerAdapter(BaseAdapter):
+            name = "process"
+
+            def __init__(self, *, config, provider_capabilities=None) -> None:
+                super().__init__(
+                    config=config,
+                    provider_capabilities=provider_capabilities or {},
+                )
+
+            def capability(self, agent_id: str) -> DeliveryCapability:
+                return DeliveryCapability(
+                    adapter=self.name,
+                    supported=True,
+                    requires_manual_confirmation=False,
+                    can_auto_deliver=True,
+                    can_auto_approve_edits=True,
+                    delivery_mode=self.name,
+                    verified="test",
+                )
+
+            def deliver(self, request):
+                env = os.environ.copy()
+                run_id = f"intent-crash-{len(case_processes) + 1}-{os.getpid()}"
+                env.update(
+                    {
+                        "ORCH_TASK_ID": str(request.task_id or ""),
+                        "ORCH_AGENT_ID": str(request.agent_id or ""),
+                        "ORCH_PROVIDER": str(request.provider or ""),
+                        "ORCH_RUN_ID": run_id,
+                    }
+                )
+                proc = subprocess.Popen(
+                    [sys.executable, str(wrapper)],
+                    env=env,
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                case_processes.append(proc)
+                outer._all_spawned_processes.append(proc)
+                run_id_holder.append(run_id)
+                raise RuntimeError(
+                    "simulated crash after spawn before launch_receipt"
+                )
+
+        return lambda *_args, **kwargs: _SpawnCrashRunnerAdapter(
+            config=kwargs.get("config", outer.config),
+            provider_capabilities=kwargs.get("provider_capabilities") or {},
+        )
+
+    def test_reserved_phase_launch_adoption_preserves_and_merges_workspace_leases(
+        self,
+    ) -> None:
+        with self.subTest(case="no_crash_control"), self._case_env() as case_processes:
+            self._configure_codex3_fallback()
+            self._seed_restored_workers(
+                [
+                    ("TASK-1", "Codex", "Codex2", "in_progress"),
+                    ("TASK-2", "Codex2", "Codex", "todo"),
+                ]
+            )
+            stack, fake_drain, fake_batch = self._run_cycle_patches()
+            with (
+                stack,
+                mock.patch.object(
+                    supervisor,
+                    "build_adapter",
+                    side_effect=self._adapter_factory(case_processes),
+                ),
+                mock.patch.object(
+                    supervisor, "sync_status_pipeline", side_effect=fake_drain
+                ),
+                mock.patch.object(
+                    supervisor,
+                    "sync_dispatched_task_status_batch",
+                    side_effect=fake_batch,
+                ),
+            ):
+                for _ in range(3):
+                    supervisor.run_once(self.config, quiet=True)
+                self.assertEqual(len(case_processes), 2)
+                rt_final = runtime_state.load_runtime_state(self.config)
+                final_leases = (rt_final.get("worker_worktrees") or {}).get(
+                    "leases"
+                ) or {}
+                self.assertIn("TASK-1", final_leases)
+                self.assertIn("TASK-2", final_leases)
+
+        modes = (
+            "healthy_restart",
+            "codex_unavailable_restart",
+            "codex_unavailable_boot_reconcile_then_restart",
+            "locked_promotion",
+        )
+        for mode in modes:
+            with self.subTest(case=mode), self._case_env() as case_processes:
+                self._configure_codex3_fallback()
+                self._seed_restored_workers(
+                    [
+                        ("TASK-1", "Codex", "Codex2", "in_progress"),
+                        ("TASK-2", "Codex2", "Codex", "todo"),
+                    ]
+                )
+                captured_task1_lease: dict[str, object] = {}
+
+                def _launch_then_crash(scratch):
+                    self.assertTrue(supervisor.process_queue(self.config, scratch))
+                    scratch_leases = (scratch.get("worker_worktrees") or {}).get(
+                        "leases"
+                    ) or {}
+                    self.assertIn("TASK-1", scratch_leases)
+                    captured_task1_lease.update(
+                        copy.deepcopy(scratch_leases["TASK-1"])
+                    )
+                    raise RuntimeError("injected crash keeping launch_receipt")
+
+                unrelated_lease = {
+                    "task_id": "TASK-OTHER",
+                    "workspace_task_id": "TASK-OTHER",
+                    "status_root": str(self.root),
+                    "repository_id": "pantheon",
+                    "path": str(self.root / "wt-other"),
+                    "branch": "task/TASK-OTHER",
+                    "last_queue_event_id": "evt-other-1",
+                }
+
+                stack, fake_drain, fake_batch = self._run_cycle_patches()
+                with (
+                    stack,
+                    mock.patch.object(
+                        supervisor,
+                        "build_adapter",
+                        side_effect=self._adapter_factory(case_processes),
+                    ),
+                    mock.patch.object(
+                        supervisor, "sync_status_pipeline", side_effect=fake_drain
+                    ),
+                    mock.patch.object(
+                        supervisor,
+                        "sync_dispatched_task_status_batch",
+                        side_effect=fake_batch,
+                    ),
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "injected crash keeping launch_receipt"
+                    ):
+                        supervisor._run_reserved_runtime_phase(
+                            self.config,
+                            "process_queue",
+                            _launch_then_crash,
+                        )
+                    self.assertEqual(len(case_processes), 1)
+                    proc1 = case_processes[0]
+                    run1 = f"replacement-{proc1.pid}"
+                    self.assertTrue(supervisor.pid_is_alive(proc1.pid))
+
+                    crashed_rt = runtime_state.load_runtime_state(self.config)
+                    reservation = crashed_rt["supervisor"][
+                        "runtime_phase_reservations"
+                    ]["process_queue"]
+                    expected_ws_record = {
+                        "schema_version": 1,
+                        "task_id": "TASK-1",
+                        "workspace_task_id": "TASK-1",
+                        "queue_event_id": "evt-restore-1",
+                        "lease": captured_task1_lease,
+                        "prior_lease_present": False,
+                        "prior_lease": None,
+                    }
+                    self.assertEqual(
+                        reservation["launch_intent"].get("workspace_lease"),
+                        expected_ws_record,
+                    )
+                    self.assertEqual(
+                        reservation["launch_receipt"].get("workspace_lease"),
+                        expected_ws_record,
+                    )
+
+                    with runtime_state.runtime_state_update(self.config) as rt:
+                        rt.setdefault("worker_worktrees", {}).setdefault("leases", {})[
+                            "TASK-OTHER"
+                        ] = copy.deepcopy(unrelated_lease)
+                        if mode != "healthy_restart":
+                            rt["delivery_health"]["endpoints"]["codex"][
+                                "state"
+                            ] = "unavailable"
+
+                    if mode == "codex_unavailable_boot_reconcile_then_restart":
+                        boot_rt = runtime_state.load_runtime_state(self.config)
+                        supervisor.reconcile_runtime_on_boot(self.config, boot_rt)
+                        runtime_state.save_runtime_state(self.config, boot_rt)
+                    elif mode == "locked_promotion":
+                        adopted_syncs: list[
+                            tuple[dict[str, object], str | None, str | None]
+                        ] = []
+                        with (
+                            supervisor.runtime_state_lock(self.config),
+                            supervisor.deferred_dispatch_status_syncs(adopted_syncs),
+                        ):
+                            adopted = supervisor._recover_runtime_phase_reservation(
+                                self.config,
+                                "process_queue",
+                                runtime_admission_locked=True,
+                            )
+                        self.assertTrue(adopted)
+                        supervisor.sync_dispatched_task_status_batch(
+                            self.config, adopted_syncs
+                        )
+
+                    for _ in range(3):
+                        supervisor.run_once(self.config, quiet=True)
+
+                    self.assertEqual(len(case_processes), 2)
+                    proc2 = case_processes[1]
+                    run2 = f"replacement-{proc2.pid}"
+                    self.assertTrue(supervisor.pid_is_alive(proc1.pid))
+                    self.assertTrue(supervisor.pid_is_alive(proc2.pid))
+
+                    rt_final = runtime_state.load_runtime_state(self.config)
+                    self.assertNotIn(
+                        "process_queue",
+                        (rt_final.get("supervisor") or {}).get(
+                            "runtime_phase_reservations"
+                        )
+                        or {},
+                    )
+                    self.assertEqual(rt_final["workers"][run1]["task_id"], "TASK-1")
+                    self.assertEqual(rt_final["workers"][run2]["task_id"], "TASK-2")
+                    self.assertEqual(
+                        rt_final["workers"][run1]["pid"], proc1.pid
+                    )
+                    self.assertEqual(
+                        rt_final["workers"][run2]["pid"], proc2.pid
+                    )
+                    self.assertEqual(
+                        rt_final["queue"]["events"]["evt-restore-1"]["status"],
+                        "started",
+                    )
+                    self.assertEqual(
+                        rt_final["queue"]["events"]["evt-restore-1"]["lease_owner"],
+                        run1,
+                    )
+                    self.assertEqual(
+                        rt_final["queue"]["events"]["evt-restore-2"]["status"],
+                        "started",
+                    )
+                    self.assertEqual(
+                        rt_final["queue"]["events"]["evt-restore-2"]["lease_owner"],
+                        run2,
+                    )
+                    self.assertEqual(
+                        rt_final[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][
+                            "rcpt-TASK-1"
+                        ]["runtime_status"],
+                        "materialized",
+                    )
+                    self.assertEqual(
+                        rt_final[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][
+                            "rcpt-TASK-1"
+                        ]["replacement"]["worker_run_id"],
+                        run1,
+                    )
+                    self.assertEqual(
+                        rt_final[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][
+                            "rcpt-TASK-2"
+                        ]["runtime_status"],
+                        "materialized",
+                    )
+                    self.assertEqual(
+                        rt_final[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][
+                            "rcpt-TASK-2"
+                        ]["replacement"]["worker_run_id"],
+                        run2,
+                    )
+
+                    c_final = supervisor.load_status(self.config)
+                    self.assertEqual(
+                        c_final[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][
+                            "rcpt-TASK-1"
+                        ]["status"],
+                        "materialized",
+                    )
+                    self.assertEqual(
+                        c_final[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][
+                            "rcpt-TASK-1"
+                        ]["replacement"]["worker_run_id"],
+                        run1,
+                    )
+                    self.assertEqual(
+                        c_final[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][
+                            "rcpt-TASK-2"
+                        ]["status"],
+                        "materialized",
+                    )
+                    self.assertEqual(
+                        c_final[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][
+                            "rcpt-TASK-2"
+                        ]["replacement"]["worker_run_id"],
+                        run2,
+                    )
+
+                    final_leases = (rt_final.get("worker_worktrees") or {}).get(
+                        "leases"
+                    ) or {}
+                    self.assertEqual(
+                        final_leases.get("TASK-1"), captured_task1_lease
+                    )
+                    self.assertIn("TASK-2", final_leases)
+                    self.assertEqual(
+                        final_leases.get("TASK-OTHER"), unrelated_lease
+                    )
+
+        for locked in (False, True):
+            with (
+                self.subTest(
+                    case="intent_only_crash_preserves_and_merges_workspace_lease",
+                    locked=locked,
+                ),
+                self._case_env() as case_processes,
+            ):
+                wrapper = Path(self.root) / ".orchestrator" / "worker_runner.py"
+                wrapper.write_text("import time\ntime.sleep(300)\n", encoding="utf-8")
+                self._seed_restored_workers(
+                    [("TASK-1", "Codex", "Codex2", "in_progress")]
+                )
+                captured_leases: dict[str, dict[str, object]] = {}
+                prepare_fixture = self._make_isolated_prepare_fixture(
+                    captured_leases=captured_leases
+                )
+                run_ids: list[str] = []
+                unrelated_lease = {
+                    "task_id": "TASK-OTHER",
+                    "workspace_task_id": "TASK-OTHER",
+                    "status_root": str(self.root),
+                    "repository_id": "pantheon",
+                    "path": str(self.root / "wt-other"),
+                    "branch": "task/TASK-OTHER",
+                    "last_queue_event_id": "evt-other-1",
+                }
+                stack, fake_drain, fake_batch = self._run_cycle_patches()
+                with (
+                    stack,
+                    mock.patch.object(
+                        supervisor,
+                        "prepare_worker_workspace",
+                        side_effect=prepare_fixture,
+                    ),
+                    mock.patch.object(
+                        supervisor,
+                        "build_adapter",
+                        side_effect=self._make_intent_only_crash_adapter_factory(
+                            wrapper, case_processes, run_ids
+                        ),
+                    ),
+                    mock.patch.object(
+                        supervisor, "sync_status_pipeline", side_effect=fake_drain
+                    ),
+                    mock.patch.object(
+                        supervisor,
+                        "sync_dispatched_task_status_batch",
+                        side_effect=fake_batch,
+                    ),
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        "simulated crash after spawn before launch_receipt",
+                    ):
+                        supervisor._run_reserved_runtime_phase(
+                            self.config,
+                            "process_queue",
+                            lambda scratch: supervisor.process_queue(
+                                self.config, scratch
+                            ),
+                        )
+                    self.assertEqual(len(run_ids), 1)
+                    run1 = run_ids[0]
+                    crashed_rt = runtime_state.load_runtime_state(self.config)
+                    reservation = crashed_rt["supervisor"][
+                        "runtime_phase_reservations"
+                    ]["process_queue"]
+                    self.assertIn("workspace_lease", reservation["launch_intent"])
+                    self.assertNotIn("launch_receipt", reservation)
+
+                    with runtime_state.runtime_state_update(self.config) as rt:
+                        rt.setdefault("worker_worktrees", {}).setdefault("leases", {})[
+                            "TASK-OTHER"
+                        ] = copy.deepcopy(unrelated_lease)
+
+                    if locked:
+                        adopted_syncs = []
+                        with (
+                            supervisor.runtime_state_lock(self.config),
+                            supervisor.deferred_dispatch_status_syncs(adopted_syncs),
+                        ):
+                            adopted = supervisor._recover_runtime_phase_reservation(
+                                self.config,
+                                "process_queue",
+                                runtime_admission_locked=True,
+                            )
+                        self.assertTrue(adopted)
+                        supervisor.sync_dispatched_task_status_batch(
+                            self.config, adopted_syncs
+                        )
+                    else:
+                        adopted = supervisor._recover_runtime_phase_reservation(
+                            self.config, "process_queue"
+                        )
+                        self.assertTrue(adopted)
+
+                    rt_final = runtime_state.load_runtime_state(self.config)
+                    self.assertEqual(rt_final["workers"][run1]["task_id"], "TASK-1")
+                    self.assertEqual(
+                        rt_final["queue"]["events"]["evt-restore-1"]["status"],
+                        "started",
+                    )
+                    self.assertEqual(
+                        rt_final[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][
+                            "rcpt-TASK-1"
+                        ]["runtime_status"],
+                        "materialized",
+                    )
+                    c_final = supervisor.load_status(self.config)
+                    self.assertEqual(
+                        c_final[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][
+                            "rcpt-TASK-1"
+                        ]["status"],
+                        "materialized",
+                    )
+                    final_leases = (rt_final.get("worker_worktrees") or {}).get(
+                        "leases"
+                    ) or {}
+                    self.assertEqual(
+                        final_leases.get("TASK-1"), captured_leases["TASK-1"]
+                    )
+                    self.assertEqual(
+                        final_leases.get("TASK-OTHER"), unrelated_lease
+                    )
+
+        with (
+            self.subTest(case="prior_lease_present_update_preserves_unrelated_writer"),
+            self._case_env() as case_processes,
+        ):
+            self._seed_restored_workers(
+                [("TASK-1", "Codex", "Codex2", "in_progress")]
+            )
+            prior_lease = {
+                "task_id": "TASK-1",
+                "workspace_task_id": "TASK-1",
+                "status_root": str(self.root),
+                "repository_id": "pantheon",
+                "path": str(self.root / "wt-task-1"),
+                "branch": "task/TASK-1",
+                "last_queue_event_id": "evt-old-completed",
+            }
+            unrelated_lease = {
+                "task_id": "TASK-OTHER",
+                "workspace_task_id": "TASK-OTHER",
+                "status_root": str(self.root),
+                "repository_id": "pantheon",
+                "path": str(self.root / "wt-other"),
+                "branch": "task/TASK-OTHER",
+                "last_queue_event_id": "evt-other-1",
+            }
+            with runtime_state.runtime_state_update(self.config) as rt:
+                runtime_state.store_queue_event(
+                    rt,
+                    {
+                        "event_id": "evt-old-completed",
+                        "task_id": "TASK-1",
+                        "status": "completed",
+                    },
+                )
+                rt.setdefault("worker_worktrees", {}).setdefault("leases", {})[
+                    "TASK-1"
+                ] = copy.deepcopy(prior_lease)
+            captured_leases = {}
+            prepare_fixture = self._make_isolated_prepare_fixture(
+                captured_leases=captured_leases
+            )
+            stack, fake_drain, fake_batch = self._run_cycle_patches()
+            with (
+                stack,
+                mock.patch.object(
+                    supervisor,
+                    "prepare_worker_workspace",
+                    side_effect=prepare_fixture,
+                ),
+                mock.patch.object(
+                    supervisor,
+                    "build_adapter",
+                    side_effect=self._adapter_factory(case_processes),
+                ),
+                mock.patch.object(
+                    supervisor, "sync_status_pipeline", side_effect=fake_drain
+                ),
+                mock.patch.object(
+                    supervisor,
+                    "sync_dispatched_task_status_batch",
+                    side_effect=fake_batch,
+                ),
+            ):
+                def _launch_then_crash_prior(scratch):
+                    self.assertTrue(supervisor.process_queue(self.config, scratch))
+                    raise RuntimeError("injected crash keeping prior lease update")
+
+                with self.assertRaisesRegex(
+                    RuntimeError, "injected crash keeping prior lease update"
+                ):
+                    supervisor._run_reserved_runtime_phase(
+                        self.config,
+                        "process_queue",
+                        _launch_then_crash_prior,
+                    )
+                crashed_rt = runtime_state.load_runtime_state(self.config)
+                ws_rec = crashed_rt["supervisor"]["runtime_phase_reservations"][
+                    "process_queue"
+                ]["launch_receipt"]["workspace_lease"]
+                self.assertTrue(ws_rec["prior_lease_present"])
+                self.assertEqual(ws_rec["prior_lease"], prior_lease)
+                self.assertEqual(ws_rec["lease"], captured_leases["TASK-1"])
+
+                with runtime_state.runtime_state_update(self.config) as rt:
+                    rt.setdefault("worker_worktrees", {}).setdefault("leases", {})[
+                        "TASK-OTHER"
+                    ] = copy.deepcopy(unrelated_lease)
+
+                adopted_syncs = []
+                with (
+                    supervisor.runtime_state_lock(self.config),
+                    supervisor.deferred_dispatch_status_syncs(adopted_syncs),
+                ):
+                    adopted = supervisor._recover_runtime_phase_reservation(
+                        self.config,
+                        "process_queue",
+                        runtime_admission_locked=True,
+                    )
+                self.assertTrue(adopted)
+                supervisor.sync_dispatched_task_status_batch(
+                    self.config, adopted_syncs
+                )
+                rt_final = runtime_state.load_runtime_state(self.config)
+                final_leases = (rt_final.get("worker_worktrees") or {}).get(
+                    "leases"
+                ) or {}
+                self.assertEqual(
+                    final_leases.get("TASK-1"), captured_leases["TASK-1"]
+                )
+                self.assertEqual(
+                    final_leases.get("TASK-OTHER"), unrelated_lease
+                )
+
+        for locked in (False, True):
+            with (
+                self.subTest(
+                    case="legacy_reservation_without_workspace_lease_does_not_fabricate",
+                    locked=locked,
+                ),
+                self._case_env() as case_processes,
+            ):
+                self._seed_restored_workers(
+                    [("TASK-1", "Codex", "Codex2", "in_progress")]
+                )
+                unrelated_lease = {
+                    "task_id": "TASK-OTHER",
+                    "workspace_task_id": "TASK-OTHER",
+                    "status_root": str(self.root),
+                    "repository_id": "pantheon",
+                    "path": str(self.root / "wt-other"),
+                    "branch": "task/TASK-OTHER",
+                    "last_queue_event_id": "evt-other-1",
+                }
+                stack, fake_drain, fake_batch = self._run_cycle_patches()
+                with (
+                    stack,
+                    mock.patch.object(
+                        supervisor,
+                        "build_adapter",
+                        side_effect=self._adapter_factory(case_processes),
+                    ),
+                    mock.patch.object(
+                        supervisor, "sync_status_pipeline", side_effect=fake_drain
+                    ),
+                    mock.patch.object(
+                        supervisor,
+                        "sync_dispatched_task_status_batch",
+                        side_effect=fake_batch,
+                    ),
+                ):
+                    def _launch_then_crash_legacy(scratch):
+                        self.assertTrue(supervisor.process_queue(self.config, scratch))
+                        raise RuntimeError("injected crash for legacy reservation")
+
+                    with self.assertRaisesRegex(
+                        RuntimeError, "injected crash for legacy reservation"
+                    ):
+                        supervisor._run_reserved_runtime_phase(
+                            self.config,
+                            "process_queue",
+                            _launch_then_crash_legacy,
+                        )
+                    with runtime_state.runtime_state_update(self.config) as rt:
+                        res = rt["supervisor"]["runtime_phase_reservations"][
+                            "process_queue"
+                        ]
+                        res["launch_intent"].pop("workspace_lease", None)
+                        res["launch_receipt"].pop("workspace_lease", None)
+                        rt.setdefault("worker_worktrees", {}).setdefault("leases", {})[
+                            "TASK-OTHER"
+                        ] = copy.deepcopy(unrelated_lease)
+
+                    if locked:
+                        adopted_syncs = []
+                        with (
+                            supervisor.runtime_state_lock(self.config),
+                            supervisor.deferred_dispatch_status_syncs(adopted_syncs),
+                        ):
+                            adopted = supervisor._recover_runtime_phase_reservation(
+                                self.config,
+                                "process_queue",
+                                runtime_admission_locked=True,
+                            )
+                        self.assertTrue(adopted)
+                        supervisor.sync_dispatched_task_status_batch(
+                            self.config, adopted_syncs
+                        )
+                    else:
+                        adopted = supervisor._recover_runtime_phase_reservation(
+                            self.config, "process_queue"
+                        )
+                        self.assertTrue(adopted)
+
+                    rt_final = runtime_state.load_runtime_state(self.config)
+                    final_leases = (rt_final.get("worker_worktrees") or {}).get(
+                        "leases"
+                    ) or {}
+                    self.assertNotIn("TASK-1", final_leases)
+                    self.assertEqual(
+                        final_leases.get("TASK-OTHER"), unrelated_lease
+                    )
+                    self.assertEqual(
+                        rt_final[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][
+                            "rcpt-TASK-1"
+                        ]["runtime_status"],
+                        "materialized",
+                    )
+
+    def test_reserved_phase_launch_adoption_rejects_workspace_lease_conflicts(
+        self,
+    ) -> None:
+        def _assert_rejected(
+            *,
+            locked: bool,
+            expected_leases: dict[str, object] | str,
+        ) -> None:
+            if locked:
+                adopted_syncs: list[
+                    tuple[dict[str, object], str | None, str | None]
+                ] = []
+                with (
+                    supervisor.runtime_state_lock(self.config),
+                    supervisor.deferred_dispatch_status_syncs(adopted_syncs),
+                ):
+                    adopted = supervisor._recover_runtime_phase_reservation(
+                        self.config,
+                        "process_queue",
+                        runtime_admission_locked=True,
+                    )
+            else:
+                adopted = supervisor._recover_runtime_phase_reservation(
+                    self.config, "process_queue"
+                )
+            self.assertFalse(adopted)
+            rt_after = runtime_state.load_runtime_state(self.config)
+            self.assertEqual(rt_after.get("workers") or {}, {})
+            self.assertNotEqual(
+                rt_after["queue"]["events"]["evt-restore-1"]["status"],
+                "started",
+            )
+            r_rcpt_after = rt_after[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][
+                "rcpt-TASK-1"
+            ]
+            self.assertEqual(r_rcpt_after["status"], "reassigned")
+            self.assertNotEqual(r_rcpt_after.get("runtime_status"), "materialized")
+            self.assertFalse(
+                (r_rcpt_after.get("replacement") or {}).get("worker_run_id")
+            )
+            self.assertIn(
+                "process_queue",
+                (rt_after.get("supervisor") or {}).get("runtime_phase_reservations")
+                or {},
+            )
+            self.assertEqual(
+                (rt_after.get("worker_worktrees") or {}).get("leases"),
+                expected_leases,
+            )
+            c_after = supervisor.load_status(self.config)
+            self.assertEqual(
+                c_after[supervisor.WORKER_RECOVERY_RECEIPTS_KEY]["rcpt-TASK-1"][
+                    "status"
+                ],
+                "reassigned",
+            )
+
+        conflict_modes = (
+            "same_key_different_event_and_path",
+            "other_task_same_isolated_path",
+            "other_task_same_branch",
+        )
+        for mode in conflict_modes:
+            for locked in (True, False):
+                with (
+                    self.subTest(case=mode, locked=locked),
+                    self._case_env() as case_processes,
+                ):
+                    self._seed_restored_workers(
+                        [("TASK-1", "Codex", "Codex2", "in_progress")]
+                    )
+                    wt_path = self.root / "wt-task-1"
+                    prepare_fixture = self._make_isolated_prepare_fixture(
+                        task_id="TASK-1",
+                        path=wt_path,
+                        branch="task/TASK-1",
+                    )
+                    unrelated_lease = {
+                        "task_id": "TASK-OTHER",
+                        "workspace_task_id": "TASK-OTHER",
+                        "status_root": str(self.root),
+                        "repository_id": "pantheon",
+                        "path": str(self.root / "wt-unrelated"),
+                        "branch": "task/TASK-OTHER",
+                        "last_queue_event_id": "evt-unrelated-1",
+                    }
+                    if mode == "same_key_different_event_and_path":
+                        conflict_key = "TASK-1"
+                        conflict_lease = {
+                            "task_id": "TASK-1",
+                            "workspace_task_id": "TASK-1",
+                            "status_root": str(self.root),
+                            "repository_id": "pantheon",
+                            "path": str(self.root / "wt-concurrent-1"),
+                            "branch": "task/TASK-1",
+                            "last_queue_event_id": "evt-concurrent-9",
+                        }
+                    elif mode == "other_task_same_isolated_path":
+                        conflict_key = "TASK-CONFLICT"
+                        conflict_lease = {
+                            "task_id": "TASK-CONFLICT",
+                            "workspace_task_id": "TASK-CONFLICT",
+                            "status_root": str(self.root),
+                            "repository_id": "pantheon",
+                            "path": str(wt_path),
+                            "branch": "task/TASK-CONFLICT",
+                            "last_queue_event_id": "evt-conflict-9",
+                        }
+                    else:
+                        conflict_key = "TASK-CONFLICT"
+                        conflict_lease = {
+                            "task_id": "TASK-CONFLICT",
+                            "workspace_task_id": "TASK-CONFLICT",
+                            "status_root": str(self.root),
+                            "repository_id": "pantheon",
+                            "path": str(self.root / "wt-conflict-other"),
+                            "branch": "task/TASK-1",
+                            "last_queue_event_id": "evt-conflict-9",
+                        }
+                    expected_leases = {
+                        "TASK-OTHER": unrelated_lease,
+                        conflict_key: conflict_lease,
+                    }
+
+                    stack, fake_drain, fake_batch = self._run_cycle_patches()
+                    with (
+                        stack,
+                        mock.patch.object(
+                            supervisor,
+                            "prepare_worker_workspace",
+                            side_effect=prepare_fixture,
+                        ),
+                        mock.patch.object(
+                            supervisor,
+                            "build_adapter",
+                            side_effect=self._adapter_factory(case_processes),
+                        ),
+                        mock.patch.object(
+                            supervisor, "sync_status_pipeline", side_effect=fake_drain
+                        ),
+                        mock.patch.object(
+                            supervisor,
+                            "sync_dispatched_task_status_batch",
+                            side_effect=fake_batch,
+                        ),
+                    ):
+                        def _launch_then_crash_conflict(scratch):
+                            self.assertTrue(
+                                supervisor.process_queue(self.config, scratch)
+                            )
+                            raise RuntimeError("injected crash for lease conflict")
+
+                        with self.assertRaisesRegex(
+                            RuntimeError, "injected crash for lease conflict"
+                        ):
+                            supervisor._run_reserved_runtime_phase(
+                                self.config,
+                                "process_queue",
+                                _launch_then_crash_conflict,
+                            )
+                        with runtime_state.runtime_state_update(self.config) as rt:
+                            rt.setdefault("worker_worktrees", {}).setdefault(
+                                "leases", {}
+                            ).update(copy.deepcopy(expected_leases))
+
+                        _assert_rejected(
+                            locked=locked, expected_leases=expected_leases
+                        )
+
+        with (
+            self.subTest(case="intent_only_same_key_and_path_conflict"),
+            self._case_env() as case_processes,
+        ):
+            wrapper = Path(self.root) / ".orchestrator" / "worker_runner.py"
+            wrapper.write_text("import time\ntime.sleep(300)\n", encoding="utf-8")
+            self._seed_restored_workers(
+                [("TASK-1", "Codex", "Codex2", "in_progress")]
+            )
+            prepare_fixture = self._make_isolated_prepare_fixture(
+                task_id="TASK-1",
+                path=self.root / "wt-task-1",
+                branch="task/TASK-1",
+            )
+            run_ids: list[str] = []
+            expected_leases = {
+                "TASK-OTHER": {
+                    "task_id": "TASK-OTHER",
+                    "workspace_task_id": "TASK-OTHER",
+                    "status_root": str(self.root),
+                    "repository_id": "pantheon",
+                    "path": str(self.root / "wt-unrelated"),
+                    "branch": "task/TASK-OTHER",
+                    "last_queue_event_id": "evt-unrelated-1",
+                },
+                "TASK-1": {
+                    "task_id": "TASK-1",
+                    "workspace_task_id": "TASK-1",
+                    "status_root": str(self.root),
+                    "repository_id": "pantheon",
+                    "path": str(self.root / "wt-concurrent-1"),
+                    "branch": "task/TASK-1",
+                    "last_queue_event_id": "evt-concurrent-9",
+                },
+            }
+            stack, fake_drain, fake_batch = self._run_cycle_patches()
+            with (
+                stack,
+                mock.patch.object(
+                    supervisor,
+                    "prepare_worker_workspace",
+                    side_effect=prepare_fixture,
+                ),
+                mock.patch.object(
+                    supervisor,
+                    "build_adapter",
+                    side_effect=self._make_intent_only_crash_adapter_factory(
+                        wrapper, case_processes, run_ids
+                    ),
+                ),
+                mock.patch.object(
+                    supervisor, "sync_status_pipeline", side_effect=fake_drain
+                ),
+                mock.patch.object(
+                    supervisor,
+                    "sync_dispatched_task_status_batch",
+                    side_effect=fake_batch,
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "simulated crash after spawn before launch_receipt",
+                ):
+                    supervisor._run_reserved_runtime_phase(
+                        self.config,
+                        "process_queue",
+                        lambda scratch: supervisor.process_queue(
+                            self.config, scratch
+                        ),
+                    )
+                with runtime_state.runtime_state_update(self.config) as rt:
+                    rt.setdefault("worker_worktrees", {}).setdefault(
+                        "leases", {}
+                    ).update(copy.deepcopy(expected_leases))
+
+                _assert_rejected(locked=True, expected_leases=expected_leases)
+
+        with (
+            self.subTest(case="prior_lease_deleted_after_crash"),
+            self._case_env() as case_processes,
+        ):
+            self._seed_restored_workers(
+                [("TASK-1", "Codex", "Codex2", "in_progress")]
+            )
+            prior_lease = {
+                "task_id": "TASK-1",
+                "workspace_task_id": "TASK-1",
+                "status_root": str(self.root),
+                "repository_id": "pantheon",
+                "path": str(self.root / "wt-task-1"),
+                "branch": "task/TASK-1",
+                "last_queue_event_id": "evt-old-completed",
+            }
+            unrelated_lease = {
+                "task_id": "TASK-OTHER",
+                "workspace_task_id": "TASK-OTHER",
+                "status_root": str(self.root),
+                "repository_id": "pantheon",
+                "path": str(self.root / "wt-unrelated"),
+                "branch": "task/TASK-OTHER",
+                "last_queue_event_id": "evt-unrelated-1",
+            }
+            with runtime_state.runtime_state_update(self.config) as rt:
+                runtime_state.store_queue_event(
+                    rt,
+                    {
+                        "event_id": "evt-old-completed",
+                        "task_id": "TASK-1",
+                        "status": "completed",
+                    },
+                )
+                rt.setdefault("worker_worktrees", {}).setdefault("leases", {})[
+                    "TASK-1"
+                ] = copy.deepcopy(prior_lease)
+            prepare_fixture = self._make_isolated_prepare_fixture(
+                task_id="TASK-1",
+                path=self.root / "wt-task-1",
+                branch="task/TASK-1",
+            )
+            stack, fake_drain, fake_batch = self._run_cycle_patches()
+            with (
+                stack,
+                mock.patch.object(
+                    supervisor,
+                    "prepare_worker_workspace",
+                    side_effect=prepare_fixture,
+                ),
+                mock.patch.object(
+                    supervisor,
+                    "build_adapter",
+                    side_effect=self._adapter_factory(case_processes),
+                ),
+                mock.patch.object(
+                    supervisor, "sync_status_pipeline", side_effect=fake_drain
+                ),
+                mock.patch.object(
+                    supervisor,
+                    "sync_dispatched_task_status_batch",
+                    side_effect=fake_batch,
+                ),
+            ):
+                def _launch_then_crash_deleted(scratch):
+                    self.assertTrue(supervisor.process_queue(self.config, scratch))
+                    raise RuntimeError("injected crash before prior deletion")
+
+                with self.assertRaisesRegex(
+                    RuntimeError, "injected crash before prior deletion"
+                ):
+                    supervisor._run_reserved_runtime_phase(
+                        self.config,
+                        "process_queue",
+                        _launch_then_crash_deleted,
+                    )
+                with runtime_state.runtime_state_update(self.config) as rt:
+                    leases = rt.setdefault("worker_worktrees", {}).setdefault(
+                        "leases", {}
+                    )
+                    leases.pop("TASK-1", None)
+                    leases["TASK-OTHER"] = copy.deepcopy(unrelated_lease)
+
+                _assert_rejected(
+                    locked=True, expected_leases={"TASK-OTHER": unrelated_lease}
+                )
+
+        with (
+            self.subTest(
+                case="contradictory_workspace_lease_and_corrupted_committed_worktrees"
+            ),
+            self._case_env() as case_processes,
+        ):
+            self._seed_restored_workers(
+                [("TASK-1", "Codex", "Codex2", "in_progress")]
+            )
+            prepare_fixture = self._make_isolated_prepare_fixture(
+                task_id="TASK-1",
+                path=self.root / "wt-task-1",
+                branch="task/TASK-1",
+            )
+            stack, fake_drain, fake_batch = self._run_cycle_patches()
+            with (
+                stack,
+                mock.patch.object(
+                    supervisor,
+                    "prepare_worker_workspace",
+                    side_effect=prepare_fixture,
+                ),
+                mock.patch.object(
+                    supervisor,
+                    "build_adapter",
+                    side_effect=self._adapter_factory(case_processes),
+                ),
+                mock.patch.object(
+                    supervisor, "sync_status_pipeline", side_effect=fake_drain
+                ),
+                mock.patch.object(
+                    supervisor,
+                    "sync_dispatched_task_status_batch",
+                    side_effect=fake_batch,
+                ),
+            ):
+                def _launch_then_crash_tamper(scratch):
+                    self.assertTrue(supervisor.process_queue(self.config, scratch))
+                    raise RuntimeError("injected crash for tampered lease")
+
+                with self.assertRaisesRegex(
+                    RuntimeError, "injected crash for tampered lease"
+                ):
+                    supervisor._run_reserved_runtime_phase(
+                        self.config,
+                        "process_queue",
+                        _launch_then_crash_tamper,
+                    )
+                with runtime_state.runtime_state_update(self.config) as rt:
+                    res = rt["supervisor"]["runtime_phase_reservations"][
+                        "process_queue"
+                    ]
+                    tampered = copy.deepcopy(
+                        res["launch_receipt"]["workspace_lease"]
+                    )
+                    tampered["lease"]["path"] = str(self.root / "wt-tampered")
+                    res["launch_receipt"]["workspace_lease"] = tampered
+
+                _assert_rejected(locked=True, expected_leases={})
+
+                with runtime_state.runtime_state_update(self.config) as rt:
+                    res = rt["supervisor"]["runtime_phase_reservations"][
+                        "process_queue"
+                    ]
+                    res["launch_receipt"]["workspace_lease"] = copy.deepcopy(
+                        res["launch_intent"]["workspace_lease"]
+                    )
+                    rt["worker_worktrees"] = {"leases": "corrupted"}
+
+                _assert_rejected(locked=True, expected_leases="corrupted")
 
 
 if __name__ == "__main__":
