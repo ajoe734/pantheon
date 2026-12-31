@@ -29,7 +29,7 @@
     "no change to registration verification, gate thresholds, source-card admission switch, or stored history"
   ],
   "verification": {
-    "environment": "python 3.12 venv with requirements.txt, services/research, services/source_ingestion and services/research/vectorbt requirements",
+    "environment": "python 3.11.16 venv (the services/research Dockerfile minor) with requirements.txt, services/research, services/source_ingestion and services/research/vectorbt requirements",
     "passed_after_merge_of_origin_dev": [
       {
         "files": [
@@ -65,7 +65,9 @@
     ],
     "pre_existing_failure_attribution": "test_gate_market_fundamentals.py fails 8 tests on origin/dev fe3405aa96 only when numpy/vectorbt are not installed; with the vectorbt requirements it passes 75/75 there. No residual failure.",
     "before_fix_write_boundary": "test_legacy_draft_is_held_unchanged_and_a_parent_revision_is_admitted run against origin/dev fe3405aa96 returns admitted (approval and admission written) for both legacy shapes",
-    "replay_compatibility": "the same daily card seed and binding built by origin/dev fe3405aa96 and by this branch give the identical payload checksum sha256:2a732113681ba860d19b4457e8a689aab3b251dedcf30081fc2e9a24d37dcc26"
+    "replay_compatibility": "the same daily card seed and binding built by origin/dev fe3405aa96 and by this branch give the identical payload checksum sha256:2a732113681ba860d19b4457e8a689aab3b251dedcf30081fc2e9a24d37dcc26",
+    "origin_dev_head": "047cbdf4b8",
+    "review_reopen_fix": "af681816b5 failed to collect test_gate_market_fundamentals.py on python 3.11 (nested double-quoted f-string at line 321); replaced with a plain literal. All changed .py files compile on 3.11.16; the four batches above (102, 89, 63, 102) were rerun on 3.11.16 and passed."
   },
   "fixture_changes": {
     "reason": "hand-written card artifacts had no rule or binding symbols, so the new hold refused them",
