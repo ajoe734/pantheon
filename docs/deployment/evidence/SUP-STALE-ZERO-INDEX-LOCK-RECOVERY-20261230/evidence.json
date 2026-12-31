@@ -1,0 +1,102 @@
+{
+  "task_id": "SUP-STALE-ZERO-INDEX-LOCK-RECOVERY-20261230",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "problem_register_class": "RC4 WP4.2",
+  "prerequisite": {
+    "task_id": "DEV-FIX-51F0EDBD8F8E03ED",
+    "pr": 9519,
+    "merge_commit": "0af3715f22a4bbc52a633408260a722864e669d1"
+  },
+  "baseline_sha": "0af3715f22a4bbc52a633408260a722864e669d1",
+  "synced_dev_sha": "9505e03516f201022ad4b8db5d1bc0d1ddb13cc9",
+  "scope": "Development tooling and tests only (.orchestrator/rewrite/worker_workspace.py, .orchestrator/rewrite/test_worker_workspace.py, and this evidence file). Isolated linked Git worktrees and temporary TaskStore; no live workspace, service, queue, or source task was touched.",
+  "incident_context": "Around index_lock_no_parent_split in .orchestrator/rewrite/worker_workspace.py, an orphaned 0-byte index.lock on a clean unowned review worktree blocked evt-20261230T140601Z-7a8a4e4b (PR #9530) for 1h16m.",
+  "reproduction": {
+    "entry": "prepare_worker_workspace via ReviewIndexLockTests.prepare",
+    "setup": "Clean review worktree on committed HEAD (git read-tree HEAD) with a regular 0-byte index.lock aged 300s (threshold) or 4560s (1h16m) via mocked worker_workspace.time.time_ns, valid review delivery binding, and prior owner lease (evt-lost-1).",
+    "before": {
+      "ok": false,
+      "error": "Cannot lease isolated worker worktree for TASK-1: worktree <tmp>/worker-worktrees/pantheon/task-1 refresh failed (index_lock_no_parent_split).",
+      "lock_exists": true,
+      "lock_size_bytes": 0,
+      "workspace_path_assigned": false,
+      "lease_last_queue_event_id": "evt-lost-1"
+    },
+    "after": {
+      "ok": true,
+      "refresh_status": "stale_zero_index_lock_removed",
+      "lock_exists": false,
+      "index_unchanged": true,
+      "head_unchanged": true,
+      "archive_created": false,
+      "lease_last_queue_event_id": "evt-review",
+      "replay_after_started": "refused with review_workspace_already_leased"
+    }
+  },
+  "behaviour": [
+    "New helper _is_stale_zero_index_lock checks lock_id[2] == 0 and requires max(st_mtime_ns, st_ctime_ns) to be finite, positive, not in the future, and at least _STALE_ZERO_INDEX_LOCK_MIN_AGE_SECONDS (300s) old. Invalid min_age_seconds (bool, non-numeric, NaN, inf, <=0, overflow) raises index_lock_invalid_stale_age.",
+    "Checking both st_mtime_ns and st_ctime_ns prevents backdating mtime via os.utime() from bypassing the expiry gate.",
+    "New helper _recover_stale_zero_index_lock runs only from _refresh_reused_worker_worktree when classification == 'clean', allow_index_split_repair is True (REASON_REVIEW_READY), and the lock is a regular, non-symlink, single-link, euid-owned 0-byte file aged past min_age_seconds with base_relation in {'contains_base', 'diverged'}.",
+    "Unexpired 0-byte locks fail closed with 'index_lock_no_parent_split: lock_not_stale' (preserving the existing index_lock_no_parent_split prefix).",
+    "Before unlinking, _recover_stale_zero_index_lock enforces existing _review_index_authority (canonical review state, delivery binding, lease match / failed identical reviewer retry, and _review_competing_writer_refusal), _check_index_users (process scan plus persistent F_WRLCK kernel leases on worktree/gitdir/lock/index), _check_visible_index (env overrides, hidden flags, submodules), no unmerged entries, _index_matches_parent(HEAD), core.filemode=true clean porcelain status, and _check_index_operation.",
+    "Inside the final ExitStack, the final authorize(head) recheck runs immediately after acquiring persistent F_WRLCK leases and strictly before the pure in-process _scan_process_users, _check_index_operation, _index_identity, os.path.samestat, _is_stale_zero_index_lock, F_GETLEASE break check, and lock.unlink() (no missing_ok), followed by _fsync_directory.",
+    "Returns 'stale_zero_index_lock_removed' and keeps HEAD pinned to the exact review delivery without attempting a fast-forward merge or creating any archive directory.",
+    "Non-empty locks, symlinks, hardlinks, active leases/workers/PIDs, unexpired lease_expires_at, foreign leases/events, live processes, non-dumpable git processes, in-progress git ops, scratch-only or dirty trees, mode-only changes, hidden index flags, dirty submodules, behind_base, owner dispatches, late inode replacements (including during final authorize), lease breaks, authority drift, and unlink errors all fail closed."
+  ],
+  "validation": {
+    "py_compile": {
+      "command": "$PANTHEON_PY -m py_compile .orchestrator/rewrite/worker_workspace.py .orchestrator/rewrite/test_worker_workspace.py",
+      "exit_code": 0
+    },
+    "batch_a1": {
+      "command": "xargs -r timeout 360 $PANTHEON_PY -m pytest -q --tb=short < $TMPDIR/batch-a-slice-1.txt",
+      "result": "64 passed, 58 subtests passed in 127.76s (0:02:07)",
+      "exit_code": 0
+    },
+    "batch_a2": {
+      "command": "xargs -r timeout 360 $PANTHEON_PY -m pytest -q --tb=short < $TMPDIR/batch-a-slice-2.txt",
+      "result": "63 passed, 155 subtests passed in 204.67s (0:03:24)",
+      "exit_code": 0
+    },
+    "batch_b1": {
+      "command": "xargs -r timeout 480 $PANTHEON_PY -m pytest -q --tb=short < $TMPDIR/recovery-slice-1.txt",
+      "result": "48 passed, 259 subtests passed in 266.93s (0:04:26)",
+      "exit_code": 0
+    },
+    "batch_b2": {
+      "command": "xargs -r timeout 480 $PANTHEON_PY -m pytest -q --tb=short < $TMPDIR/recovery-slice-2.txt",
+      "result": "48 passed, 210 subtests passed in 276.09s (0:04:36)",
+      "exit_code": 0
+    },
+    "batch_b3": {
+      "command": "xargs -r timeout 480 $PANTHEON_PY -m pytest -q --tb=short < $TMPDIR/recovery-slice-3.txt",
+      "result": "48 passed, 148 subtests passed in 174.49s (0:02:54)",
+      "exit_code": 0
+    },
+    "total_test_worker_workspace": "271/271 passed, 830 subtests passed across 5 verified disjoint slices (0 duplicates), exit 0",
+    "host_storage_and_worker_recovery": {
+      "command": "timeout 120 $PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py --tb=short",
+      "result": "36 passed, 112 subtests passed in 5.68s",
+      "exit_code": 0
+    },
+    "supervisor_workspace": {
+      "command": "timeout 180 $PANTHEON_PY -m pytest -q .orchestrator/test_supervisor.py -k 'LostLeaseWorkspaceRecoveryTests or LostLeaseWorktreeRecoveryEligibilityTests or CrossRepositoryWorkerWorkspaceTests' --tb=short",
+      "result": "31 passed, 493 deselected, 27 subtests passed in 60.42s (0:01:00)",
+      "exit_code": 0
+    },
+    "interpreter": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py using $PANTHEON_DEPENDENCY_PYTHON (Python 3.12.3, pytest 9.2.0)"
+  },
+  "manifest_sync_required": false,
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "notes": "Only unlinks an existing confirmed-stale 0-byte index.lock file in the linked worktree gitdir. Creates no archive directory, temporary directory, cache, queue, table, or file. Reuses the existing worker_worktree_refreshed activity log entry. docs/operations/storage-manifest.json is unchanged."
+  },
+  "limits": [
+    "Source-level proof only. The live Supervisor runtime is unchanged until the governed runtime promotion process promotes the merged commit.",
+    "Process and lease checks rely on Linux /proc visibility for the Supervisor euid and F_SETLEASE(F_WRLCK) kernel lease support, matching DEV-FIX-EE94F995ACA5847D.",
+    "Only applies to authorized review dispatches (allow_index_split_repair=True) with a matching prior owner lease or failed identical reviewer retry lease; owner dispatches and non-clean trees remain refused."
+  ]
+}

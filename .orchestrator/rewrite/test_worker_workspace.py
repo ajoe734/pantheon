@@ -2021,6 +2021,501 @@ class ReviewIndexLockTests(unittest.TestCase):
         self.assertTrue(ok, error)
         self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
 
+    def _setup_clean_zero_lock(self):
+        if os.path.lexists(self.lock):
+            self.lock.unlink()
+        self.git("read-tree", "HEAD")
+        self.lock.touch()
+        self.original = self.index.read_bytes()
+        return self.lock.lstat()
+
+    @staticmethod
+    def _aged_time_ns(info, age_seconds=300):
+        return max(info.st_mtime_ns, info.st_ctime_ns) + age_seconds * 10**9
+
+    def test_stale_zero_index_lock_recovers_clean_review_worktree(self):
+        # Exact threshold (300s) and incident duration (4560s = 1h16m), contains_base & diverged.
+        for label, age_seconds, advance_dev in (
+            ("exact_threshold_contains_base", 300, False),
+            ("incident_age_diverged_dev", 4560, True),
+        ):
+            with self.subTest(label):
+                if advance_dev:
+                    ahead = self.git("commit-tree", "HEAD^{tree}", "-p", "HEAD^", "-m", "dev moved")
+                    self.git("update-ref", "refs/remotes/origin/dev", ahead)
+                info = self._setup_clean_zero_lock()
+                prior_event = self.leases[self.task["id"]]["last_queue_event_id"]
+                prior_agent = self.leases[self.task["id"]]["last_target_agent"]
+                with mock.patch.object(
+                    self.module.time, "time_ns", return_value=self._aged_time_ns(info, age_seconds)
+                ):
+                    ok, error, request = self.prepare()
+                self.assertTrue(ok, error)
+                self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+                self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+                self.assertNotEqual(self.leases[self.task["id"]]["last_queue_event_id"], prior_event)
+                self.assertFalse(self.lock.exists())
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+                self.assertEqual(self.git("status", "--porcelain"), "")
+                self.assertFalse((self.root / "archive").exists())
+                # Reset lease back for next subtest after verifying replay refuses.
+                self.state["queue"]["events"][self.event].update(status="started", lease_owner="rev-w")
+                ok, error, _ = self.prepare()
+                self.assertFalse(ok)
+                self.assertIn("review_workspace_already_leased", error)
+                self.state["queue"]["events"][self.event] = {
+                    "status": "pending",
+                    "intent": {
+                        "task_id": self.task["id"], "task_generation": self.task["generation"],
+                        "reason": self.module.REASON_REVIEW_READY, "target_agent": "codex2",
+                        "metadata": {"task": self.task},
+                    },
+                }
+                self.leases[self.task["id"]]["last_queue_event_id"] = prior_event
+                self.leases[self.task["id"]]["last_target_agent"] = prior_agent
+
+        # Failed identical reviewer retry can also recover a stale 0-byte lock.
+        info = self._setup_clean_zero_lock()
+        lease = self.leases[self.task["id"]]
+        lease["last_target_agent"] = "codex2"
+        intent = dict(self.state["queue"]["events"][self.event]["intent"])
+        self.state["queue"]["events"][lease["last_queue_event_id"]] = {
+            "status": "failed", "intent": intent,
+        }
+        with mock.patch.object(
+            self.module.time, "time_ns", return_value=self._aged_time_ns(info, 600)
+        ):
+            ok, error, _ = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertFalse(self.lock.exists())
+        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+
+        # Non-dumpable bystander still allows recovery while holding kernel write leases.
+        info = self._setup_clean_zero_lock()
+        self.leases[self.task["id"]]["last_queue_event_id"] = "evt-lost-1"
+        lock_key = (info.st_dev, info.st_ino)
+        index_info = self.index.lstat()
+        index_key = (index_info.st_dev, index_info.st_ino)
+        leased_inodes: list[tuple[int, int]] = []
+        real_fcntl = fcntl.fcntl
+
+        def track_fcntl(fd, command, *args):
+            result = real_fcntl(fd, command, *args)
+            if command == fcntl.F_SETLEASE and args == (fcntl.F_WRLCK,):
+                st = os.fstat(fd)
+                leased_inodes.append((st.st_dev, st.st_ino))
+            return result
+
+        with self.nondumpable(), mock.patch.object(
+            self.module.time, "time_ns", return_value=self._aged_time_ns(info, 600)
+        ), mock.patch.object(fcntl, "fcntl", side_effect=track_fcntl):
+            ok, error, _ = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertEqual(leased_inodes.count(lock_key), 2)
+        self.assertGreaterEqual(leased_inodes.count(index_key), 2)
+        self.assertFalse(self.lock.exists())
+        self.assertFalse((self.root / "archive").exists())
+
+    def test_stale_zero_index_lock_refuses_unexpired_backdated_future_and_invalid_age(self):
+        info = self._setup_clean_zero_lock()
+        latest_ns = max(info.st_mtime_ns, info.st_ctime_ns)
+        # Fresh (0s), boundary (min_age_ns - 1), and future timestamp all fail closed.
+        for label, now_ns in (
+            ("fresh_0s", latest_ns),
+            ("one_ns_below_threshold", latest_ns + 300 * 10**9 - 1),
+            ("future_timestamp", latest_ns - 10**9),
+        ):
+            with self.subTest(label), mock.patch.object(
+                self.module.time, "time_ns", return_value=now_ns
+            ):
+                self.refused("index_lock_no_parent_split: lock_not_stale")
+
+        # Backdated mtime via utime with fresh ctime must STILL be refused.
+        old_sec = time.time() - 86400
+        os.utime(self.lock, (old_sec, old_sec))
+        self.assertLess(self.lock.lstat().st_mtime_ns, self.lock.lstat().st_ctime_ns - 10**9)
+        self.refused("index_lock_no_parent_split: lock_not_stale")
+
+        # Invalid min_age_seconds values fail closed without touching the lock.
+        before_ino = self.lock.lstat().st_ino
+        base_sha = self.git("rev-parse", "HEAD^")
+        for bad_age in (0, -1, float("nan"), float("inf"), True, 1e308, 10**400):
+            with self.subTest(bad_age=bad_age):
+                ok, status = self.module._refresh_reused_worker_worktree(
+                    self.workspace, base_sha, stale_lock_min_age_seconds=bad_age,
+                )
+                self.assertFalse(ok)
+                self.assertIn("index_lock_invalid_stale_age", status)
+                self.assertEqual(self.lock.lstat().st_ino, before_ino)
+
+    def test_stale_zero_index_lock_refuses_nonempty_unsafe_writers_and_git_ops(self):
+        info = self._setup_clean_zero_lock()
+        aged = self._aged_time_ns(info, 600)
+        with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+            # Non-empty lock.
+            self.lock.write_bytes(b"live index")
+            self.refused("index_lock_nonempty")
+            self.assertEqual(self.lock.read_bytes(), b"live index")
+
+            # Symlink lock.
+            self.lock.unlink()
+            self.lock.symlink_to(self.source)
+            self.refused("index_unsafe_file")
+            self.lock.unlink()
+
+            # Hardlinked lock (nlink == 2).
+            self.lock.touch()
+            extra = self.root / "stale-lock-hardlink"
+            os.link(self.lock, extra)
+            try:
+                self.refused("index_unsafe_file")
+            finally:
+                extra.unlink()
+
+        info = self._setup_clean_zero_lock()
+        aged = self._aged_time_ns(info, 600)
+        with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+            # Active lease / worker / live PID / unexpired expiry / foreign lease / foreign event.
+            cases = (
+                (
+                    "own_lease_active",
+                    lambda: self.leases[self.task["id"]].update(active=True),
+                    lambda: self.leases[self.task["id"]].pop("active", None),
+                    "index_lock_conflicting_lease",
+                ),
+                (
+                    "active_worker",
+                    lambda: self.state["workers"].update({
+                        "w-run": {"task_id": self.task["id"], "status": "running"},
+                    }),
+                    lambda: self.state["workers"].pop("w-run", None),
+                    "index_lock_active_lease",
+                ),
+                (
+                    "exited_worker_live_pid",
+                    lambda: self.state["workers"].update({
+                        "w-pid": {"task_id": self.task["id"], "status": "completed", "pid": os.getpid()},
+                    }),
+                    lambda: self.state["workers"].pop("w-pid", None),
+                    "index_lock_active_lease",
+                ),
+                (
+                    "unexpired_worker_lease",
+                    lambda: self.state["workers"].update({
+                        "w-exp": {"task_id": self.task["id"], "lease_expires_at": "2999-01-01T00:00:00Z"},
+                    }),
+                    lambda: self.state["workers"].pop("w-exp", None),
+                    "index_lock_active_lease",
+                ),
+                (
+                    "foreign_conflicting_lease",
+                    lambda: self.leases.update({"OTHER": {"path": str(self.workspace)}}),
+                    lambda: self.leases.pop("OTHER", None),
+                    "index_lock_conflicting_lease",
+                ),
+                (
+                    "foreign_inflight_event",
+                    lambda: self.state["queue"]["events"].update({
+                        "evt-other": {
+                            "status": "started", "run_id": "run-other", "lease_owner": "run-other",
+                            "intent": {"task_id": "OTHER", "metadata": {"workspace_path": str(self.workspace)}},
+                        }
+                    }),
+                    lambda: self.state["queue"]["events"].pop("evt-other", None),
+                    "index_lock_active_lease",
+                ),
+                (
+                    "mismatched_source_root",
+                    lambda: self.leases[self.task["id"]].update(source_root=str(self.root)),
+                    lambda: self.leases[self.task["id"]].update(source_root=str(self.repo.resolve())),
+                    "index_lock_lease_mismatch",
+                ),
+            )
+            for name, apply_fn, clear_fn, expected in cases:
+                with self.subTest(name):
+                    apply_fn()
+                    try:
+                        self.refused(expected)
+                    finally:
+                        clear_fn()
+
+            # Missing lease record for task.
+            saved_lease = self.leases.pop(self.task["id"])
+            try:
+                ok, error, request = self.prepare()
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_lease_mismatch", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertTrue(self.lock.exists())
+            finally:
+                self.leases[self.task["id"]] = saved_lease
+
+            # Wrong review delivery binding.
+            self.fixture._seed_status(
+                self.config,
+                dict(self.task, delivery_binding=dict(self.task["delivery_binding"], head_sha=self.git("rev-parse", "HEAD^"))),
+            )
+            try:
+                self.refused("index_lock_review_binding_mismatch")
+            finally:
+                self.fixture._seed_status(self.config, self.task)
+
+            # Live processes holding lock, holding index, or cwd inside workspace.
+            for label, cwd, target in (
+                ("hold_lock", self.root, self.lock),
+                ("hold_index", self.root, self.index),
+                ("cwd_inside", self.workspace, None),
+            ):
+                code = (
+                    "f = open(sys.argv[1], 'rb'); print('ready', flush=True); sys.stdin.read()"
+                    if target is not None
+                    else "import sys; print('ready', flush=True); sys.stdin.read()"
+                )
+                with self.subTest(label), subprocess.Popen(
+                    [sys.executable, "-c", f"import sys; {code}", *([str(target.relative_to(cwd))] if target else [])],
+                    cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                ) as holder:
+                    try:
+                        self.assertEqual(holder.stdout.readline().strip(), "ready")
+                        self.refused("index_lock_in_use")
+                    finally:
+                        holder.communicate(timeout=5)
+
+            # Non-dumpable git process.
+            with self.subTest("nondumpable_git"), self.nondumpable(git=True):
+                self.refused("index_lock_process_view_unknown")
+
+            # In-progress git operation markers.
+            for marker, is_dir in (
+                ("MERGE_HEAD", False),
+                ("CHERRY_PICK_HEAD", False),
+                ("REVERT_HEAD", False),
+                ("rebase-merge", True),
+                ("index.lock.pid", False),
+            ):
+                path = self.index.parent / marker
+                if is_dir:
+                    path.mkdir()
+                else:
+                    path.write_text(self.head + "\n")
+                try:
+                    with self.subTest(marker=marker):
+                        self.refused("index_lock_git_operation_in_progress")
+                finally:
+                    if is_dir:
+                        path.rmdir()
+                    else:
+                        path.unlink()
+
+    def test_stale_zero_index_lock_refuses_non_clean_and_owner_dispatches(self):
+        info = self._setup_clean_zero_lock()
+        aged = self._aged_time_ns(info, 600)
+        with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+            # Scratch-only tree must remain refused.
+            scratch = self.workspace / ".orchestrator" / "reviews" / "note.md"
+            scratch.parent.mkdir(parents=True, exist_ok=True)
+            scratch.write_text("scratch note\n", encoding="utf-8")
+            try:
+                self.refused("index_lock_no_parent_split")
+                self.assertEqual(scratch.read_text(encoding="utf-8"), "scratch note\n")
+            finally:
+                scratch.unlink()
+
+            # core.filemode=false hiding chmod 0o755 must be caught by -c core.filemode=true.
+            self.git("config", "core.filemode", "false")
+            self.source.chmod(0o755)
+            try:
+                self.refused("index_lock_worktree_changed")
+            finally:
+                self.source.chmod(0o644)
+                self.git("config", "core.filemode", "true")
+
+            # Hidden index flags (--assume-unchanged / --skip-worktree).
+            for flag in ("--assume-unchanged", "--skip-worktree"):
+                with self.subTest(flag=flag):
+                    self.lock.unlink()
+                    self.git("read-tree", "HEAD")
+                    self.git("update-index", flag, ".gitignore")
+                    self.lock.touch()
+                    info = self.lock.lstat()
+                    try:
+                        with mock.patch.object(
+                            self.module.time, "time_ns", return_value=self._aged_time_ns(info, 600)
+                        ):
+                            self.refused("index_hidden_entries")
+                    finally:
+                        self.lock.unlink()
+                        self.git("update-index", f"--no-{flag.lstrip('-')}", ".gitignore")
+                        self.lock.touch()
+        info = self._setup_clean_zero_lock()
+        aged = self._aged_time_ns(info, 600)
+        with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+            # behind_base relation must remain refused.
+            ahead = self.git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "dev ahead")
+            self.git("update-ref", "refs/remotes/origin/dev", ahead)
+            try:
+                self.refused("index_lock_unsafe_base_relation")
+            finally:
+                self.git("update-ref", "refs/remotes/origin/dev", self.git("rev-parse", "HEAD^"))
+
+            # Owner / non-review dispatches must remain refused even with a stale 0-byte lock.
+            for reason in (
+                self.module.REASON_OWNED_IN_PROGRESS,
+                self.module.REASON_OWNED_READY,
+                self.module.REASON_OWNED_FINALIZE,
+            ):
+                with self.subTest(reason=reason):
+                    owner_task = dict(self.task, status="in_progress")
+                    self.fixture._seed_status(self.config, owner_task)
+                    prior_lease = dict(self.leases[self.task["id"]])
+                    lock_ino = self.lock.lstat().st_ino
+                    ok, error, request = self.fixture._prepare(
+                        self.config, self.state, owner_task, agent_id="codex",
+                        reason=reason, queue_event_id=f"evt-{reason}",
+                    )
+                    self.assertFalse(ok, error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                    self.assertEqual(self.lock.lstat().st_ino, lock_ino)
+            self.fixture._seed_status(self.config, self.task)
+
+            # Dirty submodule with stale 0-byte lock must remain refused.
+            self.lock.unlink()
+            sub_path = self._add_committed_submodule(self.root)
+            self.head = self.git("rev-parse", "HEAD")
+            self.task["delivery_binding"]["head_sha"] = self.head
+            self.task["delivery_binding"]["base_sha"] = self.git("rev-parse", "HEAD^")
+            self.fixture._seed_status(self.config, self.task)
+            self.state["queue"]["events"][self.event]["intent"]["metadata"]["task"] = self.task
+            info = self._setup_clean_zero_lock()
+            (sub_path / "a.txt").write_text("dirty submodule\n", encoding="utf-8")
+            with mock.patch.object(
+                self.module.time, "time_ns", return_value=self._aged_time_ns(info, 600)
+            ):
+                try:
+                    # --ignore-submodules=none classifies a dirty submodule as real dirt,
+                    # so stale-lock recovery is never entered and the lock stays refused.
+                    self.refused("index_lock_not_parent_split")
+                    self.assertEqual((sub_path / "a.txt").read_text(encoding="utf-8"), "dirty submodule\n")
+                finally:
+                    (sub_path / "a.txt").write_text("sub base\n", encoding="utf-8")
+
+    def test_stale_zero_index_lock_refuses_late_replacement_and_races(self):
+        real_check = self.module._check_index_users
+        real_auth = self.module._review_index_authority
+        real_unlink = Path.unlink
+
+        for change in (
+            "replace_lock_inode",
+            "write_lock_nonempty",
+            "lease_break",
+            "late_merge_head",
+            "late_task_status",
+            "late_worker",
+            "late_worktree_edit",
+            "late_head_move",
+            "authority_string_drift",
+            "replace_lock_during_final_auth",
+            "unlink_oserror",
+            "unlink_missing",
+        ):
+            with self.subTest(change=change):
+                info = self._setup_clean_zero_lock()
+                aged = self._aged_time_ns(info, 600)
+                calls = {"check": 0, "auth": 0}
+                replaced_ino = None
+
+                def inject_check(*args):
+                    nonlocal replaced_ino
+                    calls["check"] += 1
+                    leases = real_check(*args)
+                    if calls["check"] == 2:
+                        if change == "replace_lock_inode":
+                            repl = self.root / "lock-repl"
+                            repl.write_bytes(b"")
+                            repl.replace(self.lock)
+                            replaced_ino = self.lock.lstat().st_ino
+                        elif change == "write_lock_nonempty":
+                            self.lock.write_bytes(b"late writer")
+                        elif change == "lease_break":
+                            with self.assertRaises(BlockingIOError):
+                                os.close(os.open(self.lock, os.O_RDONLY | os.O_NONBLOCK))
+                        elif change == "late_merge_head":
+                            (self.index.parent / "MERGE_HEAD").write_text(self.head + "\n")
+                    return leases
+
+                def inject_auth(*args, **kwargs):
+                    calls["auth"] += 1
+                    if calls["auth"] == 2:
+                        if change == "late_task_status":
+                            self.fixture._seed_status(self.config, dict(self.task, status="in_progress"))
+                        elif change == "late_worker":
+                            self.state["workers"]["late-w"] = {
+                                "task_id": self.task["id"], "status": "running",
+                            }
+                        elif change == "late_worktree_edit":
+                            self.source.write_bytes(b"late edit\n")
+                        elif change == "late_head_move":
+                            self.git("update-ref", "HEAD", "HEAD^")
+                    result = real_auth(*args, **kwargs)
+                    if change == "authority_string_drift" and calls["auth"] == 2:
+                        return result + "-drifted"
+                    if change == "replace_lock_during_final_auth" and calls["auth"] == 4:
+                        repl = self.root / "lock-repl-auth"
+                        repl.write_bytes(b"")
+                        repl.replace(self.lock)
+                        nonlocal replaced_ino
+                        replaced_ino = self.lock.lstat().st_ino
+                    return result
+
+                def inject_unlink(path, *args, **kwargs):
+                    if path == self.lock and change == "unlink_oserror":
+                        raise OSError("injected unlink failure")
+                    if path == self.lock and change == "unlink_missing":
+                        raise FileNotFoundError("lock vanished")
+                    return real_unlink(path, *args, **kwargs)
+
+                expected = {
+                    "replace_lock_inode": "index_lock_identity_changed",
+                    "write_lock_nonempty": "index_lock_identity_changed",
+                    "lease_break": "index_lock_in_use: lease break requested",
+                    "late_merge_head": "index_lock_git_operation_in_progress",
+                    "late_task_status": "index_lock_review_binding_mismatch",
+                    "late_worker": "index_lock_active_lease",
+                    "late_worktree_edit": "index_lock_worktree_changed",
+                    "late_head_move": "index_lock_candidate_changed",
+                    "authority_string_drift": "index_lock_authority_changed",
+                    "replace_lock_during_final_auth": "index_lock_identity_changed",
+                    "unlink_oserror": "index_lock_release_failed",
+                    "unlink_missing": "index_lock_release_failed",
+                }[change]
+
+                prior_lease = dict(self.leases[self.task["id"]])
+                try:
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                            mock.patch.object(self.module, "_check_index_users", inject_check), \
+                            mock.patch.object(self.module, "_review_index_authority", inject_auth), \
+                            mock.patch.object(Path, "unlink", inject_unlink):
+                        ok, error, request = self.prepare()
+                    self.assertFalse(ok, error)
+                    self.assertIn(expected, error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                    self.assertTrue(self.lock.exists())
+                    if change in ("replace_lock_inode", "replace_lock_during_final_auth"):
+                        self.assertEqual(self.lock.lstat().st_ino, replaced_ino)
+                    if change == "write_lock_nonempty":
+                        self.assertEqual(self.lock.read_bytes(), b"late writer")
+                finally:
+                    # Clean up injected side effects before next subtest.
+                    (self.index.parent / "MERGE_HEAD").unlink(missing_ok=True)
+                    self.state["workers"].pop("late-w", None)
+                    self.fixture._seed_status(self.config, self.task)
+                    self.source.write_bytes(b"candidate\n")
+                    if self.git("rev-parse", "HEAD") != self.head:
+                        self.git("update-ref", "HEAD", self.head)
+
 
 class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
     """Exercise archive revalidation through the real canonical handoff."""

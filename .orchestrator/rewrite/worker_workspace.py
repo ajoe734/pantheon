@@ -23,6 +23,7 @@ import fcntl
 import json
 import copy
 import hashlib
+import math
 import os
 import re
 import shutil
@@ -1462,6 +1463,110 @@ def _check_index_operation(gitdir: Path) -> None:
         raise RuntimeError(f"index_lock_git_operation_in_progress: {marker}")
 
 
+_STALE_ZERO_INDEX_LOCK_MIN_AGE_SECONDS = 300
+
+
+def _is_stale_zero_index_lock(
+    lock_id: tuple[int, ...],
+    *,
+    min_age_seconds: float = _STALE_ZERO_INDEX_LOCK_MIN_AGE_SECONDS,
+) -> bool:
+    """True only for a regular 0-byte lock whose mtime and ctime both aged past min_age_seconds."""
+    try:
+        invalid_age = (
+            isinstance(min_age_seconds, bool)
+            or not isinstance(min_age_seconds, (int, float))
+            or not math.isfinite(min_age_seconds)
+            or min_age_seconds <= 0
+            or not math.isfinite(min_age_seconds * 1_000_000_000)
+        )
+    except OverflowError:
+        invalid_age = True
+    if invalid_age:
+        raise RuntimeError("index_lock_invalid_stale_age")
+    if lock_id[2] != 0:
+        return False
+    latest_ns = max(lock_id[3], lock_id[4])
+    if latest_ns <= 0:
+        return False
+    now_ns = time.time_ns()
+    min_age_ns = math.ceil(min_age_seconds * 1_000_000_000)
+    return now_ns >= latest_ns and (now_ns - latest_ns) >= min_age_ns
+
+
+def _recover_stale_zero_index_lock(
+    worktree_path: Path,
+    *,
+    index: Path,
+    head: str,
+    authorize: Callable[[str], str] | None,
+    lock_id: tuple[int, ...],
+    index_id: tuple[int, ...],
+    min_age_seconds: float = _STALE_ZERO_INDEX_LOCK_MIN_AGE_SECONDS,
+) -> str:
+    """Remove a confirmed-stale 0-byte index.lock on a clean authorized review worktree."""
+    if not authorize:
+        raise RuntimeError("index_lock_missing_authority")
+    if lock_id[2] != 0:
+        raise RuntimeError("index_lock_nonempty")
+    if not _is_stale_zero_index_lock(lock_id, min_age_seconds=min_age_seconds):
+        raise RuntimeError("index_lock_not_stale")
+    lock = index.with_name("index.lock")
+
+    def check_clean_state() -> None:
+        if (
+            Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()) != index.parent
+            or _index_git(worktree_path, "rev-parse", "HEAD").strip() != head
+        ):
+            raise RuntimeError("index_lock_candidate_changed")
+        _check_visible_index(worktree_path)
+        if _index_git(worktree_path, "ls-files", "-u"):
+            raise RuntimeError("unmerged_index")
+        if not _index_matches_parent(worktree_path, head):
+            raise RuntimeError("index_lock_index_not_head")
+        if _index_git(
+            worktree_path, "-c", "core.filemode=true", "status", "--porcelain",
+            "--ignore-submodules=none", "--untracked-files=all",
+        ):
+            raise RuntimeError("index_lock_worktree_changed")
+        _check_index_operation(index.parent)
+
+    authority = authorize(head)
+    with ExitStack() as guards:
+        _check_index_users(worktree_path, index, guards)
+    check_clean_state()
+    if _index_identity(index) != index_id or _index_identity(lock) != lock_id:
+        raise RuntimeError("index_lock_identity_changed")
+    if authorize(head) != authority:
+        raise RuntimeError("index_lock_authority_changed")
+    with ExitStack() as guards:
+        check_clean_state()
+        if authorize(head) != authority:
+            raise RuntimeError("index_lock_authority_changed")
+        leases = _check_index_users(worktree_path, index, guards)
+        if authorize(head) != authority:
+            raise RuntimeError("index_lock_authority_changed")
+        _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
+        _check_index_operation(index.parent)
+        if _index_identity(index) != index_id or _index_identity(lock) != lock_id:
+            raise RuntimeError("index_lock_identity_changed")
+        if (
+            not os.path.samestat(os.fstat(leases[0]), lock.lstat())
+            or not os.path.samestat(os.fstat(leases[1]), index.lstat())
+        ):
+            raise RuntimeError("index_lock_identity_changed")
+        if not _is_stale_zero_index_lock(lock_id, min_age_seconds=min_age_seconds):
+            raise RuntimeError("index_lock_not_stale")
+        if any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leases):
+            raise RuntimeError("index_lock_in_use: lease break requested")
+        try:
+            lock.unlink()
+        except OSError as exc:
+            raise RuntimeError(f"index_lock_release_failed: {exc}") from exc
+    _fsync_directory(index.parent)
+    return "stale_zero_index_lock_removed"
+
+
 def _restore_reused_index_split(
     worktree_path: Path, paths: list[str], *, index: Path, head: str,
     authorize: Callable[[str], str] | None, archive_root: Path | None,
@@ -1704,6 +1809,7 @@ def _refresh_reused_worker_worktree(
     archive_root: Path | None = None,
     check_unlocked_split: Callable[[], None] | None = None,
     allow_index_split_repair: bool = True,
+    stale_lock_min_age_seconds: float = _STALE_ZERO_INDEX_LOCK_MIN_AGE_SECONDS,
     before_merge: Callable[[], str | None] | None = None,
     read_declared: Callable[[], list[str] | None] | None = None,
 ) -> tuple[bool, str]:
@@ -1751,7 +1857,31 @@ def _refresh_reused_worker_worktree(
 
         classification, scratch_paths = status()
         if lock_id and classification != "real":
-            return False, "index_lock_no_parent_split"
+            if classification != "clean" or not allow_index_split_repair:
+                return False, "index_lock_no_parent_split"
+            if not _is_stale_zero_index_lock(
+                lock_id, min_age_seconds=stale_lock_min_age_seconds,
+            ):
+                return False, "index_lock_no_parent_split: lock_not_stale"
+            index_id = _index_identity(index)
+            head = _index_git(worktree_path, "rev-parse", "HEAD").strip()
+            lock_status = _recover_stale_zero_index_lock(
+                worktree_path,
+                index=index,
+                head=head,
+                authorize=authorize_index_lock,
+                lock_id=lock_id,
+                index_id=index_id,
+                min_age_seconds=stale_lock_min_age_seconds,
+            )
+            classification, _ = status()
+            if (
+                os.path.lexists(lock)
+                or classification != "clean"
+                or _index_git(worktree_path, "rev-parse", "HEAD").strip() != head
+            ):
+                return False, "index_lock_postcondition_failed"
+            return True, lock_status
         if classification == "real":
             if not allow_index_split_repair:
                 return False, "skipped_dirty_worktree"
