@@ -521,13 +521,25 @@ def test_native_spawn_snapshot_requires_same_run_description_and_approved_child(
     assert _delegations(broker, ref) == []
     if case == "verified":
         assert [entry["capability_id"] for entry in result["effective"]] == ["sessions_spawn"]
-        assert result["effective"][0]["approved_child_agent_id"] == CHILD_AGENT
+        entry = result["effective"][0]
+        assert entry["approved_child_agent_id"] == CHILD_AGENT
+        assert entry["cost"] == "1 child slot while active. Provider price and quota unknown."
+        assert entry["quota"] == {
+            "parent_call_limit": 80, "parent_calls_remaining": 79,
+            "max_concurrent_children": 2, "available_child_slots": 2,
+            "child_max_broker_calls": 8, "child_run_ttl_seconds": 300,
+        }
         assert result["schema_lookup"]["schema"] == schema
         assert result["schema_lookup"]["server_id"] == "openclaw-gateway-core"
     else:
         assert result["effective"] == []
         assert result["schema_lookup"]["schema"] == "unknown"
         assert all(not row["invocable"] for row in result["unknown_or_degraded"])
+        assert "approved_child_agent_id" not in json.dumps(result)
+        assert "parent_calls_remaining" not in json.dumps(result)
+        for row in result["unknown_or_degraded"]:
+            if row["capability_id"] == "sessions_spawn":
+                assert row["cost"] == row["quota"] == "unknown"
 
 
 def test_wrapped_spawn_reserves_correlates_and_returns_once(tmp_path):
