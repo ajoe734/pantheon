@@ -70,6 +70,7 @@ jobs:
           cd "$1"
           # Missing SHAs must use the verifier's compare fallback, never a lazy fetch.
           git config --remove-section remote.origin
+          [[ "$(git rev-parse --is-shallow-repository)" == false ]]
           commits="$(git rev-list --count refs/heads/dev)"
           bytes="$(du -sb . | cut -f1)"
           (( commits > 0 && bytes > 0 && bytes <= 64 * 1024 * 1024 ))
