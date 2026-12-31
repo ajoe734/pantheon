@@ -3852,6 +3852,28 @@ class PersonaToolBroker:
         return self._store.run_record(run_ref, now=self._clock())
 
     # -- read-only research child delegation, announce & restart once-only recovery --
+    def _check_spawn_expiry(self, owner: Mapping[str, Any]) -> None:
+        if owner.get("expires_at"):
+            try:
+                expiry = datetime.fromisoformat(str(owner["expires_at"]).replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise BrokerRefusal(403, "capability_expired") from exc
+            if expiry.tzinfo is None or expiry.timestamp() <= self._clock():
+                raise BrokerRefusal(403, "capability_expired")
+
+    def _spawn_parent_budget(self, run_ref: str, *, pending_snapshot: bool = False) -> tuple[int, int]:
+        limits = self.config.limits or DEFAULT_RUN_LIMITS
+        limit = sum(int(n) for n in limits.values())
+        # A successful snapshot is recorded after projection. Native authorizations
+        # and delegation markers do not consume a parent broker call.
+        remaining = limit - self._store.count_calls_for_run(run_ref) - int(pending_snapshot)
+        if remaining <= 0:
+            raise BrokerRefusal(429, "run_call_limit_exceeded", "parent run call budget exhausted")
+        return limit, remaining
+
+    def _child_run_ttl(self, deadline: int) -> float:
+        return max(60.0, min(float(self.config.run_ttl_seconds), float(deadline)))
+
     def _active_child_count(self, parent_run_ref: str) -> int:
         events = self._store.list_child_events_for_run(parent_run_ref)
         delegated: set[str] = set()
@@ -4475,10 +4497,8 @@ class PersonaToolBroker:
         else:
             inter = updated.get("intersection") if isinstance(updated.get("intersection"), Mapping) else {}
             raw_deadline = inter.get("deadline_seconds")
-            child_ttl = (
-                min(float(self.config.run_ttl_seconds), float(raw_deadline))
-                if type(raw_deadline) is int and raw_deadline >= 1
-                else float(self.config.run_ttl_seconds)
+            child_ttl = self._child_run_ttl(
+                raw_deadline if type(raw_deadline) is int and raw_deadline >= 1 else self.config.run_ttl_seconds
             )
             child_broker_run_ref = "ptr-" + uuid.uuid4().hex
             self._store.register(
@@ -4486,7 +4506,7 @@ class PersonaToolBroker:
                 clean_child_agent,
                 PURPOSE_RESEARCH_CHILD,
                 clean_child_sk,
-                now + max(60.0, child_ttl),
+                now + child_ttl,
                 now,
                 tenant_id=parent_tenant,
                 snapshot_id=parent_snapshot_id,
@@ -5247,8 +5267,14 @@ class PersonaToolBroker:
                     or spawn_params.get("childAgentId") or spawn_params.get("child_agent_id")
                     or spawn_params.get("agent") or ""
                 ).strip()
+                if prefetched_owner_data is not None:
+                    self._check_spawn_expiry(prefetched_owner_data)
+                    if clean_tool_call_id.startswith(_TOOL_SEARCH_CALL_PREFIX) and "tool_call" not in owner_eff_tools:
+                        raise BrokerRefusal(403, "tool_not_authorized_by_owner")
                 if not target_agent_id:
                     raise BrokerRefusal(403, "spawn_target_not_approved_research_child", "target agentId/agent_id required")
+                if "allowed_child_agents" in agent and agent["allowed_child_agents"] != [target_agent_id]:
+                    raise BrokerRefusal(403, "spawn_target_not_approved_research_child")
                 try:
                     target_agent = self.resolve_agent(target_agent_id)
                 except BrokerRefusal as exc:
@@ -5324,18 +5350,13 @@ class PersonaToolBroker:
                     "deadline_seconds",
                     budget.get("deadlineSeconds", spawn_params.get("deadline_seconds", spawn_params.get("deadlineSeconds"))),
                 )
-                effective_limits = self.config.limits if isinstance(self.config.limits, Mapping) and self.config.limits else DEFAULT_RUN_LIMITS
-                parent_total_budget = max(1, sum(int(v) for v in effective_limits.values()))
-                parent_used_calls = self._store.count_calls_for_run(run["run_ref"])
-                parent_remaining = parent_total_budget - parent_used_calls
-                if parent_remaining <= 0:
-                    raise BrokerRefusal(429, "run_call_limit_exceeded", "parent run call budget exhausted")
+                _, parent_remaining = self._spawn_parent_budget(run["run_ref"])
                 child_intersection = compute_research_child_intersection(
                     parent_profile=agent["profile"],
                     child_profile=target_agent["profile"],
                     parent_tenant=parent_tenant,
                     child_tenant=target_tenant,
-                    parent_remaining_calls=min(parent_remaining, DEFAULT_CHILD_MAX_CALLS),
+                    parent_remaining_calls=parent_remaining,
                     parent_effective_tools=owner_eff_tools,
                     requested_tools=req_tools,
                     requested_max_calls=raw_max_calls if type(raw_max_calls) is int else None,
@@ -8162,7 +8183,9 @@ class PersonaToolBroker:
             "version": version,
             "server_id": server_id,
             "schema_digest": schema_digest,
-            "cost": _sanitize_data_text(gw.get("cost") or "unknown", max_chars=80) or "unknown",
+            "cost": "unknown" if tool_name == "sessions_spawn" else (
+                _sanitize_data_text(gw.get("cost") or "unknown", max_chars=80) or "unknown"
+            ),
             "quota": quota,
             "schema_ref": schema_ref,
             "category": category,
@@ -8311,13 +8334,7 @@ class PersonaToolBroker:
             raise BrokerRefusal(403, "daily_cycle_not_authorized")
         _, _, tools = self._verify_daily_cycle_owner_payload(
             persona_id, owner, expected_snapshot_id=run["snapshot_id"], required_tool="sessions_spawn")
-        if owner.get("expires_at"):
-            try:
-                expiry = datetime.fromisoformat(str(owner["expires_at"]).replace("Z", "+00:00"))
-            except ValueError as exc:
-                raise BrokerRefusal(403, "capability_expired") from exc
-            if expiry.tzinfo is None or expiry.timestamp() <= self._clock():
-                raise BrokerRefusal(403, "capability_expired")
+        self._check_spawn_expiry(owner)
         if not {"tool_call", "tool_describe"} <= tools or any(
             not self._profile_allows(agent["profile"], name) for name in ("tool_call", "tool_describe")
         ):
@@ -8332,15 +8349,12 @@ class PersonaToolBroker:
         if (child["profile_scope"] != PURPOSE_RESEARCH_CHILD or child.get("parent_persona_id") != persona_id
                 or child.get("tenant_id") != tenant):
             raise BrokerRefusal(403, "spawn_target_not_approved_research_child")
-        limits = self.config.limits or DEFAULT_RUN_LIMITS
-        # This snapshot itself will be recorded before the next authorization.
-        remaining = sum(int(n) for n in limits.values()) - self._store.count_calls_for_run(run["run_ref"]) - 1
-        if remaining <= 0:
-            raise BrokerRefusal(429, "run_call_limit_exceeded")
-        compute_research_child_intersection(
+        limit, remaining = self._spawn_parent_budget(run["run_ref"], pending_snapshot=True)
+        active = self._active_child_count(run["run_ref"])
+        intersection = compute_research_child_intersection(
             parent_profile=agent["profile"], child_profile=child["profile"],
             parent_tenant=tenant, child_tenant=child["tenant_id"], parent_effective_tools=tools,
-            parent_remaining_calls=remaining, active_children=self._active_child_count(run["run_ref"]),
+            parent_remaining_calls=remaining, active_children=active,
         )
         # A directory digest alone cannot prove the actual parameters of a hidden tool.
         if not isinstance(observation, Mapping):
@@ -8365,8 +8379,18 @@ class PersonaToolBroker:
         if (observation.get("schema_digest") != digest or gw.get("schema_digest") not in (None, "", "unknown", digest)
                 or (gw.get("schema") is not None and gw["schema"] != schema)):
             raise BrokerRefusal(403, "schema_digest_mismatch")
+        slots = intersection["max_concurrent_children"]
+        quota = {
+            "parent_call_limit": limit,
+            "parent_calls_remaining": remaining,
+            "max_concurrent_children": slots,
+            "available_child_slots": slots - active,
+            "child_max_broker_calls": intersection["max_calls"],
+            "child_run_ttl_seconds": int(self._child_run_ttl(intersection["deadline_seconds"])),
+        }
         return {**gw, "schema_digest": digest, "schema": schema, "schema_provenance": "tool_describe_observed",
-                "input_type": "object{agentId:string,task:string}", "approved_child_agent_id": child_id}
+                "input_type": "object{agentId:string,task:string}", "approved_child_agent_id": child_id,
+                "quota": quota}
 
     def _capability_snapshot(
         self,
@@ -8880,7 +8904,10 @@ class PersonaToolBroker:
                     run_ref=str(run["run_ref"]),
                 )
                 if tool_name == "sessions_spawn":
+                    # Only publish the broker preview after the remaining owner pin checks.
                     entry["approved_child_agent_id"] = gw_entry["approved_child_agent_id"]
+                    entry["cost"] = "1 child slot while active. Provider price and quota unknown."
+                    entry["quota"] = gw_entry["quota"]
                 effective_items.append(entry)
                 _index_schema(entry, summary)
             # Tools present in the bound historical snapshot that current owner authority

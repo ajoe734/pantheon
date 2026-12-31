@@ -39,6 +39,37 @@ How to use it:
   `Service suites` failed only as the aggregate of its skipped legs; the next
   push `bc2f3e02a` passed both. Merge register PRs with a merge commit, not a
   squash.
+  Hosted on 2026-12-31 12:08Z (read-only by `f4c32790`) is backend
+  `36ca5c4c7` with frontend `9aca629d1` from Root
+  [52950934142](https://github.com/ajoe734/pantheon/actions/runs/52950934142)
+  (Deploy 10:48:53Z to 11:33:20Z; Admit and switch 11:33:26Z to 11:43:14Z;
+  verdict 11:43:20Z to 11:55:26Z): `accepted`, 18 checks passed, none failed
+  and 3 skipped. `/bff/version` and `/deployment.json` `bffCommit` are both
+  `36ca5c4c7`. All 59 services are running with none unhealthy; 54 were
+  recreated by this Root, the 5 left are third-party infrastructure, and the
+  labelled ones show `36ca5c4c7` (13) and `2d2ddc43d` (1). The release adds
+  only supervisor tooling (#9605, #9601, #9603) to `383dc342a`. Of the seven
+  Roots after 52836377534, six were `accepted` with 18 passed and 3 skipped:
+  52847510742 (`b4db13bc7`), 52874471741 (`6db0b4286`), 52883082567
+  (`d0342a462`), 52892763111 (`4d9779aeb`), 52913564215 (`57f050934`, the
+  first with #9593) and 52933886212 (`383dc342a` with frontend `9aca629d1`,
+  the first with #9600). 52903116833 (`846e94fed`, verdict 05:45:51Z) was
+  `deployed, not accepted` on `check:management-cross-page-invariants`
+  `ranking_evidence`, recorded with its task in the cross-page row. The same
+  check failed in the window after the 05:30Z close on all three weekdays:
+  Root 52451323762 at 12-29 06:09:07Z (`a17e0b5e5`) and Root 52685981233 at
+  12-30 06:19:57Z (`95402742e`), both on `pnl` and `ranking_evidence` and
+  both on releases without #9491 (merged 12-30 06:10Z), which fixed that
+  cause; the 12-31 failure is the header-only tenant check that #9491 added,
+  fixed by #9600 (`deployed` in `383dc342a`). Later verdicts on each of those
+  days passed the check. Not recorded before: Root 52465123853 (12-29
+  07:35:55Z, `9ef4a4649`) was `deployed, not accepted` on
+  `probe:paper-ledger-carry-across-bindings`
+  (`paper_account_ledger_audit_failed`; the probe prints only the code, and
+  the acceptance tests raise it for an ambiguous binding catalog such as a
+  `pending_pause` sibling or two paused bindings). The cause was not read; it
+  has not recurred in the 19 verdicts read since. It is an instance of the
+  binding-replacement class row (persona-loop owner `77b586b6`).
   Hosted on 2026-12-30 21:48Z (read-only by `f4c32790`) is backend
   `d0f985227` with frontend `dae91b8f6` from Root
   [52836377534](https://github.com/ajoe734/pantheon/actions/runs/52836377534)
