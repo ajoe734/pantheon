@@ -6056,6 +6056,189 @@ def test_summary_cli_requires_explicit_broker_completion_proof_for_skipped_lease
         assert "trade_date=2026-12-18" in ok_rendered
 
 
+def test_lease_outcome_receipt_schema_sanitization_cap_and_evaluate(tmp_path: Path):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    sentinel = "secret_token_sentinel_xyz"
+    now = datetime(2026, 12, 30, 16, 7, 56, tzinfo=timezone.utc)
+    base_run = summary._build_current_run_identity(
+        repository="ajoe734/pantheon",
+        run_id="52782647346",
+        run_attempt="1",
+        run_url="https://github.com/ajoe734/pantheon/actions/runs/52782647346",
+        lease_owner="pantheon:ajoe734/pantheon:52782647346:1",
+    )
+
+    # 1. All 6 closed-schema receipt variants validate and stay well within LEASE_OUTCOME_MAX_BYTES (4096).
+    variants = [
+        (
+            "active_deploy",
+            "not_run",
+            "lease_blocked_by_active_deploy",
+            75,
+            summary._build_active_deploy_blocker(
+                {
+                    "id": "52780879579",
+                    "status": "in_progress",
+                    "html_url": "https://github.com/ajoe734/pantheon/actions/runs/52780879579",
+                },
+                repository="ajoe734/pantheon",
+                workflow="nonprod-deploy.yml",
+            ),
+        ),
+        (
+            "busy_verified",
+            "not_run",
+            "lease_busy",
+            75,
+            summary._parse_lease_busy_holder(
+                "environment lease busy: dev environment is leased by "
+                "pantheon:ajoe734/pantheon:52780879579:1 (deployment) until 2026-12-30T16:30:00Z"
+            ),
+        ),
+        (
+            "busy_cas_owner",
+            "not_run",
+            "lease_busy",
+            75,
+            summary._parse_lease_busy_holder(
+                "environment lease busy: dev environment lease CAS remained contended; "
+                "last owner=pantheon:ajoe734/pantheon:52780879579:2"
+            ),
+        ),
+        (
+            "busy_cas_no_owner",
+            "not_run",
+            "lease_busy",
+            75,
+            summary._parse_lease_busy_holder(
+                f"dev environment lease CAS remained contended {sentinel}"
+            ),
+        ),
+        (
+            "busy_unparsed_redacted",
+            "not_run",
+            "lease_busy",
+            75,
+            summary._parse_lease_busy_holder(
+                f"weird stderr FINMIND_API_TOKEN={sentinel}"
+            ),
+        ),
+        (
+            "wait_budget",
+            "not_run",
+            "lease_wait_budget_exceeded",
+            75,
+            {"kind": "wait_budget_exceeded"},
+        ),
+        (
+            "broker_window_closed",
+            "not_run",
+            "broker_window_closed",
+            75,
+            {"kind": "broker_window_closed"},
+        ),
+        (
+            "deploy_read_error",
+            "failed",
+            "deploy_run_state_read_failed",
+            75,
+            {"kind": "deploy_run_state_read_error", "error_kind": "http_status", "http_status": 500, "deploy_workflow": "nonprod-deploy.yml"},
+        ),
+        (
+            "lease_cli_error",
+            "failed",
+            "lease_cli_error",
+            2,
+            {"kind": "lease_cli_error", "cli_exit_code": 2},
+        ),
+    ]
+    for name, status, reason, exit_code, blocker in variants:
+        payload = summary.build_lease_outcome_payload(
+            status=status,
+            reason=reason,
+            exit_code=exit_code,
+            recorded_at=now,
+            schedule="0 8 * * 1-5",
+            wait_seconds_budget=1800,
+            poll_seconds=60,
+            elapsed_wait_seconds=1800 if status == "not_run" else 0,
+            poll_count=31 if status == "not_run" else 1,
+            sleep_count=30 if status == "not_run" else 0,
+            acquire_attempts=31 if name.startswith("busy") else 0,
+            current_run=base_run,
+            blocker=blocker,
+        )
+        out_path = tmp_path / f"{name}.json"
+        written = summary.write_lease_outcome(out_path, payload)
+        assert written <= summary.LEASE_OUTCOME_MAX_BYTES
+        text = out_path.read_text(encoding="utf-8")
+        assert sentinel not in text
+        validated = summary.validate_lease_outcome_payload(json.loads(text))
+        assert validated is not None
+        assert validated["status"] == status
+        assert validated["reason"] == reason
+        if name == "busy_cas_owner":
+            assert validated["blocker"]["holder_verified"] is True
+            assert validated["blocker"]["cas_contended"] is True
+            assert validated["blocker"]["holder_run_id"] == "52780879579"
+        if name in ("busy_cas_no_owner", "busy_unparsed_redacted"):
+            assert validated["blocker"]["holder_verified"] is False
+
+    # 2. Oversized receipt is rejected by write_lease_outcome.
+    oversized = summary.build_lease_outcome_payload(
+        status="not_run",
+        reason="lease_wait_budget_exceeded",
+        exit_code=75,
+        recorded_at=now,
+        schedule="",
+        wait_seconds_budget=1800,
+        poll_seconds=60,
+        elapsed_wait_seconds=1800,
+        poll_count=31,
+        sleep_count=30,
+        acquire_attempts=0,
+        current_run=base_run,
+        blocker={"kind": "wait_budget_exceeded", "pad": "x" * 5000},
+    )
+    with pytest.raises(ValueError, match="lease_outcome_exceeds_max_bytes"):
+        summary.write_lease_outcome(tmp_path / "too-big.json", oversized)
+
+    # 3. evaluate() honors valid not_run/failed lease receipts and rejects forged completed receipts.
+    eval_dir = tmp_path / "eval_not_run"
+    eval_dir.mkdir()
+    not_run_payload = json.loads((tmp_path / "active_deploy.json").read_text(encoding="utf-8"))
+    summary.write_lease_outcome(eval_dir / "tw-refresh-outcome.json", not_run_payload)
+    rows_nr, fail_nr = summary.evaluate(
+        {"lease": "failure", "refresh": "skipped", "steady_check": "skipped"},
+        eval_dir,
+    )
+    assert fail_nr
+    assert any(r["name"] == "refresh_execution" and r["status"] == "not_run" and "52780879579" in r["reason"] for r in rows_nr)
+
+    eval_fail_dir = tmp_path / "eval_failed"
+    eval_fail_dir.mkdir()
+    read_fail_payload = json.loads((tmp_path / "deploy_read_error.json").read_text(encoding="utf-8"))
+    summary.write_lease_outcome(eval_fail_dir / "tw-refresh-outcome.json", read_fail_payload)
+    rows_rf, fail_rf = summary.evaluate(
+        {"lease": "failure", "refresh": "skipped", "steady_check": "skipped"},
+        eval_fail_dir,
+    )
+    assert fail_rf
+    assert any(r["name"] == "refresh_execution" and r["status"] == "failed" and "http_status=500" in r["reason"] for r in rows_rf)
+
+    eval_forged_dir = tmp_path / "eval_forged"
+    eval_forged_dir.mkdir()
+    (eval_forged_dir / "tw-refresh-outcome.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+    rows_fg, fail_fg = summary.evaluate(
+        {"lease": "failure", "refresh": "skipped", "steady_check": "skipped"},
+        eval_forged_dir,
+    )
+    assert fail_fg
+    assert any(r["name"] == "Acquire shared dev environment lease" and "lease not acquired" in r["reason"] for r in rows_fg)
+    assert any(r["name"] == "refresh_execution" and r["status"] == "not_run" for r in rows_fg)
+
+
 def _deploy_script_real_preflight_without_readback(tmp_path: Path) -> Path:
     """Copy of deploy_nonprod_vm.sh keeping REAL preflight & binding, skipping only post-run readback."""
     scripts = tmp_path / "scripts-real-preflight"

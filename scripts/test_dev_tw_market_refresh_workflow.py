@@ -781,13 +781,27 @@ def test_summary_step_is_last_always_and_keeps_continue_on_error() -> None:
     steps = _steps()
     final = steps[-1]
     assert "Summarize refresh outcomes" in final["name"]
-    assert final["if"] == "${{ always() && steps.lease.outcome == 'success' }}"
+    expected_if = "${{ always() && (steps.lease.outcome == 'success' || steps.lease.outcome == 'failure') }}"
+    assert final["if"] == expected_if
     assert "tw_refresh_outcome_summary.py" in final["run"]
+    assert final["env"]["LEASE_OUTCOME"] == "${{ steps.lease.outcome }}"
     assert "ssh" not in final["run"].lower() and "deploy_nonprod_vm" not in final["run"]
     for name in ("TAIFEX contract refresh", "FinMind broker branch refresh", "FinMind fundamentals refresh"):
         assert _step(name)["continue-on-error"] is True
     upload = next(i for i, s in enumerate(steps) if "Upload refresh outcome" in s.get("name", ""))
+    assert steps[upload]["if"] == expected_if
     assert upload < len(steps) - 1
+    for step_id in ("heartbeat", "plan", "rearm", "steady_check"):
+        assert _step_by_id(step_id)["if"].endswith("steps.lease.outcome == 'success' }}")
+    assert _step("Stop heartbeat and release lease")["if"] == "${{ always() && steps.lease.outcome == 'success' }}"
+    for step in steps:
+        if str(step.get("name", "")).startswith("Execute "):
+            cond = str(step.get("if") or "")
+            assert "always()" not in cond and "failure()" not in cond
+
+
+def _step_by_id(step_id: str) -> dict[str, Any]:
+    return next(s for s in _steps() if s.get("id") == step_id)
 
 
 # --- TW-REFRESH-STEADY-CHECK-AFTER-LEASE-QUARANTINE-20261119 -----------------
@@ -2508,6 +2522,65 @@ def test_non_broker_lease_timeout_writes_nothing_does_not_claim_freshness_and_co
     assert "all statuses passing" not in summary1
     assert "completed" not in summary1
 
+    outcome_file1 = run1_dir / "runner_temp" / "tw-refresh-outcome.json"
+    assert outcome_file1.is_file()
+    raw_bytes1 = outcome_file1.read_bytes()
+    assert len(raw_bytes1) <= 4096
+    receipt1 = json.loads(raw_bytes1.decode("utf-8"))
+    assert receipt1["schema_version"] == "tw_refresh_lease_outcome.v1"
+    assert receipt1["outcome_kind"] == "lease_admission"
+    assert receipt1["status"] == "not_run"
+    assert receipt1["exit_code"] == 75
+    assert receipt1["lease_acquired"] is False
+    assert receipt1["data_written"] is False
+    assert receipt1["source_freshness_verified"] is False
+    assert receipt1["current_run"]["run_id"] == "46770364252"
+    assert receipt1["current_run"]["run_attempt"] == "1"
+    if blocker_kind == "active_deploy":
+        assert receipt1["reason"] == "lease_blocked_by_active_deploy"
+        assert receipt1["blocker"]["deploy_run_id"] == "50303849844"
+        assert receipt1["blocker"]["deploy_run_url"] == root_url
+        assert receipt1["blocker"]["deploy_run_status"] == "in_progress"
+    else:
+        assert receipt1["reason"] == "lease_busy"
+        assert receipt1["blocker"]["holder_verified"] is True
+        assert receipt1["blocker"]["holder_owner"] == holder
+        assert receipt1["blocker"]["holder_mode"] == "deployment"
+        assert receipt1["blocker"]["holder_expires_at"] == "2026-12-18T15:10:00Z"
+
+    # Run the real Summarize refresh outcomes step with LEASE_OUTCOME=failure and all downstream steps skipped.
+    summary_step = _step("Summarize refresh outcomes")
+    sum1_file = run1_dir / "job_summary_after_lease_fail.md"
+    sum1_proc = _run(
+        summary_step["run"],
+        run1_dir,
+        {
+            **os.environ,
+            "OUTCOMES_DIR": str(run1_dir / "runner_temp"),
+            "GITHUB_STEP_SUMMARY": str(sum1_file),
+            "LEASE_OUTCOME": "failure",
+            "TAIFEX_REFRESH_OUTCOME": "skipped",
+            "FINMIND_REFRESH_OUTCOME": "skipped",
+            "REFRESH_OUTCOME": "skipped",
+            "CHIP_REFRESH_OUTCOME": "skipped",
+            "FUNDAMENTALS_REFRESH_OUTCOME": "skipped",
+            "STEADY_CHECK_OUTCOME": "skipped",
+            "BROKER_WINDOW_OPEN": "",
+            "BROKER_PREFLIGHT_COMPLETE": "",
+            "SCHEDULE": "0 7 * * 1-5" if blocker_kind == "active_deploy" else "0 8 * * 1-5",
+        },
+    )
+    assert sum1_proc.returncode == 1
+    sum1_table = sum1_file.read_text(encoding="utf-8")
+    assert "**Result: FAILED**" in sum1_table
+    assert "**Result: all statuses passing**" not in sum1_table
+    assert "| refresh_execution | check | not_run |" in sum1_table
+    assert "no data written, source freshness unverified" in sum1_table
+    assert receipt1["reason"] in sum1_table
+    assert ("50303849844" if blocker_kind == "active_deploy" else holder) in sum1_table
+    assert "run=46770364252/1" in sum1_table
+    assert "| connector |" not in sum1_table
+
     # Run #2: continuation after blocker clears acquires immediately and fetches once.
     run2_dir = tmp_path / "run2"
     details2: dict[str, Any] = {}
@@ -2521,6 +2594,7 @@ def test_non_broker_lease_timeout_writes_nothing_does_not_claim_freshness_and_co
     assert details2["sleeps"] == []
     assert len(acquires2) == 1
     assert "ld=" in (run2_dir / "gh_output").read_text(encoding="utf-8")
+    assert not (run2_dir / "runner_temp" / "tw-refresh-outcome.json").exists()
 
     deploy_ok = """import json, os, sys
 a = sys.argv[1:]
@@ -2742,3 +2816,360 @@ sys.exit(0)
     assert rc == 0, out
     assert "tw-official-twse-margin-balances" in table and "completed" in table
     assert "skipped" in table and skip_reason in table
+
+
+# --- TW-MARKET-REFRESH-LEASE-NOT-RUN-L09-20261230 ---------------------------
+# Offline workflow replays for 2026-12-30 active deploy contention timeouts,
+# 120s release / 2026-12-31 wait-then-acquire control, read/CLI failures with
+# secret redaction, broker quiet-window refusal, and lease-failure step gating.
+
+
+def _run_summary_step_with_lease(
+    work_dir: Path,
+    outcomes_dir: Path,
+    *,
+    lease_outcome: str,
+    schedule: str,
+    downstream: dict[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    summary_step = _step("Summarize refresh outcomes")
+    summary_file = work_dir / "job_summary.md"
+    down = downstream or {
+        "TAIFEX_REFRESH_OUTCOME": "skipped",
+        "FINMIND_REFRESH_OUTCOME": "skipped",
+        "REFRESH_OUTCOME": "skipped",
+        "CHIP_REFRESH_OUTCOME": "skipped",
+        "FUNDAMENTALS_REFRESH_OUTCOME": "skipped",
+        "STEADY_CHECK_OUTCOME": "skipped",
+    }
+    proc = _run(
+        summary_step["run"],
+        work_dir,
+        {
+            **os.environ,
+            "OUTCOMES_DIR": str(outcomes_dir),
+            "GITHUB_STEP_SUMMARY": str(summary_file),
+            "LEASE_OUTCOME": lease_outcome,
+            "BROKER_WINDOW_OPEN": "",
+            "BROKER_PREFLIGHT_COMPLETE": "",
+            "SCHEDULE": schedule,
+            **down,
+        },
+    )
+    return proc, summary_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("run_id", "run_attempt", "schedule", "start_iso", "expected_recorded_at", "deploy_run_id"),
+    [
+        ("52782647346", "1", "0 8 * * 1-5", "2026-12-30T15:37:56Z", "2026-12-30T16:07:56Z", "52780879579"),
+        ("52807110931", "1", "30 10 * * 1-5", "2026-12-30T17:53:54Z", "2026-12-30T18:23:54Z", "52805380193"),
+    ],
+)
+def test_20261230_active_deploy_contention_replays_record_actual_run_and_not_run_outcome(
+    tmp_path: Path,
+    run_id: str,
+    run_attempt: str,
+    schedule: str,
+    start_iso: str,
+    expected_recorded_at: str,
+    deploy_run_id: str,
+) -> None:
+    deploy_url = f"https://github.com/ajoe734/pantheon/actions/runs/{deploy_run_id}"
+    details: dict[str, Any] = {}
+    proc, acquires = _run_lease_step(
+        tmp_path,
+        schedule,
+        start_iso,
+        extra_env={"GITHUB_RUN_ID": run_id, "GITHUB_RUN_ATTEMPT": run_attempt},
+        deploy_responder=lambda _i, _r: (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps({"workflow_runs": [{"id": int(deploy_run_id), "status": "in_progress", "html_url": deploy_url}]}),
+        ),
+        record_details=details,
+    )
+    assert proc.returncode == 75
+    assert acquires == []
+    assert len(details["sleeps"]) == 30 and sum(details["sleeps"]) == 1800.0
+    outcome_path = tmp_path / "runner_temp" / "tw-refresh-outcome.json"
+    assert outcome_path.is_file()
+    raw = outcome_path.read_bytes()
+    assert len(raw) <= 4096
+    receipt = json.loads(raw.decode("utf-8"))
+    assert receipt["status"] == "not_run"
+    assert receipt["reason"] == "lease_blocked_by_active_deploy"
+    assert receipt["exit_code"] == 75
+    assert receipt["recorded_at"] == expected_recorded_at
+    assert receipt["schedule_slot"] == schedule
+    assert receipt["wait_seconds_budget"] == 1800
+    assert receipt["poll_seconds"] == 60
+    assert receipt["elapsed_wait_seconds"] == 1800
+    assert receipt["poll_count"] == 31
+    assert receipt["sleep_count"] == 30
+    assert receipt["acquire_attempts"] == 0
+    assert receipt["lease_acquired"] is False
+    assert receipt["data_written"] is False
+    assert receipt["source_freshness_verified"] is False
+    assert receipt["current_run"]["run_id"] == run_id
+    assert receipt["current_run"]["run_attempt"] == run_attempt
+    assert receipt["current_run"]["run_url"] == f"https://github.com/ajoe734/pantheon/actions/runs/{run_id}"
+    assert receipt["blocker"] == {
+        "kind": "active_deploy",
+        "deploy_workflow": "nonprod-deploy.yml",
+        "deploy_run_id": deploy_run_id,
+        "deploy_run_status": "in_progress",
+        "deploy_run_url": deploy_url,
+    }
+    sum_proc, table = _run_summary_step_with_lease(
+        tmp_path, tmp_path / "runner_temp", lease_outcome="failure", schedule=schedule
+    )
+    assert sum_proc.returncode == 1
+    assert "| refresh_execution | check | not_run |" in table
+    assert f"deploy_run={deploy_run_id} (in_progress)" in table
+    assert f"run={run_id}/{run_attempt}" in table
+    assert "**Result: all statuses passing**" not in table
+
+
+@pytest.mark.parametrize(
+    ("run_id", "schedule", "start_iso", "busy_polls", "deploy_run_id"),
+    [
+        ("52917462054", "", "2026-12-31T06:40:35Z", 26, "52913564215"),
+        ("52999000120", "0 7 * * 1-5", "2026-12-31T07:00:00Z", 2, "52913564215"),
+    ],
+)
+def test_120s_release_and_20261231_wait_then_acquire_control_emit_no_not_run_receipt(
+    tmp_path: Path, run_id: str, schedule: str, start_iso: str, busy_polls: int, deploy_run_id: str
+) -> None:
+    deploy_url = f"https://github.com/ajoe734/pantheon/actions/runs/{deploy_run_id}"
+    details: dict[str, Any] = {}
+    lease_proc, acquires = _run_lease_step(
+        tmp_path / "lease",
+        schedule,
+        start_iso,
+        extra_env={"GITHUB_RUN_ID": run_id, "GITHUB_RUN_ATTEMPT": "1"},
+        deploy_responder=lambda idx, _r: (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps({
+                "workflow_runs": [{
+                    "id": int(deploy_run_id),
+                    "status": "in_progress" if idx < busy_polls else "completed",
+                    "html_url": deploy_url,
+                }]
+            }),
+        ),
+        record_details=details,
+    )
+    assert lease_proc.returncode == 0, lease_proc.stdout + lease_proc.stderr
+    assert details["sleeps"] == [60.0] * busy_polls
+    assert len(details["deploy_requests"]) == busy_polls + 1
+    assert len(acquires) == 1
+    assert not (tmp_path / "lease" / "runner_temp" / "tw-refresh-outcome.json").exists()
+
+    outcomes_dir = tmp_path / "outcomes"
+    outcomes_dir.mkdir()
+    _write(
+        outcomes_dir,
+        "tw-refresh-outcome.json",
+        status="noop",
+        reason="already_fresh",
+        steady_restore_check={"status": "healthy", "reason": ""},
+    )
+    sum_proc, table = _run_summary_step_with_lease(
+        tmp_path / "lease",
+        outcomes_dir,
+        lease_outcome="success",
+        schedule=schedule,
+        downstream={
+            "TAIFEX_REFRESH_OUTCOME": "skipped",
+            "FINMIND_REFRESH_OUTCOME": "skipped",
+            "REFRESH_OUTCOME": "success",
+            "CHIP_REFRESH_OUTCOME": "skipped",
+            "FUNDAMENTALS_REFRESH_OUTCOME": "skipped",
+            "STEADY_CHECK_OUTCOME": "success",
+        },
+    )
+    assert sum_proc.returncode == 0, sum_proc.stdout + sum_proc.stderr
+    assert "**Result: all statuses passing**" in table
+    assert "not_run" not in table
+
+
+def test_deploy_read_failures_and_lease_cli_error_record_failed_without_leaking_secrets(tmp_path: Path) -> None:
+    sentinel = "secret_leak_sentinel_9f8a7b"
+    cases = [
+        ("http_500", 500, {"Content-Type": "application/json"}, f'{{"message":"FINMIND_API_TOKEN={sentinel}"}}', {}, "http_status", 500),
+        (
+            "rate_limit_403",
+            403,
+            {"Content-Type": "application/json", "X-RateLimit-Remaining": "0", "Retry-After": "90"},
+            f'{{"message":"API rate limit exceeded {sentinel}"}}',
+            {},
+            "http_rate_limit",
+            403,
+        ),
+        (
+            "rate_limit_429",
+            429,
+            {"Content-Type": "application/json", "Retry-After": "60"},
+            f'{{"message":"secondary rate limit {sentinel}"}}',
+            {},
+            "http_rate_limit",
+            429,
+        ),
+        ("malformed_json", 200, {"Content-Type": "application/json"}, f"{{bad {sentinel}", {}, "malformed_response", None),
+        ("missing_token", 200, {"Content-Type": "application/json"}, '{"workflow_runs": []}', {"GITHUB_TOKEN": ""}, "missing_token", None),
+    ]
+    for name, status_code, headers, body, extra_env, expected_kind, expected_http in cases:
+        case_dir = tmp_path / name
+        proc, acquires = _run_lease_step(
+            case_dir,
+            "0 7 * * 1-5",
+            "2026-12-30T07:00:00Z",
+            extra_env={"GITHUB_RUN_ID": "52900000001", "GITHUB_RUN_ATTEMPT": "2", **extra_env},
+            deploy_responder=lambda _i, _r, sc=status_code, h=headers, b=body: (sc, h, b),
+        )
+        assert proc.returncode == 75
+        assert acquires == []
+        outcome_path = case_dir / "runner_temp" / "tw-refresh-outcome.json"
+        raw_text = outcome_path.read_text(encoding="utf-8")
+        assert len(raw_text.encode("utf-8")) <= 4096
+        assert sentinel not in raw_text
+        receipt = json.loads(raw_text)
+        assert receipt["status"] == "failed"
+        assert receipt["reason"] == "deploy_run_state_read_failed"
+        assert receipt["exit_code"] == 75
+        assert receipt["blocker"]["error_kind"] == expected_kind
+        if expected_http is not None:
+            assert receipt["blocker"]["http_status"] == expected_http
+        sum_proc, table = _run_summary_step_with_lease(
+            case_dir, case_dir / "runner_temp", lease_outcome="failure", schedule="0 7 * * 1-5"
+        )
+        assert sum_proc.returncode == 1
+        assert sentinel not in table
+        assert "lease_busy" not in table
+        assert "| refresh_execution | check | failed |" in table
+        assert "**Result: all statuses passing**" not in table
+
+    # Non-75 lease CLI error (exit 2) records failed / lease_cli_error without echoing stderr secrets.
+    cli_dir2 = tmp_path / "cli_exit_2_real"
+    steps = {s.get("id"): s for s in _steps() if s.get("id")}
+    lease_body = steps["lease"]["run"].split("sha256sum --check --strict\n", 1)[1]
+    ctrl_dir = cli_dir2 / ".lease-controller/scripts"
+    ctrl_dir.mkdir(parents=True)
+    cli = ctrl_dir / "dev_environment_lease.py"
+    cli.write_text(
+        "#!/usr/bin/env python3\n"
+        f"import sys\nsys.stderr.write('FINMIND_API_TOKEN={sentinel}\\n')\nsys.exit(2)\n",
+        encoding="utf-8",
+    )
+    cli.chmod(0o755)
+    _install_fixed_clock_summary_shim(cli_dir2 / "scripts", "2026-12-30T08:00:00Z")
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class _OkHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"workflow_runs": []}')
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _OkHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        rt = cli_dir2 / "runner_temp"
+        rt.mkdir()
+        proc2 = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", lease_body],
+            cwd=cli_dir2,
+            env={
+                **os.environ,
+                "CONTROLLER": str(cli_dir2 / ".lease-controller"),
+                "RUNNER_TEMP": str(rt),
+                "GITHUB_RUN_ID": "52900000002",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_REPOSITORY": "ajoe734/pantheon",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_API_URL": f"http://127.0.0.1:{srv.server_address[1]}",
+                "GITHUB_TOKEN": "ghs_test",
+                "PANTHEON_ENVIRONMENT_LEASE_TOKEN": "pat_test",
+                "GITHUB_OUTPUT": str(cli_dir2 / "gh_output"),
+                "GITHUB_STEP_SUMMARY": str(cli_dir2 / "step_summary.md"),
+                "SCHEDULE": "0 8 * * 1-5",
+            },
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+    assert proc2.returncode == 2
+    raw2 = (rt / "tw-refresh-outcome.json").read_text(encoding="utf-8")
+    assert sentinel not in raw2
+    rec2 = json.loads(raw2)
+    assert rec2["status"] == "failed"
+    assert rec2["reason"] == "lease_cli_error"
+    assert rec2["exit_code"] == 2
+    assert rec2["blocker"] == {"kind": "lease_cli_error", "cli_exit_code": 2}
+    sum2_proc, table2 = _run_summary_step_with_lease(
+        cli_dir2, rt, lease_outcome="failure", schedule="0 8 * * 1-5"
+    )
+    assert sum2_proc.returncode == 1
+    assert sentinel not in table2
+    assert "| refresh_execution | check | failed |" in table2
+    assert "cli_exit_code=2" in table2
+
+
+def test_broker_window_closed_records_not_run_receipt_and_summary(tmp_path: Path) -> None:
+    proc, acquires = _run_lease_step(
+        tmp_path,
+        "broker_window",
+        "2026-12-30T23:30:35Z",
+        extra_env={"GITHUB_RUN_ID": "52900000003", "GITHUB_RUN_ATTEMPT": "2"},
+    )
+    assert proc.returncode == 75
+    assert acquires == []
+    outcome_path = tmp_path / "runner_temp" / "tw-refresh-outcome.json"
+    assert outcome_path.is_file()
+    raw = outcome_path.read_bytes()
+    assert len(raw) <= 4096
+    receipt = json.loads(raw.decode("utf-8"))
+    assert receipt["status"] == "not_run"
+    assert receipt["reason"] == "broker_window_closed"
+    assert receipt["exit_code"] == 75
+    assert receipt["recorded_at"] == "2026-12-30T23:30:35Z"
+    assert receipt["current_run"]["run_id"] == "52900000003"
+    assert receipt["current_run"]["run_attempt"] == "2"
+    assert receipt["blocker"] == {"kind": "broker_window_closed"}
+    sum_proc, table = _run_summary_step_with_lease(
+        tmp_path, tmp_path / "runner_temp", lease_outcome="failure", schedule="broker_window"
+    )
+    assert sum_proc.returncode == 1
+    assert "| refresh_execution | check | not_run |" in table
+    assert "broker_window_closed" in table
+
+
+def test_only_upload_and_summary_run_when_lease_fails() -> None:
+    steps = _steps()
+    lease_idx = next(i for i, s in enumerate(steps) if s.get("id") == "lease")
+    allowed_on_failure = {
+        "Upload refresh outcome artifact",
+        "Summarize refresh outcomes and fail on any failed step",
+    }
+    for step in steps[lease_idx + 1:]:
+        name = str(step.get("name") or "")
+        cond = str(step.get("if") or "")
+        if name in allowed_on_failure:
+            assert cond == "${{ always() && (steps.lease.outcome == 'success' || steps.lease.outcome == 'failure') }}", name
+        else:
+            assert "steps.lease.outcome == 'failure'" not in cond, name
+            assert "failure()" not in cond, name
+            if "always()" in cond:
+                assert "steps.lease.outcome == 'success'" in cond, name
