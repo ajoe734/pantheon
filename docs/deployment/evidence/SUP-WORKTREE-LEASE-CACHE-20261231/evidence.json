@@ -4,7 +4,8 @@
   "reviewer": "Claude",
   "phase": "RC4 WP4.3",
   "delivery_state": "in_review_candidate",
-  "base_sha": "dd55414ccf9d05d96759ad11942f0981b4de2371",
+  "base_sha": "383dc342a2ad7a8c5c97fb21ac96dae60b440e2b",
+  "prior_base_sha": "dd55414ccf9d05d96759ad11942f0981b4de2371",
   "original_runtime_state_blob_sha": "ec05bdb4333be58dc9456345fafe0615f85b948c",
   "blob_shas": {
     ".orchestrator/runtime_state.py": "f937108700fe393a4cf8b8b48ac14d8629927788",
@@ -53,7 +54,14 @@
   "pre_fix_reproduction": {
     "blob_sha": "ec05bdb4333be58dc9456345fafe0615f85b948c",
     "cases_tested": 18,
-    "non_dict_types": ["null", "list", "str", "int", "bool_true", "bool_false"],
+    "non_dict_types": [
+      "null",
+      "list",
+      "str",
+      "int",
+      "bool_true",
+      "bool_false"
+    ],
     "worker_worktrees_non_dict": {
       "cases": 6,
       "observed": "normalize_v2_runtime_cache/load_runtime_state/load_runtime_state_snapshot silently reset worker_worktrees to {'leases': {}}; runtime_state_update entered the body and overwrote state.json (all 6 before hashes collapsed to 0d694afd6c76)."
@@ -104,27 +112,27 @@
       {
         "command": "./.venv-pantheon/bin/python3 -m pytest -v .orchestrator/test_runtime_state.py",
         "exit_code": 0,
-        "summary": "49 passed, 60 subtests passed in 3.38s"
+        "summary": "49 passed, 60 subtests passed in 3.66s"
       },
       {
         "command": "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py -k \"malformed_runtime or worktree_lease\"",
         "exit_code": 0,
-        "summary": "4 passed, 599 deselected, 25 subtests passed in 3.32s"
+        "summary": "4 passed, 599 deselected, 25 subtests passed in 3.16s"
       },
       {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"leases_is_list or unreadable_or_foreign_identity\"",
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"leases_is_list or unreadable_or_foreign_identity or test_unproven_owner_absent_or_malformed_leases_never_repairs_split\"",
         "exit_code": 0,
-        "summary": "1 passed, 265 deselected, 7 subtests passed in 9.26s"
-      },
-      {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"test_unproven_owner_absent_or_malformed_leases_never_repairs_split\"",
-        "exit_code": 0,
-        "summary": "1 passed, 265 deselected, 3 subtests passed in 3.39s"
+        "summary": "2 passed, 264 deselected, 10 subtests passed in 9.41s"
       },
       {
         "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py -k \"runtime_state or worktree_lease\"",
         "exit_code": 0,
-        "summary": "2 passed, 522 deselected in 4.00s"
+        "summary": "2 passed, 522 deselected in 3.28s"
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_trade_journey_parked_expired.py",
+        "exit_code": 0,
+        "summary": "14 passed, 3 warnings in 10.97s (read-only confirmation after syncing PR #9604 from origin/dev)"
       },
       {
         "command": "python3 -m py_compile .orchestrator/runtime_state.py .orchestrator/test_runtime_state.py",
@@ -132,9 +140,9 @@
         "summary": "ok"
       },
       {
-        "command": "git diff --check",
+        "command": "git diff --check origin/dev...HEAD",
         "exit_code": 0,
-        "summary": "HYGIENE_OK"
+        "summary": "ok"
       }
     ]
   },
@@ -160,6 +168,25 @@
       "detail": "docs/operations/problem-register.md (held by #9453) is intentionally untouched; RC4 WP4.3 and #9594 residual linkage are recorded in this evidence manifest."
     }
   ],
+  "dev_sync_resubmission": {
+    "pr_number": 9605,
+    "prior_approved_head_sha": "905558953443a70ade0d9f8aa66031a358fedf06",
+    "prior_approval_review_id": "PRR_kwDOR5tTNs8AAAABh7JJ0Q",
+    "ci_red_run_id": 52923542118,
+    "ci_red_job_id": 163849589931,
+    "ci_red_job_name": "Test sweep (shard 0)",
+    "ci_red_aggregator_job_id": 163855682681,
+    "ci_red_failure": "services/control-plane/bff/tests/test_trade_journey_parked_expired.py:104 (test_park_then_runtime_release_preserves_park_in_same_journey - assert [1, 1, 2] == [1, 2, 3]); pre-existing upstream failure on old base dd55414ccf",
+    "upstream_fix_pr": 9604,
+    "upstream_fix_merge_commit": "383dc342a2ad7a8c5c97fb21ac96dae60b440e2b",
+    "upstream_fix_merged_at": "2026-12-31T07:50:30Z",
+    "dev_merge_commit": "5fb0e39f1c02181b2eba6941a34e9755a7aed3c6",
+    "task_file_overlap_with_dev": false,
+    "unchanged_code_and_test_blob_shas": {
+      ".orchestrator/runtime_state.py": "f937108700fe393a4cf8b8b48ac14d8629927788",
+      ".orchestrator/test_runtime_state.py": "8e11773ab7b0d108be73d00b805a6770ce9d9073"
+    }
+  },
   "independent_review": {
     "status": "pending_claude_review",
     "reviewer": "Claude"
