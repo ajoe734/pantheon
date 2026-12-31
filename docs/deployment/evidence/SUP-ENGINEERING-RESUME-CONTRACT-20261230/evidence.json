@@ -5,7 +5,39 @@
   "scope": "RC4 WP4.3、WP-U4 與 WP-U6 的隔離驗收。僅修改兩份測試與本證據。WP-U1 至 U6、CI、正式程式及部署設定維持原狀。未操作現役服務、看板或 hosted。",
   "manifest_sync_required": false,
   "runtime_budget": "無新增或修改常駐寫入者、服務、排程或遷移。Hosted 新增數量、容量與每日增長均為零。測試副本與環境位於 worker 專用 TMPDIR，隨執行結束清理。",
-  "base": "9505e03516f201022ad4b8db5d1bc0d1ddb13cc9",
+  "base": "383dc342a2ad7a8c5c97fb21ac96dae60b440e2b",
+  "ci_return": {
+    "pr": 9603,
+    "previous_head": "6ef0c9950b2e19afe1f6a677ec13ccc8e7c1d092",
+    "previous_base": "9505e03516f201022ad4b8db5d1bc0d1ddb13cc9",
+    "failure": "Branch CI Gate 52918257675，shard 0 job 163832427100。交接紀錄指出 dev 同樣出現交易旅程順序 [1, 1, 2]。",
+    "upstream_fix": "PR #9604，155c7a5021aa214f811c4f8a9241dbc562d56cc9 已合併至本次 base。沿原分支同步，不改交易程式或交易測試。",
+    "tested_commit": "95327df2a1464edaf34e80ddf4af3c3ea17d9903",
+    "parity": "git diff --exit-code 6ef0c9950b 95327df2a1 -- .orchestrator scripts pyproject.toml ai-status.json 回傳 0。下方 validation 與 reproduction_9519 保留前一輪紀錄。新提交僅更新本證據，須重新獨審及 CI。",
+    "workspace_suite_before_sync": {
+      "file": ".orchestrator/rewrite/test_worker_workspace.py",
+      "blob": "081fd09bddd00c416acaab92e86881d18e35b256",
+      "initial_attempt": "timeout 650 單行程全套 exit 124，未列為通過。",
+      "batches": "pytest --collect-only -q 收集 266 個不同 node id，依序取 items[i::4]，各用獨立 TMPDIR 執行 timeout 910 $py -m pytest -q -p no:cacheprovider -rfs --tb=line <node ids>。",
+      "results": [
+        {"batch": 0, "exit": 1, "passed": 65, "failed": 2, "skipped": 0},
+        {"batch": 1, "exit": 0, "passed": 67, "failed": 0, "skipped": 0},
+        {"batch": 2, "exit": 0, "passed": 66, "failed": 0, "skipped": 0},
+        {"batch": 3, "exit": 0, "passed": 66, "failed": 0, "skipped": 0}
+      ],
+      "retest": "同步後兩項按順序重跑通過，並行限制見 residual_findings。"
+    },
+    "after_sync": [
+      {"command": "timeout 125 $py -m pytest -q -p no:cacheprovider --tb=short services/control-plane/bff/tests/test_trade_journey_parked_expired.py", "exit": 0, "passed": 14, "failed": 0, "skipped": 0, "warnings": "3 項既有 jsonschema 及 Starlette 棄用警告"},
+      {"command": "timeout 85 $py scripts/check_storage_manifest.py", "exit": 0, "entries": 408, "failures": [], "waivers": 4},
+      {"command": "DEV_PLAN_BOARD_DIR=$adapter timeout 140 $py -m pytest -q -p no:cacheprovider --tb=short .orchestrator/rewrite/test_dev_plan.py::test_external_board_commit_with_signed_source", "exit": 0, "passed": 8, "failed": 0, "skipped": 0},
+      {"command": "timeout 220 $py -m pytest -q -p no:cacheprovider --tb=short scripts/test_ai_status.py::EngineeringResumeWorktreeTests", "exit": 0, "passed": 9, "subtests_passed": 10, "failed": 0, "skipped": 0},
+      {"command": "重跑 validation 的 test_worker_workspace.py -k 同一組 7 項", "exit": 0, "passed": 7, "subtests_passed": 39, "failed": 0, "skipped": 0},
+      {"command": "TMPDIR=$isolated_git timeout 780 $py -m pytest -q -p no:cacheprovider -rfs --tb=line scripts/test_ai_status.py", "exit": 0, "passed": 604, "subtests_passed": 571, "failed": 0, "skipped": 0},
+      {"command": "DEV_PLAN_BOARD_DIR=$adapter timeout 650 $py -m pytest -q -p no:cacheprovider -rfs --tb=line .orchestrator/rewrite/test_dev_plan.py", "exit": 0, "passed": 804, "failed": 0, "skipped": 6}
+    ],
+    "skip_coverage": "同步前同一測試與程式版本另依 validation 的歷史模組與 legacy adapter 兩條命令補跑。pre_9057 三項及現行對照一項、legacy 三項均通過，兩批均 exit 0，失敗與略過各 0。"
+  },
   "prerequisites": {
     "9519": "0af3715f22a4bbc52a633408260a722864e669d1",
     "9561": "818c1626350c8b6942697bb2fdb35d775811d907",
@@ -155,6 +187,12 @@
     }
   ],
   "residual_findings": [
+    {
+      "area": "RC4 並行測試程序可見性，請協調端核驗",
+      "finding": "四批同機並行時 ReviewIndexLockTests 的兩項分別回報 live_process 與 checkout_process_view_unknown（讀取另一 git 程序的 cwd 遭拒）。各批 TMPDIR 獨立，但程序視圖共用。未證實是哪個程序造成干擾。未變更測試或放寬任何守護。",
+      "command": "timeout 150 $py -m pytest -q -p no:cacheprovider -rfs --tb=short .orchestrator/rewrite/test_worker_workspace.py::ReviewIndexLockTests::test_nondumpable_bystander_does_not_prevent_review .orchestrator/rewrite/test_worker_workspace.py::ReviewIndexLockTests::test_nonempty_symlink_hardlink_and_in_progress_git",
+      "serial_after_sync": {"exit": 0, "passed": 2, "failed": 0, "skipped": 0}
+    },
     {
       "area": "RC4 worker 測試環境，請協調端核驗並登錄",
       "finding": "worker 的 TMPDIR 上層存在 /tmp/.git 目錄，git -C $TMPDIR rev-parse --is-inside-work-tree 卻以 128 結束。三個非復工案例在 .orchestrator/task_archive.py:949 重建歸檔索引時拒絕此環境，原版同樣失敗。未改共用目錄或歸檔判定。",
