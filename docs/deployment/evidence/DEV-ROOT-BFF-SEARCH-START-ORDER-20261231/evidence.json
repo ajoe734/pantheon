@@ -43,6 +43,31 @@
         "new_bff_created_to_start_seconds": 108.561,
         "last_dependency_waited_on": "reconciliation-drift-svc",
         "in_search_svc_dependency_tree": false
+      },
+      {
+        "run_id": "52962327899",
+        "note": "Pre-#9618 comparative sample on old Root 75f0 (2026-12-31 12:38Z-12:41Z); 80 prior full 200 responses.",
+        "new_bff_container": "4cd161299360",
+        "new_bff_created_utc": "2026-12-31T12:38:16.518Z",
+        "bff_version_first_502_utc": "2026-12-31T12:38:31Z",
+        "trading_pulse_502_observed_utc": "2026-12-31T12:38:49.749Z",
+        "caddy_error": "connection refused",
+        "compose_label_direct_deps_observed_utc": "2026-12-31T12:39:27.796Z",
+        "compose_label_direct_deps_count": 25,
+        "still_created_outside_search_tree": [
+          "runtime-manager",
+          "incidents",
+          "paper-fleet-reconciler",
+          "reconciliation-drift-svc"
+        ],
+        "retained_healthy_samples_utc": {
+          "runtime-manager": "2026-12-31T12:40:20.534Z",
+          "incidents": "2026-12-31T12:40:21.670Z",
+          "search-svc": "2026-12-31T12:40:22.117Z"
+        },
+        "new_bff_started_utc": "2026-12-31T12:40:22.602Z",
+        "external_first_200_utc": "2026-12-31T12:40:46.823Z",
+        "new_bff_healthy_utc": "2026-12-31T12:40:49.094Z"
       }
     ]
   },
@@ -93,12 +118,18 @@
     "modified_files": [
       "scripts/deploy_nonprod_vm.sh",
       "scripts/test_deploy_nonprod_vm.py",
+      "scripts/test_deploy_nonprod_env_parity.py",
       "docs/deployment/evidence/DEV-ROOT-BFF-SEARCH-START-ORDER-20261231/evidence.json"
     ],
     "deploy_script_changes": [
       "Added search_dependency_prestart) echo \"search-svc\" ;; to post_up_stage_services().",
-      "Added prepare_dev_root_search_dependency() after start_dev_paper_principal_issuer() (validates timeout 1..1800 default 660s, inspects rendered compose config --format json, skips cleanly if search-svc or operator-bff is absent or not a dependency, fails closed if search-svc transitively depends on operator-bff, and runs run_dev_candidate_compose up -d --wait --wait-timeout \"${wt}\" search-svc with identical root runtime env via _rsc helper).",
-      "In root), placed cleanup_stale_compose_replacement_containers and prepare_dev_root_search_dependency || rollback_dev_bff_on_failure \"search_dependency_prestart\" immediately before '# Phase 3: Rollout persistent root runtime.' without altering Phase 3 command, bff), refresh-only), --artifact-restore, --artifact-verify, staging/prod, release selection, or restart checks."
+      "Added prepare_dev_root_search_dependency() after start_dev_paper_principal_issuer() (validates timeout 1..1800 default 660s, inspects rendered compose config --format json, skips cleanly if search-svc or operator-bff is absent or not a dependency, fails closed if search-svc transitively depends on operator-bff, and runs with_dev_root_compose_env run_dev_candidate_compose up -d --wait --wait-timeout \"${wt}\" search-svc).",
+      "In root) Phase 3, added shared with_dev_root_compose_env() helper wrapping the root Compose env and the single root with_dev_bff_runtime_env call (replacing the duplicated _rsc helper and preserving the exact 3 with_dev_bff_runtime_env call sites required by untouched scripts/test_ppl_alloc_009_deploy_proof_gate.py).",
+      "In root), placed cleanup_stale_compose_replacement_containers and prepare_dev_root_search_dependency || rollback_dev_bff_on_failure \"search_dependency_prestart\" immediately before with_dev_root_compose_env run_dev_candidate_compose up -d without altering bff), refresh-only), --artifact-restore, --artifact-verify, staging/prod, release selection, or restart checks."
+    ],
+    "test_changes": [
+      "scripts/test_deploy_nonprod_vm.py: added DEV-ROOT-BFF-SEARCH-START-ORDER-20261231 search-order, env-parity, failure/rollback, cycle refusal, receipt ack, invalid timeout, absent-service skip, stage-map, and non-root isolation regressions (updated to assert _rsc is gone and with_dev_root_compose_env is used).",
+      "scripts/test_deploy_nonprod_env_parity.py: added prepare_dev_root_search_dependency() {{ :; }} stub ONLY to the 5 existing isolated Phase 3 root harnesses (leaving test_bff_only_recreate_runs_without_profiles_and_without_tj_fixture unstubbed to preserve BFF-only isolation), and added test_root_search_dependency_prestart_env_parity_and_rollback executing the real prepare_dev_root_search_dependency for both positive env-parity/order and wait-failure rollback without invoking full up -d. No existing assertion, parameter, proof check, restore check, or failure check was weakened."
     ],
     "build_time_recreate_check": "BUILD_TIME is used only by source-ingest-scheduler, source-ingest-agora-projector, and build args of operator-bff and loop-run-projector-scheduler; none of postgres, retrieval-postgres, source-ingest, or search-svc uses BUILD_TIME in runtime environment, so the subsequent full up -d does not recreate them due to BUILD_TIME drift.",
     "unchanged_surfaces": [
@@ -118,7 +149,7 @@
     {
       "register_class": "RC1/WP1.6",
       "severity": "medium",
-      "summary": "The remaining 21 direct service_healthy dependencies of operator-bff outside the search-svc tree (including reconciliation-drift-svc, which held BFF in Created for 108.561s in Root 52913564215, plus telemetry, consultation-svc, runtime-manager, and openclaw-gateway-adapter) are still recreated alongside operator-bff in the full run_dev_candidate_compose up -d. This task intentionally only reorders the proven search-svc dependency tree and does not eliminate 502 windows caused by those remaining dependencies or operator-bff startup."
+      "summary": "The remaining 21 direct service_healthy dependencies of operator-bff outside the search-svc tree (including reconciliation-drift-svc, which held BFF in Created for 108.561s in Root 52913564215, plus runtime-manager, incidents, paper-fleet-reconciler, and reconciliation-drift-svc observed still created at 12:39:27.796Z in pre-#9618 Root 52962327899, as well as telemetry, consultation-svc, and openclaw-gateway-adapter) are still recreated alongside operator-bff in the full run_dev_candidate_compose up -d. This task intentionally only reorders the proven search-svc dependency tree and does not eliminate 502 windows caused by those remaining dependencies or operator-bff startup."
     }
   ],
   "runtime_budget": {
@@ -139,20 +170,25 @@
         "result": "ok"
       },
       {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_env_parity.py scripts/test_ppl_alloc_009_deploy_proof_gate.py",
+        "exit_code": 0,
+        "result": "27 passed in 6.83s (20 env parity + 7 proof gate)"
+      },
+      {
         "command": ".venv-pantheon/bin/python3 -m pytest -q -s scripts/test_deploy_script_size_bounds.py",
         "exit_code": 0,
-        "result": "6 passed in 1.69s",
+        "result": "6 passed in 2.10s",
         "headroom": {
           "restore_memory_llm_bridge_env": {"bytes": 1265, "limit": 24576, "left": 23311},
           "restore_with_dev_bff_runtime_env": {"bytes": 8185, "limit": 24576, "left": 16391},
           "restore_run_dev_artifact_driver": {"bytes": 9345, "limit": 24576, "left": 15231},
-          "transport": {"bytes": 500977, "limit": 524288, "left": 23311, "prefix_allowance_bytes": 49152}
+          "transport": {"bytes": 500005, "limit": 524288, "left": 24283, "prefix_allowance_bytes": 49152}
         }
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"search_dependency or search_start_order or projector_freshness or syntax_and_vacuum\"",
         "exit_code": 0,
-        "result": "14 passed, 363 deselected in 9.94s"
+        "result": "14 passed, 363 deselected in 12.06s"
       },
       {
         "command": "docker compose --env-file /dev/null -p pantheon -f docker-compose.yml --profile root config --format json | <inline search-order check>",
@@ -160,19 +196,9 @@
         "result": "prestart:postgres,retrieval-postgres,source-ingest"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_bootstrap_contract.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_deploy_nonprod_env_parity.py scripts/test_deploy_nonprod_artifact_restore.py scripts/test_deploy_nonprod_bff_source_sha_contract.py scripts/test_evolution_daily_sweep_deploy_contract.py scripts/test_paper_runtime_topology_contract.py scripts/test_wait_for_bff_lifecycle_readiness.py scripts/test_compensation_restores_steady_services.py scripts/test_dev_paper_principal_renewal.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_bootstrap_contract.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_deploy_nonprod_artifact_restore.py scripts/test_deploy_nonprod_bff_source_sha_contract.py scripts/test_deploy_nonprod_bff_strict_auth_default_contract.py scripts/test_evolution_daily_sweep_deploy_contract.py scripts/test_paper_runtime_topology_contract.py scripts/test_wait_for_bff_lifecycle_readiness.py scripts/test_compensation_restores_steady_services.py scripts/test_dev_paper_principal_renewal.py scripts/test_ci_fast_checks.py",
         "exit_code": 0,
-        "result": "457 passed, 2 skipped in 175.19s"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_environment_lease_deploy_contract.py scripts/test_source_ingest_deploy_diagnostics_contract.py",
-        "exit_code": 0,
-        "result": "374 passed in 311.20s"
-      },
-      {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py",
-        "exit_code": 0,
-        "result": "375 passed, 2 skipped in 1233.95s"
+        "result": "503 passed, 2 skipped in 151.21s (0:02:31)"
       }
     ]
   }
