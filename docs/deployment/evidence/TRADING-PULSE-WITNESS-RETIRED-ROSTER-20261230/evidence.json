@@ -44,7 +44,13 @@
    "command": "pytest -q scripts/test_cross_repo_release_controller.py scripts/test_dev_acceptance_stage.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py",
    "result": "671 passed (run on the code before merging origin/dev db030ad81d, which touched only the supervisor and its own evidence)"
   },
-  "hosted": "not run; no VM, hosted or external data read, no login"
+  "hosted": "not run; no VM, hosted or external data read, no login",
+  "after_merging_dev": {
+   "base": "6db0b4286321cff02657559b6368c3be36e9b9f5",
+   "recorded_at": "2026-12-31",
+   "command": "pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py scripts/test_cross_repo_release_controller.py scripts/test_dev_acceptance_stage.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/telemetry/test_runtime_summary_projection.py",
+   "result": "2380 passed, 60 subtests passed, exit 0"
+  }
  },
  "pending_formal_acceptance": [
   "zh-TW/1440",
