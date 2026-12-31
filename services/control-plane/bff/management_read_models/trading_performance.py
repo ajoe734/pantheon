@@ -534,7 +534,10 @@ def _extract_known_ledger_observations(
         if obs.get("status") != "known":
             reason = str(obs.get("reason") or "").strip()
             if reason in {"marks_unavailable", "missing_market_marks"}:
-                failures.append((parse_rfc3339(obs.get("as_of")), obs_bid, reason))
+                failed_at = parse_rfc3339(obs.get("as_of"))
+                # One dated after the snapshot is not part of it.
+                if snapshot_dt is None or failed_at is None or failed_at <= snapshot_dt:
+                    failures.append((failed_at, obs_bid, reason))
             continue
         if obs.get("valuation_method") != "fill_cash_ledger_mark_to_market":
             continue

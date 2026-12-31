@@ -3880,3 +3880,28 @@ def test_close_pages_read_a_superseded_marks_gap_as_history(tmp_path, newest_fir
     assert {row[1:3] for row in clean[0]} == {("current", None)}
     assert gapped[:3] == clean[:3]
     assert gapped[3] == clean[3]
+
+
+@pytest.mark.parametrize("later_sample", [False, True])
+@pytest.mark.parametrize("failed_at,failure", [
+    ("2026-12-29T06:13:01Z", None),
+    ("2026-12-29T06:13:00Z", "marks_unavailable"),
+    ("2026-12-29T14:13:00+08:00", "marks_unavailable"),
+], ids=["after_snapshot", "at_snapshot", "at_snapshot_offset"])
+def test_close_pulse_reads_only_marks_gaps_inside_its_snapshot(failed_at, failure, later_sample):
+    store = _ClosePauseStore()
+    # A running book: the paused-book proof judges post-snapshot samples on its own.
+    store.runtime_bindings[1].update(status="active", metadata={})
+    summary = store.summaries["rt-close-b"]
+    del summary["staleness"]
+    summary.update(last_heartbeat_at=_HEARTBEATS[1], health_summary={"telemetry": "ok"})
+    history = summary["quarter_equity_observations"]
+    sample = next(o for o in reversed(history) if o.get("status") == "known")
+    history.append({"runtime_id": "rt-close-b", "binding_id": "rb-close-b", "status": "unknown",
+                    "reason": "marks_unavailable", "as_of": failed_at})
+    if later_sample:
+        history.append({**sample, "as_of": "2026-12-29T06:13:02Z"})
+    row = next(r for r in _close_pulse(store)["runtime_rows"] if r["runtime_id"] == "rt-close-b")
+    context = row["performance_context"]
+    assert context["valuation_failure_reason"] == failure
+    assert context["valuation_status"] == ("last_valued_sample" if failure else "current")

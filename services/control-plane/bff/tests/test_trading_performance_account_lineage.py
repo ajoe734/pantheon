@@ -168,3 +168,23 @@ def test_an_outstanding_valuation_failure_outlives_a_superseded_gap():
     perf = _perf(raw)
     assert perf["valuation_status"] == "last_valued_sample"
     assert perf["valuation_failure_reason"] == "missing_market_marks"
+
+
+# _perf reads at SNAP; _row serves the same snapshot or a later one.
+@pytest.mark.parametrize("newest_first", [False, True])
+@pytest.mark.parametrize("later", [[], [_obs(NEW, "2026-12-09T19:23:02Z", 118000.0)]],
+                         ids=["no_later_sample", "later_sample"])
+@pytest.mark.parametrize("failed_at", ["2026-12-09T19:23:01Z", "2026-12-10T03:23:01+08:00"])
+def test_a_marks_gap_after_the_snapshot_is_not_in_it(failed_at, later, newest_first):
+    observations = [_obs(NEW, _VALUED_AT, 117000.0), _gap(failed_at), *later]
+    raw = _raw(observations[::-1] if newest_first else observations)
+    perf = _perf(raw)
+    assert (perf["valuation_status"], perf["valuation_failure_reason"]) == ("current", None)
+    assert _row(raw)["performance_context"]["valuation_status"] == "current"
+
+
+@pytest.mark.parametrize("failed_at", [SNAP, "2026-12-10T03:23:00+08:00"])
+def test_a_marks_gap_at_the_snapshot_instant_is_in_it(failed_at):
+    perf = _perf(_raw([_obs(NEW, _VALUED_AT, 117000.0), _gap(failed_at)]))
+    assert perf["valuation_status"] == "last_valued_sample"
+    assert perf["valuation_failure_reason"] == "marks_unavailable"
