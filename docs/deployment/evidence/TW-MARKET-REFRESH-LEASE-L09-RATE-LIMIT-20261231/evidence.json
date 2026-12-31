@@ -4,7 +4,7 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "register_class": "RC1 L09: docs/operations/problem-register.md:1312 (Scheduled workflows start hours late) and docs/operations/problem-register.md:1315 (A Taiwan refresh can take the shared lease)",
-  "base_dev_sha": "147966e5661fe9e30dcd63d27353bc4d9405a399",
+  "base_dev_sha": "047cbdf4b8f4a47b77b640adb7607f862bfc15e8",
   "delivery_state": "source_and_tests_ready_for_exact_head_review",
   "independent_review": {
     "status": "pending",
@@ -124,6 +124,11 @@
     {
       "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output \"$TMPDIR/storage-manifest-report.json\"; sha256sum scripts/dev_environment_lease.py scripts/run_with_dev_environment_lease.sh",
       "result": "entries=408, failures=[], passed=true, waivers=4; pinned SHA-256 unchanged (81dcaf21c3c0751aed5569ce172e2956c5717a625717f5513df22c04ea8f35c6 / cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9)",
+      "exit_code": 0
+    },
+    {
+      "command": "git merge origin/dev (047cbdf4b8f4a47b77b640adb7607f862bfc15e8); python3 scripts/git/diff_budget.py --base origin/dev --head HEAD; timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'rate_limit_79' --disable-warnings",
+      "result": "Clean merge (04c584ad91); diff_budget exit 0 (production +141, test +1105, docs/evidence +147 before this base-refresh commit); post-merge rate_limit_79: 40 passed, 656 deselected in 7.82s",
       "exit_code": 0
     },
     {
