@@ -8855,7 +8855,7 @@ def _run_search_prestart_harness(
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
     source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     root_case = source.split("\n  root)\n", 1)[1].split("\n  bff)\n", 1)[0]
-    snippet_start = root_case.index("    cleanup_stale_compose_replacement_containers\n")
+    snippet_start = root_case.index("    # Phase 3: Rollout persistent root runtime.\n")
     snippet_end = root_case.index('      || rollback_dev_bff_on_failure "docker_compose_up"\n') + len(
         '      || rollback_dev_bff_on_failure "docker_compose_up"\n'
     )
@@ -9031,15 +9031,22 @@ def test_root_search_dependency_prestart_order_and_env_parity(tmp_path: Path) ->
         "start_dev_paper_principal_issuer",
         "resolve_bounded_source_refresh_active_symbols",
         "DEV_PRE_DEPLOY_BFF_SHA=",
+        "# Phase 3: Rollout persistent root runtime.",
+        "with_dev_root_compose_env() {",
         "cleanup_stale_compose_replacement_containers",
         "prepare_dev_root_search_dependency",
-        "# Phase 3: Rollout persistent root runtime.",
         "run_dev_candidate_compose up -d \\\n",
         "run_dev_candidate_compose up -d --force-recreate --no-deps loop-run-projector-scheduler",
         "verify_steady_stack_complete",
     ]
     positions = [root_case.index(marker) for marker in order_markers]
     assert positions == sorted(positions), f"Root ordering mismatch: {list(zip(order_markers, positions))}"
+
+    prestart_fn = _extract_deploy_shell_fn(source, "prepare_dev_root_search_dependency")
+    assert "_rsc" not in prestart_fn
+    assert "with_dev_bff_runtime_env" not in prestart_fn
+    assert "with_dev_root_compose_env run_dev_candidate_compose config --format json 2>/dev/null" in prestart_fn
+    assert 'with_dev_root_compose_env run_dev_candidate_compose up -d --wait --wait-timeout "${wt}" search-svc' in prestart_fn
 
     compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
     proc, events = _run_search_prestart_harness(tmp_path, compose_data)
@@ -9080,6 +9087,7 @@ def test_root_search_dependency_prestart_order_and_env_parity(tmp_path: Path) ->
         "PANTHEON_BFF_JWT_SECRET",
         "PANTHEON_BFF_JWT_ISSUER",
         "PANTHEON_BFF_JWT_AUDIENCE",
+        "PANTHEON_PPL_ALLOC_009_DEV_PROOF_ENABLED",
         "PANTHEON_TJ_E2E_FIXTURE_INGEST_ENABLED",
     )
     pre_env = pre_up["env"]
