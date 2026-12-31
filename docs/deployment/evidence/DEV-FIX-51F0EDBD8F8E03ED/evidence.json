@@ -241,5 +241,23 @@
     "residuals": [
       "A checkout is attributed by branch, directory name and private gitdir name; one created under a name unrelated to its card and then switched away is not attributed."
     ]
+  },
+  "review_round_35": {
+    "reviewed_head": "2122e437230f91cedef7bbf064d5f66fba279179",
+    "fixes": [
+      "The other-checkout writer check no longer excludes a numbered gitdir (<slug>1) because the card named by its branch has that name; a live process there refuses dispatch.",
+      "Cleanup and prune no longer let a card called <slug>1 hide the live card <slug>: the checkout is held while it has ordinary dirt or an ignored file under the first card's declared artifacts. With neither, it is still removed."
+    ],
+    "validation": {
+      "new_regressions": "On 2122e43723 worker_workspace.py: 2 dispatch subtests (normal, requeue) launch and 3 cleanup subtests lose the draft; all pass on the candidate, with no-writer and clean-tree controls.",
+      "test_worker_workspace": "10 parallel shards: 6 tests failed in shards; all 6 passed when rerun alone.",
+      "recovery_and_storage": "test_host_storage + test_worker_recovery: 36 tests, OK",
+      "test_supervisor": "8 shards: restart owner test and drain_assistant_dev_packet_inbox fail, both also on an origin/dev export; test_ignored_build_artifacts needs the repository root as cwd and passes there.",
+      "test_ai_status": "8 shards: 3 errors, the same three tests error on an origin/dev export.",
+      "ci": "Same-head CI is required and had not run when this file was committed."
+    },
+    "residuals": [
+      "A live process in the checkout of a card called <slug><digits> also holds dispatch of card <slug> until it exits."
+    ]
   }
 }
