@@ -315,8 +315,16 @@
     "result": "360 passed, 2 skipped"
    },
    {"command": "negative check: release line replaced by pass", "result": "cycle-memory test fails"},
-   {"command": "negative check: compose default back to 512m", "result": "3 compose tests fail"}
+   {"command": "negative check: compose default back to 512m", "result": "3 compose tests fail"},
+   {"command": "at b3774617a3 (origin/dev 6db0b42863 merged): every command of the Test inventory guard step", "result": "38 passed, inventory ok, 24 passed, wall-clock ok"},
+   {"command": "at b3774617a3: pytest test_persona_cycle_memory.py test_compose_memory_limits.py test_tool_experience.py test_case_file_outcomes.py; diff_budget.py --base origin/dev", "result": "416 passed, 2 skipped; diff budget exit 0"}
   ],
+  "branch_ci_52863276819_other_failure": {
+   "job": "Service suites (runtime) 163650647592",
+   "symptom": "openclaw-gateway-adapter suite ran past 480s",
+   "stack": "main thread waiting in subprocess.run(docker run -d) at tests/test_persona_tool_call_real_openclaw.py:208, entered from line 991 before PersonaCycleController is constructed, so this task's controller change had not run in that test",
+   "status": "outside this task's files; root cause of the stalled docker run not established; not re-run here"
+  },
   "test_containers": "created through scripts/disposable_container.py, removed with their network and image"
  }
 }
