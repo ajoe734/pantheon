@@ -1,0 +1,173 @@
+{
+  "task_id": "SUP-ENGINEERING-RESUME-CONTRACT-20261230",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "scope": "RC4 WP4.3、WP-U4 與 WP-U6 的隔離驗收。僅修改兩份測試與本證據。WP-U1 至 U6、CI、正式程式及部署設定維持原狀。未操作現役服務、看板或 hosted。",
+  "manifest_sync_required": false,
+  "runtime_budget": "無新增或修改常駐寫入者、服務、排程或遷移。Hosted 新增數量、容量與每日增長均為零。測試副本與環境位於 worker 專用 TMPDIR，隨執行結束清理。",
+  "base": "9505e03516f201022ad4b8db5d1bc0d1ddb13cc9",
+  "prerequisites": {
+    "9519": "0af3715f22a4bbc52a633408260a722864e669d1",
+    "9561": "818c1626350c8b6942697bb2fdb35d775811d907",
+    "9598": "b9da62c27498339a8b1010061f51b0f410887604"
+  },
+  "tested_blobs": {
+    "scripts/test_ai_status.py": "3ff634c7d7ce64b2e3c83b34bbf530961eba4ca7",
+    ".orchestrator/rewrite/test_dev_plan.py": "75655b4e0721f7d785611b3caef587db717bc168",
+    ".orchestrator/rewrite/worker_workspace.py": "c3b6ae298ecee492171699741b1f481f4db14ed8",
+    ".orchestrator/supervisor.py": "d31f7eb22117d10153b1a3d56af6859b9b2b2cff"
+  },
+  "environment": {
+    "python": "3.12.3, pytest 9.2.0. python3 scripts/dev/provision_python_distribution.py --venv-dir $W/venv --quiet，py 指向該環境的 bin/python。",
+    "adapter": "active 指向 f952400021b8。adapter 為其 *.py、release-bindings.json、management-defaults.json 的隔離副本。legacy 為 a2841d8cb1ce 的 Python 檔與 management-defaults.json 副本。兩者使用獨立 pytest 行程，設定、金鑰、V2 journal、runtime 與 Git 工作樹由測試各自建立。",
+    "adapter_sha256": {
+      "board.py": "562dc567f2123cfe8be103855deccc2403c44bcf059e2263052ecb2973ff7d21",
+      "plan.py": "7d88c78fad9d54eb95656bf8ac5d66625f4803840b212f3feb8d1c8c634ad005",
+      "recovery_evidence.py": "12e7e66d12a22fd15237b869b8e4e32df23e81bb7db28c7260a00ff10c4da74e"
+    }
+  },
+  "reproduction_9519": {
+    "method": "每版以 git archive <ref> .orchestrator scripts ai-status.json pyproject.toml 匯出至獨立 mktemp -d，在該目錄執行 timeout 130 $py -m pytest -q -p no:cacheprovider --tb=line scripts/test_ai_status.py::EngineeringResumeWorktreeTests。",
+    "first_parent": {
+      "ref": "a3f7bedd114c17b8930de976a4f147e1abeff475",
+      "exit": 0,
+      "passed": 8,
+      "subtests_passed": 8,
+      "failed": 0,
+      "skipped": 0
+    },
+    "candidate_before_fixture_fix": {
+      "ref": "5943181fb806b24a2b24fed161f7a7f8cd4b717c",
+      "exit": 1,
+      "passed": 1,
+      "failed_methods": 7,
+      "failed_subtests": 8,
+      "pytest_failures": 15,
+      "skipped": 0
+    },
+    "merged": {
+      "ref": "0af3715f22a4bbc52a633408260a722864e669d1",
+      "exit": 0,
+      "passed": 8,
+      "subtests_passed": 8,
+      "failed": 0,
+      "skipped": 0
+    },
+    "diagnosis": "第一親本與候選版測試同為 bd3c909ddb。候選版只設 completed，queue.unreleased_lease 先擋住復工，舊迴圈失敗後還會殘留前一項修改。合併版 2667c6a964 手填釋租時間並更新部分預期，通過原測試。本次只由 finalize_queue_event_record 結束租約所指的原 run，核對 completed、processed_at、lease_released_at 與 seen_event_keys。"
+  },
+  "assertions": {
+    "signed_source": "沿用 #9561 的正式簽署與 board.commit，另以第三個模型家族分開挑戰 owner 和 reviewer。合法補正保留 brief、簽署資料、角色與驗收，代數 1 到 2，journal 一筆業務轉移加一次 outbox 確認，兩筆稽核為 dev_plan_revised 與 supervisor_plan_revised。重送拒絕。缺證明、更改 brief、更換 owner、更換 reviewer、缺整合回執、同檔排隊寫入者逐一比對完整錯誤，journal、head、任務、日誌及 runtime/queue 位元組不變。",
+    "returned_scope": "保留 #9598 的有審查、無審查、子卡已交付三組。每組合法復工、兩次拒絕重放、只啟動一次，加入未請求檔案即拒絕且零寫入。",
+    "unreleased": "從正式完成事件只移除 lease_released_at，連續兩次得到 skipped_dirty_worktree: queue.unreleased_lease，啟動為零。正式釋放同一事件後只啟動原寫入者一次，下一輪無新事件。核對 HEAD、Git 狀態與索引、同一檔案的 staged 和 unstaged 修改、補正檔、未追蹤檔及空 stash。",
+    "conflicts": "10 個獨立 Git、V2 和 runtime 夾具，各跑兩輪拒絕並核對零啟動、租約與 WIP 不變。撤銷單項衝突後各只啟動一次，核對 task、owner、generation、admission 和事件 ID。path、branch、OTHER 逐一比對 leased_workspace_rejected 的完整訊息。last_target_agent 在派工入口只有 skipped_dirty_worktree，另用同份租約核對歸屬拒絕原因。",
+    "conflict_reasons": {
+      "last_target_agent": "lease.last_target_agent",
+      "path": "lease.shared_root",
+      "branch": "lease.branch",
+      "source_root": "lease.source_root",
+      "base_ref": "lease.base_ref",
+      "last_queue_event_id": "lease.last_queue_event_id",
+      "task_generation": "writer_identity_conflict",
+      "target_agent": "writer_identity_conflict",
+      "workspace_branch": "writer_identity_conflict",
+      "OTHER": "conflicting_lease"
+    }
+  },
+  "validation": [
+    {
+      "command": "timeout 220 $py -m pytest -q -p no:cacheprovider --tb=short scripts/test_ai_status.py::EngineeringResumeWorktreeTests",
+      "exit": 0,
+      "passed": 9,
+      "subtests_passed": 10,
+      "failed": 0,
+      "skipped": 0
+    },
+    {
+      "command": "DEV_PLAN_BOARD_DIR=$adapter timeout 140 $py -m pytest -v -p no:cacheprovider --tb=short .orchestrator/rewrite/test_dev_plan.py::test_external_board_commit_with_signed_source",
+      "exit": 0,
+      "passed": 8,
+      "failed": 0,
+      "skipped": 0
+    },
+    {
+      "command": "DEV_PLAN_BOARD_DIR=$adapter timeout 650 $py -m pytest -q -p no:cacheprovider -rs --tb=short .orchestrator/rewrite/test_dev_plan.py",
+      "exit": 0,
+      "passed": 804,
+      "failed": 0,
+      "skipped": 6,
+      "skips": "3 項需 rewrite.pre_9057，3 項需獨立 DEV_PLAN_LEGACY_BOARD_DIR，分批驗證列於下方。"
+    },
+    {
+      "command": "TMPDIR=$isolated_git timeout 780 $py -m pytest -q -p no:cacheprovider -rfs --tb=line scripts/test_ai_status.py",
+      "exit": 0,
+      "passed": 604,
+      "subtests_passed": 571,
+      "failed": 0,
+      "skipped": 0,
+      "environment": "下方 residual_findings 記錄原環境失敗、基準重現及隔離方式。"
+    },
+    {
+      "command": "timeout 250 $py -m pytest -q -p no:cacheprovider -rs --tb=line .orchestrator/rewrite/test_worker_workspace.py -k 'same_owner_resumes_own or exit_resume_refuses_contradicting_branch or every_unreleased_event or malformed_run_identity_or_release or unnamed_delivery_of_the_checkout or review_requeue_resume_refuses_conflicts or linked_lease_occupancy'",
+      "exit": 0,
+      "passed": 7,
+      "subtests_passed": 39,
+      "deselected": 259,
+      "failed": 0,
+      "skipped": 0
+    },
+    {
+      "command": "git archive HEAD .orchestrator scripts ai-status.json pyproject.toml 匯出至 mktemp -d，將 efb6269901^:.orchestrator/rewrite/dev_plan.py 放在 .orchestrator/rewrite/pre_9057.py。DEV_PLAN_BOARD_DIR=$adapter timeout 165 $py -m pytest -q -p no:cacheprovider -rs --tb=short .orchestrator/rewrite/test_dev_plan.py -k external_board_resumes_after_scope_revision",
+      "exit": 0,
+      "passed": 4,
+      "failed": 0,
+      "skipped": 0,
+      "includes": "3 個歷史對照及 1 個現行對照"
+    },
+    {
+      "command": "未設定 DEV_PLAN_BOARD_DIR，DEV_PLAN_LEGACY_BOARD_DIR=$legacy timeout 160 $py -m pytest -q -p no:cacheprovider -rs --tb=short .orchestrator/rewrite/test_dev_plan.py -k legacy_board",
+      "exit": 0,
+      "passed": 3,
+      "failed": 0,
+      "skipped": 0
+    },
+    {
+      "command": "timeout 750 $py -m pytest -q -p no:cacheprovider -rs --tb=line scripts/test_ai_status.py",
+      "environment": "原 worker TMPDIR",
+      "exit": 1,
+      "passed": 601,
+      "subtests_passed": 571,
+      "failed": 3,
+      "skipped": 0
+    },
+    {
+      "command": "9505e03516 原版 git archive 隔離副本，原 worker TMPDIR，timeout 95 $py -m pytest -q -p no:cacheprovider -rf --tb=line <下列三個 node ID>",
+      "exit": 1,
+      "passed": 0,
+      "failed": 3,
+      "skipped": 0
+    },
+    {
+      "command": "TMPDIR=$isolated_git timeout 90 $py -m pytest -q -p no:cacheprovider --tb=short <下列三個 node ID>",
+      "exit": 0,
+      "passed": 3,
+      "failed": 0,
+      "skipped": 0
+    }
+  ],
+  "residual_findings": [
+    {
+      "area": "RC4 worker 測試環境，請協調端核驗並登錄",
+      "finding": "worker 的 TMPDIR 上層存在 /tmp/.git 目錄，git -C $TMPDIR rev-parse --is-inside-work-tree 卻以 128 結束。三個非復工案例在 .orchestrator/task_archive.py:949 重建歸檔索引時拒絕此環境，原版同樣失敗。未改共用目錄或歸檔判定。",
+      "node_ids": [
+        "scripts/test_ai_status.py::ReviewApprovedWorkflowTests::test_artifact_contract_review_approval_preserved_across_ordinary_note",
+        "scripts/test_ai_status.py::ReviewApprovedWorkflowTests::test_reconcile_merged_done_closes_human_ops_owned_artifact_acceptance_and_emits_archive_receipt",
+        "scripts/test_ai_status.py::TaskBriefLifecycleAndRecoveryTests::test_assign_stores_brief_and_lifecycle_transitions_preserve_it"
+      ],
+      "isolation": "isolated_git 為原 worker TMPDIR 下 mktemp -d 建立的獨立 Git fixture，有 dev 分支與初始空樹提交供 HEAD 查詢。只對測試行程指定該 TMPDIR，不改原測試、正式程式或判斷。"
+    }
+  ],
+  "limitations": [
+    "簽署來源與退修案例需要 adapter 副本，預設未設定 DEV_PLAN_BOARD_DIR 會略過。各批包含重複對照，通過數不得跨批相加。",
+    "本次驗證使用真實隔離 Git、V2、planner、reserve_dispatch_plan 與 process_queue。工作樹測試替代遠端 fetch 與 worker 啟動，啟動次數計算 start_worker_for_request 呼叫。未進行 hosted 驗收。"
+  ]
+}
