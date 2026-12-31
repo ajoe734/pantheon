@@ -11379,3 +11379,118 @@ def test_r25_receipt_history_does_not_prove_the_rows_are_still_stored(
     else:
         assert proc.returncode != 0 and "stored" in proc.stderr, (proc.stderr, proc.stdout)
         assert (pf["status"], pf["reason"]) == ("proceed", "coverage_incomplete"), pf
+
+
+@pytest.mark.parametrize("cid,dataset,framing", [
+    ("tw-taifex-tx-daily", "taifex_tx_daily", "chunked"),
+    ("tw-official-tpex-institutional-flow", "tw_institutional_flow", "content-length"),
+])
+def test_r27_cut_http_response_stores_nothing_and_date_stays_due(
+        tmp_path: Path, monkeypatch, cid: str, dataset: str, framing: str) -> None:
+    """A real HTTP/1.1 body cut after row 93 of 105 goes through the reader on the scheduled path."""
+    import http.server
+    import threading
+    import urllib.request
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from services.source_ingestion import pipeline
+    from services.source_ingestion.api_models import RunScheduledRequest
+    from services.source_ingestion.connectors import taiwan_official
+    from services.source_ingestion.persona_source_reconciler import chip_profile_provider
+    from services.source_ingestion.routers.catalog_controller import create_catalog_controller_router
+    from services.source_ingestion.routers.ingest_operations import create_ingest_operations_router
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+
+    if dataset == "taifex_tx_daily":
+        rows = [{**_R8_TX_ROW, "Contract": contract, "ContractMonth(Week)": str(202701 + i)}
+                for contract, count in (("TX", 93), ("MTX", 12)) for i in range(count)]
+    else:
+        rows = [{"Date": "20261224", "SecuritiesCompanyCode": str(3000 + i)} for i in range(105)]
+    body = json.dumps(rows).encode()
+    cut_at = len(json.dumps(rows[:93]).encode()) - 1
+    server_state = {"cut": True, "requests": 0}
+
+    class _AfterBackoff(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(minutes=5)
+
+    class _Official(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            server_state["requests"] += 1
+            sent = body[:cut_at] if server_state["cut"] else body
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Connection", "close")
+            if framing == "chunked":
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(sent), sent))
+                if not server_state["cut"]:
+                    self.wfile.write(b"0\r\n\r\n")
+            else:
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(sent)
+            self.close_connection = True
+
+        def log_message(self, *args) -> None:
+            pass
+
+    store = tmp_path / "store"
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(store))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    monkeypatch.setattr(taiwan_official.time, "sleep", lambda _seconds: None)
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Official)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    monkeypatch.setattr(taiwan_official, "open_external_url", lambda request, **kw: opener.open(
+        f"http://127.0.0.1:{server.server_port}/", timeout=kw["timeout"]))
+
+    provider = chip_profile_provider(cid)
+    runtime = SourceIngestionRuntime()
+    fetch = _r8_plain_call(cid, [])["fetch"]
+    del fetch["request"]["payload"]
+    runtime.connector_store.upsert_config(provider.connector(), fetch)
+    runtime.schedule_config_store.upsert_schedule(cid, interval_seconds=86400, enabled=True)
+    app = FastAPI()
+    app.include_router(create_ingest_operations_router(runtime))
+    app.include_router(create_catalog_controller_router(runtime))
+    client = TestClient(app)
+
+    def scheduled_run() -> tuple[dict, list, dict]:
+        outcome = runtime.pipeline.run_scheduled_connectors(RunScheduledRequest(
+            max_concurrency=1, force_connector_ids=[cid], exclusive_connector_ids=[cid]))
+        receipts = client.get("/api/source-ingest/receipts", params={"connector_id": cid}).json()["receipts"]
+        readback = client.get("/api/source-ingest/controller/readback",
+                              params={"connector_id": cid, "dataset": dataset}).json()
+        preflight = _run_preflight_script(
+            False, datetime.fromisoformat("2026-12-26T08:25:00+08:00"),
+            _preflight_snapshot("2026-12-24", calendar_day="2026-12-26"),
+            profile=(cid, dataset), readback=readback, receipts=receipts, active_symbols="2330.TW")
+        return outcome, receipts, preflight
+
+    try:
+        outcome, receipts, preflight = scheduled_run()
+        assert server_state["requests"] >= taiwan_official.OFFICIAL_FETCH_ATTEMPTS
+        assert receipts and all(r["status"] != "completed" for r in receipts), receipts
+        failure = outcome["failed"][0]["frontier"]["last_error"]
+        assert ("IncompleteRead" if framing == "chunked" else "ResponseTruncated") in failure, failure
+        assert [p for p in store.rglob("*") if p.is_file()] == []
+        assert preflight["status"] == "proceed", preflight
+
+        server_state["cut"] = False
+        # The scheduler retries the failed item after its backoff; move only the scheduler clock past it.
+        monkeypatch.setattr(pipeline, "datetime", _AfterBackoff)
+        _, receipts, preflight = scheduled_run()
+        assert any(r["status"] == "completed" and r["normalized_count"] == 105 for r in receipts), receipts
+        assert [p for p in store.rglob("*") if p.is_file()]
+        assert (preflight["status"], preflight["reason"]) == ("skipped", "weekend"), preflight
+    finally:
+        server.shutdown()
+        server.server_close()
