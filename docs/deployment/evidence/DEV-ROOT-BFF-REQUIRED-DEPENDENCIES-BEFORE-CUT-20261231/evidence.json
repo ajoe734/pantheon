@@ -1,0 +1,262 @@
+{
+  "task_id": "DEV-ROOT-BFF-REQUIRED-DEPENDENCIES-BEFORE-CUT-20261231",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "phase": "RC1",
+  "register_class": "RC1/WP1.6",
+  "delivery_state": "source_ready_for_review",
+  "hosted_deployed": false,
+  "hosted_accepted": false,
+  "predecessor_task": "DEV-ROOT-BFF-SEARCH-START-ORDER-20261231",
+  "predecessor_pr": 9618,
+  "predecessor_merge_commit": "3e50cc66cfdb0f225faa74b586353ac62ca55085",
+  "summary": "In scripts/deploy_nonprod_vm.sh root) Phase 3, pre-start all direct operator-bff Compose dependencies by exact required and condition semantics (service_healthy, service_completed_successfully, service_started; optional required:false warns and continues), cut over candidate operator-bff via native targeted up + --no-deps --no-recreate --wait, and then run the unchanged full root up -d under the same with_dev_root_compose_env.",
+  "root_52985683700_residual_evidence": {
+    "run_id": "52985683700",
+    "run_url": "https://github.com/ajoe734/pantheon/actions/runs/52985683700",
+    "bff_sha": "e9af1076c238f8acd7a4ccad59249e1aaff46430",
+    "fe_sha": "8442a869ba1f7ab0bcd0abf96518296856b44933",
+    "carries_pr_9618": true,
+    "timeline_utc": {
+      "old_bff_viewer_trading_pulse_200_3_personas": "2026-12-31T15:22:18Z",
+      "search_svc_healthy": "2026-12-31T15:23:13.371Z",
+      "full_up_stopped_old_bff": "2026-12-31T15:24:31.504Z",
+      "trading_pulse_502_caddy_conn_refused_non_search_still_created": "2026-12-31T15:25:29Z",
+      "new_bff_container_still_created": "06d2502f52f0",
+      "reconciliation_drift_svc_last_ready": "2026-12-31T15:26:34.433Z",
+      "new_bff_started": "2026-12-31T15:26:35.004Z",
+      "first_external_http_200": "2026-12-31T15:26:56.485Z"
+    },
+    "residual_502_to_recovery_seconds": 135,
+    "search_svc_already_healthy_before_bff_stop": true,
+    "non_search_direct_deps_still_created_at_502": [
+      "consultation-svc",
+      "runtime-manager",
+      "incidents",
+      "reconciliation-drift-svc"
+    ],
+    "comparative_baselines": [
+      {
+        "run_id": "52950934142",
+        "bff_sha": "36ca5c4c77",
+        "new_bff_created_to_start_seconds": 150.751,
+        "last_dependency_waited_on": "search-svc"
+      },
+      {
+        "run_id": "52933886212",
+        "new_bff_created_to_start_seconds": 129.521,
+        "last_dependency_waited_on": "search-svc"
+      },
+      {
+        "run_id": "52913564215",
+        "new_bff_created_to_start_seconds": 108.561,
+        "last_dependency_waited_on": "reconciliation-drift-svc"
+      },
+      {
+        "run_id": "52962327899",
+        "note": "Pre-#9618 sample: 25 direct deps, still created outside search-svc tree included runtime-manager, incidents, paper-fleet-reconciler, reconciliation-drift-svc"
+      }
+    ]
+  },
+  "compose_dependency_and_hash_analysis": {
+    "compose_profile": "root",
+    "total_services_in_root_profile": 59,
+    "operator_bff_direct_depends_on_count": 25,
+    "operator_bff_transitive_depends_on_count": 29,
+    "operator_bff_in_transitive_deps": false,
+    "groups": {
+      "required_service_healthy": [
+        "capital",
+        "consultation-svc",
+        "deployment",
+        "evolution",
+        "governance",
+        "incidents",
+        "lineage-read",
+        "memory",
+        "nats",
+        "persona",
+        "postgres",
+        "postmortems",
+        "registry",
+        "search-svc",
+        "source-ingest",
+        "telemetry"
+      ],
+      "required_service_started": [
+        "loop-run-projector-scheduler"
+      ],
+      "required_service_completed_successfully": [],
+      "optional_service_healthy": [
+        "openclaw-gateway-adapter",
+        "paper-fleet-reconciler",
+        "policy-learning-svc",
+        "reconciliation-drift-svc",
+        "research-orchestrator-svc",
+        "research-worker-gateway-svc",
+        "runtime-manager",
+        "training-session-svc"
+      ],
+      "optional_service_started": [],
+      "optional_service_completed_successfully": []
+    },
+    "build_time_hash_stability": {
+      "command": "docker compose --env-file /dev/null -p pantheon -f docker-compose.yml --profile root config --hash '*'",
+      "operator_bff_hash_at_two_build_times": "45a24fb12e3bf1d657896cd6736a4e1aa953e40293ddcca6bdb06c56b628f9a0",
+      "drifted_services_across_all_59_root_services": [
+        "source-ingest-scheduler"
+      ],
+      "drifted_services_in_bff_and_29_transitive_deps": [],
+      "conclusion": "Full up -d under the same with_dev_root_compose_env does not recreate candidate operator-bff or any of its 29 transitive dependencies due to BUILD_TIME drift."
+    },
+    "execution_sequence_phase_3": [
+      "with_dev_root_compose_env run_dev_candidate_compose config --format json",
+      "with_dev_root_compose_env run_dev_candidate_compose up -d --wait --wait-timeout 660 <16 required service_healthy>",
+      "with_dev_root_compose_env run_dev_candidate_compose up -d <1 required service_started: loop-run-projector-scheduler>",
+      "with_dev_root_compose_env run_dev_candidate_compose up -d --wait --wait-timeout 660 <8 optional service_healthy> (warn-and-continue on failure)",
+      "with_dev_root_compose_env run_dev_candidate_compose up -d operator-bff",
+      "with_dev_root_compose_env run_dev_candidate_compose up -d --no-deps --no-recreate --wait --wait-timeout 180 operator-bff",
+      "with_dev_root_compose_env run_dev_candidate_compose up -d"
+    ]
+  },
+  "change_summary": {
+    "modified_files": [
+      "scripts/deploy_nonprod_vm.sh",
+      "scripts/test_deploy_script_size_bounds.py",
+      "scripts/test_deploy_nonprod_vm.py",
+      "scripts/test_deploy_nonprod_env_parity.py",
+      "docs/operations/problem-register.md",
+      "docs/deployment/evidence/DEV-ROOT-BFF-REQUIRED-DEPENDENCIES-BEFORE-CUT-20261231/evidence.json"
+    ],
+    "deploy_script_changes": [
+      "Updated post_up_stage_services() to map bff_dependency_prestart -> \"\" and bff_cutover -> \"operator-bff\" (replacing search_dependency_prestart).",
+      "Replaced prepare_dev_root_search_dependency() with wait_for_dev_compose_completed_successfully(), prepare_dev_root_bff_dependencies(), and cutover_dev_root_operator_bff() using exact Compose required/condition semantics and fail-closed checks on unknown conditions, missing required services, transitive cycles to operator-bff, and invalid timeouts.",
+      "Wired Phase 3 in root) to run cleanup_stale_compose_replacement_containers -> prepare_dev_root_bff_dependencies (rollback stage bff_dependency_prestart) -> cutover_dev_root_operator_bff (rollback stage bff_cutover) -> unchanged full with_dev_root_compose_env run_dev_candidate_compose up -d (rollback stage docker_compose_up)."
+    ],
+    "size_bounds_self_test_isolation_note": "scripts/test_deploy_script_size_bounds.py keeps MIN_HEADROOM_BYTES (8192), PREFIX_ALLOWANCE_BYTES (49152), _measure, _assert_headroom, and test_deploy_script_keeps_size_headroom (asserting all four bounds together on the real script) unchanged. In test_headroom_below_minimum_fails_with_numbers, padding memory_llm_bridge_env inside the REMOTE heredoc by 15119 B also inflated transport past its headroom, so the self-test now asserts only the mutated label bound in isolation while transport keeps 21053 B left on the real script.",
+    "unchanged_surfaces": [
+      "with_dev_bff_runtime_env (exact 3 call sites preserved)",
+      "memory_llm_bridge_env",
+      "run_dev_artifact_driver",
+      "ssh_bash",
+      "bff)",
+      "refresh-only)",
+      "--artifact-restore / --artifact-verify",
+      "staging/prod",
+      "verify_steady_stack_complete",
+      "rollback_dev_bff_on_failure",
+      "docs/operations/storage-manifest.json"
+    ]
+  },
+  "hosted_acceptance_runbook": {
+    "delivery_note": "Source/test only; NOT deployed or accepted on hosted dev yet. Zero downtime is not claimed.",
+    "read_only_commands": [
+      "gh run view <ROOT_RUN_ID> --repo ajoe734/pantheon --json headSha,status,conclusion,jobs",
+      "docker events --since <PHASE3_START_UTC> --until <PHASE3_END_UTC> --filter label=com.docker.compose.project=pantheon --format '{{json .}}'",
+      "docker inspect --format '{{.Id}} {{.State.StartedAt}} {{.State.Health.Status}} {{index .Config.Labels \"org.opencontainers.image.revision\"}}' pantheon-operator-bff-1",
+      "curl -fsS https://api.dev.mvl-cap.tw/bff/version",
+      "curl -fsS -H 'Authorization: Bearer <VIEWER_TOKEN>' https://api.dev.mvl-cap.tw/bff/management/trading-pulse"
+    ],
+    "separate_windows_to_measure": [
+      {
+        "window": "initial_phase3_bff_cutover",
+        "proof_required": "Docker Events must show all required BFF dependencies healthy/started (and optional dependencies attempted) before the old operator-bff container stops; record measured external HTTP 502 duration from first non-200 to first candidate 200 on /bff/management/trading-pulse; verify full up -d keeps the exact same candidate operator-bff container ID."
+      },
+      {
+        "window": "trade_journey_residual_restart_probe",
+        "source": "scripts/verify_trade_journey_residual_dev.sh",
+        "proof_required": "Record the intentional operator-bff restart outage duration separately from Phase 3 initial cutover."
+      },
+      {
+        "window": "agora_restart_persistence_probe",
+        "source": ".github/workflows/nonprod-deploy.yml (Dev Agora restart persistence smoke under lease)",
+        "proof_required": "Record the intentional operator-bff restart outage duration separately from Phase 3 initial cutover."
+      }
+    ]
+  },
+  "runtime_budget": {
+    "new_or_changed_writers": false,
+    "manifest_sync_required": false,
+    "note": "No recurring jobs, emitters, files, tables, queues, caches, images, or persistent directories added or modified."
+  },
+  "residual_findings": [
+    {
+      "register_class": "RC1/WP1.6",
+      "severity": "info",
+      "summary": "Optional present dependencies (required:false) that are healthy during pre-start still warm up prior to BFF cutover; if an optional dependency fails during pre-start, deploy logs a warning and defers exact Compose required:false handling to native up -d operator-bff. Zero downtime is not claimed because old-to-new single-container BFF swap and operator-bff startup/readiness plus the two intentional persistence restart probes remain."
+    }
+  ],
+  "verification": {
+    "status": "passed",
+    "commands": [
+      {
+        "command": "bash -n scripts/deploy_nonprod_vm.sh",
+        "exit_code": 0,
+        "result": "ok"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -s scripts/test_deploy_script_size_bounds.py",
+        "exit_code": 0,
+        "result": "6 passed in 1.40s",
+        "headroom": {
+          "restore_memory_llm_bridge_env": {
+            "bytes": 1265,
+            "limit": 24576,
+            "left": 23311
+          },
+          "restore_with_dev_bff_runtime_env": {
+            "bytes": 8185,
+            "limit": 24576,
+            "left": 16391
+          },
+          "restore_run_dev_artifact_driver": {
+            "bytes": 9345,
+            "limit": 24576,
+            "left": 15231
+          },
+          "transport": {
+            "bytes": 503235,
+            "limit": 524288,
+            "left": 21053,
+            "prefix_allowance_bytes": 49152
+          }
+        }
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_env_parity.py scripts/test_ppl_alloc_009_deploy_proof_gate.py",
+        "exit_code": 0,
+        "result": "27 passed in 5.38s"
+      },
+      {
+        "command": "docker compose --env-file /dev/null -p pantheon -f docker-compose.yml --profile root config --format json | <inline dependency plan>",
+        "exit_code": 0,
+        "result": "rh (16), rs (1: loop-run-projector-scheduler), oh (8)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_source_ingest_deploy_diagnostics_contract.py scripts/test_dev_environment_lease_deploy_contract.py scripts/test_evolution_daily_sweep_deploy_contract.py",
+        "exit_code": 0,
+        "result": "375 passed in 232.58s (0:03:52)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_bootstrap_contract.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_deploy_nonprod_artifact_restore.py scripts/test_deploy_nonprod_bff_source_sha_contract.py scripts/test_deploy_nonprod_bff_strict_auth_default_contract.py",
+        "exit_code": 0,
+        "result": "362 passed, 2 skipped in 99.39s (0:01:39)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_paper_runtime_topology_contract.py scripts/test_wait_for_bff_lifecycle_readiness.py scripts/test_compensation_restores_steady_services.py scripts/test_dev_paper_principal_renewal.py scripts/test_ci_fast_checks.py",
+        "exit_code": 0,
+        "result": "140 passed in 42.18s"
+      },
+      {
+        "command": "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status",
+        "exit_code": 0,
+        "result": "ok"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py",
+        "exit_code": 0,
+        "result": "380 passed, 2 skipped in 839.30s (0:13:59)"
+      }
+    ]
+  }
+}

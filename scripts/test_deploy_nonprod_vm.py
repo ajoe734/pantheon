@@ -8812,27 +8812,27 @@ def test_steady_posture_reports_a_bounded_posture_left_on_source_ingest(tmp_path
 
 
 # ---------------------------------------------------------------------------
-# DEV-ROOT-BFF-SEARCH-START-ORDER-20261231 regression suite
+# DEV-ROOT-BFF-REQUIRED-DEPENDENCIES-BEFORE-CUT-20261231 regression suite
 # ---------------------------------------------------------------------------
 
-def _search_start_order_compose_deps(services: dict[str, object], name: str) -> dict[str, dict[str, object]]:
+def _bff_dep_compose_deps(services: dict[str, object], name: str) -> dict[str, dict[str, object]]:
     svc = services.get(name)
     if not isinstance(svc, dict):
         return {}
     raw = svc.get("depends_on") or {}
     if isinstance(raw, list):
-        return {item: {"condition": "service_started"} for item in raw}
+        return {item: {"condition": "service_started", "required": True} for item in raw}
     if isinstance(raw, dict):
         return {k: (v if isinstance(v, dict) else {}) for k, v in raw.items()}
     return {}
 
 
-def _search_start_order_transitive_deps(services: dict[str, object], root: str) -> set[str]:
+def _bff_dep_transitive_deps(services: dict[str, object], root: str) -> set[str]:
     visited: set[str] = set()
     stack = [root]
     while stack:
         cur = stack.pop()
-        for dep in _search_start_order_compose_deps(services, cur):
+        for dep in _bff_dep_compose_deps(services, cur):
             if dep not in visited:
                 visited.add(dep)
                 stack.append(dep)
@@ -8845,13 +8845,17 @@ def _extract_deploy_shell_fn(source: str, name: str) -> str:
     return source[start:end]
 
 
-def _run_search_prestart_harness(
+def _run_bff_cutover_harness(
     tmp_path: Path,
     compose_payload: dict[str, object],
     *,
     acked: bool = True,
-    wait_fail: bool = False,
-    wait_timeout: str | None = None,
+    fail_up_match: str | None = None,
+    fail_cutover_wait: bool = False,
+    inspect_state: str = "exited 0",
+    prestart_timeout: str | None = None,
+    cutover_timeout: str | None = None,
+    poll_seconds: str = "0.1",
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
     source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     root_case = source.split("\n  root)\n", 1)[1].split("\n  bff)\n", 1)[0]
@@ -8861,6 +8865,7 @@ def _run_search_prestart_harness(
     )
     snippet = root_case[snippet_start:snippet_end]
 
+    tmp_path.mkdir(parents=True, exist_ok=True)
     events_file = tmp_path / "compose_events.jsonl"
     compose_json_file = tmp_path / "compose_config.json"
     override_file = tmp_path / "candidate-images.override.json"
@@ -8878,7 +8883,9 @@ from pathlib import Path
 args = sys.argv[1:]
 events_path = Path({str(events_file)!r})
 compose_path = Path({str(compose_json_file)!r})
-wait_fail = {wait_fail!r}
+fail_up_match = {fail_up_match!r}
+fail_cutover_wait = {fail_cutover_wait!r}
+inspect_state = {inspect_state!r}
 
 with events_path.open("a", encoding="utf-8") as handle:
     handle.write(json.dumps({{"argv": args, "env": dict(os.environ)}}) + "\\n")
@@ -8886,8 +8893,17 @@ with events_path.open("a", encoding="utf-8") as handle:
 if "config" in args and "--format" in args and "json" in args:
     sys.stdout.write(compose_path.read_text(encoding="utf-8"))
     sys.exit(0)
-if "up" in args and "--wait" in args and wait_fail:
-    sys.exit(1)
+if "ps" in args and "-a" in args and "-q" in args:
+    sys.stdout.write(f"cid-{{args[-1]}}\\n")
+    sys.exit(0)
+if args and args[0] == "inspect":
+    sys.stdout.write(inspect_state + "\\n")
+    sys.exit(0)
+if "up" in args:
+    if fail_cutover_wait and "--no-recreate" in args and "operator-bff" in args:
+        sys.exit(1)
+    if fail_up_match and fail_up_match in args:
+        sys.exit(1)
 sys.exit(0)
 """,
         encoding="utf-8",
@@ -8900,7 +8916,9 @@ sys.exit(0)
             "memory_llm_bridge_env",
             "with_dev_bff_runtime_env",
             "run_dev_candidate_compose",
-            "prepare_dev_root_search_dependency",
+            "wait_for_dev_compose_completed_successfully",
+            "prepare_dev_root_bff_dependencies",
+            "cutover_dev_root_operator_bff",
         )
     )
     harness = f"""set -euo pipefail
@@ -8985,9 +9003,12 @@ echo "[root-rollout-complete]"
         "PANTHEON_MGMT_AI_ATTACH_LOCATION": "asia-east1",
         "RECONCILIATION_DRIFT_STORE_BACKEND": "postgres",
         "RECONCILIATION_DRIFT_STORE_DSN": "postgresql://pantheon_app:pantheon_app@postgres:5432/pantheon",
+        "PANTHEON_DEV_COMPOSE_COMPLETED_POLL_SECONDS": poll_seconds,
     }
-    if wait_timeout is not None:
-        env["PANTHEON_DEV_SEARCH_PRESTART_WAIT_TIMEOUT_SECONDS"] = wait_timeout
+    if prestart_timeout is not None:
+        env["PANTHEON_DEV_BFF_DEPS_PRESTART_WAIT_TIMEOUT_SECONDS"] = prestart_timeout
+    if cutover_timeout is not None:
+        env["PANTHEON_DEV_BFF_CUTOVER_WAIT_TIMEOUT_SECONDS"] = cutover_timeout
 
     proc = subprocess.run(["bash", "-c", harness], env=env, capture_output=True, text=True, check=False, timeout=20)
     events: list[dict[str, object]] = []
@@ -8996,33 +9017,58 @@ echo "[root-rollout-complete]"
     return proc, events
 
 
-def test_compose_search_dependency_tree_and_remaining_bff_dependencies() -> None:
-    """Reproduce the early operator-bff replacement condition from real docker-compose.yml."""
+def test_compose_bff_dependency_classification_and_no_cycles() -> None:
+    """Classify all 25 direct (29 transitive) operator-bff dependencies from real docker-compose.yml."""
     compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
     services = compose_data["services"]
 
-    bff_direct = _search_start_order_compose_deps(services, "operator-bff")
-    bff_transitive = _search_start_order_transitive_deps(services, "operator-bff")
+    bff_direct = _bff_dep_compose_deps(services, "operator-bff")
+    bff_transitive = _bff_dep_transitive_deps(services, "operator-bff")
     assert len(bff_direct) == 25
-    assert sum(1 for cfg in bff_direct.values() if cfg.get("condition") == "service_healthy") == 24
-    assert sum(1 for cfg in bff_direct.values() if cfg.get("condition") == "service_started") == 1
     assert len(bff_transitive) == 29
-    assert bff_direct["search-svc"].get("condition") == "service_healthy"
+    assert "operator-bff" not in bff_transitive
 
-    search_transitive = _search_start_order_transitive_deps(services, "search-svc")
-    assert search_transitive == {"postgres", "retrieval-postgres", "source-ingest"}
-    assert "operator-bff" not in search_transitive
-
-    # Document the remaining 22 direct BFF dependencies (outside search-svc tree)
-    # that still run in the subsequent full `up -d` (including reconciliation-drift-svc).
-    remaining_direct = set(bff_direct) - ({"search-svc"} | search_transitive)
-    assert len(remaining_direct) == 22
-    assert "reconciliation-drift-svc" in remaining_direct
-    assert "operator-bff" not in _search_start_order_transitive_deps(services, "reconciliation-drift-svc")
+    req_healthy = sorted(k for k, v in bff_direct.items() if v.get("required", True) and v.get("condition") == "service_healthy")
+    req_started = sorted(k for k, v in bff_direct.items() if v.get("required", True) and v.get("condition") == "service_started")
+    opt_healthy = sorted(k for k, v in bff_direct.items() if not v.get("required", True) and v.get("condition") == "service_healthy")
+    assert len(req_healthy) == 16
+    assert req_started == ["loop-run-projector-scheduler"]
+    assert len(opt_healthy) == 8
+    assert {"reconciliation-drift-svc", "runtime-manager", "openclaw-gateway-adapter", "paper-fleet-reconciler"} <= set(opt_healthy)
+    assert {"consultation-svc", "incidents", "search-svc", "source-ingest", "postgres"} <= set(req_healthy)
 
 
-def test_root_search_dependency_prestart_order_and_env_parity(tmp_path: Path) -> None:
-    """Root pre-starts candidate search-svc with identical runtime env before full Compose up."""
+def test_compose_hash_stability_across_build_time_for_bff_and_deps() -> None:
+    """Prove changing BUILD_TIME does not alter Compose hashes for operator-bff or its 29 transitive deps."""
+    import shutil
+
+    if not shutil.which("docker"):
+        pytest.skip("docker CLI unavailable")
+    probe = subprocess.run(["docker", "compose", "version"], capture_output=True, text=True, check=False)
+    if probe.returncode != 0:
+        pytest.skip("docker compose plugin unavailable")
+
+    def _hashes(build_time: str) -> dict[str, str]:
+        proc = subprocess.run(
+            ["docker", "compose", "--env-file", "/dev/null", "-p", "pantheon", "-f", str(COMPOSE_PATH), "--profile", "root", "config", "--hash", "*"],
+            env={**os.environ, "BUILD_TIME": build_time},
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        return dict(line.split()[:2] for line in proc.stdout.splitlines() if line.strip())
+
+    h1 = _hashes("2026-12-31T00:00:01Z")
+    h2 = _hashes("2026-12-31T00:00:02Z")
+    compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    deps = _bff_dep_transitive_deps(compose_data["services"], "operator-bff") | {"operator-bff"}
+    drifted = {svc: (h1.get(svc), h2.get(svc)) for svc in sorted(deps) if h1.get(svc) != h2.get(svc)}
+    assert not drifted, f"BUILD_TIME drifted compose hash for BFF/deps: {drifted}"
+
+
+def test_root_bff_dependency_prestart_and_cutover_order_and_env_parity(tmp_path: Path) -> None:
+    """Root pre-starts all BFF deps by exact condition, cuts over BFF, then runs full up with identical env."""
     source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     root_case = source.split("\n  root)\n", 1)[1].split("\n  bff)\n", 1)[0]
     order_markers = [
@@ -9034,7 +9080,8 @@ def test_root_search_dependency_prestart_order_and_env_parity(tmp_path: Path) ->
         "# Phase 3: Rollout persistent root runtime.",
         "with_dev_root_compose_env() {",
         "cleanup_stale_compose_replacement_containers",
-        "prepare_dev_root_search_dependency",
+        "prepare_dev_root_bff_dependencies",
+        "cutover_dev_root_operator_bff",
         "run_dev_candidate_compose up -d \\\n",
         "run_dev_candidate_compose up -d --force-recreate --no-deps loop-run-projector-scheduler",
         "verify_steady_stack_complete",
@@ -9042,34 +9089,35 @@ def test_root_search_dependency_prestart_order_and_env_parity(tmp_path: Path) ->
     positions = [root_case.index(marker) for marker in order_markers]
     assert positions == sorted(positions), f"Root ordering mismatch: {list(zip(order_markers, positions))}"
 
-    prestart_fn = _extract_deploy_shell_fn(source, "prepare_dev_root_search_dependency")
-    assert "_rsc" not in prestart_fn
-    assert "with_dev_bff_runtime_env" not in prestart_fn
-    assert "with_dev_root_compose_env run_dev_candidate_compose config --format json 2>/dev/null" in prestart_fn
-    assert 'with_dev_root_compose_env run_dev_candidate_compose up -d --wait --wait-timeout "${wt}" search-svc' in prestart_fn
+    for fn_name in ("wait_for_dev_compose_completed_successfully", "prepare_dev_root_bff_dependencies", "cutover_dev_root_operator_bff"):
+        fn_body = _extract_deploy_shell_fn(source, fn_name)
+        assert "_rsc" not in fn_body
+        assert "with_dev_bff_runtime_env" not in fn_body
 
     compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
-    proc, events = _run_search_prestart_harness(tmp_path, compose_data)
+    bff_direct = _bff_dep_compose_deps(compose_data["services"], "operator-bff")
+    req_healthy = sorted(k for k, v in bff_direct.items() if v.get("required", True) and v.get("condition") == "service_healthy")
+    req_started = sorted(k for k, v in bff_direct.items() if v.get("required", True) and v.get("condition") == "service_started")
+    opt_healthy = sorted(k for k, v in bff_direct.items() if not v.get("required", True) and v.get("condition") == "service_healthy")
+
+    proc, events = _run_bff_cutover_harness(tmp_path, compose_data)
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
     assert "[cleanup]" in proc.stdout
     assert "[root-rollout-complete]" in proc.stdout
-    assert "pre-starting candidate search-svc and dependencies (postgres,retrieval-postgres,source-ingest)" in proc.stdout
 
     override_path = str(tmp_path / "candidate-images.override.json")
+    base = ["compose", "-p", "pantheon", "-f", "docker-compose.yml", "-f", override_path]
     up_events = [ev for ev in events if "up" in ev["argv"]]
-    assert len(up_events) == 2, f"Expected pre-start + full up, got: {[e['argv'] for e in up_events]}"
-    pre_up, full_up = up_events
-    assert pre_up["argv"] == [
-        "compose", "-p", "pantheon", "-f", "docker-compose.yml", "-f", override_path,
-        "up", "-d", "--wait", "--wait-timeout", "660", "search-svc",
+    assert [ev["argv"] for ev in up_events] == [
+        [*base, "up", "-d", "--wait", "--wait-timeout", "660", *req_healthy],
+        [*base, "up", "-d", *req_started],
+        [*base, "up", "-d", "--wait", "--wait-timeout", "660", *opt_healthy],
+        [*base, "up", "-d", "operator-bff"],
+        [*base, "up", "-d", "--no-deps", "--no-recreate", "--wait", "--wait-timeout", "180", "operator-bff"],
+        [*base, "up", "-d"],
     ]
-    assert "operator-bff" not in pre_up["argv"]
-    assert "--no-deps" not in pre_up["argv"]
-    assert "--force-recreate" not in pre_up["argv"]
-    assert full_up["argv"] == [
-        "compose", "-p", "pantheon", "-f", "docker-compose.yml", "-f", override_path,
-        "up", "-d",
-    ]
+    # Verify service_started call does NOT pass --wait
+    assert "--wait" not in up_events[1]["argv"]
 
     parity_keys = (
         "COMPOSE_PROFILES",
@@ -9090,27 +9138,162 @@ def test_root_search_dependency_prestart_order_and_env_parity(tmp_path: Path) ->
         "PANTHEON_PPL_ALLOC_009_DEV_PROOF_ENABLED",
         "PANTHEON_TJ_E2E_FIXTURE_INGEST_ENABLED",
     )
-    pre_env = pre_up["env"]
-    full_env = full_up["env"]
-    for key in parity_keys:
-        assert pre_env.get(key) == full_env.get(key), f"Env drift for {key}: {pre_env.get(key)!r} != {full_env.get(key)!r}"
+    baseline_env = up_events[0]["env"]
+    for ev in up_events[1:]:
+        for key in parity_keys:
+            assert ev["env"].get(key) == baseline_env.get(key), f"Env drift for {key} on {ev['argv']}"
 
 
-def test_root_search_dependency_prestart_failure_rolls_back_without_removing_bff(tmp_path: Path) -> None:
-    """If search-svc fails to reach healthy, fail into original rollback before full up."""
-    compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
-    proc, events = _run_search_prestart_harness(tmp_path, compose_data, wait_fail=True)
+@pytest.mark.parametrize(
+    ("inspect_state", "expect_ok", "expect_err"),
+    [
+        ("exited 0", True, None),
+        ("exited 1", False, "ROLLBACK:bff_dependency_prestart"),
+        ("running 0", False, "ROLLBACK:bff_dependency_prestart"),
+    ],
+)
+def test_root_bff_dependency_completed_successfully_semantics(
+    tmp_path: Path, inspect_state: str, expect_ok: bool, expect_err: str | None
+) -> None:
+    """Required service_completed_successfully waits for exited 0 and rolls back on non-zero or timeout."""
+    compose = {
+        "services": {
+            "operator-bff": {"depends_on": {"init-job": {"condition": "service_completed_successfully"}}},
+            "init-job": {},
+        }
+    }
+    proc, events = _run_bff_cutover_harness(
+        tmp_path, compose, inspect_state=inspect_state, prestart_timeout="1", poll_seconds="0.1"
+    )
+    up_events = [ev for ev in events if "up" in ev["argv"]]
+    if expect_ok:
+        assert proc.returncode == 0, proc.stderr
+        assert [ev["argv"][-1] for ev in up_events] == ["init-job", "operator-bff", "operator-bff", "-d"]
+    else:
+        assert proc.returncode == 42
+        assert expect_err in proc.stderr
+        assert len(up_events) == 1
+        assert up_events[0]["argv"][-1] == "init-job"
+
+
+def test_root_bff_dependency_started_failure_rolls_back_before_cutover(tmp_path: Path) -> None:
+    """Required service_started runs without --wait and rolls back before operator-bff cutover on failure."""
+    compose = {
+        "services": {
+            "operator-bff": {"depends_on": {"proj": {"condition": "service_started"}}},
+            "proj": {},
+        }
+    }
+    proc, events = _run_bff_cutover_harness(tmp_path, compose, fail_up_match="proj")
     assert proc.returncode == 42
-    assert "ROLLBACK:search_dependency_prestart" in proc.stderr
-    assert "[root-rollout-complete]" not in proc.stdout
+    assert "ROLLBACK:bff_dependency_prestart" in proc.stderr
     up_events = [ev for ev in events if "up" in ev["argv"]]
     assert len(up_events) == 1
-    assert up_events[0]["argv"][-1] == "search-svc"
+    assert "--wait" not in up_events[0]["argv"]
+    assert up_events[0]["argv"][-1] == "proj"
+
+
+def test_root_bff_dependency_optional_and_missing_semantics(tmp_path: Path) -> None:
+    """Verify optional absent skip, required absent fail-closed, optional failures warn-and-continue, and unknown condition."""
+    # Optional absent -> skipped cleanly, proceeds to cutover + full up
+    opt_absent = {
+        "services": {
+            "operator-bff": {"depends_on": {"ghost-opt": {"condition": "service_healthy", "required": False}}},
+        }
+    }
+    proc, events = _run_bff_cutover_harness(tmp_path, opt_absent)
+    assert proc.returncode == 0, proc.stderr
+    assert "bff deps skipped (optional_only_absent)" in proc.stdout
+    assert len([ev for ev in events if "up" in ev["argv"]]) == 3
+
+    # Required absent -> fails closed before any up
+    req_absent = {
+        "services": {
+            "operator-bff": {"depends_on": {"ghost-req": {"condition": "service_healthy", "required": True}}},
+        }
+    }
+    proc, events = _run_bff_cutover_harness(tmp_path / "req_absent", req_absent)
+    assert proc.returncode == 42
+    assert "ROLLBACK:bff_dependency_prestart" in proc.stderr
+    assert not any("up" in ev["argv"] for ev in events)
+
+    # Optional present service_healthy / service_completed_successfully / service_started failures warn and continue
+    for cond, kwargs in (
+        ("service_healthy", {"fail_up_match": "opt-svc"}),
+        ("service_completed_successfully", {"inspect_state": "exited 2"}),
+        ("service_started", {"fail_up_match": "opt-svc"}),
+    ):
+        sub = tmp_path / f"opt_fail_{cond}"
+        sub.mkdir()
+        opt_present = {
+            "services": {
+                "operator-bff": {"depends_on": {"opt-svc": {"condition": cond, "required": False}}},
+                "opt-svc": {},
+            }
+        }
+        proc, events = _run_bff_cutover_harness(sub, opt_present, prestart_timeout="1", **kwargs)
+        assert proc.returncode == 0, f"{cond}: stderr={proc.stderr}\nstdout={proc.stdout}"
+        assert "warning: optional BFF deps (opt-svc)" in proc.stdout
+        assert "[root-rollout-complete]" in proc.stdout
+        assert any(ev["argv"][-1] == "operator-bff" for ev in events if "up" in ev["argv"])
+
+    # Unknown condition -> fails closed before any up
+    bad_cond = {
+        "services": {
+            "operator-bff": {"depends_on": {"dep": {"condition": "service_bogus"}}},
+            "dep": {},
+        }
+    }
+    proc, events = _run_bff_cutover_harness(tmp_path / "bad_cond", bad_cond)
+    assert proc.returncode == 42
+    assert "unsupported condition on dep: service_bogus" in proc.stderr
+    assert "ROLLBACK:bff_dependency_prestart" in proc.stderr
+    assert not any("up" in ev["argv"] for ev in events)
+
+
+def test_root_bff_dependency_prestart_and_cutover_rollbacks(tmp_path: Path) -> None:
+    """Verify required dep failure rolls back at bff_dependency_prestart; BFF cutover failures at bff_cutover."""
+    compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+
+    # Required service_healthy failure -> rollback before operator-bff or full up
+    d1 = tmp_path / "req_h_fail"
+    d1.mkdir()
+    proc, events = _run_bff_cutover_harness(d1, compose_data, fail_up_match="reconciliation-drift-svc")
+    # reconciliation-drift-svc is optional in compose -> warns and continues!
+    assert proc.returncode == 0, proc.stderr
+    assert "warning: optional BFF deps" in proc.stdout
+
+    d2 = tmp_path / "req_fail"
+    d2.mkdir()
+    proc, events = _run_bff_cutover_harness(d2, compose_data, fail_up_match="consultation-svc")
+    assert proc.returncode == 42
+    assert "ROLLBACK:bff_dependency_prestart" in proc.stderr
+    up_events = [ev for ev in events if "up" in ev["argv"]]
+    assert len(up_events) == 1
     assert "operator-bff" not in up_events[0]["argv"]
 
+    # Targeted up -d operator-bff fails -> bff_cutover rollback without full up
+    d3 = tmp_path / "cut_up_fail"
+    d3.mkdir()
+    proc, events = _run_bff_cutover_harness(d3, compose_data, fail_up_match="operator-bff")
+    assert proc.returncode == 42
+    assert "ROLLBACK:bff_cutover" in proc.stderr
+    up_events = [ev for ev in events if "up" in ev["argv"]]
+    assert up_events[-1]["argv"][-2:] == ["-d", "operator-bff"]
 
-def test_root_search_dependency_prestart_refuses_cycle_to_operator_bff(tmp_path: Path) -> None:
-    """Refuse pre-start before any compose up if search-svc indirectly depends on operator-bff."""
+    # Targeted BFF --no-recreate --wait fails -> bff_cutover rollback without full up
+    d4 = tmp_path / "cut_wait_fail"
+    d4.mkdir()
+    proc, events = _run_bff_cutover_harness(d4, compose_data, fail_cutover_wait=True)
+    assert proc.returncode == 42
+    assert "ROLLBACK:bff_cutover" in proc.stderr
+    up_events = [ev for ev in events if "up" in ev["argv"]]
+    assert "--no-recreate" in up_events[-1]["argv"]
+    assert up_events[-1]["argv"][-1] == "operator-bff"
+
+
+def test_root_bff_dependency_refuses_cycle_to_operator_bff(tmp_path: Path) -> None:
+    """Refuse pre-start before any compose up if any dependency transitively depends on operator-bff."""
     cyclic_compose = {
         "services": {
             "operator-bff": {"depends_on": {"search-svc": {"condition": "service_healthy"}}},
@@ -9118,63 +9301,67 @@ def test_root_search_dependency_prestart_refuses_cycle_to_operator_bff(tmp_path:
             "source-ingest": {"depends_on": {"operator-bff": {"condition": "service_healthy"}}},
         }
     }
-    proc, events = _run_search_prestart_harness(tmp_path, cyclic_compose)
+    proc, events = _run_bff_cutover_harness(tmp_path, cyclic_compose)
     assert proc.returncode == 42
-    assert "search-svc transitively depends on operator-bff; refusing pre-start" in proc.stderr
-    assert "ROLLBACK:search_dependency_prestart" in proc.stderr
+    assert "search-svc transitively depends on operator-bff" in proc.stderr
+    assert "ROLLBACK:bff_dependency_prestart" in proc.stderr
     assert not any("up" in ev["argv"] for ev in events)
 
 
-def test_root_search_dependency_prestart_requires_candidate_receipt_ack(tmp_path: Path) -> None:
+def test_root_bff_dependency_requires_candidate_receipt_ack(tmp_path: Path) -> None:
     """Unacknowledged candidate images fail closed before any docker compose call."""
     compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
-    proc, events = _run_search_prestart_harness(tmp_path, compose_data, acked=False)
+    proc, events = _run_bff_cutover_harness(tmp_path, compose_data, acked=False)
     assert proc.returncode == 42
-    assert "ROLLBACK:search_dependency_prestart" in proc.stderr
+    assert "ROLLBACK:bff_dependency_prestart" in proc.stderr
     assert events == []
 
 
 @pytest.mark.parametrize("bad_timeout", ["0", "-5", "abc", "1801"])
-def test_root_search_dependency_prestart_rejects_invalid_wait_timeout(tmp_path: Path, bad_timeout: str) -> None:
-    """Invalid wait timeout fails closed before any docker compose call."""
+def test_root_bff_dependency_rejects_invalid_timeouts(tmp_path: Path, bad_timeout: str) -> None:
+    """Invalid prestart and cutover wait timeouts fail closed before docker compose up."""
     compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
-    proc, events = _run_search_prestart_harness(tmp_path, compose_data, wait_timeout=bad_timeout)
+    d1 = tmp_path / "pre"
+    d1.mkdir()
+    proc, events = _run_bff_cutover_harness(d1, compose_data, prestart_timeout=bad_timeout)
     assert proc.returncode == 42
-    assert "invalid PANTHEON_DEV_SEARCH_PRESTART_WAIT_TIMEOUT_SECONDS" in proc.stderr
-    assert "ROLLBACK:search_dependency_prestart" in proc.stderr
+    assert "invalid wait timeout" in proc.stderr
+    assert "ROLLBACK:bff_dependency_prestart" in proc.stderr
     assert events == []
 
+    d2 = tmp_path / "cut"
+    d2.mkdir()
+    simple = {"services": {"operator-bff": {"depends_on": {"db": {"condition": "service_healthy"}}}, "db": {}}}
+    proc, events = _run_bff_cutover_harness(d2, simple, cutover_timeout=bad_timeout)
+    assert proc.returncode == 42
+    assert "invalid bff cutover timeout" in proc.stderr
+    assert "ROLLBACK:bff_cutover" in proc.stderr
+    assert not any("operator-bff" in ev["argv"] for ev in events if "up" in ev["argv"])
 
-@pytest.mark.parametrize("missing_service", ["search-svc", "operator-bff"])
-def test_root_search_dependency_prestart_skips_when_service_absent(tmp_path: Path, missing_service: str) -> None:
-    """If selected profile omits search-svc or operator-bff, skip pre-start and run full up."""
-    reduced = {
-        "services": {
-            "operator-bff": {"depends_on": {"search-svc": {"condition": "service_healthy"}}},
-            "search-svc": {"depends_on": {"postgres": {"condition": "service_healthy"}}},
-            "postgres": {},
-        }
-    }
-    del reduced["services"][missing_service]
-    proc, events = _run_search_prestart_harness(tmp_path, reduced)
+
+def test_root_bff_dependency_skips_when_operator_bff_absent(tmp_path: Path) -> None:
+    """If selected profile omits operator-bff, skip both pre-start and cutover and run full up."""
+    reduced = {"services": {"postgres": {}}}
+    proc, events = _run_bff_cutover_harness(tmp_path, reduced)
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
-    assert "search-svc pre-start skipped (service_absent)" in proc.stdout
+    assert "bff deps skipped (service_absent)" in proc.stdout
+    assert "bff cutover skipped (service_absent)" in proc.stdout
     up_events = [ev for ev in events if "up" in ev["argv"]]
     assert len(up_events) == 1
     assert up_events[0]["argv"][-2:] == ["up", "-d"]
 
 
-def test_root_search_dependency_stage_map_and_non_root_isolation() -> None:
-    """Stage map names search-svc and non-root modes do not invoke pre-start."""
+def test_root_bff_dependency_stage_map_and_non_root_isolation() -> None:
+    """Stage map maps bff_dependency_prestart/bff_cutover and non-root modes stay isolated."""
     source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     stage_script = (
         "set -euo pipefail\n"
         + _extract_deploy_shell_fn(source, "post_up_stage_services")
-        + '\npost_up_stage_services "search_dependency_prestart"\n'
+        + '\nprintf "pre=[%s]\\ncut=[%s]\\n" "$(post_up_stage_services bff_dependency_prestart)" "$(post_up_stage_services bff_cutover)"\n'
     )
     stage_proc = subprocess.run(["bash", "-c", stage_script], capture_output=True, text=True, check=False)
     assert stage_proc.returncode == 0, stage_proc.stderr
-    assert stage_proc.stdout.strip() == "search-svc"
+    assert stage_proc.stdout.strip() == "pre=[]\ncut=[operator-bff]"
 
     bff_case = source.split("\n  bff)\n", 1)[1].split("\n  refresh-only)\n", 1)[0]
     refresh_case = source.split("\n  refresh-only)\n", 1)[1].split("\n  *)\n", 1)[0]
@@ -9183,4 +9370,5 @@ def test_root_search_dependency_stage_map_and_non_root_isolation() -> None:
         1,
     )[1].split("\nif [[ \"${PANTHEON_DEPLOY_COMPONENT}\" == refresh-only ]]; then", 1)[0]
     for name, block in (("bff", bff_case), ("refresh-only", refresh_case), ("artifact-restore/verify", restore_block)):
-        assert "prepare_dev_root_search_dependency" not in block, f"{name} must not call pre-start"
+        assert "prepare_dev_root_bff_dependencies" not in block, f"{name} must not call dep pre-start"
+        assert "cutover_dev_root_operator_bff" not in block, f"{name} must not call bff cutover"
