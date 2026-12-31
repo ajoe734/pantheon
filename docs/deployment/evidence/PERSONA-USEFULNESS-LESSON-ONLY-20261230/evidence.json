@@ -1,0 +1,84 @@
+{
+  "task_id": "PERSONA-USEFULNESS-LESSON-ONLY-20261230",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "register": "RC2 MEMORY-KNOWLEDGE-HOSTED-ACCEPTANCE-20261113 AC4, follow-up to #7322",
+  "scope": "Functional source evidence only. Hosted verification belongs to the operator acceptance task. No VM, SSH or hosted data access.",
+  "acceptance": [
+    {
+      "item": 1,
+      "tests": ["test_mixed_citations_only_mark_the_lesson_once", "test_negative_history_keeps_institutional_writeback"],
+      "result": "Applied the coordinator's 2026-12-30T22:42Z correction. Memory-owned lessons and negative_memory in similar_history qualify. The latter reaches the institutional store. Controller facts remain citations. Fixtures use Knowledge composition, _memory_item, lesson_endorsement_waiting and _action_case_file."
+    },
+    {
+      "item": 2,
+      "tests": ["test_mixed_citations_only_mark_the_lesson_once", "test_controller_observes_candidate_only_without_sending"],
+      "result": "Three controller rounds produce one request, one real mark and both original citations for mixed input. Separate local 4, 5 and 2 candidate-only replays finish observed with no outbox, send or controller failure. Counts come from the brief. IDs and owner records are local fixtures."
+    },
+    {
+      "item": 3,
+      "tests": ["test_repair_previous_targets", "test_delivery_retry_repairs_lost_receipt_without_double_counting"],
+      "result": "The former owner-only selection rule seeds real persisted rows. Reconciliation prunes facts:lesson_candidate_status: IDs from pending lesson targets and undelivered marks even after removal of the decision packet. It removes empty intents, preserves observations, and retries the remaining mark with the original decision id. Pending repair shrinks serialized state. Separate shared-source-id cases retain a real citation when cleaning a combined target and preserve an existing delivered payload and receipt unchanged."
+    },
+    {
+      "item": 4,
+      "tests": ["test_four_real_refusals_allow_fifth_delivery_and_bounded_fair_retries"],
+      "result": "Seven persisted intents, only the fifth entry available in Memory. HTTP results in delivery order were 422, 422, 422, 422, 201. The next pass started with previously untried entries six and seven, made five attempts, and left the fifth at one attempt. Selection uses the existing attempts field."
+    },
+    {
+      "item": 5,
+      "tests": ["test_controller_observes_candidate_only_without_sending", "test_four_real_refusals_allow_fifth_delivery_and_bounded_fair_retries", "test_repair_previous_targets"],
+      "result": "OutcomeTrackingController reconciled persisted packets without failures for candidate facts and repaired retries. Real Memory refusals remained visible as case_file_outcome:ValueError."
+    },
+    {
+      "item": 6,
+      "tests": ["test_unchanged_reconcile_pass_performs_no_persona_write", "test_each_state_change_commits_exactly_once", "test_failed_delivery_attempt_commits_once_per_attempt", "test_first_pass_with_nothing_to_record_creates_no_state_row"],
+      "result": "No change to Memory validation, 422 responses, scheduling, stores or persisted fields. Old invalid batches received HTTP 422 before writing any mark. The existing CAS commits repairs in place and skips unchanged passes. Runtime budget and manifest proposal below."
+    },
+    {
+      "item": 7,
+      "result": "All 20 original outcome test cases retained with no assertion changes. Twelve added outcome cases."
+    }
+  ],
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py --venv-dir \"$work/venv\" --print-python",
+      "environment": "Supervisor dependency Python, isolated editable checkout in mktemp -d. PostgreSQL 16.16 extracted under the worker temporary directory, running on a private Unix socket with TCP disabled. PANTHEON_USEFULNESS_TEST_DSN pointed only to this disposable cluster.",
+      "exit_code": 0
+    },
+    {
+      "command": "\"$work/venv/bin/python3\" -m pytest -q services/persona/test_case_file_outcomes.py services/memory/test_usefulness.py services/persona/test_persona_cycle_controller.py::test_lesson_candidate_cannot_use_meeting_action_request_input_and_today_govern_reaches_next_turn -rs --tb=short",
+      "result": "42 passed, 0 skipped, 1 Starlette TestClient deprecation warning in 31.37 s. Both PostgreSQL CAS cases ran. Test server exited 0.",
+      "exit_code": 0
+    }
+  ],
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "cadence": "Existing Persona controller pass, default interval 120 s after each pass, configurable via PANTHEON_PERSONA_CYCLE_POLL_SECONDS, minimum 1 s. No new timer. Observation window remains 10 trading days and missing outcome deadline remains 30 days.",
+    "hosted_scale": "Three active paper personas per brief. At most one changed reconciliation CAS plus five delivery updates per persona per pass. Up to 15 HTTP attempts per pass versus 12 before, at most 10800 attempts per 24 h at default interval excluding startup and restarts. No additional attempts when idle.",
+    "size_and_count": "Zero new rows, fields or queues. At the brief's 4+5+2 pending status targets, removal saves about 1.66 KB once assuming 36-byte IDs and 151 bytes per compact JSON target excluding separators. No status-only payloads or marks. Estimate only, no hosted byte measurement.",
+    "growth_per_day": "0 additional retained bytes/day for the repair and selection algorithm. Idle passes produce zero writes. Existing per-decision snapshots, successful receipts and Memory marks remain event-driven. A failed retry replaces status, error, receipt and the attempts counter, with no per-attempt log in the row. Total historical growth is workload-dependent.",
+    "cap": "At most five sends per persona per controller pass, one attempt per selected decision. Existing Memory API accepts at most 100 marks per request and 100 cited item ids per mark. No new cap on legacy history or serialized payload bytes.",
+    "retention_and_cleanup": "Next reconciliation drops candidate IDs from pending targets and marks and removes empty undelivered intents. Delivered receipts retain their original contents for replay protection. Existing decision and mark history has no verified whole-history TTL or byte cap. No additional retention or cleanup job.",
+    "proposed_manifest_entry": {
+      "name": "persona.personas",
+      "owner": "schema:persona",
+      "kind": "schema_table",
+      "pattern": "persona.personas.metadata.case_file_outcomes.{decisions,outbox}",
+      "operation": "Amend existing entry for services/persona/case_file_outcomes.py and its existing learn-feedback emitter. Memory remains the sole writer of memory.persona_memory_entries and memory.institutional_memory_entries.",
+      "bound_proof": {
+        "file": "services/persona/case_file_outcomes.py",
+        "contains": "DELIVERY_LIMIT = 5",
+        "enforcement": "deliver selects nsmallest(limit, pending, ...) once per reconcile. _repair_targets only subtracts targets and _mutate uses skip_unchanged=True."
+      },
+      "registration": "Serialized storage-manifest sync by the authorized owner. The shared manifest is outside this task's initial contract."
+    }
+  },
+  "residual_findings": [
+    {
+      "owner": "Knowledge case file source",
+      "finding": "The coordinator reports that the third case file maps one member_virtual_book id to two different facts.",
+      "disposition": "Refer to the coordinator for Knowledge source tracking. No change to fact composition or identity in this Persona repair."
+    }
+  ]
+}
