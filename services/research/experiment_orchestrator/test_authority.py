@@ -167,8 +167,8 @@ class FastApiTransport:
     def __init__(self, client: TestClient) -> None:
         self.client = client
 
-    def __call__(self, method: str, path: str, body: dict | None):
-        response = self.client.request(method, path, json=body)
+    def __call__(self, method: str, path: str, body: dict | None, *, headers: dict | None = None):
+        response = self.client.request(method, path, json=body, headers=headers)
         if response.status_code >= 400:
             raise RuntimeError(f"HTTP {response.status_code}: {response.text}")
         return response.json()
@@ -211,6 +211,7 @@ def test_real_research_service_boundary_persists_domain_payload_and_readback() -
     client = ResearchAuthorityHttpClient(
         "http://research-orchestrator.test",
         transport=FastApiTransport(service_client),
+        auth_token="alpha-replication-worker:service",
     )
     task = _task()
 
@@ -321,6 +322,7 @@ def test_authority_rejects_exploratory_mutation_and_stub_run_and_verifies_artifa
     client = ResearchAuthorityHttpClient(
         "http://research-orchestrator.test",
         transport=FastApiTransport(service_client),
+        auth_token="alpha-replication-worker:service",
     )
 
     # 1. Exploratory task cannot enter formal Experiment Authority.
@@ -425,3 +427,124 @@ def test_authority_rejects_exploratory_mutation_and_stub_run_and_verifies_artifa
     assert legacy_meas["owner_measurement"]["cost"]["is_estimated"] is True
     assert legacy_meas["owner_measurement"]["timing"]["monotonic_duration_ms"] == "unknown"
     assert legacy_meas["owner_measurement"]["reproducibility"]["status"] == "unavailable"
+
+
+def _mint_strict_jwt(secret: str, *, sub: str, tenant_id: str, roles: list[str], iss: str, aud: str) -> str:
+    import base64
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    now = int(time.time())
+    enc = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=")
+    head = enc(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    body = enc(
+        json.dumps(
+            {
+                "sub": sub,
+                "service": sub,
+                "tenant_id": tenant_id,
+                "allowed_tenants": [tenant_id],
+                "roles": roles,
+                "scope": "pantheon:dev-owner-read",
+                "iss": iss,
+                "aud": aud,
+                "iat": now - 5,
+                "nbf": now - 5,
+                "exp": now + 3600,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    )
+    sig = enc(hmac.new(secret.encode(), head + b"." + body, hashlib.sha256).digest())
+    return (head + b"." + body + b"." + sig).decode("ascii")
+
+
+def test_authority_strict_mode_reads_token_file_and_fails_closed_without_placeholder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "strict-authority-test-secret-" * 2
+    iss, aud = "authority-issuer", "authority-audience"
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", secret)
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_ISSUER", iss)
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_AUDIENCE", aud)
+    for var in (
+        "ALPHA_REPLICATION_RESEARCH_SERVICE_TOKEN",
+        "ALPHA_REPLICATION_RESEARCH_SERVICE_TOKEN_FILE",
+        "RESEARCH_AUTHORITY_READ_TOKEN",
+        "RESEARCH_AUTHORITY_READ_TOKEN_FILE",
+        "PANTHEON_RESEARCH_SERVICE_TOKEN",
+        "PANTHEON_RESEARCH_SERVICE_TOKEN_FILE",
+        "RESEARCH_SERVICE_TOKEN",
+        "RESEARCH_SERVICE_TOKEN_FILE",
+        "PANTHEON_TENANT_ID",
+        "PANTHEON_BFF_TENANT_ID",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    module = _load_research_service_module()
+    service_client = TestClient(module.app)
+    seen_auth: list[str | None] = []
+
+    def _recording_transport(method: str, path: str, body: dict | None, *, headers: dict | None = None):
+        seen_auth.append((headers or {}).get("Authorization"))
+        response = service_client.request(method, path, json=body, headers=headers)
+        if response.status_code >= 400:
+            raise ResearchAuthorityError(
+                f"research authority {method} {path} returned HTTP {response.status_code}: {response.text}"
+            )
+        return response.json()
+
+    # 1. No credential configured -> no Authorization placeholder sent, strict 401.
+    bare_client = ResearchAuthorityHttpClient("http://research.test", transport=_recording_transport)
+    with pytest.raises(ResearchAuthorityError, match="HTTP 401"):
+        bare_client.list_runs(tenant_id="tenant-a")
+    assert seen_auth[-1] is None
+
+    # 2. Missing or unsafe *_TOKEN_FILE fails closed with research_auth_credential_unavailable.
+    missing_file = tmp_path / "missing-token"
+    monkeypatch.setenv("ALPHA_REPLICATION_RESEARCH_SERVICE_TOKEN_FILE", str(missing_file))
+    with pytest.raises(ResearchAuthorityError) as exc_missing:
+        bare_client.list_runs(tenant_id="tenant-a")
+    assert exc_missing.value.reason == "research_auth_credential_unavailable"
+
+    insecure_file = tmp_path / "insecure-token"
+    insecure_file.write_text("x", encoding="utf-8")
+    insecure_file.chmod(0o644)
+    monkeypatch.setenv("ALPHA_REPLICATION_RESEARCH_SERVICE_TOKEN_FILE", str(insecure_file))
+    with pytest.raises(ResearchAuthorityError) as exc_mode:
+        bare_client.list_runs(tenant_id="tenant-a")
+    assert exc_mode.value.reason == "research_auth_credential_unavailable"
+
+    # 3. Mode-0600 HS256 JWT token file authenticates ensure_run/get_run/list_runs in strict mode.
+    jwt_token = _mint_strict_jwt(
+        secret, sub="alpha-replication-reader", tenant_id="tenant-a", roles=["viewer"], iss=iss, aud=aud
+    )
+    token_file = tmp_path / "ALPHA_REPLICATION_RESEARCH_SERVICE_TOKEN"
+    token_file.write_text(jwt_token, encoding="utf-8")
+    token_file.chmod(0o600)
+    monkeypatch.setenv("ALPHA_REPLICATION_RESEARCH_SERVICE_TOKEN_FILE", str(token_file))
+
+    monkeypatch.setenv("PANTHEON_TENANT_ID", "tenant-a")
+    client = ResearchAuthorityHttpClient("http://research.test", transport=_recording_transport)
+    task = _task()
+    task_receipt = client.ensure_task(
+        task,
+        approval_decision_id="approval-a",
+        approver="reviewer-a",
+        approved_at="2026-07-26T09:00:00Z",
+        checksum="sha256:spec-a",
+    )
+    run_receipt = client.ensure_run(task_receipt.authority_task_id, _run(task), approval_decision_id="approval-a")
+    # tenant_id=None resolves X-Tenant-Id from PANTHEON_TENANT_ID (or self._tenant_id)
+    assert client.list_runs(tenant_id=None, strategy_spec_id="reg-strategy-spec-a") == [run_receipt.run]
+    assert client.get_run(run_receipt.authority_run_id, tenant_id=None)["run_id"] == run_receipt.authority_run_id
+
+    # Cross-tenant read denied
+    with pytest.raises(ResearchAuthorityError) as exc_cross:
+        client.get_run(run_receipt.authority_run_id, tenant_id="tenant-b")
+    assert exc_cross.value.reason == "tenant_isolation_denied"

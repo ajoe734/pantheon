@@ -2012,13 +2012,14 @@ def dispatch_run(task_id: str, body: DispatchRunBody) -> Dict[str, Any]:
             elif isinstance(ref, dict):
                 initial_artifact_refs.append(dict(ref))
 
+    task_owner = _row_owner_tenant(task, "task_id")
     run: Dict[str, Any] = {
         "id": run_id, "run_id": run_id, "task_id": task_id, "stage_id": stage_id_val,
         "attempt_number": 1, "parent_run_id": None, "root_run_id": run_id,
         "adapter": adapter, "requested_mode": requested_mode, "dispatch_mode": dispatch_mode,
         "status": status, "production_activation": "disabled",
         "input_refs": body.input_refs, "parameters": body.parameters, "created_by": body.actor_id,
-        "tenant_id": body.parameters.get("tenant_id") or getattr(body, "tenant_id", None) or task.get("tenant_id"),
+        "tenant_id": body.parameters.get("tenant_id") or getattr(body, "tenant_id", None) or task_owner,
         "user_id": body.parameters.get("user_id") or body.actor_id or getattr(body, "user_id", None) or task.get("user_id"),
         "created_at": timestamp, "updated_at": timestamp, "idempotency_key": body.idempotency_key,
         "rejection": rejection, "events": events, "artifact_refs": initial_artifact_refs,
@@ -4307,7 +4308,7 @@ def _execute_template_search(run_id: str, params: Dict[str, Any], *, startup=Fal
 def _execute_template_search_in_slot(run_id: str, params: Dict[str, Any], *, startup=False) -> None:
     demand = _search_demand(params)
     with _plan_progress_lock:
-        run = get_run(run_id)
+        run = _get_run_or_404(run_id)
         if run.get("status") not in ("queued", "running") or run.get("cancellation_fence"):
             return
         if not demand:
@@ -4358,7 +4359,7 @@ def _execute_template_search_in_slot(run_id: str, params: Dict[str, Any], *, sta
                 "tenant_id": demand["tenant_id"], "persona_id": demand["persona_id"], "demand_id": demand["demand_id"],
             }, failure)
     with _plan_progress_lock:
-        run = get_run(run_id)
+        run = _get_run_or_404(run_id)
         if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
             return
         run["template_search"] = {"demand_ref": demand["demand_id"], **result}
@@ -4488,7 +4489,7 @@ def _execute_regime_fit(run_id: str, params: Dict[str, Any]) -> None:
 
 def _execute_regime_fit_in_slot(run_id: str, params: Dict[str, Any]) -> None:
     with _plan_progress_lock:
-        run = get_run(run_id)
+        run = _get_run_or_404(run_id)
         if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
             return
         run.update(status="running", updated_at=utc_now())
@@ -4512,7 +4513,7 @@ def _execute_regime_fit_in_slot(run_id: str, params: Dict[str, Any]) -> None:
         "decision_time": decision_time,
     })
     with _plan_progress_lock:
-        run = get_run(run_id)
+        run = _get_run_or_404(run_id)
         if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
             return
     if failure is not None:
@@ -4536,7 +4537,7 @@ def _execute_regime_fit_in_slot(run_id: str, params: Dict[str, Any]) -> None:
     if isinstance(child_peak, int) and not isinstance(child_peak, bool) and child_peak > 0:
         fit_record["child_peak_rss_bytes"] = child_peak
     with _plan_progress_lock:
-        run = get_run(run_id)
+        run = _get_run_or_404(run_id)
         if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
             return
         run["regime_fit"] = fit_record
@@ -4822,6 +4823,38 @@ def _tenant_runs(rows: List[Dict[str, Any]], tenant_id: str) -> List[Dict[str, A
     return mine
 
 
+def _get_run_or_404(run_id: str) -> Dict[str, Any]:
+    run = store.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="research run not found")
+    return run
+
+
+def _run_owner_tenant(run: Dict[str, Any]) -> Optional[str]:
+    """Resolve the single owner tenant for ``run`` across run and parent task stamps.
+
+    Conflicting stamps or a missing parent task fail closed (503). An unstamped
+    run with no stamped parent returns ``None`` and is disclosed to no tenant.
+    """
+    stamp = _row_owner_tenant(run, "run_id")
+    task_id = run.get("task_id")
+    if task_id is not None and str(task_id).strip():
+        task_key = str(task_id)
+        task = store.get_task(task_key)
+        if task is None:
+            try:
+                task = query_plan_store.task_snapshot().get(task_key)
+            except ValueError as exc:
+                raise _incomplete_source() from exc
+        if not isinstance(task, dict):
+            raise _incomplete_source()
+        parent_owner = _row_owner_tenant(task, "task_id")
+        if parent_owner is not None and stamp is not None and stamp != parent_owner:
+            raise _incomplete_source()
+        return parent_owner or stamp
+    return stamp
+
+
 @app.get("/api/research-orchestrator/runs")
 def list_runs(
     response: Response,
@@ -4832,13 +4865,17 @@ def list_runs(
     authorization: Optional[str] = Header(default=None),
     x_tenant_id: Optional[str] = Header(default=None),
 ) -> Any:
-    """Run list. Without ``limit``/``cursor``: the unscoped list for existing callers.
+    """Tenant-scoped run list (verified bearer bound to ``X-Tenant-Id``).
 
-    With ``limit`` (1..``RUN_PAGE_MAX``) or ``cursor``: the caller tenant's runs only
-    (verified bearer bound to ``X-Tenant-Id``), newest first by (created_at, run_id), as
-    ``{items, count, limit, order, next_cursor}``; only runs stamped with the tenant.
+    Without ``limit``/``cursor``: returns the caller tenant's matching runs as an
+    array with ``X-Total-Count`` (tenant total) and ``X-Export-Total-Count``
+    (pre-filter source total).
+
+    With ``limit`` (1..``RUN_PAGE_MAX``) or ``cursor``: returns the caller
+    tenant's stamped runs only, newest first by (created_at, run_id), as
+    ``{tenant_id, items, count, limit, order, next_cursor}``.
     """
-    authenticated = authorization is not None
+    tenant_id = _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id
     if limit is None and not cursor and not task_id and not status:
         try:
             records = store.run_snapshot()
@@ -4847,9 +4884,7 @@ def list_runs(
         expected = _source_index("run_id", records)
         rows = _source_rows(records)
         _check_source_rows(expected, rows, "run_id")
-        if not authenticated:
-            return rows
-        mine = _tenant_runs(rows, _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id)
+        mine = _tenant_runs(rows, tenant_id)
         _export_total_headers(response, len(mine), len(rows))
         return mine
     every = store.list_runs()  # one snapshot: totals, ownership and matches describe the same rows
@@ -4859,19 +4894,36 @@ def list_runs(
         and (not status or str(r.get("status") or "").lower() == status.lower())
     )
     if limit is None and not cursor:
-        if not authenticated:
-            return list(matches)
         # A verified read keeps the same tenant scope with or without a status/task_id filter.
-        mine = _tenant_runs(every, _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id)
+        mine = _tenant_runs(every, tenant_id)
         _export_total_headers(response, len(mine), len(every))
         wanted = {r.get("run_id") for r in matches}
         return [r for r in mine if r.get("run_id") in wanted]
-    tenant_id = _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id
+    try:
+        tasks = list(store.task_snapshot().items()) + list(query_plan_store.task_snapshot().items())
+    except ValueError as exc:
+        raise _incomplete_source() from exc
+    task_owner = {tid: _row_owner_tenant(task, "task_id") for tid, task in tasks if isinstance(task, dict)}
+
+    def _paged_stamped_owner(run: Dict[str, Any]) -> Optional[str]:
+        direct_tenant = str(run.get("tenant_id") or "").strip()
+        if not direct_tenant:
+            return None
+        stamp = _row_owner_tenant(run, "run_id")
+        if stamp != direct_tenant:
+            raise _incomplete_source()
+        tid = run.get("task_id")
+        if tid is not None:
+            parent_owner = task_owner.get(tid)
+            if parent_owner is not None and parent_owner != stamp:
+                raise _incomplete_source()
+        return stamp
+
     page_size = limit or 50
     after = _decode_run_cursor(cursor) if cursor else None
     mine = (
         r for r in matches
-        if str(r.get("tenant_id") or "").strip() == tenant_id
+        if _paged_stamped_owner(r) == tenant_id
         and (after is None or _run_page_key(r) < after)
     )
     window = heapq.nlargest(page_size + 1, mine, key=_run_page_key)
@@ -4887,16 +4939,25 @@ def list_runs(
 
 
 @app.get("/api/research-orchestrator/runs/{run_id}")
-def get_run(run_id: str) -> Dict[str, Any]:
-    run = store.get_run(run_id)
-    if not run:
+def get_run(
+    run_id: str,
+    authorization: Optional[str] = Header(default=None),
+    x_tenant_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    tenant_id = _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id
+    run = _get_run_or_404(run_id)
+    if _run_owner_tenant(run) != tenant_id:
         raise HTTPException(status_code=404, detail="research run not found")
     return run
 
 
 @app.get("/api/research-orchestrator/runs/{run_id}/status")
-def get_run_status(run_id: str) -> Dict[str, Any]:
-    run = get_run(run_id)
+def get_run_status(
+    run_id: str,
+    authorization: Optional[str] = Header(default=None),
+    x_tenant_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    run = get_run(run_id, authorization=authorization, x_tenant_id=x_tenant_id)
     return {
         "run_id": run["run_id"],
         "task_id": run["task_id"],
@@ -4938,7 +4999,7 @@ def _finish_run(
     research task to the same status.  ``POST .../complete`` and the retrain
     executor both end a run through here.
     """
-    run = get_run(run_id)
+    run = _get_run_or_404(run_id)
     timestamp = completed_at or utc_now()
     events = list(run.get("events") or [])
     events.append(_event(timestamp, "run_completed", summary, actor_id, run_id, events))
@@ -5039,7 +5100,7 @@ def _finish_run(
 
 @app.post("/api/research-orchestrator/runs/{run_id}/complete")
 def complete_run(run_id: str, body: CompleteRunBody) -> Dict[str, Any]:
-    run = get_run(run_id)
+    run = _get_run_or_404(run_id)
     if str(run.get("status") or "").lower() == "rejected":
         raise HTTPException(status_code=409, detail="rejected research run cannot be completed")
     run_status = str(run.get("status") or "").lower()
@@ -5071,7 +5132,7 @@ def complete_run(run_id: str, body: CompleteRunBody) -> Dict[str, Any]:
 
 @app.post("/api/research-orchestrator/runs/{run_id}/cancel")
 def cancel_run(run_id: str, body: Optional[CancelRunBody] = None) -> Dict[str, Any]:
-    run = get_run(run_id)
+    run = _get_run_or_404(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="research run not found")
     status = str(run.get("status") or "").lower()
@@ -5169,7 +5230,7 @@ def _create_retry_run(
     reason: str,
     on_behalf_of: Optional[str] = None,
 ) -> tuple[Dict[str, Any], bool]:
-    run = get_run(run_id)
+    run = _get_run_or_404(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="research run not found")
     task_id = run["task_id"]
@@ -5246,7 +5307,7 @@ def _create_retry_run(
         "dispatch_mode": run.get("dispatch_mode", "stub"), "status": "queued",
         "production_activation": "disabled", "input_refs": run.get("input_refs", []),
         "parameters": run.get("parameters", {}), "created_by": verified_actor_id,
-        "tenant_id": run.get("tenant_id") or task.get("tenant_id"), "user_id": run.get("user_id") or task.get("user_id"),
+        "tenant_id": run_tenant or run.get("tenant_id") or task.get("tenant_id"), "user_id": run.get("user_id") or task.get("user_id"),
         "created_at": timestamp, "updated_at": timestamp, "idempotency_key": b.idempotency_key,
         "retry": retry_record,
         "events": events, "artifact_refs": [], "proposal_refs": [], "registry_writebacks": [],
@@ -5300,7 +5361,7 @@ def _create_retry_run(
 
 @app.post("/api/research-orchestrator/runs/{run_id}/artifacts", status_code=201)
 def handoff_artifact(run_id: str, body: ArtifactBody) -> Dict[str, Any]:
-    run = get_run(run_id)
+    run = _get_run_or_404(run_id)
     existing = _idempotent_match(store.list_artifacts(), body.idempotency_key)
     if existing:
         return existing
@@ -5358,13 +5419,13 @@ def handoff_artifact(run_id: str, body: ArtifactBody) -> Dict[str, Any]:
 
 @app.get("/api/research-orchestrator/runs/{run_id}/artifacts")
 def list_run_artifacts(run_id: str) -> List[Dict[str, Any]]:
-    get_run(run_id)
+    _get_run_or_404(run_id)
     return [artifact for artifact in store.list_artifacts() if artifact.get("run_id") == run_id]
 
 
 @app.post("/api/research-orchestrator/runs/{run_id}/registry-writeback", status_code=201)
 def writeback_run_artifact(run_id: str, body: RegistryWritebackBody) -> Dict[str, Any]:
-    run = get_run(run_id)
+    run = _get_run_or_404(run_id)
     if str(run.get("status") or "").lower() != "completed":
         raise HTTPException(status_code=409, detail="only completed research runs can write artifacts to the registry")
 
@@ -5505,7 +5566,7 @@ def writeback_run_artifact(run_id: str, body: RegistryWritebackBody) -> Dict[str
 
 @app.post("/api/research-orchestrator/runs/{run_id}/memory-writeback", status_code=201)
 def writeback_run_memory(run_id: str, body: MemoryWritebackBody) -> Dict[str, Any]:
-    run = get_run(run_id)
+    run = _get_run_or_404(run_id)
     if str(run.get("status") or "").lower() != "completed":
         raise HTTPException(status_code=409, detail="only completed research runs can write findings to memory")
 
@@ -5610,7 +5671,7 @@ def drain_memory_outbox(max_records: int = Query(default=50, ge=1, le=500)) -> D
 
 @app.post("/api/research-orchestrator/runs/{run_id}/retrieval-influence", status_code=201)
 def record_run_retrieval_influence(run_id: str, body: RetrievalInfluenceBody) -> Dict[str, Any]:
-    run = get_run(run_id)
+    run = _get_run_or_404(run_id)
     timestamp = body.created_at or utc_now()
     influence_store = get_influence_store()
     retrieval_id = _next_id("mret", timestamp, {r.retrieval_id for r in influence_store.list_records()})
@@ -5643,7 +5704,7 @@ def record_run_retrieval_influence(run_id: str, body: RetrievalInfluenceBody) ->
 
 @app.get("/api/research-orchestrator/runs/{run_id}/retrieval-influence")
 def list_run_retrieval_influence(run_id: str) -> List[Dict[str, Any]]:
-    get_run(run_id)
+    _get_run_or_404(run_id)
     influence_store = get_influence_store()
     records = influence_store.list_records(run_id=run_id)
     return [r.to_dict() for r in records]
@@ -5651,7 +5712,7 @@ def list_run_retrieval_influence(run_id: str) -> List[Dict[str, Any]]:
 
 @app.post("/api/research-orchestrator/runs/{run_id}/proposals", status_code=201)
 def handoff_proposal(run_id: str, body: ProposalBody) -> Dict[str, Any]:
-    run = get_run(run_id)
+    run = _get_run_or_404(run_id)
     existing = _idempotent_match(store.list_proposals(), body.idempotency_key)
     if existing:
         return existing
@@ -5683,7 +5744,7 @@ def handoff_proposal(run_id: str, body: ProposalBody) -> Dict[str, Any]:
 
 @app.get("/api/research-orchestrator/runs/{run_id}/proposals")
 def list_run_proposals(run_id: str) -> List[Dict[str, Any]]:
-    get_run(run_id)
+    _get_run_or_404(run_id)
     return [proposal for proposal in store.list_proposals() if proposal.get("run_id") == run_id]
 
 

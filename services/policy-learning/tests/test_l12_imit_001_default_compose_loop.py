@@ -551,18 +551,31 @@ def test_offline_compose_renderer_matches_docker_compose_config(overrides: Mappi
 # ---------------------------------------------------------------------------
 
 
+def _write_research_reader_token_file(directory: str) -> str:
+    """Write the mounted 0600 reader credential file for in-process tests."""
+
+    token_path = Path(directory) / "POLICY_LEARNING_RESEARCH_SERVICE_TOKEN"
+    token_path.write_text("pantheon-dev-policy-learning-research-reader:viewer", encoding="utf-8")
+    os.chmod(token_path, 0o600)
+    return str(token_path)
+
+
 def test_default_compose_environment_authenticates_the_whole_sidecar_loop() -> None:
     """Restart recovery, tick, and claim all succeed with no fixture auth.
 
     Nothing here supplies a token or a tenant: both come from the rendered
     compose environment, exactly as they would inside the two containers.
+    Only the mounted data directory and mounted credential file are replaced
+    with temporary local paths.
     """
 
     scheduler = _load_scheduler_module()
     with tempfile.TemporaryDirectory() as data_dir:
+        token_file = _write_research_reader_token_file(data_dir)
         with _compose_service(
             {
                 "POLICY_LEARNING_DATA_DIR": data_dir,
+                "POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE": token_file,
                 # This proof isolates the credential and tenant wiring from the
                 # database; the Postgres proof below runs the same compose
                 # environment against real Agora rows.
@@ -652,6 +665,56 @@ def test_a_compose_scheduler_without_the_wiring_is_refused_before_it_ticks() -> 
                     scheduler.require_caller_configuration()
 
 
+def test_default_compose_loop_refuses_research_readback_when_credential_file_missing() -> None:
+    """With the default _FILE path missing, research readback fails closed."""
+
+    rendered_api = render_compose_environment(API_SERVICE)
+    assert (
+        rendered_api["POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE"]
+        == "/run/pantheon-principals/POLICY_LEARNING_RESEARCH_SERVICE_TOKEN"
+    )
+    assert rendered_api["POLICY_LEARNING_RESEARCH_SERVICE_TOKEN"] == ""
+
+    scheduler = _load_scheduler_module()
+    with tempfile.TemporaryDirectory() as data_dir:
+        missing_token_file = str(Path(data_dir) / "missing-research-reader-token")
+        with _compose_service(
+            {
+                "POLICY_LEARNING_DATA_DIR": data_dir,
+                "POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE": missing_token_file,
+                "POLICY_LEARNING_CANDIDATE_AUTHORITY": "json",
+                "DATABASE_URL": "",
+            }
+        ) as svc:
+            tenant_id = os.environ["POLICY_LEARNING_AGORA_TENANT_ID"]
+            authority_module = sys.modules["agora_dataset_authority"]
+            svc.DATASET_AUTHORITY = authority_module.AgoraDatasetAuthority(
+                records=[_agora_record("dsv-compose-1", tenant_id=tenant_id, order=1)]
+            )
+
+            result = _run_sidecar_cycle(
+                svc,
+                scheduler,
+                dataset_refs=[{"id": "dsv-compose-1", "dataset_version_id": "dsv-compose-1"}],
+            )
+            candidates = svc.store.list_candidates()
+
+    assert result["cycle"]["processed_count"] == 0
+    assert result["cycle"]["failed_count"] == 1
+    readback_gets = [
+        ex
+        for ex in result["transport"].exchanges
+        if ex["method"] == "GET" and "/api/research-orchestrator/runs/" in ex["path"]
+    ]
+    assert readback_gets == []
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert candidate["status"] == "failed"
+    assert "handoff_status" not in candidate
+    assert "POLICY_LEARNING_RESEARCH_SERVICE_TOKEN" in candidate["error_message"]
+    assert "unavailable" in candidate["error_message"]
+
+
 # ---------------------------------------------------------------------------
 # Proof 3 — the compose default reaches real tenant-scoped Agora data
 # ---------------------------------------------------------------------------
@@ -738,9 +801,11 @@ def test_default_compose_environment_trains_on_real_tenant_scoped_agora_rows() -
             conn.execute(f'CREATE SCHEMA "{candidate_schema}"')
 
         with tempfile.TemporaryDirectory() as data_dir:
+            token_file = _write_research_reader_token_file(data_dir)
             with _compose_service(
                 {
                     "POLICY_LEARNING_DATA_DIR": data_dir,
+                    "POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE": token_file,
                     "DATABASE_URL": POSTGRES_DSN,
                     "AGORA_DATASET_STORE_SCHEMA": schema,
                     "POLICY_LEARNING_CANDIDATE_STORE_TABLE": f"{candidate_schema}.candidates",

@@ -86,6 +86,12 @@ READERS = {
     "AUTO_CONSUMER_RESEARCH_TOKEN": ("pantheon-dev-auto-consumer-research-reader", "viewer"),
     "AUTO_CONSUMER_BFF_TOKEN": ("pantheon-dev-auto-consumer-bff-reader", ("viewer", "registry-reader")),
     "DISTILLATION_RESEARCH_SERVICE_TOKEN": ("strategy-distillation-worker", "viewer"),
+    # Evolution dispatch worker & service -> research orchestrator run readback (viewer, GET only).
+    "EVOLUTION_RESEARCH_SERVICE_TOKEN": ("pantheon-dev-evolution-research-reader", "viewer"),
+    # Policy-learning client -> research orchestrator run readback (viewer, GET only).
+    "POLICY_LEARNING_RESEARCH_SERVICE_TOKEN": ("pantheon-dev-policy-learning-research-reader", "viewer"),
+    # Research orchestrator internal authority/probe reads -> research orchestrator (viewer, GET only).
+    "RESEARCH_AUTHORITY_READ_TOKEN": ("pantheon-dev-research-authority-reader", "viewer"),
     "RESEARCH_CAPITAL_SERVICE_TOKEN": ("research-orchestrator", "capital-reader"),
     "ALPHA_REPLICATION_REGISTRY_SERVICE_TOKEN": ("pantheon-dev-alpha-replication-registry-reader", "registry-reader"),
     # Card admission path of the alpha replication worker: open persona demands (research owner)
@@ -321,6 +327,7 @@ CONSUMER_FILES = {
         "EVOLUTION_GOVERNANCE_SERVICE_TOKEN",
         "EVOLUTION_REGISTRY_SERVICE_TOKEN",
         "EVOLUTION_PERSONA_SERVICE_TOKEN",
+        "EVOLUTION_RESEARCH_SERVICE_TOKEN",
         "EVOLUTION_EXECUTE_PROPOSER_TOKEN",
         # Existing Capital GET reader only; no scheduler proposer/gate credentials.
         "AUTO_CONSUMER_CAPITAL_TOKEN",
@@ -364,7 +371,9 @@ CONSUMER_FILES = {
         "RESEARCH_MEMORY_WRITE_TOKEN",
         "RESEARCH_GOVERNANCE_PROPOSER_TOKEN",
         "RESEARCH_GOVERNANCE_GATE_TOKEN",
+        "RESEARCH_AUTHORITY_READ_TOKEN",
     ),
+    "policy-learning-svc": ("POLICY_LEARNING_RESEARCH_SERVICE_TOKEN",),
     "persona-evaluator-agent": (
         "PERSONA_EVALUATOR_BFF_TOKEN",
         "PERSONA_RANKING_TOKEN",

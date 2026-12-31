@@ -221,6 +221,7 @@ def stack(monkeypatch, tmp_path, training_authority):
     monkeypatch.setitem(_TRAINING_SCENARIO, "controls", {"status": "accepted"})
     monkeypatch.setenv("RESEARCH_REGISTRY_SERVICE_TOKEN", "e2e-registry-token")
     monkeypatch.setenv("RESEARCH_TRAINING_SERVICE_TOKEN", "e2e-training-token")
+    monkeypatch.setenv("PANTHEON_RESEARCH_SERVICE_TOKEN", _jwt("evolution-dispatch-worker", ["service"]))
     for key, value in JWT_ENV.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setenv("PANTHEON_GOVERNANCE_JWT_SECRET", JWT_ENV["PANTHEON_BFF_JWT_SECRET"])

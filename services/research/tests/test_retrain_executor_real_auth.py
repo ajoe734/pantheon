@@ -435,13 +435,16 @@ def _run(world: World, target: str, decision_id: str, *, tenant: str = TENANT, w
         "actor_id": "evolution-dispatch-worker", "idempotency_key": f"run-{decision_id}",
     })
     assert run.status_code in (200, 201), run.text
-    return _wait(client, run.json()["run_id"], wait)
+    return _wait(client, run.json()["run_id"], wait, tenant=tenant)
 
 
-def _wait(client: Any, run_id: str, wait: float = 120.0) -> dict[str, Any]:
+def _wait(client: Any, run_id: str, wait: float = 120.0, *, tenant: str = TENANT) -> dict[str, Any]:
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
-        run = client.get(f"/api/research-orchestrator/runs/{run_id}").json()
+        run = client.get(
+            f"/api/research-orchestrator/runs/{run_id}",
+            headers={"Authorization": "Bearer retrain-reader:viewer", "X-Tenant-Id": tenant},
+        ).json()
         if run["status"] in {"completed", "failed"}:
             return run
         time.sleep(0.3)
@@ -742,7 +745,10 @@ def test_approved_child_survives_restart_and_retry(world, registered_retrain, mo
     run = copy.deepcopy(registered_retrain[0])
     child_id = run["candidate_artifact_id"]
     params = run["parameters"]
+    parent_task = research.store.get_task(run["task_id"])
     monkeypatch.setattr(research, "store", research.build_research_orchestrator_store(tmp_path))
+    if parent_task is not None:
+        research.store.put_task(copy.deepcopy(parent_task))
     if pool:
         entry, expected = _pool_readback(world, run)
         params["pool_member"] = {"persona_id": PERSONA_BETTER, "artifact_ref": params["target_artifact_id"]}
@@ -1157,7 +1163,10 @@ def test_startup_repairs_a_task_left_running_by_a_finished_retrain_run(world):
     assert store.get_run(done["run_id"]) == run_before
     assert len(store.list_runs()) == runs_before
     assert len(world.training.store.list_sessions()) == sessions_before
-    assert TestClient(world.research.app).get(f"/api/research-orchestrator/runs/{done['run_id']}").json() == run_before
+    assert TestClient(world.research.app).get(
+        f"/api/research-orchestrator/runs/{done['run_id']}",
+        headers={"Authorization": "Bearer retrain-reader:viewer", "X-Tenant-Id": TENANT},
+    ).json() == run_before
 
 
 def test_startup_repair_leaves_a_task_with_an_active_run_running(world):

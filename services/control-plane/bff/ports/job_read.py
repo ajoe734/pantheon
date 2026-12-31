@@ -79,6 +79,78 @@ class JobSourceUnavailableError(RuntimeError):
         self.message = message
 
 
+TENANT_SCOPE_TENANT = "tenant"
+TENANT_SCOPE_SHARED_MARKET_DATA = "shared_market_data"
+
+_NESTED_TENANT_CONTAINER_KEYS = ("detail", "run", "job", "parameters", "constraints", "metadata")
+_INNER_DETAIL_TENANT_CONTAINER_KEYS = ("run", "job", "parameters", "constraints", "metadata")
+
+
+def _collect_record_tenant_stamps(mapping: Mapping[str, Any], stamps: set[str]) -> bool:
+    """Collect ``tenant_id`` / ``tenantId`` strings from ``mapping``; return True if invalid."""
+    for key in ("tenant_id", "tenantId"):
+        raw = mapping.get(key)
+        if raw is None:
+            continue
+        clean = str(raw).strip()
+        if not clean:
+            continue
+        if clean == "*":
+            return True
+        stamps.add(clean)
+    return False
+
+
+def extract_job_record_tenant(record: Mapping[str, Any]) -> Tuple[Optional[str], bool]:
+    """Return ``(tenant_id, conflict)`` extracted from a job record and its nested blocks.
+
+    Checks ``tenant_id`` and ``tenantId`` on ``record``, on nested dicts
+    ``detail``, ``run``, ``job``, ``parameters``, ``constraints``, ``metadata``,
+    and one level inside ``detail`` for ``run``, ``job``, ``parameters``,
+    ``constraints``, ``metadata``. Wildcard ``"*"`` or multiple distinct concrete
+    values fail closed as ``(None, True)``.
+    """
+    if not isinstance(record, Mapping):
+        return None, True
+    stamps: set[str] = set()
+    if _collect_record_tenant_stamps(record, stamps):
+        return None, True
+    for key in _NESTED_TENANT_CONTAINER_KEYS:
+        nested = record.get(key)
+        if not isinstance(nested, Mapping):
+            continue
+        if _collect_record_tenant_stamps(nested, stamps):
+            return None, True
+        if key == "detail":
+            for inner_key in _INNER_DETAIL_TENANT_CONTAINER_KEYS:
+                inner = nested.get(inner_key)
+                if isinstance(inner, Mapping) and _collect_record_tenant_stamps(inner, stamps):
+                    return None, True
+    if len(stamps) > 1:
+        return None, True
+    if len(stamps) == 1:
+        return next(iter(stamps)), False
+    return None, False
+
+
+def job_record_allowed_for_tenant(
+    record: Mapping[str, Any],
+    *,
+    tenant_scope: str,
+    caller_tenant: Optional[str],
+) -> bool:
+    """Return whether ``record`` is visible to ``caller_tenant`` under ``tenant_scope``."""
+    record_tenant, conflict = extract_job_record_tenant(record)
+    if conflict:
+        return False
+    clean_caller = str(caller_tenant or "").strip()
+    if tenant_scope == TENANT_SCOPE_SHARED_MARKET_DATA:
+        if record_tenant is None:
+            return True
+        return bool(clean_caller) and clean_caller != "*" and record_tenant == clean_caller
+    return bool(clean_caller) and clean_caller != "*" and record_tenant == clean_caller
+
+
 @dataclass(frozen=True)
 class JobSourceSpec:
     """Static configuration for one of the six qualified job sources."""
@@ -100,6 +172,10 @@ class JobSourceSpec:
     # ``statuses`` without ``limit``) on the owner's legacy list form; only
     # ``limit`` (jobs list) reads page the bounded owner newest first.
     legacy_active_status_reads: bool = False
+    # Explicit data-ownership classification (BFF-JOBS-TENANT-SCOPE-ENFORCEMENT-20261230).
+    # Only shared market-data source_ingestion uses TENANT_SCOPE_SHARED_MARKET_DATA;
+    # all other job sources fail closed on caller tenant match.
+    tenant_scope: str = TENANT_SCOPE_TENANT
 
 
 # Native ID prefixes and env vars mirror downstream_health_monitor.py's
@@ -141,6 +217,7 @@ _JOB_SOURCES: Tuple[JobSourceSpec, ...] = (
         get_path_template="/api/source-ingest/jobs/{native_id}",
         native_id_field="ingest_run_id",
         bounded_list=True,
+        tenant_scope=TENANT_SCOPE_SHARED_MARKET_DATA,
     ),
     JobSourceSpec(
         prefix="job-policy-",
@@ -160,6 +237,42 @@ _JOB_SOURCES: Tuple[JobSourceSpec, ...] = (
         supports_list=False,
     ),
 )
+
+SHARED_MARKET_DATA_JOB_SOURCES = frozenset(
+    spec.name for spec in _JOB_SOURCES if spec.tenant_scope == TENANT_SCOPE_SHARED_MARKET_DATA
+)
+TENANT_OWNED_JOB_SOURCES = frozenset(
+    spec.name for spec in _JOB_SOURCES if spec.tenant_scope == TENANT_SCOPE_TENANT
+)
+JOB_SOURCE_TENANT_SCOPE: Dict[str, str] = {spec.name: spec.tenant_scope for spec in _JOB_SOURCES}
+TENANT_OWNED_JOB_PREFIXES: Tuple[str, ...] = tuple(
+    spec.prefix for spec in _JOB_SOURCES if spec.tenant_scope == TENANT_SCOPE_TENANT
+)
+
+
+def _resolve_caller_tenant(*, caller_tenant: Optional[str] = None) -> Optional[str]:
+    """Resolve the verified caller tenant from request context or explicit argument.
+
+    When an authorization context is active, ``bound_tenant`` verifies tenant
+    authority and fails closed with ``ActionUnavailableError`` (403) before any
+    owner HTTP I/O occurs.
+    """
+    explicit = str(caller_tenant or "").strip() or None
+    auth = (authorization.get() or "").strip()
+    if auth:
+        caller_token = auth.removeprefix("Bearer ").strip() if auth.lower().startswith("bearer ") else auth
+        if not caller_token:
+            return None
+        req_tenant = selected_tenant.get() or explicit
+        bound = bound_tenant({}, tenant_id=req_tenant, auth_token=caller_token)
+        if explicit and bound != explicit:
+            raise ActionUnavailableError(
+                "Caller tenant_id is not the verified caller tenant.",
+                error_code="TENANT_MISMATCH",
+                downstream_status=403,
+            )
+        return bound
+    return explicit
 
 
 def _base_url(spec: JobSourceSpec) -> Optional[str]:
@@ -423,6 +536,7 @@ class JobReadPort:
         page_size: Optional[int] = None,
         limit: Optional[int] = None,
         deadline_seconds: Optional[float] = None,
+        caller_tenant: Optional[str] = None,
         **_kwargs: Any,
     ) -> List[Dict[str, Any]]:
         """Compose jobs across sources, reading them concurrently.
@@ -437,7 +551,14 @@ class JobReadPort:
         rows were read keeps them and is reported ``partial``. Availability is
         reported only through ``diagnostics`` (and the return of this call),
         never inferred from shared state.
+
+        Tenant scoping: tenant-owned sources fail closed unless a verified
+        ``caller_tenant`` matches the record's unambiguous tenant stamp.
+        Shared market-data ``source_ingestion`` jobs remain readable across
+        tenants when unstamped; any foreign-stamped or conflicting record is
+        dropped.
         """
+        verified_tenant = _resolve_caller_tenant(caller_tenant=caller_tenant)
         wanted = frozenset(_normalize_status(v) for v in statuses) if statuses else None
         if status:
             wanted = (wanted & {status}) if wanted else frozenset({status})
@@ -457,6 +578,10 @@ class JobReadPort:
                 degraded_sources[spec.name] = "unconfigured"
                 continue
             configured.append(spec.name)
+            if spec.tenant_scope == TENANT_SCOPE_TENANT and verified_tenant is None:
+                outcomes[spec.name] = (False, [], "", None)
+                degraded_sources[spec.name] = "unreachable"
+                continue
             todo.append((spec, base))
         if todo:
             pool = ThreadPoolExecutor(max_workers=len(todo), thread_name_prefix="job-source")
@@ -499,7 +624,15 @@ class JobReadPort:
                 continue
             healthy_sources.append(spec.name)
             source_jobs: List[Dict[str, Any]] = []
+            dropped_tenant_rows = 0
             for record in records:
+                if not job_record_allowed_for_tenant(
+                    record,
+                    tenant_scope=spec.tenant_scope,
+                    caller_tenant=verified_tenant,
+                ):
+                    dropped_tenant_rows += 1
+                    continue
                 native_id = str(record.get(spec.native_id_field) or record.get("id") or "").strip()
                 if not native_id:
                     continue
@@ -512,7 +645,7 @@ class JobReadPort:
             if wanted:
                 source_jobs = [j for j in source_jobs if j.get("status") in wanted]
             jobs.extend(source_jobs)
-            if spec.bounded_list and owner_total is not None:
+            if spec.bounded_list and owner_total is not None and dropped_tenant_rows == 0:
                 total += max(owner_total, len(source_jobs))
             else:
                 total += len(source_jobs)
@@ -525,7 +658,12 @@ class JobReadPort:
             diagnostics["total"] = total
         return sort_jobs_newest_first(jobs)
 
-    def get_job_bff(self, job_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    def get_job_bff(
+        self,
+        job_id: Optional[str],
+        *,
+        caller_tenant: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         if not job_id:
             return None
         clean_id = str(job_id).strip()
@@ -543,6 +681,13 @@ class JobReadPort:
                 f"{spec.name} is not configured (set one of {spec.base_url_envs}); "
                 f"cannot resolve job {clean_id!r}.",
             )
+        verified_tenant = _resolve_caller_tenant(caller_tenant=caller_tenant)
+        if spec.tenant_scope == TENANT_SCOPE_TENANT and verified_tenant is None:
+            raise JobSourceUnavailableError(
+                spec.name,
+                f"missing caller authorization context for tenant-scoped source {spec.name}; "
+                f"cannot resolve job {clean_id!r}.",
+            )
         path = spec.get_path_template.format(native_id=native_id)
         ok, payload = self.http_get(f"{base}{path}")
         if not ok:
@@ -550,10 +695,21 @@ class JobReadPort:
         record = _extract_detail(payload)
         if record is None:
             return None
+        if not job_record_allowed_for_tenant(
+            record,
+            tenant_scope=spec.tenant_scope,
+            caller_tenant=verified_tenant,
+        ):
+            return None
         return _project_job(spec, native_id, record)
 
-    def get_job_logs_bff(self, job_id: Optional[str]) -> List[Dict[str, Any]]:
-        job = self.get_job_bff(job_id)
+    def get_job_logs_bff(
+        self,
+        job_id: Optional[str],
+        *,
+        caller_tenant: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        job = self.get_job_bff(job_id, caller_tenant=caller_tenant)
         if not job:
             return []
         logs = job.get("logs")

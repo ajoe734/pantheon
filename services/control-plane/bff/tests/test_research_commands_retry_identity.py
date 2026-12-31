@@ -262,7 +262,11 @@ def test_bff_jobs_retry_route_end_to_end_with_real_strict_research_service(
 
     class Reads:
         def get_job_bff(self, jid: str) -> Optional[Dict[str, Any]]:
-            resp = research_client.get("/api/research-orchestrator/runs/" + jid.removeprefix("job-orchestrator-"))
+            read_jwt = _mint_jwt(sub="op-reader", roles=("operator",), tenant_id="tenant-dev")
+            resp = research_client.get(
+                "/api/research-orchestrator/runs/" + jid.removeprefix("job-orchestrator-"),
+                headers={"Authorization": f"Bearer {read_jwt}", "X-Tenant-Id": "tenant-dev"},
+            )
             return {"job_id": jid, **resp.json()} if resp.status_code == 200 else None
 
     reads = Reads()
@@ -361,7 +365,12 @@ def test_bff_jobs_retry_route_end_to_end_with_real_strict_research_service(
     assert persisted_task["cancellation_fence_cleared"]["actor"] == "pantheon-dev-operator"
     assert persisted_task["cancellation_fence_cleared"]["reason"] == "Operator approved retry after OOM fix"
 
-    # 3. If Research rejects the bearer token (401/403), the command fails and is never marked executed.
+    # 3. If Research rejects the bearer token (401/403) on retry, the command fails and is never marked executed.
+    #    Keep the preflight job lookup from the verified read above so this exercises command-time 401 rejection
+    #    (strict Research now also rejects unauthenticated/wrong-secret GET /runs/{id} reads).
+    cached_job = reads.get_job_bff(job_id)
+    assert cached_job is not None
+    monkeypatch.setattr(reads, "get_job_bff", lambda jid: cached_job if jid == job_id else None)
     monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", _WRONG_SECRET)
     fail_resp = bff_client.post(
         path,
