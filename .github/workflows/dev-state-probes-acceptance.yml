@@ -53,6 +53,33 @@ jobs:
       DEV_FE_URL: ${{ vars.DEV_FE_URL || 'https://app.dev.mvl-cap.tw' }}
       STATE_VERDICT_FILE: ${{ github.workspace }}/acceptance-state-verdict.json
     steps:
+      # Public commit graph only, before checkout credentials or owner inputs exist.
+      - name: Prepare optional frontend history for Agora
+        id: fe_history
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          repo="${RUNNER_TEMP}/pantheon-fe-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if env -i PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+              timeout --kill-after=5s 90s bash -euo pipefail -s -- "${repo}" <<'BASH'
+          # Limit each file during transfer and the entire graph before use to 64 MiB.
+          ulimit -f 65536
+          git clone --bare --single-branch --branch dev --no-tags --reject-shallow --filter=tree:0 \
+            https://github.com/ajoe734/execute-plans.git "$1"
+          cd "$1"
+          # Missing SHAs must use the verifier's compare fallback, never a lazy fetch.
+          git config --remove-section remote.origin
+          commits="$(git rev-list --count refs/heads/dev)"
+          bytes="$(du -sb . | cut -f1)"
+          (( commits > 0 && bytes > 0 && bytes <= 64 * 1024 * 1024 ))
+          echo "Frontend history: ${commits} commits, ${bytes} bytes"
+          BASH
+          then
+            echo "repo=${repo}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::warning::Frontend history unavailable, retaining public compare fallback"
+          fi
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
@@ -83,6 +110,7 @@ jobs:
         continue-on-error: true
         env:
           PATH: ${{ steps.runtime.outputs.safe_path }}
+          ACCEPTANCE_FE_REPO: ${{ steps.fe_history.outputs.repo }}
           ACCEPTANCE_VIEWER_CLIENT_ID: ${{ vars.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_ID || 'pantheon-dev-viewer-v1' }}
           ACCEPTANCE_VIEWER_CLIENT_SECRET: ${{ secrets.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET }}
           # Approved DEV-5 capture on the pinned VM. Only the served builder reads raw rows.
@@ -220,9 +248,10 @@ jobs:
               echo "- state verdict: \`${effective_verdict}\`${reason_suffix} (passed=\`${PASSED_COUNT}\`, failed=\`${FAILED_COUNT}\`, skipped=\`${SKIPPED_COUNT}\`)"
             } >> "${GITHUB_STEP_SUMMARY}"
           fi
-      - name: Remove SSH credentials and trusted command path
+      - name: Remove SSH credentials, trusted command path and frontend history
         if: always()
         shell: /bin/bash --noprofile --norc -uo pipefail {0}
         run: |
           rm -rf "${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-                 "${RUNNER_TEMP}/pantheon-trusted-bin-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+                 "${RUNNER_TEMP}/pantheon-trusted-bin-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+                 "${RUNNER_TEMP}/pantheon-fe-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
