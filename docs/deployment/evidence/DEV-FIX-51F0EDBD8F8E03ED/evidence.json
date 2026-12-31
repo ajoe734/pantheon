@@ -277,5 +277,21 @@
     "residuals": [
       "R36-1: a finished card's checkout with ignored files under a declared path (including build output there) is kept until someone disposes of it; the disposal archive does not copy ignored files."
     ]
+  },
+  "review_round_37": {
+    "reviewed_head": "661e7bb81306f566b2ac98d36fb14041175dc673",
+    "fixes": [
+      "Acceptance 3: the finished-card cleanup test imported ai_status by bare name, which failed under root pytest (the CI path) before any subtest ran. It now imports scripts.ai_status, and the test module adds the repository root so direct execution still works. Test-only change."
+    ],
+    "validation": {
+      "selection": "root pytest: finished-card draft, live-card draft and lost-lease review notes, 3 passed, 31 subtests passed; the same 3 pass by direct execution and by python -m unittest discover.",
+      "ci_entry": "ci_test_inventory.run_one on the finished-card node: rc 0, 1 passed, 16 subtests passed.",
+      "test_worker_workspace": "pytest -n 4: 264 passed, 781 subtests passed, 2 failed; one reported a /proc permission error from the process scan. Both passed when rerun alone. An earlier serial run hit the 560s limit and is not counted.",
+      "ci": "Same-head CI is required and had not run when this file was committed."
+    },
+    "residuals": [
+      "R37-1: in a mixed unittest run that loads scripts.test_ai_status first, test_supervisor resolves to the same-named module under scripts; separate runs or CI order avoid it.",
+      "R37-2: in the reviewer's sandbox the restart test could not write fake_worker_evidence.json (Errno 30), so it gave no child-process evidence."
+    ]
   }
 }

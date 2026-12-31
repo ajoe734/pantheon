@@ -24,6 +24,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -2479,7 +2480,7 @@ class CleanupFinalJudgmentTests(unittest.TestCase):
                 self.assertEqual((workspace / name).exists(), draft)
 
     def test_finished_card_ignored_draft_survives_both_cleanup_entries(self) -> None:
-        import ai_status
+        from scripts import ai_status
         import task_archive
 
         name = "docs/evidence/approval-notes.md"
