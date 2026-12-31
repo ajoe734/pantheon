@@ -4469,11 +4469,16 @@ class CollectorBundleAdapter:
                                 "source_id": self.source_id, "run_id": candidate.run_id,
                                 "cursor": key, "trade_date": day, "reason": str(exc)[:300],
                             })
-                            # A producer partial remains a partial, subject to the usual
-                            # independent recovery rule. Never deliver its incomplete rows.
-                            if candidate.status == "complete":
+                            # An unparseable historical page can stay broken forever.
+                            # Check emptiness before dropping any rows. A later retry
+                            # has its own finished_at cursor and is still eligible.
+                            reason = str(candidate.manifest.get("reason") or "").strip()
+                            parse_failure = (candidate.status == "partial" and not candidate.items
+                                             and reason.partition(":")[0] == "parse_failed")
+                            if candidate.status == "complete" or parse_failure:
                                 rejected_keys.add(key)
-                                verified.append(replace(candidate, items=()))
+                                resolution = "rejected_breadth_parse_failure" if parse_failure else ""
+                                verified.append(replace(candidate, items=(), resolution=resolution))
                                 window_stops[key] = 0
                                 continue
                             candidate = replace(candidate, items=())

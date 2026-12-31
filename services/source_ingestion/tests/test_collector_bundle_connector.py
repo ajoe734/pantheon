@@ -4622,6 +4622,7 @@ class _MiReplay(BundleTransport):
             manifest["reason"] = "parse_failed: MI_INDEX: invalid integer count '--'"
         self.template = {"manifest.json": json.dumps(manifest, ensure_ascii=False).encode(),
                          "items.jsonl": b"".join((json.dumps(r, ensure_ascii=False) + "\n").encode() for r in rows)}
+        self.overrides = {}
         self.entries = {}
         for i, day in enumerate(days):
             stamp = start + timedelta(seconds=i * 5)
@@ -4629,6 +4630,15 @@ class _MiReplay(BundleTransport):
             self.entries[run] = dict(source_id=_MI, run_id=run, date=stamp.date().isoformat(), status=status,
                                      finished_at=stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
                                      bundle_sha256=manifest["bundle_sha256"])
+
+    def mark_partial(self, run, *, reason=None, nonempty=False):
+        template = self.template if nonempty else _MiReplay([], defect="partial").template
+        manifest = json.loads(template["manifest.json"])
+        manifest["status"] = "partial"
+        if reason:
+            manifest["reason"] = reason
+        self.entries[run].update(status="partial", bundle_sha256=manifest["bundle_sha256"])
+        self.overrides[run] = {**template, "manifest.json": json.dumps(manifest, ensure_ascii=False).encode()}
 
     def read(self, relative_path, *, max_bytes):
         if relative_path == "bundles/index.json":
@@ -4644,7 +4654,7 @@ class _MiReplay(BundleTransport):
             if name in self.raw:
                 data = self.raw[name]
             else:
-                data = (self.template[name].replace(_REPORT_DAY.encode(), day.encode())
+                data = (self.overrides.get(run, self.template)[name].replace(_REPORT_DAY.encode(), day.encode())
                         .replace(b"date=20261110", b"date=" + day.replace("-", "").encode())
                         .replace(b"RUN_ID", run.encode()).replace(b"CAPTURE", self.entries[run]["finished_at"].encode()))
         assert len(data) <= max_bytes
@@ -4733,8 +4743,46 @@ def test_mi_refuses_bad_date_without_filling(tmp_path, defect, reason):
     assert not pull.records and not list(tmp_path.rglob("*"))
     rejection, = pull.observed["rejected_items"]
     assert rejection["trade_date"] == "2012-01-02" and reason in rejection["reason"]
-    if defect == "partial":
-        assert not pull.complete
+    assert pull.complete and pull.next_cursor == rejection["cursor"]
+    assert not pull.no_new_data
+
+
+def test_mi_partial_backfill_does_not_strand_history_daily_or_retry(tmp_path):
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    days = ["2012-01-02", "2012-01-03", "2012-01-04", "2012-01-05", "2026-12-30"]
+    first, bad, third, fourth, daily = days
+    transport = _MiReplay(days, daily=[daily])
+    transport.mark_partial("backfill-" + bad)
+    writer = MarketDataStorageWriter(tmp_path)
+    store = keyed_dataset_store(tmp_path, _BREADTH)
+    pull, receipt = _mi_intake(_mi_adapter(tmp_path, transport), writer)
+    assert store.partitions() == [first, third, fourth, daily]
+    assert pull.complete and pull.next_cursor.endswith("#close-" + daily)
+    assert receipt["summary"]["skipped_index_rows"] == 3 * 56
+    index = tmp_path / "normalized/tw_index_daily" / f"date={daily}/intake.jsonl"
+    assert len(index.read_bytes().splitlines()) == 56
+    rejection, = pull.observed["rejected_items"]
+    assert rejection["trade_date"] == bad and "parse_failed" in rejection["reason"] and "--" in rejection["reason"]
+
+    retry = _MiReplay([bad], start=datetime(2026, 12, 31, 7, tzinfo=timezone.utc))
+    repaired, _ = _mi_intake(_mi_adapter(tmp_path, retry), writer, pull.next_cursor, "retry")
+    assert repaired.complete and len(repaired.records) == 1
+    assert store.partitions() == days and store.verify_partition(bad)["verified"]
+
+
+@pytest.mark.parametrize("prefix,reason,nonempty", [
+    ("close-", "parse_failed", False), ("backfill-", "fetch_failed", False),
+    ("backfill-", "parse_failed", True), ("backfill-", "parse_zero", False),
+])
+def test_mi_other_partials_still_block(tmp_path, prefix, reason, nonempty):
+    day = "2026-12-29"
+    transport = _MiReplay([day, "2026-12-30"], daily=[day] if prefix == "close-" else [])
+    transport.mark_partial(prefix + day, reason=reason, nonempty=nonempty)
+    pull = _mi_adapter(tmp_path, transport).pull()
+    assert not pull.records and not pull.complete
+    assert pull.next_cursor.endswith(f"#{prefix}{day}|items=0")
 
 
 def test_mi_overlap_revision_and_registry_cache(tmp_path, monkeypatch):
