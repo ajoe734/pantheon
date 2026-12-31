@@ -1326,3 +1326,97 @@ def test_r24_lookups_refuse_a_chain_the_write_gate_could_not_produce(tmp_path, m
             lookup(TWSE_MARGIN, date(2026, 12, 23))
     with pytest.raises(SourceEvidenceError):
         fetch(_r11_margin(20, 30))
+
+
+def _twse_quota_batch(previous, own, *, numbered=1255, revisions=0):
+    """MI_MARGN shape from December 2026, including margin-only symbols and quota-only ETFs."""
+    rows = _r11_margin(previous, own, numbered)
+    for row, symbol in zip(rows, ("2887", "6108")):
+        row["股票代號"] = symbol
+    for row in rows[:518]:
+        row["融券前日餘額"] = row["融券今日餘額"] = ""
+    for row in rows[:revisions]:
+        row["融資前日餘額"] = str(int(row["融資前日餘額"]) + 1)
+    for symbol in ["0057", "006204", "00657", *(f"009{i:03}" for i in range(63))]:
+        rows.append({"股票代號": symbol, "股票名稱": symbol, "融資限額": "10000",
+                     "融資前日餘額": "", "融資今日餘額": "", "融券前日餘額": "", "融券今日餘額": ""})
+    return rows
+
+
+@pytest.fixture
+def legacy_twse_store(tmp_path, monkeypatch):
+    from services.source_ingestion import chip_publication_schedule as schedule
+
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(tmp_path))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "keyed_only")
+    monkeypatch.delenv(schedule.CHIP_STORE_SERVICE_ENV, raising=False)
+    adapter = chip_profile_provider(TWSE_MARGIN)
+
+    def fetch(payload, day):
+        return adapter.records_from_payload(schedule.MARGIN_DATASET, "TWSE", payload, trace_id=day,
+                                            fetch_time=datetime.fromisoformat(day + "T08:25:00+08:00"))
+
+    def store(records, run_id):
+        return MarketDataStorageWriter(tmp_path).write_run(
+            result=SimpleNamespace(records=records, run=SimpleNamespace(ingest_run_id=run_id)),
+            connector=adapter.connector()).to_dict()
+
+    # Reproduce the old writer's counts only for the stored seed. All later batches use the default chain.
+    seed = fetch(_twse_quota_batch(100, 200, revisions=2), "2026-12-31")
+    assert len(seed) == 1321
+    for record in seed:
+        record.metadata["normalized_row"]["session_chain"].update(
+            status="chain_verified", matched_count=1319, mismatched_count=2,
+            mismatched_symbols=["2887", "6108"], first_load_accepted=False)
+    return fetch, store, seed, store(seed, "legacy")
+
+
+def test_twse_legacy_quota_rows_read_back_from_both_lookups_and_receipts(legacy_twse_store):
+    from services.source_ingestion import chip_publication_schedule as schedule
+
+    _, _, seed, refs = legacy_twse_store
+    day = date(2026, 12, 30)
+    stored = schedule.stored_margin_session_lookup()(TWSE_MARGIN, day)
+    assert len(stored) == 1321
+    assert schedule.stored_margin_earlier_sessions_lookup()(TWSE_MARGIN, day) == ((day, stored),)
+    assert sum(r["margin_balance"] is None for r in stored.values()) == 66
+    assert sum(r["short_balance"] is None for r in stored.values()) == 518 + 66
+    run = {"ingest_run_id": "legacy", "normalized_count": 1321, "status": "completed"}
+    receipt = {**run, "connector_id": TWSE_MARGIN, "storage_refs": refs,
+               "source_timestamp": "2026-12-31T00:25:00Z", "source_timestamp_status": "valid"}
+    for symbol in ("0057", "2887"):
+        meta = next(r.metadata for r in seed if r.metadata["normalized_row"]["symbol"] == symbol)
+        assert schedule.chip_receipt_storage_error(
+            TWSE_MARGIN, schedule.MARGIN_DATASET, [receipt], "legacy", day, 1321, meta, run) is None
+
+
+def test_twse_default_chain_stores_two_dateless_sessions_after_legacy_batch(legacy_twse_store):
+    from services.source_ingestion import chip_publication_schedule as schedule
+
+    fetch, store, _, _ = legacy_twse_store
+    # Replay the 12/21 revision distribution at the year boundary, with one fewer numbered symbol.
+    revised = _twse_quota_batch(200, 300, numbered=1254, revisions=100)
+    following = _twse_quota_batch(300, 400, numbered=1254)
+    for payload, fetch_day, session, matched, mismatched in (
+        (revised, "2027-01-01", date(2026, 12, 31), 1154, 100),
+        (following, "2027-01-05", date(2027, 1, 4), 1254, 0),
+    ):
+        records = fetch(payload, fetch_day)
+        assert len(records) == 1320
+        chain = records[0].metadata["normalized_row"]["session_chain"]
+        assert (chain["status"], chain["matched_count"], chain["mismatched_count"]) == (
+            "chain_verified", matched, mismatched)
+        store(records, fetch_day)
+        assert len(schedule.stored_margin_session_lookup()(TWSE_MARGIN, session)) == 1320
+
+
+def test_twse_quota_rows_cannot_date_wrong_or_depleted_batches(legacy_twse_store):
+    fetch, _, _, _ = legacy_twse_store
+    for payload in (_twse_quota_batch(100, 200, revisions=2), _twse_quota_batch(300, 400)):
+        with pytest.raises(SourceEvidenceError, match="fails the provider balance chain"):
+            fetch(payload, "2027-01-01")
+    depleted = _twse_quota_batch(200, 300)
+    for row in depleted[:1100]:
+        row["融資今日餘額"] = row["融券今日餘額"] = ""
+    with pytest.raises(SourceEvidenceError, match="balances on only 155 of 1321"):
+        fetch(depleted, "2027-01-01")
