@@ -179,6 +179,8 @@ def normalize_v2_runtime_cache(raw: Any) -> dict[str, Any]:
         raise RuntimeStateSchemaError("runtime cache workers must be an object")
     if "promotion" in raw and not isinstance(raw["promotion"], dict):
         raise RuntimeStateSchemaError("runtime promotion fence must be an object")
+    if "worker_worktrees" in raw and not isinstance(raw["worker_worktrees"], dict):
+        raise RuntimeStateSchemaError("runtime cache worker_worktrees must be an object")
     queue = raw.get("queue")
     if not isinstance(queue, dict) or not isinstance(queue.get("events"), dict):
         raise RuntimeStateSchemaError("runtime cache queue.events must be an object")
@@ -247,8 +249,15 @@ def normalize_v2_runtime_cache(raw: Any) -> dict[str, Any]:
                 "runtime cache active worker has no matching state-owned queue intent: "
                 f"worker={run_id} queue_event_id={event_id or '<missing>'}"
             )
-    state.setdefault("worker_worktrees", {})
-    state["worker_worktrees"].setdefault("leases", {})
+    worktrees = state.setdefault("worker_worktrees", {})
+    if "leases" in worktrees and not isinstance(worktrees["leases"], dict):
+        raise RuntimeStateSchemaError("runtime cache worker_worktrees.leases must be an object")
+    leases = worktrees.setdefault("leases", {})
+    for lease_key, lease in leases.items():
+        if not isinstance(lease, dict):
+            raise RuntimeStateSchemaError(
+                f"runtime cache worker_worktrees lease {lease_key} is not an object"
+            )
     state.setdefault("worker_worktree_cleanup", {})
     state["worker_worktree_cleanup"].setdefault("last_run", None)
     state["worker_worktree_cleanup"].setdefault("last_orphan_prune_at", None)
