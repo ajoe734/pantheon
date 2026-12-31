@@ -1,0 +1,330 @@
+{
+ "task": "PERSONA-MEMORY-LIMIT-PEAK-SIZED-20261230",
+ "class": "RC3 WP3.4",
+ "owner": "Claude2",
+ "reviewer": "Antigravity",
+ "hosted_facts": {
+  "source": "task packet; this task did not read or write hosted",
+  "oom_kill_utc": "2026-12-30T10:05:25Z",
+  "old_limit_bytes": 536870912,
+  "cgroup_anon_at_kill_bytes": 534077440,
+  "cgroup_file_at_kill_bytes": 32768,
+  "start_up_peak_bytes": 466694144,
+  "start_up_release": "d0f985227c",
+  "anon_under_normal_requests_mib": [321, 345],
+  "ooda_packet_store": {"bytes": 10800000, "packets": 66}
+ },
+ "limit": {
+  "service": "persona",
+  "env": "DEV_MEM_LIMIT_PERSONA",
+  "old_default": "512m",
+  "limit": "1g",
+  "limit_mib": 1024,
+  "min_ratio": 1.5,
+  "recorded_capped_peak_bytes": 536870912,
+  "why_capped": "the kill happened at the limit, so the peak is a lower bound; a capped peak is doubled",
+  "added_mib": 512,
+  "sum_of_dev_limits_mib": 89344,
+  "host_mib": 32086,
+  "host_available_mib_approx": 15360,
+  "rollback": "DEV_MEM_LIMIT_PERSONA=512m or revert the compose line",
+  "other_service_limits_changed": false
+ },
+ "measurement": {
+  "what": "one real persona app (uvicorn main:app, real PersonaCycleController/CycleOwners/PoolAutonomyCycle) in a container built from dependencies/locks/services-control-plane-persona.txt on python:3.12-slim, throwaway postgres:16-alpine stores, every downstream owner and the model stubbed by a second process in the same container; two consecutive daily cycles for three personas",
+  "not_the_hosted_image": "same base image family and dependency lock, repository mounted read-only; not the deployed image digest",
+  "metric": "RssAnon of the service process, sampled every 5 ms inside instrumented calls",
+  "inputs": {
+   "personas": {"paper_owner": 3, "retired": 167, "mandate_bytes_each": 6000, "directory_response_bytes": 1095929},
+   "ooda_packet_store": "66 packets, 10,838,304 B at seed (packet facts)",
+   "registry_family_entries": "1800 StrategySpec entries, 11,161,470 B per response (ASSUMED count; entry size from REGISTRY-MEMORY-LIMIT-PEAK-SIZED-20261125)",
+   "registry_discovery_pages": "40 pages x 50 specs",
+   "strategy_seeds": "5 pages x 100 seeds (assumed)",
+   "telemetry_summaries": "40 runtimes, 719,695 B (assumed)",
+   "daily_bars": "1950 symbols x 501 sessions, generated",
+   "directory_load": "16 GET /api/personas, 8 concurrent, before cycle 1"
+  },
+  "commands": [
+   "python3 scripts/disposable_container.py claude2-persona-mem 3 -d --network claude2-persona-mem ... postgres:16-alpine",
+   "python3 scripts/disposable_container.py claude2-persona-mem 3 -d --network claude2-persona-mem --env-file <env> -v <worktree>:/workspace:ro claude2-persona-mem:20261230 sleep 3600",
+   "docker exec <svc> python -m services.persona.test_persona_cycle_memory seed|stubs|serve",
+   "python3 services/persona/test_persona_cycle_memory.py report <serve.log>"
+  ],
+  "environment": "all owner URLs -> http://127.0.0.1:9900; PERSONA_STORE_BACKEND=postgres; PERSONA_DAILY_CYCLE_ENABLED=true; PANTHEON_PERSONA_CYCLE_POLL_SECONDS=3; fixture tokens (source-ingest token is an unsigned JWT carrying the tenant claim)",
+  "runs": {
+   "before_fix_1": {
+    "anon_mib_at": {"imported": 88.6, "after_start": 113.7, "after_directory_reads": 157.7, "cycle_1_release": 157.7, "cycle_1_settled": 228.9, "cycle_2_release": 228.9, "cycle_2_settled": 253.6},
+    "phases": {
+     "cycle_1": {
+      "record": {"anon_after_max_mib": 247.5, "peak_max_mib": 255.9, "largest_rise_mib": 27.2},
+      "observe": {"anon_after_max_mib": 232.5, "peak_max_mib": 232.5, "largest_rise_mib": 1.6},
+      "turn": {"anon_after_max_mib": 206.0, "peak_max_mib": 233.5, "largest_rise_mib": 26.7},
+      "act": {"anon_after_max_mib": 226.7, "peak_max_mib": 226.7, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 226.7, "peak_max_mib": 246.3, "largest_rise_mib": 41.7}
+     },
+     "cycle_2": {
+      "record": {"anon_after_max_mib": 249.9, "peak_max_mib": 257.8, "largest_rise_mib": 48.2},
+      "observe": {"anon_after_max_mib": 236.1, "peak_max_mib": 236.1, "largest_rise_mib": 1.9},
+      "turn": {"anon_after_max_mib": 230.2, "peak_max_mib": 255.4, "largest_rise_mib": 19.3},
+      "act": {"anon_after_max_mib": 212.8, "peak_max_mib": 212.8, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 211.0, "peak_max_mib": 257.0, "largest_rise_mib": 44.2}
+     }
+    },
+    "largest_rise_by_call_mib": {
+     "append_ooda_packet": 48.2,
+     "candidates": 44.2,
+     "run": 44.2,
+     "discover_for_demand": 32.6,
+     "compose_case_file": 26.7,
+     "case_file": 26.7,
+     "read_strategy_specs": 18.9,
+     "read_packets": 15.1,
+     "observe": 1.9,
+     "_brokered_turn": 1.0
+    },
+    "turns_completed": 6
+   },
+   "before_fix_2": {
+    "anon_mib_at": {"imported": 88.6, "after_start": 113.9, "after_directory_reads": 158.2, "cycle_1_release": 158.2, "cycle_1_settled": 251.6, "cycle_2_release": 251.6, "cycle_2_settled": 254.1},
+    "phases": {
+     "cycle_1": {
+      "record": {"anon_after_max_mib": 251.5, "peak_max_mib": 251.5, "largest_rise_mib": 31.1},
+      "observe": {"anon_after_max_mib": 239.9, "peak_max_mib": 239.9, "largest_rise_mib": 1.6},
+      "turn": {"anon_after_max_mib": 240.0, "peak_max_mib": 240.0, "largest_rise_mib": 21.0},
+      "act": {"anon_after_max_mib": 251.5, "peak_max_mib": 251.5, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 251.5, "peak_max_mib": 253.0, "largest_rise_mib": 30.5}
+     },
+     "cycle_2": {
+      "record": {"anon_after_max_mib": 254.0, "peak_max_mib": 264.7, "largest_rise_mib": 10.7},
+      "observe": {"anon_after_max_mib": 252.8, "peak_max_mib": 252.8, "largest_rise_mib": 0},
+      "turn": {"anon_after_max_mib": 252.9, "peak_max_mib": 252.9, "largest_rise_mib": 0.1},
+      "act": {"anon_after_max_mib": 254.0, "peak_max_mib": 254.0, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 254.0, "peak_max_mib": 254.0, "largest_rise_mib": 2.0}
+     }
+    },
+    "largest_rise_by_call_mib": {
+     "discover_for_demand": 32.1,
+     "append_ooda_packet": 31.1,
+     "candidates": 30.5,
+     "run": 30.5,
+     "compose_case_file": 21.0,
+     "case_file": 21.0,
+     "list_all": 20.6,
+     "read_packets": 14.9,
+     "observe": 1.6,
+     "risk": 1.4
+    },
+    "turns_completed": 6
+   },
+   "after_fix_1": {
+    "anon_mib_at": {"imported": 90.5, "after_start": 115.9, "after_directory_reads": 159.9, "cycle_1_release": 159.9, "cycle_1_settled": 229.4, "cycle_2_release": 229.4, "cycle_2_settled": 261.7},
+    "phases": {
+     "cycle_1": {
+      "record": {"anon_after_max_mib": 257.4, "peak_max_mib": 257.4, "largest_rise_mib": 27.4},
+      "observe": {"anon_after_max_mib": 257.4, "peak_max_mib": 257.4, "largest_rise_mib": 21.3},
+      "turn": {"anon_after_max_mib": 218.0, "peak_max_mib": 257.4, "largest_rise_mib": 15.5},
+      "act": {"anon_after_max_mib": 255.4, "peak_max_mib": 255.4, "largest_rise_mib": 20.8},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 255.4, "peak_max_mib": 260.0, "largest_rise_mib": 42.8}
+     },
+     "cycle_2": {
+      "record": {"anon_after_max_mib": 251.1, "peak_max_mib": 259.3, "largest_rise_mib": 27.6},
+      "observe": {"anon_after_max_mib": 238.0, "peak_max_mib": 238.0, "largest_rise_mib": 21.2},
+      "turn": {"anon_after_max_mib": 232.0, "peak_max_mib": 257.2, "largest_rise_mib": 19.8},
+      "act": {"anon_after_max_mib": 236.7, "peak_max_mib": 236.7, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 236.7, "peak_max_mib": 258.8, "largest_rise_mib": 28.4}
+     }
+    },
+    "largest_rise_by_call_mib": {
+     "candidates": 42.8,
+     "run": 42.8,
+     "discover_for_demand": 33.5,
+     "append_ooda_packet": 27.6,
+     "observe": 21.3,
+     "risk": 21.2,
+     "read_packets": 21.1,
+     "_meeting_step": 20.8,
+     "compose_case_file": 19.8,
+     "case_file": 19.8
+    },
+    "turns_completed": 6
+   },
+   "after_fix_2": {
+    "anon_mib_at": {"imported": 88.5, "after_start": 113.7, "after_directory_reads": 157.7, "cycle_1_release": 157.7, "cycle_1_settled": 249.7, "cycle_2_release": 249.7, "cycle_2_settled": 231.4},
+    "phases": {
+     "cycle_1": {
+      "record": {"anon_after_max_mib": 248.5, "peak_max_mib": 254.8, "largest_rise_mib": 27.3},
+      "observe": {"anon_after_max_mib": 233.4, "peak_max_mib": 233.4, "largest_rise_mib": 11.9},
+      "turn": {"anon_after_max_mib": 215.3, "peak_max_mib": 236.5, "largest_rise_mib": 42.5},
+      "act": {"anon_after_max_mib": 227.6, "peak_max_mib": 227.6, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 227.6, "peak_max_mib": 257.3, "largest_rise_mib": 50.4}
+     },
+     "cycle_2": {
+      "record": {"anon_after_max_mib": 253.4, "peak_max_mib": 264.1, "largest_rise_mib": 53.0},
+      "observe": {"anon_after_max_mib": 237.3, "peak_max_mib": 237.3, "largest_rise_mib": 0},
+      "turn": {"anon_after_max_mib": 236.1, "peak_max_mib": 256.1, "largest_rise_mib": 23.4},
+      "act": {"anon_after_max_mib": 236.1, "peak_max_mib": 236.1, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 234.3, "peak_max_mib": 258.4, "largest_rise_mib": 23.2}
+     }
+    },
+    "largest_rise_by_call_mib": {
+     "append_ooda_packet": 53.0,
+     "candidates": 50.4,
+     "run": 50.4,
+     "compose_case_file": 42.5,
+     "case_file": 42.5,
+     "discover_for_demand": 31.6,
+     "read_packets": 21.2,
+     "read_strategy_specs": 21.2,
+     "observe": 11.9,
+     "list_all": 10.9
+    },
+    "turns_completed": 6
+   },
+   "after_fix_malloc_arena_max_2": {
+    "anon_mib_at": {"imported": 88.6, "after_start": 112.7, "after_directory_reads": 116.7, "cycle_1_release": 116.6, "cycle_1_settled": 186.6, "cycle_2_release": 186.6, "cycle_2_settled": 167.4},
+    "phases": {
+     "cycle_1": {
+      "record": {"anon_after_max_mib": 184.3, "peak_max_mib": 193.2, "largest_rise_mib": 27.3},
+      "observe": {"anon_after_max_mib": 169.5, "peak_max_mib": 169.5, "largest_rise_mib": 22.2},
+      "turn": {"anon_after_max_mib": 163.5, "peak_max_mib": 188.7, "largest_rise_mib": 40.2},
+      "act": {"anon_after_max_mib": 165.9, "peak_max_mib": 165.9, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 165.9, "peak_max_mib": 193.6, "largest_rise_mib": 35.5}
+     },
+     "cycle_2": {
+      "record": {"anon_after_max_mib": 189.6, "peak_max_mib": 200.3, "largest_rise_mib": 31.8},
+      "observe": {"anon_after_max_mib": 173.1, "peak_max_mib": 173.1, "largest_rise_mib": 0.1},
+      "turn": {"anon_after_max_mib": 172.0, "peak_max_mib": 192.3, "largest_rise_mib": 20.2},
+      "act": {"anon_after_max_mib": 172.0, "peak_max_mib": 172.0, "largest_rise_mib": 0},
+      "pool_refill_and_discovery": {"anon_after_max_mib": 168.5, "peak_max_mib": 194.6, "largest_rise_mib": 27.0}
+     }
+    },
+    "largest_rise_by_call_mib": {
+     "compose_case_file": 40.2,
+     "case_file": 40.2,
+     "candidates": 35.5,
+     "run": 35.5,
+     "append_ooda_packet": 31.8,
+     "observe": 22.2,
+     "read_packets": 21.1,
+     "discover_for_demand": 11.6,
+     "risk": 1.4,
+     "read_strategy_specs": 0.6
+    },
+    "turns_completed": 6
+   }
+  },
+  "isolated_probes": {
+   "parsed_ooda_store": {"store_bytes": 11215747, "packets": 72, "held_mib": 11.4, "read_peak_mib": 22.2},
+   "registry_family_response": {"response_bytes": 11161470, "rows": 1800, "held_mib": 15.9, "parse_peak_mib": 26.5},
+   "admission_dataset_read": {
+    "call_site": "services/persona/pool_dataset_authority.py governed_dataset_loader -> services/research/governed_market_dataset.py resolve_governed_dataset -> build_market_boundary",
+    "rise_mib_first_read": 66.3,
+    "rise_mib_second_read": 5.4,
+    "note": "lower bound: the read stopped at corporate_action_reader_unavailable because the generated store has no corporate actions; the stubbed cycle never reached admission"
+   }
+  },
+  "env_file": [
+   "PERSONA_DAILY_CYCLE_ENABLED=true",
+   "PANTHEON_PERSONA_CYCLE_POLL_SECONDS=3",
+   "PERSONA_DEFAULT_TENANT_ID=tenant-dev",
+   "PANTHEON_TENANT_ID=tenant-dev",
+   "PANTHEON_ENV=dev",
+   "PERSONA_STORE_BACKEND=postgres",
+   "PERSONA_STORE_TABLE=persona.personas",
+   "PANTHEON_BFF_OODA_PACKET_STORE=/data/bff/ooda_packets.json",
+   "PERSONA_POOL_DATASET_AUTHORITY_OUTPUT_ROOT=/data/bff/persona-pool-dataset-authority",
+   "GOVERNED_MARKET_STORE_ROOT=/data/market_data_store",
+   "PERSONA_AUTH_MODE=strict",
+   "PERSONA_API_URL=http://127.0.0.1:8002",
+   "PANTHEON_PERSONA_API_URL=http://127.0.0.1:8002",
+   "PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL=http://127.0.0.1:9900",
+   "OPENCLAW_GATEWAY_URL=http://127.0.0.1:9900",
+   "PERSONA_REGISTRY_BASE_URL=http://127.0.0.1:9900",
+   "PANTHEON_REGISTRY_API_URL=http://127.0.0.1:9900",
+   "REGISTRY_URL=http://127.0.0.1:9900",
+   "PANTHEON_REGISTRY_URL=http://127.0.0.1:9900",
+   "PANTHEON_TELEMETRY_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_INCIDENTS_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_MEMORY_API_URL=http://127.0.0.1:9900",
+   "MEMORY_API_URL=http://127.0.0.1:9900",
+   "RESEARCH_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_RESEARCH_API_URL=http://127.0.0.1:9900",
+   "EVOLUTION_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_EVOLUTION_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_CONSULTATION_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_CONSULTATION_SERVICE_URL=http://127.0.0.1:9900",
+   "PANTHEON_SEARCH_API_URL=http://127.0.0.1:9900",
+   "SOURCE_INGEST_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_SOURCE_INGEST_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_GOVERNANCE_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_GOVERNANCE_SERVICE_URL=http://127.0.0.1:9900",
+   "PANTHEON_ATTRIBUTION_API_URL=http://127.0.0.1:9900",
+   "PANTHEON_BFF_URL=http://127.0.0.1:9900",
+   "PERSONA_STORE_DSN and DATABASE_URL -> the throwaway postgres; every *_TOKEN the callers read is a fixture string"
+  ]
+ },
+ "findings": {
+  "largest_phase": "pool refill and discovery (PoolAutonomyCycle.run), up to 30.5-50.4 MiB rise in one call",
+  "largest_call_site": "services/persona/pool_autonomy_cycle.py HttpPoolCyclePorts.candidates: GET /api/registry/strategies/{family}/entries (rise 30.5-50.4 MiB). The record-phase rewrite append_ooda_packet is as large in some runs (27.3-53.0 MiB) and the ranking between the two is within run-to-run noise",
+  "returns_after_cycle": "No. Anon was 157.7-159.9 MiB before cycle 1, 228.9-251.6 after cycle 1 and 231.4-261.7 after cycle 2 (MALLOC_ARENA_MAX unset). It does not grow by the same amount again (cycle 2 change -18.3 to +32.3 MiB), so it looks like retained allocator memory, not a per-cycle leak; two cycles cannot prove that",
+  "local_vs_hosted": "the local process is about 160-185 MiB smaller than hosted under normal requests and the hosted kill is not reproduced; the difference is not explained by this run"
+ },
+ "fix": {
+  "file": "services/persona/persona_cycle_controller.py consume_run",
+  "change": "release the pre-turn parsed packet store (snapshots, prior, previous, last) after its last reader, before the harness loop and final append load the store again; no decision, prompt or packet content changes",
+  "size": "about 11 MiB of live Python objects for an 11 MB store",
+  "rss_effect": "not distinguishable from allocator noise (about +-20 MiB) in two before and two after runs; no RSS improvement is claimed",
+  "test": "services/persona/test_persona_cycle_memory.py::test_pre_turn_store_copy_is_released_before_the_final_append"
+ },
+ "residual_findings": [
+  {
+   "site": "services/persona/pool_autonomy_cycle.py HttpPoolCyclePorts.candidates (outside this task's files)",
+   "size": "11.2 MB response, 15.9 MiB held / 26.5 MiB parse peak per read at 1800 entries; read once per admitted alpha row, so three times per persona for one family, the previous list still alive while the next is parsed",
+   "proposed_fix": "read each family once per call and keep only matching execution_bundle entries; then ask the registry owner for a bounded view filtered by artifact type and source_strategy_spec_id. The same unpaged route is read by services/knowledge/case_file.py"
+  },
+  {
+   "site": "services/persona/cron_ooda_closure.py append_ooda_packet / _write_store_locked (outside this task's files)",
+   "size": "27-53 MiB rise per append for a 10.8 MB store, twice per persona per cycle",
+   "proposed_fix": "write records without indent=2 and stream them to the temporary file instead of building one string; or keep the store append-only"
+  },
+  {
+   "site": "services/persona/pool_dataset_authority.py -> governed_market_dataset.build_market_boundary (outside this task's files)",
+   "size": ">= 66 MiB on first read, retained",
+   "proposed_fix": "pass explicit sessions, or run the whole-market boundary in a short-lived subprocess"
+  },
+  {
+   "site": "docker-compose.yml persona environment",
+   "size": "one run with MALLOC_ARENA_MAX=2: after cycle 2 anon 167.4 MiB against 231.4-261.7, largest RSS high-water 230.0 against 290.6-297.0",
+   "proposed_fix": "set MALLOC_ARENA_MAX=2 for persona as the source-ingest image already does (SOURCE-INGEST-MALLOC-ARENA-LIMIT-20261119); not applied here because this task only changes the limit and unneeded data, and one run is weak evidence"
+  }
+ ],
+ "runtime_budget": {"new_writer_job_emitter_or_persistent_bytes": false, "manifest_sync_required": false},
+ "validation": {
+  "code_head_sha": "e092f5b0f7 (measured runs: the same controller and harness before this commit, on base 818c162635; the unit test was added after the runs)",
+  "commands_and_counts": [
+   {
+    "command": "pytest services/persona/test_persona_cycle_memory.py scripts/test_compose_memory_limits.py services/persona/test_tool_experience.py (after merging origin/dev)",
+    "result": "383 passed, 2 skipped; at f0de2b9ea7 (driver waits no longer assert on the clock; runs above not repeated): 384 passed, 2 skipped, check_test_wall_clock ok"
+   },
+   {
+    "command": "pytest test_persona_cycle_controller.py test_meeting_triggers.py test_case_file_outcomes.py test_tool_capability_requests.py test_persona_demand_discovery.py",
+    "result": "445 passed, 6 skipped, 1 setup error (npm ci, corrupted shared cache); that test alone with a fresh npm cache: 1 passed"
+   },
+   {
+    "command": "pytest test_harness_cycle.py test_lesson_cycle.py test_pool_autonomy_cycle.py test_learning_feedback_bridge_postmortem_auth.py test_meeting_action_execution.py services/control-plane/persona/test_main.py",
+    "result": "360 passed, 2 skipped"
+   },
+   {"command": "negative check: release line replaced by pass", "result": "cycle-memory test fails"},
+   {"command": "negative check: compose default back to 512m", "result": "3 compose tests fail"},
+   {"command": "at b3774617a3 (origin/dev 6db0b42863 merged): every command of the Test inventory guard step", "result": "38 passed, inventory ok, 24 passed, wall-clock ok"},
+   {"command": "at b3774617a3: pytest test_persona_cycle_memory.py test_compose_memory_limits.py test_tool_experience.py test_case_file_outcomes.py; diff_budget.py --base origin/dev", "result": "416 passed, 2 skipped; diff budget exit 0"}
+  ],
+  "branch_ci_52863276819_other_failure": {
+   "job": "Service suites (runtime) 163650647592",
+   "symptom": "openclaw-gateway-adapter suite ran past 480s",
+   "stack": "main thread waiting in subprocess.run(docker run -d) at tests/test_persona_tool_call_real_openclaw.py:208, entered from line 991 before PersonaCycleController is constructed, so this task's controller change had not run in that test",
+   "status": "outside this task's files; root cause of the stalled docker run not established; not re-run here"
+  },
+  "test_containers": "created through scripts/disposable_container.py, removed with their network and image"
+ }
+}
