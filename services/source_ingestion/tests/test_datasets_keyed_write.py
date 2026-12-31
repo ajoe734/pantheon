@@ -321,11 +321,12 @@ def test_verify_partition_confirms_digest_sizes_and_keys_and_detects_damage(tmp_
 
 
 def test_every_keyed_dataset_reader_routes_through_the_named_reader_setting(tmp_path, monkeypatch):
-    """Acceptance 7: the readers behind the keyed cleanup are all switchable by the one setting; the default stays
-    run files."""
+    """Breadth is always keyed. Other readers still switch together and default to run files."""
     monkeypatch.delenv("PANTHEON_KEYED_DATASET_READER", raising=False)
     for dataset in KEYED_DATASETS:
-        assert normalized_dataset_base(tmp_path, dataset) == tmp_path / "normalized" / dataset
+        tree = "keyed" if dataset == "tw_market_breadth_daily" else "normalized"
+        assert normalized_dataset_base(tmp_path, dataset) == tmp_path / tree / dataset
+        assert normalized_dataset_base(tmp_path, dataset, env={"PANTHEON_KEYED_DATASET_READER": "run_files"}) == tmp_path / tree / dataset
         assert normalized_dataset_base(tmp_path, dataset, env={"PANTHEON_KEYED_DATASET_READER": "keyed"}) == keyed_dataset_dir(tmp_path, dataset)
 
 
