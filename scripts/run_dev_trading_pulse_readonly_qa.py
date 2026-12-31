@@ -48,7 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from acceptance.trading_pulse_facts import (  # noqa: E402
     capital_return, carried_stale_cohorts, fill_rate_facts, ledger_currency, ledger_pnl_facts,
     pnl_definition, pnl_groups, raw_binding_matches, source_stale, ambiguous_registry_identity,
-    served_trade_count,
+    served_trade_count, same_personas, same_runtime_bindings,
 )
 
 CLI_RELATIVE = "scripts/accept-persona-strategy-hosted-readonly.mjs"
@@ -372,7 +372,7 @@ class Caller:
         if not rows:
             raise Unproven("empty_roster", "independent operator roster is empty")
         people_after, bindings_after = self._roster(bff)
-        if people_after != people or bindings_after != bindings:
+        if not (same_personas(people, people_after) and same_runtime_bindings(bindings, bindings_after)):
             raise Unproven("roster_changed_during_read", "registry roster changed while the witness was read")
         facts = [{**r, "raw": pnl_ledger[r["runtime_id"]], "binding": bindings_by_runtime[r["runtime_id"]]}
                  for r in rows]

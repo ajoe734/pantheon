@@ -30,6 +30,7 @@ from acceptance.trading_pulse_facts import (
     ledger_pnl_facts, carried_stale_cohorts, carried_stale_book,
     pnl_definition, raw_binding_matches, market_input_pause_withholds_rank,
     ambiguous_registry_identity, served_trade_count, _stage_claims,
+    same_personas, same_runtime_bindings,
 )
 
 # The same stdlib-only owner rule used by persona_day under isolated Python.
@@ -690,7 +691,8 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
             failures.append("inline_ranking_unproven_claim")
     if set(carried_books) - inline_keys:
         failures.append("inline_ranking_identity_mismatch")
-    if source(fetch, "/api/v1/personas") != people or source(fetch, "/api/v1/runtime-bindings") != bindings:
+    if not (same_personas(people, source(fetch, "/api/v1/personas"))
+            and same_runtime_bindings(bindings, source(fetch, "/api/v1/runtime-bindings"))):
         raise Unverifiable("roster_changed_during_read")
     return {"passed": not failures, "failed": sorted(set(failures)), "runtime_count": len(expected), "persona_count": persona_count}
 
