@@ -1,0 +1,172 @@
+{
+  "task_id": "CI-PYTEST-MODULE-SCAN-COST-20261230",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "evidence_kind": "functional (local and CI); no hosted proof",
+  "change": {
+    "files": {
+      "conftest.py": "+33 -3",
+      "tests/test_pytest_import_isolation.py": "+136 -0"
+    },
+    "behaviour": "Each scan by _clear_transient_local_modules resolves a module's parent directory once, in a dict dropped with the scan. File symlinks, '.', '..' or empty tails, bare names, NUL bytes, non-str __file__ and unresolvable parents take the unchanged full resolve. _record_transient_modules still resolves in full.",
+    "suite_limits_or_timeouts_changed": false,
+    "tests_skipped_moved_weakened_or_deleted": false,
+    "changed_assertions": []
+  },
+  "acceptance": {
+    "1_once_per_scan_nothing_kept": [
+      "test_one_scan_resolves_each_parent_once_and_keeps_nothing",
+      "test_next_scan_sees_retargeted_directory_and_mutated_file"
+    ],
+    "2_same_classification": [
+      "test_scan_classifies_like_full_resolve",
+      "test_scan_classifies_odd_file_values_like_full_resolve",
+      "test_scan_link_cases_keep_their_expected_classes"
+    ],
+    "4_isolation_tests": {
+      "command": "python -m pytest -q -p no:cacheprovider tests/test_pytest_import_isolation.py",
+      "result": "49 passed"
+    }
+  },
+  "local_adapter_comparison": {
+    "acceptance_item": 3,
+    "head": "2f786058160f",
+    "method": "Every clearing scan in the adapter tests ran both classifications over the same sys.modules snapshot, alternating which was timed first, then compared resolved path, class and exception per module. The 34 test files (LC_ALL=C sorted) ran in six pytest processes to stay within the command time limit.",
+    "command": "env -i HOME=<tmp> PATH=<venv>/bin:/usr/bin:/bin TMPDIR=<tmp> python compare.py <test files of the batch>",
+    "compare_py": "# Old (full resolve) and new (per-scan parents) classification at every scan.\nimport json, sys, time, pytest\nsys.path.insert(0, \"\")\nT = {\"scans\": 0, \"classifications\": 0, \"differences\": 0, \"old_seconds\": 0.0, \"new_seconds\": 0.0, \"min_modules\": 10**9, \"max_modules\": 0}\n\nclass P:\n    @pytest.hookimpl(tryfirst=True)\n    def pytest_sessionstart(self, session):\n        found = [p for p in session.config.pluginmanager.get_plugins() if hasattr(p, \"_scan_realpath\")]\n        assert len(found) == 1, found\n        conftest = found[0]\n        original = conftest._clear_transient_local_modules\n\n        def answer(name, module, parents):\n            try:\n                path = conftest._module_realpath(module) if parents is None else conftest._scan_realpath(module, parents)\n                return path, conftest._is_transient_local_module(name, module, parents)\n            except Exception as exc:\n                return type(exc).__name__, str(exc)\n\n        def wrapped():\n            mods = [(n, m) for n, m in list(sys.modules.items()) if m is not None]\n            def old():\n                return [conftest._is_transient_local_module(n, m) for n, m in mods]\n            def new():\n                parents = {}\n                return [conftest._is_transient_local_module(n, m, parents) for n, m in mods]\n            order = [(\"old_seconds\", old), (\"new_seconds\", new)]\n            if T[\"scans\"] % 2:\n                order.reverse()\n            for key, scan in order:\n                start = time.perf_counter(); scan(); T[key] += time.perf_counter() - start\n            parents = {}\n            T[\"differences\"] += sum(answer(n, m, None) != answer(n, m, parents) for n, m in mods)\n            T[\"scans\"] += 1\n            T[\"classifications\"] += len(mods)\n            T[\"min_modules\"] = min(T[\"min_modules\"], len(mods))\n            T[\"max_modules\"] = max(T[\"max_modules\"], len(mods))\n            original()\n\n        conftest._clear_transient_local_modules = wrapped\n\nrc = pytest.main([\"-q\", \"-p\", \"no:cacheprovider\", *sys.argv[1:]], plugins=[P()])\nprint(\"MEASURE\", json.dumps(T), \"rc\", int(rc))\n",
+    "host": "shared development host, 12 CPUs, load average about 6 to 11",
+    "batches": [
+      {
+        "test_files_by_sorted_position": "1-6",
+        "passed": 296,
+        "failed": 0,
+        "skipped": 4,
+        "scans": 306,
+        "classifications": 241909,
+        "differences": 0,
+        "old_seconds": 23.237,
+        "new_seconds": 6.858,
+        "min_modules": 402,
+        "max_modules": 802
+      },
+      {
+        "test_files_by_sorted_position": "7-15",
+        "passed": 325,
+        "failed": 2,
+        "skipped": 10,
+        "scans": 346,
+        "classifications": 309700,
+        "differences": 0,
+        "old_seconds": 32.137,
+        "new_seconds": 9.842,
+        "min_modules": 402,
+        "max_modules": 941
+      },
+      {
+        "test_files_by_sorted_position": "16-24",
+        "passed": 151,
+        "failed": 0,
+        "skipped": 0,
+        "scans": 160,
+        "classifications": 132802,
+        "differences": 0,
+        "old_seconds": 9.912,
+        "new_seconds": 3.097,
+        "min_modules": 402,
+        "max_modules": 897
+      },
+      {
+        "test_files_by_sorted_position": "25-28",
+        "passed": 195,
+        "failed": 0,
+        "skipped": 0,
+        "scans": 199,
+        "classifications": 163173,
+        "differences": 0,
+        "old_seconds": 12.412,
+        "new_seconds": 3.858,
+        "min_modules": 402,
+        "max_modules": 879
+      },
+      {
+        "test_files_by_sorted_position": "29",
+        "passed": 11,
+        "failed": 0,
+        "skipped": 2,
+        "scans": 14,
+        "classifications": 12204,
+        "differences": 0,
+        "old_seconds": 1.427,
+        "new_seconds": 0.432,
+        "min_modules": 402,
+        "max_modules": 913
+      },
+      {
+        "test_files_by_sorted_position": "30-34",
+        "passed": 118,
+        "failed": 1,
+        "skipped": 0,
+        "scans": 124,
+        "classifications": 101089,
+        "differences": 0,
+        "old_seconds": 7.797,
+        "new_seconds": 2.487,
+        "min_modules": 402,
+        "max_modules": 877
+      }
+    ],
+    "total": {
+      "passed": 1096,
+      "failed": 3,
+      "skipped": 16,
+      "scans": 1149,
+      "classifications": 960877,
+      "differences": 0,
+      "old_seconds": 86.922,
+      "new_seconds": 26.574,
+      "new_over_old": 0.306
+    },
+    "local_failures": {
+      "tests": [
+        "test_persona_tool_broker.py::test_p0b_research_readonly_real_compiled_plugin_http_roundtrip",
+        "test_persona_tool_broker.py::test_p0b_native_read_direct_authority_bound_ceiling_and_compiled_plugin_roundtrip",
+        "tests/test_persona_tool_r1_native_call_and_child_return.py::test_r1_compiled_plugin_and_adapter_http_native_call_and_child_return_replay"
+      ],
+      "cause": "npm run build exit 127: this worktree holds an ignored, incomplete integrations/openclaw/plugins/pantheon-persona-tools/node_modules without .bin",
+      "rerun_on_clean_export_of_head": "3 passed",
+      "rerun_on_clean_export_of_origin_dev": "3 passed"
+    },
+    "aborted_runs_not_counted": "One run of the whole suite and one batch of files 25-34 hit the command timeout and were replaced by the batches above."
+  },
+  "ci_runtime_suite_seconds": {
+    "acceptance_item": 5,
+    "this_change": {
+      "run": 52864526662,
+      "job": 163654761182,
+      "head": "252ae7616f59dfd6e827fc293e69ec773a5b1119",
+      "base": "db030ad81dacfd9b81ec4aec5fefd8c1ae0c955e",
+      "run_conclusion": "success",
+      "seconds": {
+        "openclaw-gateway-adapter": 263,
+        "telemetry": 188,
+        "capital": 27,
+        "pantheon-persona-tools": 6
+      }
+    },
+    "dev_reference": {
+      "run": 52847206093,
+      "job": 163596217104,
+      "head": "818c1626350c8b6942697bb2fdb35d775811d907",
+      "seconds": {
+        "openclaw-gateway-adapter": 468,
+        "telemetry": 337,
+        "capital": 73,
+        "pantheon-persona-tools": 7
+      }
+    },
+    "adapter_tests_in_both": "1099 passed, 16 skipped, 35 subtests passed",
+    "note": "Single run each on GitHub-hosted runners, so part of the difference can be runner variance. conftest.py and the test file are byte-identical between 252ae7616f and 2f78605816.",
+    "split_follow_up_needed": false
+  },
+  "manifest_sync_required": false
+}
