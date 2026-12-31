@@ -3441,7 +3441,13 @@ def _refuse_response_date_conflict(dataset: str, holders: Sequence[Any], session
     before a filter or a join drops some of them: they prove the date and the empty set."""
     from ..chip_publication_schedule import stated_row_date_conflicts
 
-    bad = stated_row_date_conflicts(holders, date.fromisoformat(session))
+    try:
+        day = date.fromisoformat(session)
+    except ValueError as exc:
+        raise SourceEvidenceError(
+            f"{dataset}: session {session!r} must be a valid RFC3339 timestamp calendar date: {exc}"
+        ) from exc
+    bad = stated_row_date_conflicts(holders, day)
     if bad:
         raise SourceEvidenceError(f"{dataset}: raw dates {bad} conflict with session {session}")
 
