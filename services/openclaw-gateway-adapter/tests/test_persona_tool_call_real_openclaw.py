@@ -454,6 +454,13 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
     assert before["run_ref"] == after["run_ref"] == use["run_ref"]
     assert before["snapshot_id"] == after["snapshot_id"] == "fixture-snapshot"
     assert not before["effective"] and before["unknown_or_degraded"][0]["reason"] == "runtime_identity_unverified"
+    # These are the actual tool results delivered to the scripted provider.
+    unverified = before["unknown_or_degraded"][0]
+    assert "approved_child_agent_id" not in unverified
+    assert unverified["cost"] == unverified["quota"] == "unknown"
+    spawn = after["effective"][0]
+    assert spawn["approved_child_agent_id"] == CHILD
+    assert spawn["cost"] == "1 child slot while active. Provider price and quota unknown."
     assert described["id"] == SPAWN and described["sourceName"] == "core"
     lookup = after["schema_lookup"]
     assert lookup["schema"] == described["parameters"], after["degraded_reasons"]
@@ -476,6 +483,13 @@ def test_research_child_through_tool_call_returns_once(plugin, tmp_path, monkeyp
     rows = [e["payload"] for e in broker._store.list_child_events_for_run(use["run_ref"])
             if e["kind"] == "_child_delegation"]
     assert len(rows) == 1
+    intersection = rows[0]["intersection"]
+    assert spawn["quota"] == {
+        "parent_call_limit": 80, "parent_calls_remaining": 78,  # two snapshots, no native audit charges
+        "max_concurrent_children": intersection["max_concurrent_children"], "available_child_slots": 2,
+        "child_max_broker_calls": intersection["max_calls"], "child_run_ttl_seconds": intersection["deadline_seconds"],
+    }
+    assert rows[0]["untrusted_child_output"] is True
     spawned = [event for name, event in events if name == "correlate_native_child_spawn"][0]
     assert f"[pantheon_spawn:{rows[0]['spawn_correlation_token']}]" in spawned["label"]
     assert (rows[0]["spawn_outer_tool_call_id"], rows[0]["spawn_tool_call_id"]) == (outer, inner)
