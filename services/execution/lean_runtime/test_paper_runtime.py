@@ -2818,11 +2818,13 @@ class PaperRuntimeServiceTest(unittest.TestCase):
         from services.foundation.reliable_delivery import atomic_temp_path
 
         bytes_a, bytes_b, _ = self._build_valid_outbox_payload_pair()
-        now_ns = time.time_ns()
-        target_mtime_ns = now_ns - 3600 * 10**9
+        # Fixed synthetic past epoch (2023-11-14T22:13:20Z) avoids wall-clock reads while
+        # keeping both temp mtimes in the past for sweep_stale_temp_siblings(..., 0).
+        base_ns = 1_700_000_000 * 10**9
+        target_mtime_ns = base_ns - 3600 * 10**9
         age_cases = (
-            ("newer_30s", now_ns - 30 * 10**9),
-            ("older_48h", now_ns - 48 * 3600 * 10**9),
+            ("newer_30s", base_ns - 30 * 10**9),
+            ("older_48h", base_ns - 48 * 3600 * 10**9),
         )
         unrelated_kept = 0
         for target_state in ("present_A", "absent"):

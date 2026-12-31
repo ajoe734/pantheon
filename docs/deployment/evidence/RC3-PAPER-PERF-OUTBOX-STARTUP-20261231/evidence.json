@@ -101,8 +101,8 @@
     },
     {
       "path": "services/execution/lean_runtime/test_paper_runtime.py",
-      "lines": "2778-3336, 12386-12390",
-      "summary": "Forwarded **kwargs in _fail_ledger_write wrapper for atomic_write_text mock compatibility. Updated regression tests to assert no preserved_temp_count/preserved_temp_paths snapshot keys, WARNING logging on services.foundation.reliable_delivery, 0 .lock files created, and clean recovery after removing a preserved legacy .33333333.tmp or when the parent path is a regular file. Added coverage for missing parent directory at startup, guard unavailable (yield False / OSError), post-init corrupt/identical fixed temp replacement, default atomic_write_text overwrite behavior, and deterministic unreadable-temp patching of both reliable_delivery and paper_runtime."
+      "lines": "2778-3338, 12388-12392",
+      "summary": "Forwarded **kwargs in _fail_ledger_write wrapper for atomic_write_text mock compatibility. Updated regression tests to assert no preserved_temp_count/preserved_temp_paths snapshot keys, WARNING logging on services.foundation.reliable_delivery, 0 .lock files created, and clean recovery after removing a preserved legacy .33333333.tmp or when the parent path is a regular file. Added coverage for missing parent directory at startup, guard unavailable (yield False / OSError), post-init corrupt/identical fixed temp replacement, default atomic_write_text overwrite behavior, and deterministic unreadable-temp patching of both reliable_delivery and paper_runtime. Replaced time.time_ns() with fixed synthetic past epoch base_ns = 1_700_000_000 * 10**9 (2023-11-14T22:13:20Z) in test_lifecycle_outbox_startup_preserves_differing_valid_temps while preserving relative mtime ordering (target -1h, newer_30s -30s, older_48h -48h) and all original assertions."
     }
   ],
   "review_reopen_response": {
@@ -115,28 +115,48 @@
       "Shared the single write/flush/fsync block inside reliable_delivery.atomic_write_text while preserving default-off preserve_existing_temp=None, single-lock inspection/exclusive creation, should_cleanup_temp finally cleanup guard, and exact B1 trace anchors."
     ]
   },
+  "ci_wall_clock_reopen_response": {
+    "pr": 9596,
+    "previous_head": "6837acee8c133e55a31257e7c8de9052f8fc67db",
+    "ci_run_id": 52907540451,
+    "ci_job_id": 163797285017,
+    "ci_job_url": "https://github.com/ajoe734/pantheon/actions/runs/52907540451/job/163797285017",
+    "ci_check": "Test inventory guard (scripts/check_test_wall_clock.py check)",
+    "reproduced_violation": "services/execution/lean_runtime/test_paper_runtime.py:2862 in PaperRuntimeServiceTest.test_lifecycle_outbox_startup_preserves_differing_valid_temps (st_mtime_ns equality assertion derived from time.time_ns() at line 2821)",
+    "fix_summary": "Replaced time.time_ns() with fixed synthetic past epoch base_ns = 1_700_000_000 * 10**9 (2023-11-14T22:13:20Z) keeping target_mtime_ns = base_ns - 3600 * 10**9, newer_30s = base_ns - 30 * 10**9, and older_48h = base_ns - 48 * 3600 * 10**9 with all original assertions intact. Zero edits to production code, wall-clock baselines, guard scripts, or docs/operations/storage-manifest.json."
+  },
   "validation": {
     "interpreter": ".venv-pantheon/bin/python3 (provisioned from $PANTHEON_DEPENDENCY_PYTHON)",
     "commands": [
       {
+        "command": "python3 -c 'from pathlib import Path; from scripts.check_test_wall_clock import flagged_in_source; hits = flagged_in_source(Path(\"services/execution/lean_runtime/test_paper_runtime.py\").read_text(encoding=\"utf-8\")); print(\"flagged_in_source:\", hits); assert hits == []'",
+        "exit_code": 0,
+        "result": "flagged_in_source: []"
+      },
+      {
+        "command": "python3 scripts/check_test_wall_clock.py check",
+        "exit_code": 0,
+        "result": "test wall-clock check: ok"
+      },
+      {
         "command": "$PANTHEON_PY -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k \"outbox or state_writers or corporate_action_staging\"",
         "exit_code": 0,
-        "result": "14 passed, 195 deselected, 36 subtests passed in 5.35s"
+        "result": "14 passed, 195 deselected, 36 subtests passed in 7.04s"
       },
       {
         "command": "$PANTHEON_PY -m pytest -q services/foundation/tests/test_reliable_delivery.py services/foundation/test_reliable_delivery.py services/incidents/test_stale_temp_sweep.py",
         "exit_code": 0,
-        "result": "57 passed, 8 warnings in 13.47s"
+        "result": "57 passed, 8 warnings in 17.35s"
       },
       {
         "command": "$PANTHEON_PY -m pytest -q services/paper_fleet_reconciler/test_paper_fleet_reconciler.py -k \"mutual_exclusion_interleavings or sweeps_safe_temps_for_retired_binding or stale_temp or temp\"",
         "exit_code": 0,
-        "result": "10 passed, 120 deselected, 4 subtests passed in 7.25s"
+        "result": "10 passed, 120 deselected, 4 subtests passed in 9.77s"
       },
       {
         "command": "$PANTHEON_PY -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_paper_ledger_published_book.py services/execution/lean_runtime/test_paper_runtime_smoke.py services/execution/lean_runtime/test_paper_submission_no_trade_status.py",
         "exit_code": 0,
-        "result": "258 passed, 44 warnings, 143 subtests passed in 83.86s"
+        "result": "258 passed, 44 warnings, 143 subtests passed in 54.30s"
       }
     ],
     "diff_budget_vs_origin_dev": {
@@ -144,8 +164,8 @@
       "production_paper_runtime_py": "+38 / -2 (net +36)",
       "production_reliable_delivery_py": "+61 / -7 (net +54)",
       "production_net_total": "+90 (reduced from +224 at 498ad0b4e8)",
-      "test_net_total": "+559 (+561 / -2)",
-      "note": "Exact diff_budget.py table is computed against committed HEAD before handoff."
+      "test_net_total": "+561 (+563 / -2)",
+      "note": "Exact git diff --numstat origin/dev values recorded prior to committing new head."
     },
     "scope_note": "Offline unit and concurrency-interleaving tests using local TemporaryDirectory fixtures only. Does not test live containers, cross-host filesystems, or hosted deployment.",
     "remaining_risks": [
