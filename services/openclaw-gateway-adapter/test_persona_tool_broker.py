@@ -390,7 +390,7 @@ CORE_SPAWN = "openclaw:core:sessions_spawn"
 SPAWN_ARGS = {"agentId": CHILD_AGENT, "task": "Check momentum", "label": "momentum"}
 
 
-def _delegating_broker(tmp_path, **kwargs):
+def _delegating_broker(tmp_path, *, limits=None, run_ttl_seconds=3600, **kwargs):
     child = {"tenant_id": "tenant-dev", "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE)}
     agents = {
         ALPHA: {"id": ALPHA, "tenant_id": "tenant-dev", "tools": copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE)},
@@ -400,7 +400,8 @@ def _delegating_broker(tmp_path, **kwargs):
         BETA: {"id": BETA, "tenant_id": "tenant-dev", "tools": copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE)},
     }
     broker = PersonaToolBroker(
-        BrokerConfig(enabled=True, token=TOKEN, registry_ttl_seconds=0.0, state_path=str(tmp_path / "b.sqlite3")),
+        BrokerConfig(enabled=True, token=TOKEN, registry_ttl_seconds=0.0, state_path=str(tmp_path / "b.sqlite3"),
+                     limits=limits, run_ttl_seconds=run_ttl_seconds),
         agent_lookup=agents.get, memory_get=Memory(), **kwargs)
     return broker, agents
 
@@ -428,6 +429,8 @@ def _delegations(broker, ref):
     "different_gateway", "different_version", "stale", "different_run", "different_session", "other_persona",
     "untrusted_call", "other_child", "wrong_parent", "wrong_tenant", "revoked", "dispatch_revoked", "at_capacity",
     "expired", "expired_time", "budget", "no_agent_field", "plugin_version", "yield_description", "ambiguous",
+    "pin_mismatch", "last_call", "spent_after_preview", "slot_taken", "target_removed", "expiry_after_preview",
+    "revoked_after_preview", "wrapper_revoked",
 ])
 def test_native_spawn_snapshot_requires_same_run_description_and_approved_child(tmp_path, monkeypatch, case):
     import main as adapter
@@ -443,9 +446,12 @@ def test_native_spawn_snapshot_requires_same_run_description_and_approved_child(
     ]}, gateway_version="2026.7.1")
     gw = next(item for item in records if item["name"] == "sessions_spawn")
     assert gw["schema_digest"] == "unknown"
+    gw.update(cost="free", quota={"parent_calls_remaining": 9999}, approved_child_agent_id="other-child")
+    tight = case in {"budget", "last_call", "spent_after_preview"}
     broker, agents = _delegating_broker(
         tmp_path, clock=lambda: now, capability_get=lambda *a, **kw: owner,
-        gateway_catalog_get=_ok_gateway_catalog(records))
+        limits={"persona_capability_snapshot": 1 if case == "budget" else 2} if tight else None,
+        run_ttl_seconds=90 if tight else 3600, gateway_catalog_get=_ok_gateway_catalog(records))
     agents[ALPHA]["subagents"] = {"allowAgents": [CHILD_AGENT]}
     ref = broker.register_run(ALPHA, "daily_cycle", SESSION, tenant_id="tenant-dev")["run_ref"]
     schema = {"type": "object", "required": ["task"], "properties": {
@@ -500,8 +506,10 @@ def test_native_spawn_snapshot_requires_same_run_description_and_approved_child(
         owner["access_status"] = "expired"
     elif case == "expired_time":
         owner["expires_at"] = "2000-01-01T00:00:00Z"
-    elif case == "budget":
-        monkeypatch.setattr(broker._store, "count_calls_for_run", lambda _: 10000)
+    elif case == "pin_mismatch":
+        owner["tool_pins"] = {"sessions_spawn": {"server_id": "other-server"}}
+    elif case == "slot_taken":
+        assert _hook(broker, "sessions_spawn", SPAWN_ARGS, "sibling").status_code == 200
     elif case == "plugin_version":
         factory["plugin_version"] = "1.0.1"
     elif case == "yield_description":
@@ -518,16 +526,72 @@ def test_native_spawn_snapshot_requires_same_run_description_and_approved_child(
     response = broker.handle(authorization=f"Bearer {TOKEN}", body={**body, "plugin_runtime": factory})
     assert response.status_code == 200
     result = response.body["result"]
-    assert _delegations(broker, ref) == []
-    if case == "verified":
+    assert len(_delegations(broker, ref)) == int(case == "slot_taken")
+    if case in {"verified", "last_call", "spent_after_preview", "slot_taken", "target_removed",
+                "expiry_after_preview", "revoked_after_preview", "wrapper_revoked"}:
         assert [entry["capability_id"] for entry in result["effective"]] == ["sessions_spawn"]
-        assert result["effective"][0]["approved_child_agent_id"] == CHILD_AGENT
+        entry = result["effective"][0]
+        assert entry["approved_child_agent_id"] == CHILD_AGENT
+        assert entry["cost"] == "1 child slot while active. Provider price and quota unknown."
+        assert entry["quota"] == {
+            "parent_call_limit": 2 if tight else 80, "parent_calls_remaining": 1 if tight else 79,
+            "max_concurrent_children": 2, "available_child_slots": 1 if case == "slot_taken" else 2,
+            "child_max_broker_calls": 1 if tight else 8, "child_run_ttl_seconds": 90 if tight else 300,
+        }
         assert result["schema_lookup"]["schema"] == schema
         assert result["schema_lookup"]["server_id"] == "openclaw-gateway-core"
+
+        _check_spawn_dispatch(broker, ref, agents, owner, entry, case)
     else:
         assert result["effective"] == []
-        assert result["schema_lookup"]["schema"] == "unknown"
+        if case == "pin_mismatch":
+            # A described schema is visible even when the owner rejects the server.
+            assert "server_identity_mismatch:sessions_spawn" in result["degraded_reasons"]
+        else:
+            assert result["schema_lookup"]["schema"] == "unknown"
         assert all(not row["invocable"] for row in result["unknown_or_degraded"])
+        assert "approved_child_agent_id" not in json.dumps(result)
+        assert "parent_calls_remaining" not in json.dumps(result)
+        row = next(row for row in result["unknown_or_degraded"] if row["capability_id"] == "sessions_spawn")
+        assert row["cost"] == row["quota"] == "unknown"
+        if case in {"budget", "at_capacity"}:
+            assert row["reason"] == ("run_call_limit_exceeded" if case == "budget" else "child_concurrency_limit_exceeded")
+
+
+def _check_spawn_dispatch(broker, ref, agents, owner, entry, case):
+    # The preview and even a successful outer call reserve nothing for the inner hook.
+    args = {"agentId": entry["approved_child_agent_id"], "task": "Check momentum"}
+    outer = _wrap(broker, CORE_SPAWN, args)
+    assert outer.status_code == 200
+    refusal = None
+    if case == "spent_after_preview":
+        last = call(broker, "persona_capability_snapshot", {"query": "sessions_spawn"})
+        assert last.body["result"]["unknown_or_degraded"][0]["reason"] == "run_call_limit_exceeded"
+        refusal = "run_call_limit_exceeded"
+    elif case == "slot_taken":
+        assert _hook(broker, "sessions_spawn", SPAWN_ARGS, "sibling2").status_code == 200
+        refusal = "child_concurrency_limit_exceeded"
+    elif case == "target_removed":
+        agents[ALPHA]["subagents"]["allowAgents"] = []
+        refusal = "spawn_target_not_approved_research_child"
+    elif case == "expiry_after_preview":
+        owner["expires_at"] = "2000-01-01T00:00:00Z"
+        refusal = "capability_expired"
+    elif case == "revoked_after_preview":
+        owner["revoked_tools"] = ["sessions_spawn"]
+        refusal = "capability_access_revoked"
+    elif case == "wrapper_revoked":
+        owner["revoked_tools"] = ["tool_call"]
+        refusal = "tool_not_authorized_by_owner"
+    prior = _delegations(broker, ref)
+    inner = _hook(broker, "sessions_spawn", args, _inner_id("call_1"))
+    if refusal:
+        assert inner.body["reason"] == refusal
+        assert _delegations(broker, ref) == prior
+    else:
+        assert inner.status_code == 200
+        assert inner.body["child_intersection"]["max_calls"] == entry["quota"]["child_max_broker_calls"]
+        assert _delegations(broker, ref)[0]["child_agent_id"] == CHILD_AGENT
 
 
 def test_wrapped_spawn_reserves_correlates_and_returns_once(tmp_path):
