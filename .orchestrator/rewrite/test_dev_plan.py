@@ -935,7 +935,17 @@ def test_no_control_plane_expansion(sandbox, path):
     refused(sandbox(row("a")), {"artifacts": [path]})
 
 
-@pytest.mark.parametrize("resume,deny", [(False, None), (True, None), (True, "receipt"), (True, "queue")])
+# Each denial is the legal transaction below it with exactly one condition changed.
+SIGNED_SOURCE_DENIALS = {
+    "proof": "identify the verified engineering change for each current blocker",
+    "brief": "a resume keeps owner, reviewer and brief. Send include, resume and cleared alone, "
+             "instructions go in next",
+    "receipt": "missing or stale landed receipt",
+    "queue": "coordinate writer {'tests/test_filter.py': ['prior']}. Independent paths: src/query.py, src/index.py",
+}
+
+
+@pytest.mark.parametrize("resume,deny", [(False, None), (True, None)] + [(True, k) for k in SIGNED_SOURCE_DENIALS])
 def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path, resume, deny):
     directory = os.getenv("DEV_PLAN_BOARD_DIR")
     if not directory:
@@ -945,12 +955,14 @@ def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path
     from plan import digest, revision
 
     source = admitted_task(monkeypatch)
+    source["brief"] = "Original signed goal.\n"
     blockers = []
     if resume:
         source.update(status="blocked", waiting_for="Human/Ops", next="missing test scope")
         blockers.append(dict(task_id=source["id"], owner=source["owner"], status="open",
                              waiting_for=source["waiting_for"], created_at=source["last_update"],
                              message=source["next"]))
+    parent = row("parent", artifacts=[], status="done" if resume else "todo")
     prior = awaiting_hosted()
     runtime = {}
     if deny == "receipt":
@@ -959,51 +971,74 @@ def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path
         runtime = {"queue": {"events": {"e": {"intent": {"task_id": prior["id"]}, "status": "queued"}}}}
     held = dict(task_id=prior["id"], owner=prior["owner"], status="open",
                 waiting_for=prior["waiting_for"], message="collect external evidence")
-    journal = sandbox(source, row("parent", artifacts=[], status="done" if resume else "todo"),
-                      prior, blockers=blockers + [held], runtime=runtime)
+    journal = sandbox(source, parent, prior, blockers=blockers + [held], runtime=runtime)
     cfg = dict(store="taskstore", root=str(api.STATUS_ROOT), actor="Orchestrator", state=str(tmp_path),
                live=os.environ["PANTHEON_LIVE_SUPERVISOR_CONFIG"], runtime=str(api.ORCHESTRATOR_STATE_FILE),
                scope="artifacts", work=str(api.STATUS_ROOT))
     base = revision(api.load_state(), "source")
-    plan = dict(id="source", next="verify", reason="add coverage", brief="test the filter",
+    plan = dict(id="source", next="verify", reason="add coverage",
                 include=["src/query.py", "src/index.py", "tests/test_filter.py"],
                 depends_on=["parent"], resume=resume)
-    if resume:
-        before = store.load_snapshot(journal)
-        with pytest.raises(ValueError):
-            board.commit(cfg, {"source": base}, [plan])
-        assert store.load_snapshot(journal) == before and not api.LOG_FILE.exists()
-        proof = "added tests/test_filter.py to the engineering scope"
-        plan["cleared"] = {"1-" + digest(blockers[0])[:12]: proof}
-        # A signed assignment cannot change its brief in the resume transaction.
-        with pytest.raises(ValueError, match="new brief before resuming"):
-            board.commit(cfg, {"source": base}, [plan])
-        assert store.load_snapshot(journal) == before and not api.LOG_FILE.exists()
-        del plan["brief"]
-    if deny:
-        files = (journal, store._head_path(journal), api.STATUS_FILE, api.ORCHESTRATOR_STATE_FILE)
-        initial = [p.read_bytes() for p in files]
-        with pytest.raises((ValueError, SystemExit)):
-            board.commit(cfg, {"source": base}, [plan])
-        assert [p.read_bytes() for p in files] == initial and not api.LOG_FILE.exists()
-        return
-    result = board.commit(cfg, {"source": base}, [plan])
-    state = store.load_snapshot(journal)["state"]
-    saved = state["tasks"][0]
-    assert result["source"] == saved and saved["dev_bridge"] == source["dev_bridge"]
-    assert state["tasks"][-1] == prior and state["blockers"][-1] == held
-    assert saved["generation"] == 2 and saved["artifacts"][-3:] == plan["include"]
-    assert saved["depends_on"] == ["parent"]
+    proof = "added tests/test_filter.py to the engineering scope"
     if not resume:
-        assert saved["brief"].endswith("test the filter")
+        plan["brief"] = "test the filter"
+    elif deny != "proof":
+        plan["cleared"] = {"1-" + digest(blockers[0])[:12]: proof}
+    if deny == "brief":
+        plan["brief"] = "test the filter"
+
+    files = (journal, store._head_path(journal), api.STATUS_FILE, api.LOG_FILE, api.ORCHESTRATOR_STATE_FILE)
+
+    def contents():
+        return [p.read_bytes() if p.exists() else None for p in files]
+
+    initial = contents()
+    assert not api.LOG_FILE.exists()
+    if deny:
+        with pytest.raises(ValueError) as refusal:
+            board.commit(cfg, {"source": base}, [plan])
+        assert str(refusal.value) == SIGNED_SOURCE_DENIALS[deny]
+        assert contents() == initial
+        return
+
+    previous = store.load_snapshot(journal)["state"]
+    commits = journal.read_bytes()
+    result = board.commit(cfg, {"source": base}, [plan])
+    appended = journal.read_bytes()
+    assert appended.startswith(commits)
+    # One state transition, then the native acknowledgement of its audit outbox.
+    transition, acknowledgement = [json.loads(line) for line in appended[len(commits):].splitlines()]
+    assert [op["path"] for op in acknowledgement["delta"]["ops"]] == [["status_activity_outbox"]]
+    state = store.load_snapshot(journal)["state"]
+    assert store.apply_state_delta(previous, transition["delta"])["tasks"] == state["tasks"]
+    saved, *peers = state["tasks"]
+    assert result["source"] == saved and state == json.loads(api.STATUS_FILE.read_text())
+    assert saved["generation"] == 2 and saved["depends_on"] == ["parent"]
+    assert saved["artifacts"] == source["artifacts"] + plan["include"]
+    for field in ("dev_bridge", "owner", "reviewer", "acceptance"):
+        assert saved[field] == source[field]
+    assert peers == [parent, prior] and state["blockers"][-1] == held
+    native, shared = api.load_logs()
+    assert native["type"] == "dev_plan_revised" and shared["type"] == "supervisor_plan_revised"
+    assert native["task_id"] == shared["task_id"] == "source"
+    assert native["agent"] == shared["agent"] == "Orchestrator"
+    if not resume:
+        assert saved["brief"].startswith(source["brief"]) and saved["brief"].endswith("test the filter")
+        assert saved["status"] == source["status"] and state["blockers"] == [held]
     else:
-        assert saved.get("brief") == source.get("brief")
+        assert saved["brief"] == source["brief"]
         assert saved["status"] == "in_progress" and "waiting_for" not in saved
-        blocker = state["blockers"][0]
+        blocker, _ = state["blockers"]
         assert blocker["status"] == "resolved" and blocker["resolution"] == proof
-        native, shared = api.load_logs()
-        assert native["type"] == "dev_plan_revised" and "status" not in native["changes"]
-        assert shared["type"] == "supervisor_plan_revised" and shared["applied_generation"] == 2
+        assert "status" not in native["changes"]
+        assert shared["cleared"] == plan["cleared"] and shared["applied_generation"] == 2
+
+    # The committed revision cannot be applied a second time.
+    committed = contents()
+    with pytest.raises(ValueError) as refusal:
+        board.commit(cfg, {"source": base}, [plan])
+    assert str(refusal.value) == "stale plan source"
+    assert contents() == committed
 
 
 def test_signed_tool_scope_cannot_be_widened(sandbox, monkeypatch):

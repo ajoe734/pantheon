@@ -32,6 +32,7 @@ from services.execution.shioaji_adapter import normalize_taiwan_symbol
 from services.registry.alpha_template import (
     AlphaTemplateValidationError,
     alpha_template_definition_checksum,
+    evaluate_alpha_template_series,
     validate_alpha_template,
 )
 from services.registry.candidate_pool import (
@@ -1369,8 +1370,65 @@ def _match_evaluations(requests, attempts, entries, tenant_id, seen, tried, excl
     return out
 
 
-def _ordered_template_views(entries, priority, tenant_id, seen):
-    """Keep the original family slots, rotating untried variants within each family."""
+def _training_sample(market, dataset, ratio):
+    """Bound the ordering hint to an aligned prefix of the screened gate's IS calendar."""
+    from services.registry.factor_rule import _parse_timestamp_utc
+
+    symbols = market.get("symbols") or {}
+    if not isinstance(ratio, (float, int)) or not 0 < ratio < 1:
+        return None
+    params = {}
+    attach_default_market_screen({}, params, [])
+    size, history = params["hc_default_min_size"], params["hc_default_history"]
+    if len(symbols) < size:
+        return None
+    # As in run_replication_backtest_protocol, cut on shared sessions, never
+    # an individual symbol's bar count. Reserve the last IS day for next-open fills.
+    calendar = sorted(set(market["trading_sessions"]) | {r["date"] for r in dataset["records"]})
+    stop = min(history + 30, int(len(calendar) * ratio) - 1)
+    if stop <= history:
+        return None
+    days = calendar[:stop]
+    sample = []
+    for symbol in sorted(symbols):
+        bars = (symbols[symbol].get("bars") or [])[:stop]
+        # The numeric series evaluator is safe only for same-day visible,
+        # gap-free inputs. Never backfill a late observation into an earlier day.
+        try:
+            aligned = len(bars) == stop and all(
+                bar["event_time"][:10] == day and
+                _parse_timestamp_utc(bar["available_time"]) <= _parse_timestamp_utc(day, is_decision_time=True)
+                for day, bar in zip(days, bars))
+        except (KeyError, ValueError, TypeError):
+            continue
+        if not aligned:
+            continue
+        sample.append(bars)
+        if len(sample) == size:
+            return history, sample
+    return None
+
+
+def _signal_pattern(template, sample):
+    """Proxy for positive_signal_long_v1, never proof of fills or grounds for exclusion."""
+    if any(i["dataset"] != "tw_price_volume" or i["availability_lag_days"]
+           or i.get("availability_lag_minutes") for i in template["inputs"]):
+        return None
+    history, symbols = sample
+    pattern = bytearray()
+    for bars in symbols:
+        try:
+            env = {i["name"]: [bar[i["field"]] for bar in bars] for i in template["inputs"]}
+            series = evaluate_alpha_template_series(template, env)
+        except (KeyError, AlphaTemplateValidationError, ArithmeticError):
+            return None
+        # The screen needs history *prior* bars. Strength is not order size.
+        pattern.extend(2 if not math.isfinite(v) else int(v > 0) for v in series[history:])
+    return bytes(pattern) if pattern.count(2) < len(pattern) else None
+
+
+def _ordered_template_views(entries, priority, tenant_id, seen, *, sample=None, expired=lambda: False):
+    """Rotate formulas in their family slots, then prefer new signals within each priority tier."""
     def order(view):
         entry = view["entry"]
         tpl = (entry.get("metadata") or {}).get("alpha_template") or {}
@@ -1380,6 +1438,7 @@ def _ordered_template_views(entries, priority, tenant_id, seen):
     slots = defaultdict(list)
     first = {}
     seen_counts = Counter()
+    candidate_slots, covered = set(), set()
     for index, view in enumerate(ordered):
         entry = view["entry"]
         if (entry.get("artifact_type") != "alpha_template"
@@ -1400,8 +1459,12 @@ def _ordered_template_views(entries, priority, tenant_id, seen):
         first.setdefault(shape, index)
         if tpl["template_id"] in seen:
             seen_counts[shape] += 1
+            if sample and not expired() and (pattern := _signal_pattern(tpl, sample)) is not None:
+                covered.add(pattern)
         else:
             slots[family].append((index, shape))
+            if sample:
+                candidate_slots.add(index)
 
     for positions in slots.values():
         # One of each shape per round. Resume a partial round with the least
@@ -1414,7 +1477,51 @@ def _ordered_template_views(entries, priority, tenant_id, seen):
         variants = [ordered[index] for *_, index in sorted(ranked)]
         for (index, _), view in zip(positions, variants):
             ordered[index] = view
-    return ordered
+    # Drain deferred matches before ordinary candidates. Rebuild coverage
+    # from receipt ids on this same prefix, never historical metrics.
+    deferred = []
+    for index, view in enumerate(ordered):
+        if deferred and order(view)[0] != order(deferred[0])[0]:
+            yield from deferred
+            deferred.clear()
+        pattern = None
+        if index in candidate_slots and not expired():
+            tpl = view["entry"]["metadata"]["alpha_template"]
+            pattern = _signal_pattern(tpl, sample)
+        if pattern in covered:
+            deferred.append(view)
+            continue
+        yield view
+        # The caller adds only terminal attempts and reuses to seen. A
+        # refused or exhausted family must not displace another candidate.
+        if pattern is not None and tpl["template_id"] in seen:
+            covered.add(pattern)
+    yield from deferred
+
+
+def day_receipts(demand, day):
+    """Only owner receipts within this demand and UTC day, including pre-checkpoint rows."""
+    search = (demand.get("discovery") or {}).get("template_search") or {}
+    return {
+        aid: receipt for aid, receipt in (search.get("attempts") or {}).items()
+        if isinstance(receipt, Mapping) and receipt.get("attempt_day") == day
+        and receipt.get("demand_ref") == demand["demand_id"]
+        and all(receipt.get(key, demand[key]) == demand[key] for key in ("tenant_id", "persona_id"))
+    }
+
+
+def search_checkpoint(demand, run_id, started_at, *, carried=()):
+    """Rebuild the logical view from the locked demand, independently of process search_id."""
+    prior = (demand.get("discovery") or {}).get("template_search") or {}
+    daily = day_receipts(demand, started_at[:10])
+    same = prior.get("logical_run_id") == run_id and prior.get("run_at", "")[:10] == started_at[:10]
+    ids = set(carried)
+    if same:
+        ids.update(prior.get("run_attempt_ids") or ())
+    own = [aid for aid, receipt in daily.items() if receipt.get("logical_run_id") == run_id
+           or (aid in ids and "logical_run_id" not in receipt)]
+    return {"logical_run_id": run_id, "run_at": started_at, "run_attempt_ids": own,
+            "templates_attempted": sum("reused_from" not in daily[aid] for aid in own)}
 
 
 class TemplateDemandSearch:
@@ -1452,7 +1559,7 @@ class TemplateDemandSearch:
         self.service_statm_path = service_statm_path
         self.clock = clock
 
-    def run(self, demand):
+    def run(self, demand, *, checkpoint=None):
         started = self.clock()
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         with self.lock_path.open("a") as lock:
@@ -1464,12 +1571,21 @@ class TemplateDemandSearch:
                           if r["demand_id"] == demand["demand_id"] and r["persona_id"] == demand["persona_id"])
             if demand["status"] != "open":
                 return demand
-            timestamp = self.store._now().astimezone(timezone.utc).isoformat()
+            now = self.store._now().astimezone(timezone.utc)
+            timestamp = now.isoformat()
+            spent = 0
+            if checkpoint:
+                timestamp = checkpoint["run_at"]
+                # Refresh under flock even when another worker dispatched with a stale snapshot.
+                checkpoint = search_checkpoint(demand, checkpoint["logical_run_id"], timestamp,
+                                               carried=checkpoint["run_attempt_ids"])
+                spent = sum("reused_from" not in receipt for receipt in day_receipts(demand, timestamp[:10]).values())
+                started = min(started, self.clock() - (now - datetime.fromisoformat(timestamp)).total_seconds())
             sources = _reusable_attempts(rows, demand, timestamp[:10])
             del rows  # retain only compact references while running a backtest
-            return self._run(demand, timestamp, sources, started)
+            return self._run(demand, timestamp, sources, started, checkpoint, spent)
 
-    def _run(self, demand, timestamp, sources, started):
+    def _run(self, demand, timestamp, sources, started, checkpoint, spent):
         from services.research.alpha_replication.admission import evaluate_template_candidate
         from services.research.alpha_replication.revalidation_worker import release_free_memory
         from services.research.candidate_registration import TemplateProofCapturingGate
@@ -1478,6 +1594,9 @@ class TemplateDemandSearch:
         seen = {r.get("template_id") for r in previous.values() if isinstance(r, Mapping)}
         record = {"run_at": timestamp, "attempts": {}, "templates_attempted": 0,
                   "excluded": [], "excluded_by_reason": {}, "paper_only": True}
+        if checkpoint:
+            record.update(checkpoint)
+        carried = record.get("run_attempt_ids", [])
         tried = set(demand["tried_families"])
         previous_evaluations = dict(((demand.get("discovery") or {}).get("template_search") or {})
                                     .get("match_evaluations") or {})
@@ -1495,14 +1614,26 @@ class TemplateDemandSearch:
                 merged = {**previous_evaluations, **evaluations}
                 record["match_evaluations"] = dict(list(merged.items())[-MATCH_EVALUATION_LIMIT:])
             # Demand receipts are cumulative; these ids and counts belong only to this run.
-            record["run_attempt_ids"] = list(record["attempts"])
+            record["run_attempt_ids"] = list(dict.fromkeys([*carried, *record["attempts"]]))
             record["excluded_by_reason"] = dict(sorted(Counter(
                 item["reason"] for item in record["excluded"]
             ).items()))
             return self.store.record_template_search(
                 demand["tenant_id"], demand["demand_id"], record, tried_families=tried)
 
+        def expired():
+            if self.clock() - started >= RUN_TIME_BUDGET_SECONDS:
+                return True
+            if checkpoint:
+                now = self.store._now().astimezone(timezone.utc)
+                anchor = datetime.fromisoformat(timestamp)
+                return now.date() != anchor.date() or (now - anchor).total_seconds() >= RUN_TIME_BUDGET_SECONDS
+            return False
+
         try:
+            if checkpoint and expired():
+                record["reason"] = "run_time_budget_exhausted"
+                return persist()
             context = self.context_loader(demand)
             dataset, universe = context["dataset"], _symbols(context["universe"])
             if not dataset.get("dataset_id") or not dataset.get("source_dataset_refs") or not dataset.get("records"):
@@ -1534,6 +1665,9 @@ class TemplateDemandSearch:
             match_state["entries"] = entries
             if self.registrar is not None:
                 for prev_aid, prev_receipt in previous.items():
+                    if checkpoint and expired():
+                        record["reason"] = "run_time_budget_exhausted"
+                        return persist()
                     if (isinstance(prev_receipt, Mapping)
                             and prev_receipt.get("status") == "admitted"
                             and not _closed_matches_only(prev_receipt, previous_evaluations)
@@ -1573,7 +1707,13 @@ class TemplateDemandSearch:
             priority = {fam for req in pending_requests for fam in req["families"]}
 
             release_free_memory()
-            for view in _ordered_template_views(entries, priority, demand["tenant_id"], seen):
+            ratio = getattr(getattr(self.gate, "config", None), "in_sample_ratio", None)
+            sample = _training_sample(market, dataset, ratio)
+            for view in _ordered_template_views(entries, priority, demand["tenant_id"], seen,
+                                                sample=sample, expired=expired):
+                if checkpoint and expired():
+                    record["reason"] = "run_time_budget_exhausted"
+                    break
                 entry = view["entry"]
                 if entry.get("artifact_type") != "alpha_template":
                     continue
@@ -1603,6 +1743,8 @@ class TemplateDemandSearch:
                                _COMPILE_CONVENTION, gate_digest])
                 identity = {"template_id": tid, "family_id": family, "dataset_id": dataset["dataset_id"],
                             "attempt_day": timestamp[:10], "demand_ref": demand["demand_id"]}
+                if checkpoint:
+                    identity["logical_run_id"] = checkpoint["logical_run_id"]
                 if dataset.get("store_version_id") is not None:
                     identity["store_version_id"] = dataset["store_version_id"]
                 if key in sources:
@@ -1611,10 +1753,10 @@ class TemplateDemandSearch:
                     # This run's identity (incl. store_version_id) wins over anything an old receipt carried.
                     record["attempts"][aid] = {**sources[key], **identity}
                     continue
-                if new_attempts >= self.run_budget:
+                if spent + new_attempts >= self.run_budget:
                     record["reason"] = "run_budget_exhausted"
                     break
-                if self.clock() - started >= RUN_TIME_BUDGET_SECONDS:
+                if expired():
                     record["reason"] = "run_time_budget_exhausted"
                     break
                 if new_attempts:
@@ -1649,6 +1791,9 @@ class TemplateDemandSearch:
                 aid = artifact["artifact_id"]
                 if aid in previous:
                     continue
+                if checkpoint and expired():
+                    record["reason"] = "run_time_budget_exhausted"
+                    break
                 new_attempts += 1
                 before = self.gate.get_family_total_trial_count(family)
                 response = evaluate_template_candidate(
@@ -1697,11 +1842,11 @@ class TemplateDemandSearch:
             integrity_excluded = sum(item["reason"] in (
                 "template_checksum_mismatch", "template_tenant_mismatch"
             ) for item in record["excluded"])
-            if not new_attempts and record.get("reason", "").startswith((
+            if not record["templates_attempted"] and record.get("reason", "").startswith((
                 "market_evaluation_over_memory:", "market_evaluation_over_limit:",
             )):
                 record["reason"] = "template_search_unavailable:" + record["reason"]
-            elif not new_attempts and integrity_excluded:
+            elif not record["templates_attempted"] and integrity_excluded:
                 record["reason"] = (
                     "template_search_unavailable:template_integrity_mismatch:"
                     + str(integrity_excluded)

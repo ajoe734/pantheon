@@ -1,0 +1,142 @@
+{
+  "task_id": "CASE-FILE-SEARCH-TIMEOUT-RETRY-20261230",
+  "owner": "Claude",
+  "reviewer": "Antigravity2",
+  "base": "446c4f4028c5d5ec0bb9efeef0f9ac782f17d558",
+  "new_persistent_writer": false,
+  "new_schedule": false,
+  "manifest_sync_required": false,
+  "hosted_writes": 0,
+  "behavior": {
+    "endpoint": "POST /api/search/v2/query",
+    "max_attempts": 2,
+    "backoff_seconds": 0.25,
+    "retried": [
+      "owner_timeout:* (client side; whether Search served and logged the query is unknown)",
+      "http_504:search_timeout (definite Search read-budget cancellation; no query-log row)"
+    ],
+    "not_retried": "every other result, including 401, 403, other 4xx, other 5xx, 504 without search_timeout detail, owner_unreachable",
+    "request": "both attempts send identical bytes and headers (request_id, trace_id, source_event_id, tenant, filters, requirements); the socket timeout is identical except for the research_demand budget below",
+    "evidence": "items are built from the one successful response only",
+    "refusal": "unchanged: the last failure is mapped to the existing reason and the search request is recorded"
+  },
+  "worst_case_per_composition": {
+    "extra_search_calls": 1,
+    "extra_wait_seconds_default_timeout_8": 8.25,
+    "total_search_wait_seconds_default_timeout_8": 16.25,
+    "extra_wait_seconds_max_timeout_15": 15.25,
+    "total_search_wait_seconds_max_timeout_15": 30.25,
+    "note": "the urllib timeout applies per socket operation, so these are nominal bounds, not a hard wall-clock deadline",
+    "applies_to": "decision types other than research_demand",
+    "research_demand_default_timeout_8": "a first attempt that uses the full 8 s is not retried; a shorter search_timeout is retried with what is left of the 8 s budget"
+  },
+  "query_log_effect": {
+    "rule": "Search writes one query-log row with its own query_log_id for every query it serves; no deduplication by request_id and none is added",
+    "client_timeout_then_success": "1 or 2 rows under one request_id",
+    "two_client_timeouts": "0 to 2 rows under one request_id, no response consumed",
+    "search_504_then_success": "1 row",
+    "two_search_504": "0 rows"
+  },
+  "residual": [
+    "Rows under one request_id can exceed the responses consumed; readers must not treat row count as distinct case files.",
+    "A client-abandoned first query may still be running in Search while the retry runs.",
+    "ResearchDemandStore.open composes while holding the store file lock, so the extra wait also delays other demand writes.",
+    "The consultation panel composes one file per strategy family, so the bound applies per family; it renews its lease while composing.",
+    "A timeout on both attempts still leaves the case without search evidence (fail closed).",
+    "The budget starts at composition: waiting for the demand store lock, request transit and the save are outside it and have about 2 s of margin under the 10 s caller.",
+    "urllib timeouts apply per socket operation, and the first attempt and the other owner reads are not bounded by the budget; slow owners can still outlast the 10 s or 15 s caller.",
+    "For research_demand a default 8 s client timeout is now never retried; only a faster failure (such as Search's own search_timeout before about 6.75 s) is, with the time left."
+  ],
+  "prior_failures_retained": [
+    "Dev State Probes 52758674664: of 22 case files after 2026-12-23T01:52:36Z, 21 were relevant and 1 meeting case file failed with a single search_timeout. Offline results here do not change that record and do not show hosted behavior.",
+    "Before the three added test files were updated, 3 single-attempt assertions failed: two timeout cases of test_search_outcome_through_case_and_public_readback and the owner_timeout case of test_no_search_hits_never_promote_other_citations."
+  ],
+  "offline_tests": {
+    "runner": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider",
+    "passed": {
+      "services/knowledge/test_case_file.py": "70 passed",
+      "services/knowledge/test_case_file_integration.py": "7 passed, 1 skipped",
+      "services/knowledge/test_case_file_question.py": 19,
+      "services/search/tests/test_query_path_statements.py": 51,
+      "services/search/tests/test_retrieval_query_log.py": "26 passed, 33 skipped",
+      "services/control-plane/bff/tests/test_case_file_views.py": 109,
+      "services/control-plane/bff/tests/test_cited_evidence_list.py": 43,
+      "services/control-plane/bff/tests/test_meetings_human_inbox.py": 65,
+      "services/control-plane/bff/tests/test_agora_workshop_live_operations.py": "29 passed, 4 skipped",
+      "services/research/test_research_demand_case_file_search.py": 3,
+      "services/research/tests/test_research_demand_case_citations.py": 20,
+      "services/research/tests/test_research_demand.py": 8,
+      "services/research/tests/test_retrieval_influence_case_file.py": 21,
+      "services/research/alpha_replication/test_evolution_executor_case_file.py": 21,
+      "services/persona/test_lesson_rule_proposals.py": 19,
+      "services/persona/test_persona_cycle_controller.py": 263,
+      "services/persona/test_meeting_triggers.py": 76,
+      "services/persona/test_case_file_outcomes.py": 20,
+      "services/persona/tests/test_trade_lesson_loop_integration.py": 3,
+      "services/memory/test_lesson_governance_api.py": 59,
+      "services/consultation/test_workflow_executor.py": 103,
+      "services/consultation/tests/test_persona_panel_integration.py": 14,
+      "services/consultation/tests/test_panel_full_interpretations.py": 4,
+      "services/consultation/tests/test_persona_meeting_routes.py": 39,
+      "services/consultation/tests/test_panel_case_file.py": 41,
+      "services/consultation/tests/test_persona_meetings.py": 252,
+      "services/consultation/tests/test_meeting_outputs.py": 45,
+      "acceptance/test_memory_knowledge_isolated_e2e.py": 6,
+      "acceptance/test_case_file_research_evidence.py": 64,
+      "services/persona/test_pool_autonomy_cycle.py": 137,
+      "services/research/tests/test_template_demand_search.py": "210 passed after merging dev 446c4f4028 (batches: 56, 12, 18, 13, 51, 60)"
+    },
+    "timed_out_not_counted": [
+      "test_template_demand_search.py as one 590 s batch (exit 124); rerun in four batches",
+      "a ten-minute multi-file batch containing test_persona_cycle_controller.py (exit 124); the unfinished files were rerun",
+      "after that merge, two template-search batches (43 and 18 tests) exceeded 295 s and 195 s; both were rerun to completion in smaller or longer batches"
+    ],
+    "after_budget_change": {
+      "services/knowledge/test_case_file.py": "71 passed, 45 subtests",
+      "services/research/tests/test_research_demand_case_citations.py": 20,
+      "services/search/tests/test_query_path_statements.py": 51,
+      "services/control-plane/bff/tests/test_case_file_views.py": 109,
+      "services/research/tests/test_retrieval_influence_case_file.py": 21,
+      "services/research/tests/test_research_demand.py": 8,
+      "services/research/test_research_demand_case_file_search.py": 3,
+      "note": "other counts in 'passed' predate this change and were not rerun"
+    }
+  },
+  "research_demand_budget": {
+    "applies_to": "decision_type research_demand only",
+    "seconds_from_composition_start": 8.0,
+    "retry_timeout": "min(configured timeout, budget - elapsed - 0.25 s backoff), rounded down to 0.1 s",
+    "retry_skipped_when_under_seconds": 1.0,
+    "unchanged": "first attempt, other decision types, refusal codes, request_id"
+  },
+  "regression_replay": {
+    "setup": "HttpPoolCyclePorts.open_demand (15 s) over 127.0.0.1 to the real demand route through TestClient; only the Search query is delayed",
+    "before_fix_head": "0fd0a991df",
+    "before_fix_second_7_25s": "caller TimeoutError at 15.01 s; Research 201 at 15.62 s with the demand saved",
+    "after_fix_second_0_2s": "caller 201 at 8.58 s, evidence ok, search timeouts [8.0, 4.7]",
+    "after_fix_second_7_25s": "caller 201 at 13.05 s, evidence unavailable owner_timeout:4.7s",
+    "resend_same_body": "created=false, same demand id, no new Search call"
+  },
+  "short_caller_replay": {
+    "review_finding": "at b733b8e659 (13 s budget) the meeting dispatcher's 10 s caller could time out while Research still saved the demand",
+    "setup": "meeting_outputs._urllib_transport (10 s) to the real demand route under uvicorn and a delayed Search stub, both on 127.0.0.1; budget 13.0 set by monkeypatch for the before runs; one client, no lock contention",
+    "first_8_05s_second_3_15s": {
+      "budget_13": "caller TimeoutError at 10.08 s, 2 Search calls, demand saved",
+      "budget_8": "201 at 8.09 s, 1 call, evidence unavailable owner_timeout:8s"
+    },
+    "first_504_6s_second_0_5s": {
+      "budget_13": "201 at 6.85 s, evidence ok",
+      "budget_8": "201 at 6.85 s, evidence ok"
+    },
+    "first_504_6s_second_5s": {
+      "budget_13": "caller TimeoutError at 10.02 s, demand saved",
+      "budget_8": "201 at 8.05 s, evidence unavailable owner_timeout:1.7s"
+    }
+  },
+  "acceptance_residual_19_06_utc": {
+    "source": "reported in the task brief; not rerun by the owner",
+    "state_artifacts": "18258247869 (16:43:44) and 18268976390 (18:57:28): all-sample digest 767aeabd914b, rejected-sample digest 70451f4f974d, each 21 relevant and 1 timeout after the cutoff",
+    "isolated_replay": "acceptance/test_case_file_research_evidence.py at b733b8e659 with the fixed 12/23 cutoff: keeping the meeting timeout and adding 0, 1 or 100 passing samples still yields search_timeout; all-passing controls pass; 64 tests passed; SHA-256 5acdb444f7ecb3a1022508f1961f7db7cbb7b8c78c8c00fb026ff049fab3fb09",
+    "scope": "this change can only prevent new failures; old decisions are not backfilled. Probe, dates, history and hosted state are unchanged. After release the acceptance owner reports new compositions and cumulative results separately."
+  }
+}
