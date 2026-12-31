@@ -2454,10 +2454,10 @@ class ReviewIndexLockTests(unittest.TestCase):
                 calls = {"check": 0, "auth": 0}
                 replaced_ino = None
 
-                def inject_check(*args):
+                def inject_check(*args, **kwargs):
                     nonlocal replaced_ino
                     calls["check"] += 1
-                    leases = real_check(*args)
+                    leases = real_check(*args, **kwargs)
                     if calls["check"] == 2:
                         if change == "replace_lock_inode":
                             repl = self.root / "lock-repl"
@@ -2698,7 +2698,7 @@ class ReviewIndexLockTests(unittest.TestCase):
                 if mutation == "mode_change_filemode_false":
                     self.git("config", "core.filemode", "false")
 
-                def mutate_on_second_scan(*args):
+                def mutate_on_second_scan(*args, **kwargs):
                     calls["check"] += 1
                     if calls["check"] == 2:
                         if mutation == "edit_source":
@@ -2707,7 +2707,7 @@ class ReviewIndexLockTests(unittest.TestCase):
                             untracked.write_bytes(b"# late untracked\n")
                         elif mutation == "mode_change_filemode_false":
                             self.source.chmod(0o755)
-                    return real_check(*args)
+                    return real_check(*args, **kwargs)
 
                 try:
                     with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
@@ -2891,9 +2891,38 @@ class ReviewIndexLockTests(unittest.TestCase):
             other_repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
             "commit", "-m", "unrelated initial",
         )
-        other_head = self.fixture._git(other_repo, "rev-parse", "HEAD")
         gitdir = self.index.parent
         rel_gitdir = os.path.relpath(gitdir, self.repo)
+        initial_lease = dict(self.leases[self.task["id"]])
+        target_ptr_bytes = (self.workspace / ".git").read_bytes()
+
+        def assert_refused_clean(expected_err, orig_lock_ino, prior_lease, aged):
+            with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                ok, error, request = self.prepare()
+            self.assertFalse(ok, error)
+            self.assertIn(expected_err, error)
+            self.assertNotIn("workspace_path", request.metadata)
+            self.assertEqual(self.leases[self.task["id"]], prior_lease)
+            self.assertTrue(self.lock.exists())
+            self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+            self.assertEqual(self.lock.read_bytes(), b"")
+            self.assertEqual(self.index.read_bytes(), self.original)
+            self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+
+        def assert_recovered_clean(aged):
+            with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                ok, error, request = self.prepare()
+            self.assertTrue(ok, error)
+            self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+            self.assertFalse(self.lock.exists())
+            self.assertEqual(self.index.read_bytes(), self.original)
+            self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+
+        def assert_live_target_prepare(proc):
+            proc.stdin.write(f"verify HEAD {self.head}\nprepare\n")
+            proc.stdin.flush()
+            self.assertEqual(proc.stdout.readline().strip(), "prepare: ok")
+            self.assertTrue((gitdir / "HEAD.lock").exists())
 
         with self.subTest("git_dir_eq_prepare_head_lock"):
             info = self._setup_clean_zero_lock()
@@ -2920,7 +2949,6 @@ class ReviewIndexLockTests(unittest.TestCase):
             ("git_dir_eq_start_only", ["git", f"--git-dir={gitdir}", "update-ref", "--stdin"], "/", None),
             ("git_dir_eq_trailing_slash", ["git", f"--git-dir={gitdir}/", "update-ref", "--stdin"], "/", None),
             ("git_dir_eq_relative_cwd", ["git", f"--git-dir={rel_gitdir}", "update-ref", "--stdin"], self.repo, None),
-            ("git_dir_separate_arg", ["git", "--git-dir", str(gitdir), "update-ref", "--stdin"], "/", None),
             (
                 "work_tree_eq_with_unrelated_git_dir",
                 ["git", f"--git-dir={other_repo / '.git'}", f"--work-tree={self.workspace}", "update-ref", "--stdin"],
@@ -2953,408 +2981,286 @@ class ReviewIndexLockTests(unittest.TestCase):
             finally:
                 head_lock.unlink(missing_ok=True)
 
-        with self.subTest("unrelated_repo_control"):
-            initial_lease = dict(self.leases[self.task["id"]])
-            info = self._setup_clean_zero_lock()
-            aged = self._aged_time_ns(info, 4560)
-            try:
-                with self._git_update_ref_tx(
-                    ["git", f"--git-dir={other_repo / '.git'}", f"--work-tree={other_repo}", "update-ref", "--stdin"],
-                    cwd="/", verify_head=other_head, prepare=True,
-                ):
-                    self.assertTrue((other_repo / ".git" / "HEAD.lock").exists())
-                    with mock.patch.object(self.module.time, "time_ns", return_value=aged):
-                        ok, error, request = self.prepare()
+        # P1 regressions (PR #9602 @36d60899): Git chdirs to --work-tree / GIT_WORK_TREE
+        # after startup, so /proc/<pid>/cwd cannot recover the base used for relative ptr.
+        for label, cmd, use_env in (
+            ("p1_chdir_work_tree_cli_git_dir_ptr", ["git", "--git-dir=ptr", "--work-tree=..", "update-ref", "--stdin"], False),
+            ("p1_chdir_work_tree_env_git_dir_ptr", ["git", "update-ref", "--stdin"], True),
+        ):
+            with self.subTest(label):
+                repo_o = self.root / label
+                sub = repo_o / "sub"
+                sub.mkdir(parents=True)
+                self.fixture._git(repo_o, "init", "-q", "-b", "main")
+                (sub / "ptr").write_bytes(target_ptr_bytes)
+                (repo_o / "ptr").write_text(f"gitdir: {repo_o.resolve() / '.git'}\n", encoding="utf-8")
+                time.sleep(0.08)
+                env = dict(os.environ, GIT_DIR="ptr", GIT_WORK_TREE="..") if use_env else None
+                check_cmd = (
+                    ["rev-parse", "--absolute-git-dir"]
+                    if use_env
+                    else ["--git-dir=ptr", "--work-tree=..", "rev-parse", "--absolute-git-dir"]
+                )
+                resolved = subprocess.run(
+                    ["git", *check_cmd], cwd=sub, env=env,
+                    capture_output=True, text=True, check=True,
+                ).stdout.strip()
+                self.assertTrue(os.path.samefile(resolved, gitdir))
+                info = self._setup_clean_zero_lock()
+                aged = self._aged_time_ns(info, 4560)
+                prior_lease = dict(self.leases[self.task["id"]])
+                with self._git_update_ref_tx(cmd, cwd=sub, env=env) as proc:
+                    self.assertEqual(os.readlink(f"/proc/{proc.pid}/cwd"), str(repo_o.resolve()))
+                    assert_refused_clean("index_lock_process_view_unknown", info.st_ino, prior_lease, aged)
+                    assert_live_target_prepare(proc)
+                self.assertFalse((gitdir / "HEAD.lock").exists())
+
+        # P2 regressions (PR #9602 @36d60899): repo-less stdin Git processes must not
+        # block unlocked dispatch, while locked stale 0-byte recovery stays fail-closed.
+        non_repo_dir = self.root / "non-repo-empty"
+        non_repo_dir.mkdir()
+        uncreated_wt = self.root / "brand-new-uncreated-wt"
+        for label, cmd in (
+            ("p2_hash_object_stdin", ["git", "hash-object", "--stdin"]),
+            ("p2_patch_id_stable", ["git", "patch-id", "--stable"]),
+        ):
+            with self.subTest(f"{label}_unlocked_and_locked"):
+                proc = subprocess.Popen(
+                    cmd, cwd=non_repo_dir,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    self.assertIsNone(proc.poll())
+                    # Unlocked contrast: shared scanner and prepare() must succeed.
+                    self.lock.unlink(missing_ok=True)
+                    self.assertFalse(
+                        self.module._scan_process_users((str(self.workspace), str(gitdir)), prefix="checkout")
+                    )
+                    self.assertFalse(
+                        self.module._scan_process_users((str(uncreated_wt),), prefix="checkout")
+                    )
+                    self.assertFalse(self.module._worktree_has_live_process(self.workspace))
+                    ok, error, request = self.prepare()
                     self.assertTrue(ok, error)
                     self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
-                    self.assertFalse(self.lock.exists())
-                    self.assertEqual(self.index.read_bytes(), self.original)
                     self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
-                    self.assertTrue((other_repo / ".git" / "HEAD.lock").exists())
+                    self.leases[self.task["id"]] = dict(initial_lease)
+
+                    # Locked contrast: stale 0-byte recovery fails closed while Git is alive.
+                    info = self._setup_clean_zero_lock()
+                    aged = self._aged_time_ns(info, 4560)
+                    prior_lease = dict(self.leases[self.task["id"]])
+                    assert_refused_clean("active git process", info.st_ino, prior_lease, aged)
+                    proc.stdin.close()
+                    proc.wait(timeout=5)
+                    self.assertEqual(proc.returncode, 0)
+                    assert_recovered_clean(aged)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                    if proc.stdin and not proc.stdin.closed:
+                        proc.communicate(timeout=5)
+                    else:
+                        proc.stdout.close()
+                        proc.stderr.close()
+                        proc.wait(timeout=5)
+                    self.leases[self.task["id"]] = dict(initial_lease)
+
+        # Ensure P2 fix preserves unlocked refusals on real target users, FDs, and locks.
+        for label, cmd, cwd, env in (
+            ("unlocked_target_cwd", ["git", "update-ref", "--stdin"], self.workspace, None),
+            ("unlocked_target_git_dir_eq", ["git", f"--git-dir={gitdir}", "update-ref", "--stdin"], "/", None),
+            ("unlocked_target_git_dir_env", ["git", "update-ref", "--stdin"], "/", dict(os.environ, GIT_DIR=str(gitdir))),
+            (
+                "unlocked_target_work_tree_eq",
+                ["git", f"--git-dir={other_repo / '.git'}", f"--work-tree={self.workspace}", "update-ref", "--stdin"],
+                "/",
+                None,
+            ),
+        ):
+            with self.subTest(label):
+                self.lock.unlink(missing_ok=True)
+                with self._git_update_ref_tx(cmd, cwd=cwd, env=env):
+                    self.refused("index_lock_in_use", locked=False)
+
+        with self.subTest("unlocked_target_open_fd"):
+            self.lock.unlink(missing_ok=True)
+            with self.source.open("rb") as held:
+                holder = subprocess.Popen(
+                    [sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()"],
+                    cwd="/", pass_fds=(held.fileno(),), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                )
+                try:
+                    held.close()
+                    self.assertEqual(holder.stdout.readline().strip(), "ready")
+                    self.refused("index_lock_in_use", locked=False)
+                finally:
+                    holder.communicate(timeout=5)
+
+        with self.subTest("unlocked_target_head_lock"):
+            self.lock.unlink(missing_ok=True)
+            head_lock = gitdir / "HEAD.lock"
+            head_lock.write_text(self.head + "\n", encoding="utf-8")
+            try:
+                self.refused("index_lock_git_operation_in_progress", locked=False)
             finally:
+                head_lock.unlink(missing_ok=True)
+
+        # Unrelated -m note F_WRLCK lease must survive both unlocked and locked prepare().
+        with self.subTest("unrelated_repo_m_note_preserves_f_wrlck"):
+            note = other_repo / "note"
+            note.write_bytes(f"gitdir: {gitdir}\n".encode())
+            fd = os.open(note, os.O_RDONLY)
+            try:
+                fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
+                fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETLEASE), fcntl.F_WRLCK)
+                with self._git_update_ref_tx(["git", "update-ref", "--stdin", "-m", "note"], cwd=other_repo):
+                    self.lock.unlink(missing_ok=True)
+                    ok, error, _ = self.prepare()
+                    self.assertTrue(ok, error)
+                    self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETLEASE), fcntl.F_WRLCK)
+                    self.leases[self.task["id"]] = dict(initial_lease)
+                    info = self._setup_clean_zero_lock()
+                    aged = self._aged_time_ns(info, 4560)
+                    assert_refused_clean("active git process", info.st_ino, dict(initial_lease), aged)
+                    self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETLEASE), fcntl.F_WRLCK)
+            finally:
+                os.close(fd)
+                note.unlink(missing_ok=True)
                 self.leases[self.task["id"]] = dict(initial_lease)
 
-        with self.subTest("unrelated_repo_m_note_preserves_f_wrlck"):
-            initial_lease = dict(self.leases[self.task["id"]])
-            for note_label, note_bytes in (
-                ("plain_note", b"unrelated note\n"),
-                ("gitdir_prefixed_note", f"gitdir: {gitdir}\n".encode()),
-            ):
-                with self.subTest(note_label):
-                    note = other_repo / "note"
-                    note.write_bytes(note_bytes)
-                    # unrelated_repo_control just touched other_repo/.git (HEAD.lock)
-                    # and writing note just touched other_repo; wait past the
-                    # SC_CLK_TCK start-floor margin so both stably predate git.
-                    time.sleep(0.03)
-                    fd = os.open(note, os.O_RDONLY)
-                    try:
-                        fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
-                        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
-                        self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETLEASE), fcntl.F_WRLCK)
-                        info = self._setup_clean_zero_lock()
-                        aged = self._aged_time_ns(info, 4560)
-                        with self._git_update_ref_tx(
-                            ["git", "update-ref", "--stdin", "-m", "note"], cwd=other_repo,
-                        ):
-                            with mock.patch.object(self.module.time, "time_ns", return_value=aged):
-                                ok, error, request = self.prepare()
-                            self.assertTrue(ok, error)
-                            self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
-                            self.assertFalse(self.lock.exists())
-                            self.assertEqual(self.index.read_bytes(), self.original)
-                            self.assertEqual(
-                                fcntl.fcntl(fd, fcntl.F_GETLEASE), fcntl.F_WRLCK,
-                                "unrelated -m note F_WRLCK lease must survive scan",
-                            )
-                    finally:
-                        os.close(fd)
-                        note.unlink(missing_ok=True)
-                        self.leases[self.task["id"]] = dict(initial_lease)
-
-        # Symlink+.. forms (sharing other_repo).
+        # Indirect / symlink / pointer / alias / unlinked / retargeted / bare cases:
+        # stale 0-byte recovery fails closed uniformly on any live same-UID Git process.
         current = self.root / "current"
-        other_link = self.root / "other_link"
         current.symlink_to(gitdir)
-        other_link.symlink_to(other_repo / ".git")
+        ptr_dir = self.root / "ptr-dir"
+        ptr_dir.mkdir()
+        pointer = ptr_dir / "gitptr"
+        pointer.write_bytes(target_ptr_bytes)
+        ext_cwd = self.root / "ext-cwd"
+        ext_cwd.mkdir()
+        (ext_cwd / ".git").write_text(f"gitdir: {os.path.relpath(gitdir, ext_cwd)}\n", encoding="utf-8")
+        raw_ptr_dir = self.root / "raw-ptr-dir"
+        raw_ptr_dir.mkdir()
+        (raw_ptr_dir / "admin\ndir").symlink_to(gitdir)
+        raw_ptr = raw_ptr_dir / "ptr-newline"
+        raw_ptr.write_bytes(b"gitdir: admin\ndir\n")
+        git_alias = self.root / "git.real"
+        git_alias.symlink_to(Path(os.path.realpath(shutil.which("git"))))
+        deleted_link_dir = self.root / "deleted-suffix-dir"
+        deleted_link_dir.mkdir()
+        admin_deleted_link = deleted_link_dir / "admin (deleted)"
+        admin_deleted_link.symlink_to(gitdir)
+        spec_root = self.root / "spec-root"
+        spec_sub = spec_root / "sub"
+        spec_sub.mkdir(parents=True)
+        (spec_sub / "ptr").write_bytes(target_ptr_bytes)
+        bare_repo = self.root / "unrelated-bare.git"
+        self.fixture._git(self.root, "init", "--bare", "-q", "-b", "main", str(bare_repo))
+        ambig_bare = self.root / "ambig-bare.git"
+        self.fixture._git(self.root, "init", "--bare", "-q", "-b", "main", str(ambig_bare))
+        (ambig_bare / ".git").write_bytes(target_ptr_bytes)
+
         try:
-            p = f"current/../{gitdir.name}"
-            resolved = self.fixture._git(self.root, f"--git-dir={p}", "rev-parse", "--absolute-git-dir")
-            self.assertTrue(os.path.samefile(resolved, gitdir))
-            for label, cmd, env in (
-                ("symlink_dotdot_git_dir_eq", ["git", f"--git-dir={p}", "update-ref", "--stdin"], None),
+            for label, cmd, cwd, env, expected_err, unlink_path in (
                 (
-                    "symlink_dotdot_git_dir_env",
+                    "git_dir_separate_arg",
+                    ["git", "--git-dir", str(gitdir), "update-ref", "--stdin"],
+                    "/", None, "index_lock_in_use", None,
+                ),
+                (
+                    "symlink_dotdot_git_dir_eq",
+                    ["git", f"--git-dir=current/../{gitdir.name}", "update-ref", "--stdin"],
+                    self.root, None, "index_lock_in_use", None,
+                ),
+                (
+                    "git_dir_eq_external_pointer",
+                    ["git", f"--git-dir={pointer}", "update-ref", "--stdin"],
+                    "/", None, "index_lock_process_view_unknown", None,
+                ),
+                (
+                    "git_dir_raw_embedded_newline",
+                    ["git", f"--git-dir={raw_ptr}", "update-ref", "--stdin"],
+                    "/", None, "index_lock_process_view_unknown", None,
+                ),
+                (
+                    "external_cwd_relative_dotgit",
                     ["git", "update-ref", "--stdin"],
-                    dict(os.environ, GIT_DIR=p),
+                    ext_cwd, None, "index_lock_process_view_unknown", None,
                 ),
                 (
-                    "symlink_dotdot_cumulative_C",
-                    ["git", "-C", "current", "-C", f"../{gitdir.name}", "update-ref", "--stdin"],
-                    None,
+                    "empty_dash_C_git_dir_eq",
+                    ["git", "-C", "", f"--git-dir={gitdir}", "update-ref", "--stdin"],
+                    "/", None, "index_lock_in_use", None,
                 ),
                 (
-                    "symlink_dotdot_C_plus_env",
-                    ["git", "-C", "current", "update-ref", "--stdin"],
-                    dict(os.environ, GIT_DIR=f"../{gitdir.name}"),
+                    "git_real_symlink_alias",
+                    [str(git_alias), f"--git-dir={pointer}", "update-ref", "--stdin"],
+                    "/", None, "index_lock_process_view_unknown", None,
                 ),
                 (
-                    "symlink_dotdot_C_plus_git_dir_eq",
-                    ["git", "-C", "current", f"--git-dir=../{gitdir.name}", "update-ref", "--stdin"],
-                    None,
+                    "literal_deleted_suffix_symlink",
+                    ["git", f"--git-dir={admin_deleted_link}", "update-ref", "--stdin"],
+                    "/", None, "index_lock_in_use", None,
+                ),
+                (
+                    "speculative_C_unlinked_ptr",
+                    ["git", "-C", "sub", "--git-dir=ptr", "update-ref", "--stdin"],
+                    spec_root, None, "index_lock_process_view_unknown", spec_sub / "ptr",
+                ),
+                (
+                    "ambiguous_bare_dotgit_unlinked",
+                    ["git", "update-ref", "--stdin"],
+                    ambig_bare, None, "index_lock_process_view_unknown", ambig_bare / ".git",
+                ),
+                (
+                    "target_gitdir_cwd",
+                    ["git", "update-ref", "--stdin"],
+                    gitdir, None, "index_lock_in_use", None,
                 ),
             ):
                 with self.subTest(label):
                     info = self._setup_clean_zero_lock()
                     aged = self._aged_time_ns(info, 4560)
                     prior_lease = dict(self.leases[self.task["id"]])
-                    with self._git_update_ref_tx(cmd, cwd=self.root, env=env):
-                        self.assertFalse((gitdir / "HEAD.lock").exists())
-                        with mock.patch.object(self.module.time, "time_ns", return_value=aged):
-                            ok, error, request = self.prepare()
-                        self.assertFalse(ok, error)
-                        self.assertIn("index_lock_in_use", error)
-                        self.assertNotIn("workspace_path", request.metadata)
-                        self.assertEqual(self.leases[self.task["id"]], prior_lease)
-                        self.assertTrue(self.lock.exists())
-                        self.assertEqual(self.lock.lstat().st_ino, info.st_ino)
-                        self.assertEqual(self.lock.read_bytes(), b"")
-                        self.assertEqual(self.index.read_bytes(), self.original)
-
-            with self.subTest("unrelated_symlink_dotdot_control"):
-                initial_lease = dict(self.leases[self.task["id"]])
-                info = self._setup_clean_zero_lock()
-                aged = self._aged_time_ns(info, 4560)
-                other_p = "other_link/../.git"
-                other_resolved = self.fixture._git(
-                    self.root, f"--git-dir={other_p}", "rev-parse", "--absolute-git-dir",
-                )
-                self.assertTrue(os.path.samefile(other_resolved, other_repo / ".git"))
-                try:
-                    with self._git_update_ref_tx(
-                        ["git", f"--git-dir={other_p}", "update-ref", "--stdin"],
-                        cwd=self.root,
-                    ):
-                        with mock.patch.object(self.module.time, "time_ns", return_value=aged):
-                            ok, error, request = self.prepare()
-                        self.assertTrue(ok, error)
-                        self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
-                        self.assertFalse(self.lock.exists())
-                        self.assertEqual(self.index.read_bytes(), self.original)
-                        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
-                finally:
-                    self.leases[self.task["id"]] = dict(initial_lease)
+                    with self._git_update_ref_tx(cmd, cwd=cwd, env=env) as proc:
+                        if unlink_path is not None:
+                            unlink_path.unlink()
+                        assert_refused_clean(expected_err, info.st_ino, prior_lease, aged)
+                        assert_live_target_prepare(proc)
+                    self.assertFalse((gitdir / "HEAD.lock").exists())
         finally:
             current.unlink(missing_ok=True)
-            other_link.unlink(missing_ok=True)
 
-        # Git pointer files (standard, leading-space, embedded-newline, symlink, -C, and cwd .git discovery).
-        initial_lease = dict(self.leases[self.task["id"]])
-        ptr_dir = self.root / "ptr-dir"
-        ptr_dir.mkdir()
-        pointer = ptr_dir / "gitptr"
-        pointer.write_bytes((self.workspace / ".git").read_bytes())
-        resolved_ptr = self.fixture._git("/", f"--git-dir={pointer}", "rev-parse", "--absolute-git-dir")
-        self.assertTrue(os.path.samefile(resolved_ptr, gitdir))
-
-        sym_ptr = self.root / "sym-gitptr"
-        sym_ptr.symlink_to(pointer)
-
-        ext_cwd = self.root / "ext-cwd"
-        nested_cwd = ext_cwd / "sub" / "deep"
-        nested_cwd.mkdir(parents=True)
-        rel_to_gitdir = os.path.relpath(gitdir, ext_cwd)
-        (ext_cwd / ".git").write_text(f"gitdir: {rel_to_gitdir}\n", encoding="utf-8")
-        for check_dir in (ext_cwd, nested_cwd):
-            resolved_cwd = self.fixture._git(check_dir, "rev-parse", "--absolute-git-dir")
-            self.assertTrue(os.path.samefile(resolved_cwd, gitdir))
-
-        other_ptr = ptr_dir / "other-gitptr"
-        other_ptr.write_text(f"gitdir: {other_repo / '.git'}\n", encoding="utf-8")
-        other_ext = self.root / "other-ext-cwd"
-        other_ext.mkdir()
-        (other_ext / ".git").write_text(
-            f"gitdir: {os.path.relpath(other_repo / '.git', other_ext)}\n", encoding="utf-8",
-        )
-
-        # Raw-byte preserving pointer targets verified against Git 2.43.
-        raw_ptr_dir = self.root / "raw-ptr-dir"
-        raw_ptr_dir.mkdir()
-        raw_ptr_cases = []
-        for label, link_name, ptr_bytes in (
-            ("leading_space", " admin", b"gitdir:  admin\n"),
-            ("embedded_newline", "admin\ndir", b"gitdir: admin\ndir\n"),
-            ("plain_admin", "admin", b"gitdir: admin\n"),
-        ):
-            (raw_ptr_dir / link_name).symlink_to(gitdir)
-            raw_ptr = raw_ptr_dir / f"ptr-{label}"
-            raw_ptr.write_bytes(ptr_bytes)
-            resolved_raw = self.fixture._git("/", f"--git-dir={raw_ptr}", "rev-parse", "--absolute-git-dir")
-            self.assertTrue(os.path.samefile(resolved_raw, gitdir), label)
-            raw_cwd = self.root / f"raw-cwd-{label}"
-            raw_cwd.mkdir()
-            (raw_cwd / link_name).symlink_to(gitdir)
-            (raw_cwd / ".git").write_bytes(ptr_bytes)
-            resolved_raw_cwd = self.fixture._git(raw_cwd, "rev-parse", "--absolute-git-dir")
-            self.assertTrue(os.path.samefile(resolved_raw_cwd, gitdir), label)
-            raw_ptr_cases.extend((
-                (f"git_dir_eq_raw_{label}", ["git", f"--git-dir={raw_ptr}", "update-ref", "--stdin"], "/", None),
-                (
-                    f"git_dir_env_raw_{label}",
-                    ["git", "update-ref", "--stdin"],
-                    "/",
-                    dict(os.environ, GIT_DIR=str(raw_ptr)),
-                ),
-                (f"cwd_dotgit_raw_{label}", ["git", "update-ref", "--stdin"], raw_cwd, None),
-            ))
-
-        # Git pointer files > 8192 bytes (including 1 MiB boundary) and empty argv option values.
-        ptr_8200_bytes = b"gitdir: " + os.fsencode(gitdir) + b"\n" * 8200
-        ptr_8200 = ptr_dir / "gitptr-8200"
-        ptr_8200.write_bytes(ptr_8200_bytes)
-        self.assertTrue(os.path.samefile(
-            self.fixture._git("/", f"--git-dir={ptr_8200}", "rev-parse", "--absolute-git-dir"),
-            gitdir,
-        ))
-
-        ext_cwd_8200 = self.root / "ext-cwd-8200"
-        nested_cwd_8200 = ext_cwd_8200 / "sub"
-        nested_cwd_8200.mkdir(parents=True)
-        (ext_cwd_8200 / ".git").write_bytes(ptr_8200_bytes)
-        for check_dir in (ext_cwd_8200, nested_cwd_8200):
-            self.assertTrue(os.path.samefile(
-                self.fixture._git(check_dir, "rev-parse", "--absolute-git-dir"),
-                gitdir,
-            ))
-
-        prefix_1mib = b"gitdir: " + os.fsencode(gitdir)
-        ptr_1mib = ptr_dir / "gitptr-1mib"
-        ptr_1mib.write_bytes(prefix_1mib + b"\n" * ((1 << 20) - len(prefix_1mib)))
-        self.assertEqual(ptr_1mib.stat().st_size, 1 << 20)
-        self.assertTrue(os.path.samefile(
-            self.fixture._git("/", f"--git-dir={ptr_1mib}", "rev-parse", "--absolute-git-dir"),
-            gitdir,
-        ))
-
-        other_ptr_8200_bytes = b"gitdir: " + os.fsencode(other_repo / ".git") + b"\n" * 8200
-        other_ptr_8200 = ptr_dir / "other-gitptr-8200"
-        other_ptr_8200.write_bytes(other_ptr_8200_bytes)
-        other_ext_8200 = self.root / "other-ext-cwd-8200"
-        other_ext_8200.mkdir()
-        (other_ext_8200 / ".git").write_bytes(other_ptr_8200_bytes)
-
-        for label, verify_cmd in (
-            ("empty_dash_C_git_dir_eq", ["git", "-C", "", f"--git-dir={gitdir}", "rev-parse", "--absolute-git-dir"]),
-            ("empty_dash_C_git_dir_sep", ["git", "-C", "", "--git-dir", str(gitdir), "rev-parse", "--absolute-git-dir"]),
-            ("empty_namespace_git_dir_eq", ["git", "--namespace", "", f"--git-dir={gitdir}", "rev-parse", "--absolute-git-dir"]),
-            ("empty_dash_C_ptr_8200", ["git", "-C", "", f"--git-dir={ptr_8200}", "rev-parse", "--absolute-git-dir"]),
-        ):
-            resolved_empty = self.fixture._git("/", *verify_cmd[1:])
-            self.assertTrue(os.path.samefile(resolved_empty, gitdir), label)
-
-        refusal_cases = (
-            ("git_dir_eq_external_pointer", ["git", f"--git-dir={pointer}", "update-ref", "--stdin"], "/", None),
-            ("git_dir_sep_external_pointer", ["git", "--git-dir", str(pointer), "update-ref", "--stdin"], "/", None),
-            (
-                "git_dir_env_external_pointer",
-                ["git", "update-ref", "--stdin"],
-                "/",
-                dict(os.environ, GIT_DIR=str(pointer)),
-            ),
-            ("git_dir_symlink_to_pointer", ["git", f"--git-dir={sym_ptr}", "update-ref", "--stdin"], "/", None),
-            (
-                "git_dir_rel_before_C_pointer",
-                ["git", f"--git-dir={pointer.name}", "-C", str(ptr_dir), "update-ref", "--stdin"],
-                "/",
-                None,
-            ),
-            ("external_cwd_relative_dotgit_discovery", ["git", "update-ref", "--stdin"], ext_cwd, None),
-            ("external_cwd_nested_relative_dotgit_discovery", ["git", "update-ref", "--stdin"], nested_cwd, None),
-            (
-                "dash_C_external_nested_relative_dotgit_discovery",
-                ["git", "-C", str(nested_cwd), "update-ref", "--stdin"],
-                "/",
-                None,
-            ),
-            ("empty_dash_C_git_dir_eq", ["git", "-C", "", f"--git-dir={gitdir}", "update-ref", "--stdin"], "/", None),
-            ("empty_dash_C_git_dir_sep", ["git", "-C", "", "--git-dir", str(gitdir), "update-ref", "--stdin"], "/", None),
-            ("empty_namespace_git_dir_eq", ["git", "--namespace", "", f"--git-dir={gitdir}", "update-ref", "--stdin"], "/", None),
-            ("empty_dash_C_ptr_8200", ["git", "-C", "", f"--git-dir={ptr_8200}", "update-ref", "--stdin"], "/", None),
-            ("ptr_8200_git_dir_eq", ["git", f"--git-dir={ptr_8200}", "update-ref", "--stdin"], "/", None),
-            (
-                "ptr_8200_git_dir_env",
-                ["git", "update-ref", "--stdin"],
-                "/",
-                dict(os.environ, GIT_DIR=str(ptr_8200)),
-            ),
-            ("ptr_8200_cwd_dotgit", ["git", "update-ref", "--stdin"], ext_cwd_8200, None),
-            ("ptr_8200_nested_cwd_dotgit", ["git", "update-ref", "--stdin"], nested_cwd_8200, None),
-            ("ptr_1mib_git_dir_eq", ["git", f"--git-dir={ptr_1mib}", "update-ref", "--stdin"], "/", None),
-            *raw_ptr_cases,
-        )
-        for label, cmd, cwd, env in refusal_cases:
-            with self.subTest(label):
-                info = self._setup_clean_zero_lock()
-                orig_lock_ino = info.st_ino
-                aged = self._aged_time_ns(info, 4560)
-                prior_lease = dict(self.leases[self.task["id"]])
-                with self._git_update_ref_tx(cmd, cwd=cwd, env=env):
-                    with mock.patch.object(self.module.time, "time_ns", return_value=aged):
-                        ok, error, request = self.prepare()
-                    self.assertFalse(ok, error)
-                    self.assertIn("index_lock_in_use", error)
-                    self.assertNotIn("workspace_path", request.metadata)
-                    self.assertEqual(self.leases[self.task["id"]], prior_lease)
-                    self.assertTrue(self.lock.exists())
-                    self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
-                    self.assertEqual(self.lock.read_bytes(), b"")
-                    self.assertEqual(self.index.read_bytes(), self.original)
-                    self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
-
-        for label, cmd, cwd in (
-            ("unresolved_ptr_8200_git_dir_eq_fails_closed", ["git", f"--git-dir={ptr_8200}", "update-ref", "--stdin"], "/"),
-            ("unresolved_ptr_8200_cwd_dotgit_fails_closed", ["git", "update-ref", "--stdin"], ext_cwd_8200),
-        ):
-            with self.subTest(label):
-                info = self._setup_clean_zero_lock()
-                orig_lock_ino = info.st_ino
-                aged = self._aged_time_ns(info, 4560)
-                prior_lease = dict(self.leases[self.task["id"]])
-                with self._git_update_ref_tx(cmd, cwd=cwd):
-                    with mock.patch.object(self.module, "_GITFILE_MAX_BYTES", 4096), \
-                            mock.patch.object(self.module.time, "time_ns", return_value=aged):
-                        ok, error, request = self.prepare()
-                    self.assertFalse(ok, error)
-                    self.assertIn("index_lock_process_view_unknown", error)
-                    self.assertNotIn("workspace_path", request.metadata)
-                    self.assertEqual(self.leases[self.task["id"]], prior_lease)
-                    self.assertTrue(self.lock.exists())
-                    self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
-                    self.assertEqual(self.lock.read_bytes(), b"")
-                    self.assertEqual(self.index.read_bytes(), self.original)
-                    self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
-
-        with self.subTest("gitfile_and_discovery_bounds_fail_closed_helpers"):
-            over_1mib_gitfile = ptr_dir / "gitptr-over-1mib"
-            over_1mib_gitfile.write_bytes(prefix_1mib + b"\n" * ((1 << 20) + 1 - len(prefix_1mib)))
-            with self.assertRaises(self.module._UnresolvedGitCandidateError):
-                self.module._resolve_gitfile_targets(str(over_1mib_gitfile))
-            large_non_gitfile = ptr_dir / "large-non-gitfile"
-            large_non_gitfile.write_bytes(b"not a git pointer\n" + b"X" * (1 << 20))
-            self.assertEqual(self.module._resolve_gitfile_targets(str(large_non_gitfile)), ())
-            deep_empty = self.root / "deep-empty" / "a" / "b"
-            deep_empty.mkdir(parents=True)
-            with mock.patch.object(self.module, "_GIT_DISCOVERY_MAX_DEPTH", 1):
-                with self.assertRaises(self.module._UnresolvedGitCandidateError):
-                    self.module._discover_git_dotgit_targets(str(deep_empty))
-
-        control_cases = (
-            ("unrelated_pointer_git_dir_eq_control", ["git", f"--git-dir={other_ptr}", "update-ref", "--stdin"], "/", None),
-            (
-                "unrelated_pointer_git_dir_env_control",
-                ["git", "update-ref", "--stdin"],
-                "/",
-                dict(os.environ, GIT_DIR=str(other_ptr)),
-            ),
-            ("unrelated_external_cwd_dotgit_control", ["git", "update-ref", "--stdin"], other_ext, None),
-            (
-                "unrelated_empty_dash_C_git_dir_eq_control",
-                ["git", "-C", "", f"--git-dir={other_repo / '.git'}", "update-ref", "--stdin"],
-                "/",
-                None,
-            ),
-            ("unrelated_ptr_8200_git_dir_eq_control", ["git", f"--git-dir={other_ptr_8200}", "update-ref", "--stdin"], "/", None),
-            (
-                "unrelated_ptr_8200_git_dir_env_control",
-                ["git", "update-ref", "--stdin"],
-                "/",
-                dict(os.environ, GIT_DIR=str(other_ptr_8200)),
-            ),
-            ("unrelated_ptr_8200_cwd_dotgit_control", ["git", "update-ref", "--stdin"], other_ext_8200, None),
-        )
-        for label, cmd, cwd, env in control_cases:
-            with self.subTest(label):
-                info = self._setup_clean_zero_lock()
-                aged = self._aged_time_ns(info, 4560)
+        # Unrelated bare repo git processes must not block unlocked dispatch.
+        for label, bare_cwd in (("bare_root", bare_repo), ("bare_refs_subdir", bare_repo / "refs")):
+            with self.subTest(f"p2_unrelated_{label}_unlocked"):
+                self.lock.unlink(missing_ok=True)
                 try:
-                    with self._git_update_ref_tx(cmd, cwd=cwd, env=env):
-                        with mock.patch.object(self.module.time, "time_ns", return_value=aged):
-                            ok, error, request = self.prepare()
+                    with self._git_update_ref_tx(["git", "update-ref", "--stdin"], cwd=bare_cwd):
+                        self.assertFalse(self.module._worktree_has_live_process(self.workspace))
+                        ok, error, request = self.prepare()
                         self.assertTrue(ok, error)
                         self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
-                        self.assertFalse(self.lock.exists())
-                        self.assertEqual(self.index.read_bytes(), self.original)
-                        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
                 finally:
                     self.leases[self.task["id"]] = dict(initial_lease)
 
+        # Non-git process in a dir with a .git FIFO must never block recovery.
         with self.subTest("fifo_dotgit_nonblocking_control"):
             fifo_dir = self.root / "fifo-dotgit-dir"
             fifo_dir.mkdir()
             os.mkfifo(fifo_dir / ".git")
-            self.assertEqual(
-                self.module._discover_git_dotgit_targets(str(fifo_dir)),
-                (str(fifo_dir / ".git"),),
-            )
             proc = subprocess.Popen(
-                ["sh", "-c", "printf 'ready\\n'; read line"],
-                cwd=fifo_dir,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+                ["sh", "-c", "printf 'ready\n'; read line"],
+                cwd=fifo_dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             try:
                 self.assertEqual(proc.stdout.readline().strip(), "ready")
                 info = self._setup_clean_zero_lock()
                 aged = self._aged_time_ns(info, 4560)
-                with mock.patch.object(self.module.time, "time_ns", return_value=aged):
-                    ok, error, request = self.prepare()
-                self.assertTrue(ok, error)
-                self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
-                self.assertFalse(self.lock.exists())
-                self.assertEqual(self.index.read_bytes(), self.original)
-                self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+                assert_recovered_clean(aged)
             finally:
                 try:
                     if proc.poll() is None:
@@ -3366,413 +3272,6 @@ class ReviewIndexLockTests(unittest.TestCase):
                     proc.communicate(timeout=5)
                     raise
                 self.leases[self.task["id"]] = dict(initial_lease)
-
-        # Converged Git identity, literal " (deleted)" suffix, unlinked targets,
-        # and speculative -C base controls (PR #9602 @c97103e928af review).
-        def assert_refused_clean(expected_err, orig_lock_ino, prior_lease):
-            with mock.patch.object(self.module.time, "time_ns", return_value=aged):
-                ok, error, request = self.prepare()
-            self.assertFalse(ok, error)
-            self.assertIn(expected_err, error)
-            self.assertNotIn("workspace_path", request.metadata)
-            self.assertEqual(self.leases[self.task["id"]], prior_lease)
-            self.assertTrue(self.lock.exists())
-            self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
-            self.assertEqual(self.lock.read_bytes(), b"")
-            self.assertEqual(self.index.read_bytes(), self.original)
-            self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
-
-        def assert_recovered_clean():
-            with mock.patch.object(self.module.time, "time_ns", return_value=aged):
-                ok, error, request = self.prepare()
-            self.assertTrue(ok, error)
-            self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
-            self.assertFalse(self.lock.exists())
-            self.assertEqual(self.index.read_bytes(), self.original)
-            self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
-
-        real_git = Path(os.path.realpath(shutil.which("git")))
-        git_alias = self.root / "git.real"
-        git_alias.symlink_to(real_git)
-
-        deleted_link_dir = self.root / "deleted-suffix-dir"
-        deleted_link_dir.mkdir()
-        admin_deleted_link = deleted_link_dir / "admin (deleted)"
-        admin_deleted_link.symlink_to(gitdir)
-        other_deleted_link = deleted_link_dir / "other (deleted)"
-        other_deleted_link.symlink_to(other_repo / ".git")
-
-        work_deleted_cwd = self.root / "work (deleted)"
-        work_deleted_cwd.mkdir()
-        (work_deleted_cwd / ".git").write_bytes((self.workspace / ".git").read_bytes())
-        other_deleted_cwd = self.root / "other-work (deleted)"
-        other_deleted_cwd.mkdir()
-        (other_deleted_cwd / ".git").write_text(f"gitdir: {other_repo / '.git'}\n", encoding="utf-8")
-
-        for label, cmd, cwd, env in (
-            ("git_real_symlink_git_dir_ptr", [str(git_alias), f"--git-dir={pointer}", "update-ref", "--stdin"], "/", None),
-            ("git_real_symlink_cwd_dotgit", [str(git_alias), "update-ref", "--stdin"], ext_cwd, None),
-            ("literal_deleted_suffix_git_dir_symlink", ["git", f"--git-dir={admin_deleted_link}", "update-ref", "--stdin"], "/", None),
-            ("literal_deleted_suffix_cwd_dotgit", ["git", "update-ref", "--stdin"], work_deleted_cwd, None),
-        ):
-            with self.subTest(label):
-                info = self._setup_clean_zero_lock()
-                aged = self._aged_time_ns(info, 4560)
-                prior_lease = dict(self.leases[self.task["id"]])
-                with self._git_update_ref_tx(cmd, cwd=cwd, env=env):
-                    assert_refused_clean("index_lock_in_use", info.st_ino, prior_lease)
-
-        spec_root = self.root / "spec-root"
-        spec_sub = spec_root / "sub"
-        spec_sub.mkdir(parents=True)
-        (spec_sub / "other-ptr").write_text(f"gitdir: {other_repo / '.git'}\n", encoding="utf-8")
-        (spec_sub / ".git").write_text(f"gitdir: {other_repo / '.git'}\n", encoding="utf-8")
-        self.assertFalse((spec_sub / "sub").exists())
-
-        for label, cmd, cwd, env in (
-            ("unrelated_git_real_symlink_ptr_control", [str(git_alias), f"--git-dir={other_ptr}", "update-ref", "--stdin"], "/", None),
-            ("unrelated_git_real_symlink_cwd_control", [str(git_alias), "update-ref", "--stdin"], other_ext, None),
-            ("unrelated_literal_deleted_symlink_control", ["git", f"--git-dir={other_deleted_link}", "update-ref", "--stdin"], "/", None),
-            ("unrelated_literal_deleted_cwd_control", ["git", "update-ref", "--stdin"], other_deleted_cwd, None),
-            ("speculative_C_relative_git_dir_control", ["git", "-C", "sub", "--git-dir=other-ptr", "update-ref", "--stdin"], spec_root, None),
-            ("speculative_C_dotgit_discovery_control", ["git", "-C", "sub", "update-ref", "--stdin"], spec_root, None),
-        ):
-            with self.subTest(label):
-                info = self._setup_clean_zero_lock()
-                aged = self._aged_time_ns(info, 4560)
-                try:
-                    with self._git_update_ref_tx(cmd, cwd=cwd, env=env):
-                        assert_recovered_clean()
-                finally:
-                    self.leases[self.task["id"]] = dict(initial_lease)
-
-        for label, mode in (
-            ("unlinked_git_dir_ptr", "git_dir"),
-            ("unlinked_git_dir_env_ptr", "git_dir_env"),
-            ("unlinked_cwd_dotgit_ptr", "cwd_dotgit"),
-        ):
-            with self.subTest(label):
-                info = self._setup_clean_zero_lock()
-                aged = self._aged_time_ns(info, 4560)
-                prior_lease = dict(self.leases[self.task["id"]])
-                if mode == "cwd_dotgit":
-                    eph_cwd = self.root / f"eph-cwd-{mode}"
-                    eph_cwd.mkdir()
-                    eph_ptr = eph_cwd / ".git"
-                    cmd, cwd, env = ["git", "update-ref", "--stdin"], eph_cwd, None
-                elif mode == "git_dir":
-                    eph_ptr = self.root / f"eph-{mode}.ptr"
-                    cmd, cwd, env = ["git", f"--git-dir={eph_ptr}", "update-ref", "--stdin"], "/", None
-                else:
-                    eph_ptr = self.root / f"eph-{mode}.ptr"
-                    cmd, cwd, env = ["git", "update-ref", "--stdin"], "/", dict(os.environ, GIT_DIR=str(eph_ptr))
-                eph_ptr.write_bytes((self.workspace / ".git").read_bytes())
-                with self._git_update_ref_tx(cmd, cwd=cwd, env=env) as proc:
-                    eph_ptr.unlink()
-                    self.assertFalse(eph_ptr.exists())
-                    assert_refused_clean("index_lock_process_view_unknown", info.st_ino, prior_lease)
-                    proc.stdin.write(f"verify HEAD {self.head}\nprepare\n")
-                    proc.stdin.flush()
-                    self.assertEqual(proc.stdout.readline().strip(), "prepare: ok")
-                    self.assertTrue((gitdir / "HEAD.lock").exists())
-                self.assertFalse((gitdir / "HEAD.lock").exists())
-
-        with self.subTest("unlinked_work_tree_symlink_fails_closed"):
-            info = self._setup_clean_zero_lock()
-            aged = self._aged_time_ns(info, 4560)
-            prior_lease = dict(self.leases[self.task["id"]])
-            sym_wt = self.root / "eph-sym-wt"
-            sym_wt.symlink_to(other_repo)
-            with self._git_update_ref_tx(
-                ["git", f"--git-dir={other_repo / '.git'}", f"--work-tree={sym_wt}", "update-ref", "--stdin"],
-                cwd="/",
-            ):
-                sym_wt.unlink()
-                assert_refused_clean("index_lock_process_view_unknown", info.st_ino, prior_lease)
-
-        # Stable unrelated-Git evidence regressions (PR #9602 @c1ac041082 review):
-        # parent fallback, speculative second -C masking missing ptr/dotgit,
-        # and post-start retargeting/replacement of gitfile/symlink/dir selectors.
-        outside_repo = self.root / "outside-stable"
-        outside_clean_sub = outside_repo / "clean-sub"
-        outside_clean_sub.mkdir(parents=True)
-        self.fixture._git(outside_repo, "init", "-q", "-b", "main")
-        outside_gitdir = outside_repo / ".git"
-        outside_ptr_bytes = f"gitdir: {outside_gitdir}\n".encode("utf-8")
-        target_ptr_bytes = (self.workspace / ".git").read_bytes()
-
-        def assert_live_target_prepare(proc):
-            proc.stdin.write(f"verify HEAD {self.head}\nprepare\n")
-            proc.stdin.flush()
-            self.assertEqual(proc.stdout.readline().strip(), "prepare: ok")
-            self.assertTrue((gitdir / "HEAD.lock").exists())
-
-        with self.subTest("parent_fallback_unlinked_sub_dotgit"):
-            info = self._setup_clean_zero_lock()
-            aged = self._aged_time_ns(info, 4560)
-            prior_lease = dict(self.leases[self.task["id"]])
-            sub = outside_repo / "sub-fallback"
-            sub.mkdir()
-            (sub / ".git").write_bytes(target_ptr_bytes)
-            with self._git_update_ref_tx(["git", "update-ref", "--stdin"], cwd=sub) as proc:
-                (sub / ".git").unlink()
-                assert_refused_clean("index_lock_process_view_unknown", info.st_ino, prior_lease)
-                assert_live_target_prepare(proc)
-            self.assertFalse((gitdir / "HEAD.lock").exists())
-
-        with self.subTest("speculative_second_C_masks_unlinked_git_dir_ptr"):
-            info = self._setup_clean_zero_lock()
-            aged = self._aged_time_ns(info, 4560)
-            prior_lease = dict(self.leases[self.task["id"]])
-            spec_outer = self.root / "spec-mask-ptr"
-            spec_inner = spec_outer / "sub"
-            spec_double = spec_inner / "sub"
-            spec_double.mkdir(parents=True)
-            (spec_inner / "ptr").write_bytes(target_ptr_bytes)
-            (spec_double / "ptr").write_bytes(outside_ptr_bytes)
-            with self._git_update_ref_tx(
-                ["git", "-C", "sub", "--git-dir=ptr", "update-ref", "--stdin"],
-                cwd=spec_outer,
-            ) as proc:
-                (spec_inner / "ptr").unlink()
-                assert_refused_clean("index_lock_process_view_unknown", info.st_ino, prior_lease)
-                assert_live_target_prepare(proc)
-            self.assertFalse((gitdir / "HEAD.lock").exists())
-
-        with self.subTest("speculative_second_C_masks_unlinked_dotgit_discovery"):
-            info = self._setup_clean_zero_lock()
-            aged = self._aged_time_ns(info, 4560)
-            prior_lease = dict(self.leases[self.task["id"]])
-            spec_outer = self.root / "spec-mask-dotgit"
-            spec_inner = spec_outer / "sub"
-            spec_double = spec_inner / "sub"
-            spec_double.mkdir(parents=True)
-            (spec_inner / ".git").write_bytes(target_ptr_bytes)
-            (spec_double / ".git").write_bytes(outside_ptr_bytes)
-            with self._git_update_ref_tx(
-                ["git", "-C", "sub", "update-ref", "--stdin"],
-                cwd=spec_outer,
-            ) as proc:
-                (spec_inner / ".git").unlink()
-                assert_refused_clean("index_lock_process_view_unknown", info.st_ino, prior_lease)
-                assert_live_target_prepare(proc)
-            self.assertFalse((gitdir / "HEAD.lock").exists())
-
-        retarget_modes = (
-            "retargeted_git_dir_ptr_inplace",
-            "retargeted_git_dir_ptr_atomic_replace",
-            "retargeted_git_dir_env_ptr",
-            "retargeted_cwd_dotgit_ptr",
-            "retargeted_git_dir_symlink",
-            "retargeted_git_dir_ptr_replaced_with_dir",
-        )
-        for mode in retarget_modes:
-            with self.subTest(mode):
-                info = self._setup_clean_zero_lock()
-                aged = self._aged_time_ns(info, 4560)
-                prior_lease = dict(self.leases[self.task["id"]])
-                retarget_dir = self.root / f"rt-{mode}"
-                retarget_dir.mkdir()
-                if mode == "retargeted_cwd_dotgit_ptr":
-                    ptr = retarget_dir / ".git"
-                    ptr.write_bytes(target_ptr_bytes)
-                    cmd, cwd, env = ["git", "update-ref", "--stdin"], retarget_dir, None
-                elif mode == "retargeted_git_dir_env_ptr":
-                    ptr = retarget_dir / "ptr"
-                    ptr.write_bytes(target_ptr_bytes)
-                    cmd, cwd, env = ["git", "update-ref", "--stdin"], "/", dict(os.environ, GIT_DIR=str(ptr))
-                elif mode == "retargeted_git_dir_symlink":
-                    real_ptr = retarget_dir / "real-ptr"
-                    real_ptr.write_bytes(target_ptr_bytes)
-                    ptr = retarget_dir / "sym-ptr"
-                    ptr.symlink_to(real_ptr)
-                    cmd, cwd, env = ["git", f"--git-dir={ptr}", "update-ref", "--stdin"], "/", None
-                else:
-                    ptr = retarget_dir / "ptr"
-                    ptr.write_bytes(target_ptr_bytes)
-                    cmd, cwd, env = ["git", f"--git-dir={ptr}", "update-ref", "--stdin"], "/", None
-                dir_copy = None
-                if mode == "retargeted_git_dir_ptr_replaced_with_dir":
-                    dir_copy = retarget_dir / "gitdir-copy"
-                    shutil.copytree(outside_gitdir, dir_copy)
-                with self._git_update_ref_tx(cmd, cwd=cwd, env=env) as proc:
-                    if mode == "retargeted_git_dir_ptr_atomic_replace":
-                        repl = retarget_dir / "repl-ptr"
-                        repl.write_bytes(outside_ptr_bytes)
-                        os.replace(repl, ptr)
-                    elif mode == "retargeted_git_dir_symlink":
-                        tmp_sym = retarget_dir / "tmp-sym"
-                        tmp_sym.symlink_to(outside_gitdir)
-                        os.replace(tmp_sym, ptr)
-                    elif mode == "retargeted_git_dir_ptr_replaced_with_dir":
-                        ptr.unlink()
-                        os.rename(dir_copy, ptr)
-                    else:
-                        ptr.write_bytes(outside_ptr_bytes)
-                    assert_refused_clean("index_lock_process_view_unknown", info.st_ino, prior_lease)
-                    assert_live_target_prepare(proc)
-                self.assertFalse((gitdir / "HEAD.lock").exists())
-
-        with self.subTest("unrelated_parent_subdir_dotgit_control"):
-            # Ensure outside_repo and clean-sub stably predate git's SC_CLK_TCK start floor.
-            time.sleep(0.03)
-            info = self._setup_clean_zero_lock()
-            aged = self._aged_time_ns(info, 4560)
-            try:
-                with self._git_update_ref_tx(["git", "update-ref", "--stdin"], cwd=outside_clean_sub):
-                    assert_recovered_clean()
-            finally:
-                self.leases[self.task["id"]] = dict(initial_lease)
-
-        # P1 regressions (PR #9602 @d50ff267): relative gitfile targets resolved
-        # from the logical directory must stay separate from realpath-dirname
-        # speculative candidates across --git-dir, GIT_DIR, and cwd discovery.
-        unrelated_u = self.root / "unrelated-u"
-        unrelated_u.mkdir()
-        self.fixture._git(unrelated_u, "init", "-q", "-b", "main")
-        unrelated_u_gitdir = unrelated_u / ".git"
-
-        p1_explicit_cases = (
-            ("git_dir", "unlink", "index_lock_process_view_unknown"),
-            ("git_dir", "repoint", "index_lock_process_view_unknown"),
-            ("git_dir", "intact", "index_lock_in_use"),
-            ("git_dir", "unrelated", None),
-            ("git_dir_env", "unlink", "index_lock_process_view_unknown"),
-            ("git_dir_env", "repoint", "index_lock_process_view_unknown"),
-            ("git_dir_env", "unrelated", None),
-        )
-        for idx, (mode, action, expected_err) in enumerate(p1_explicit_cases):
-            with self.subTest(f"p1_symlink_gitfile_{mode}_{action}"):
-                repo_o = self.root / f"p1-o-{idx}"
-                sub = repo_o / "sub"
-                sub.mkdir(parents=True)
-                self.fixture._git(repo_o, "init", "-q", "-b", "main")
-                (repo_o / "gitfile").write_text("gitdir: .git\n", encoding="utf-8")
-                ptr = sub / "ptr"
-                ptr.symlink_to(repo_o / "gitfile")
-                sub_dotgit = sub / ".git"
-                sub_dotgit.symlink_to(unrelated_u_gitdir if action == "unrelated" else gitdir)
-                time.sleep(0.05)
-                cmd = (
-                    ["git", f"--git-dir={ptr}", "update-ref", "--stdin"]
-                    if mode == "git_dir"
-                    else ["git", "update-ref", "--stdin"]
-                )
-                env = None if mode == "git_dir" else dict(os.environ, GIT_DIR=str(ptr))
-                info = self._setup_clean_zero_lock()
-                aged = self._aged_time_ns(info, 4560)
-                prior_lease = dict(self.leases[self.task["id"]])
-                try:
-                    with self._git_update_ref_tx(cmd, cwd="/", env=env) as proc:
-                        if action == "unlink":
-                            sub_dotgit.unlink()
-                        elif action == "repoint":
-                            tmp_sym = sub / "tmp-dotgit"
-                            tmp_sym.symlink_to(repo_o / ".git")
-                            os.replace(tmp_sym, sub_dotgit)
-                        if expected_err is not None:
-                            assert_refused_clean(expected_err, info.st_ino, prior_lease)
-                            assert_live_target_prepare(proc)
-                        else:
-                            assert_recovered_clean()
-                finally:
-                    self.leases[self.task["id"]] = dict(initial_lease)
-                self.assertFalse((gitdir / "HEAD.lock").exists())
-
-        p1_cwd_cases = (
-            ("unlink", "index_lock_process_view_unknown"),
-            ("repoint", "index_lock_process_view_unknown"),
-            ("intact", "index_lock_in_use"),
-            ("unrelated", None),
-        )
-        for idx, (action, expected_err) in enumerate(p1_cwd_cases):
-            with self.subTest(f"p1_symlink_gitfile_cwd_{action}"):
-                repo_o2 = self.root / f"p1-o2-{idx}"
-                sub2 = repo_o2 / "sub"
-                sub2.mkdir(parents=True)
-                self.fixture._git(repo_o2, "init", "-q", "-b", "main")
-                (repo_o2 / "gitfile").write_text("gitdir: link\n", encoding="utf-8")
-                (repo_o2 / "link").symlink_to(repo_o2 / ".git")
-                (sub2 / ".git").symlink_to(repo_o2 / "gitfile")
-                sub2_link = sub2 / "link"
-                sub2_link.symlink_to(unrelated_u_gitdir if action == "unrelated" else gitdir)
-                time.sleep(0.05)
-                info = self._setup_clean_zero_lock()
-                aged = self._aged_time_ns(info, 4560)
-                prior_lease = dict(self.leases[self.task["id"]])
-                try:
-                    with self._git_update_ref_tx(["git", "update-ref", "--stdin"], cwd=sub2) as proc:
-                        if action == "unlink":
-                            sub2_link.unlink()
-                        elif action == "repoint":
-                            tmp_link = sub2 / "tmp-link"
-                            tmp_link.symlink_to(repo_o2 / ".git")
-                            os.replace(tmp_link, sub2_link)
-                        if expected_err is not None:
-                            assert_refused_clean(expected_err, info.st_ino, prior_lease)
-                            assert_live_target_prepare(proc)
-                        else:
-                            assert_recovered_clean()
-                finally:
-                    self.leases[self.task["id"]] = dict(initial_lease)
-                self.assertFalse((gitdir / "HEAD.lock").exists())
-
-        # P2 regressions (PR #9602 @d50ff267): verified unrelated bare roots must
-        # not block unlocked checkouts or recovery, while ambiguous bare+dotgit
-        # roots and target gitdir cwds remain fail-closed.
-        bare_repo = self.root / "unrelated-bare.git"
-        self.fixture._git(self.root, "init", "--bare", "-q", "-b", "main", str(bare_repo))
-        time.sleep(0.05)
-
-        for label, bare_cwd in (
-            ("bare_root", bare_repo),
-            ("bare_refs_subdir", bare_repo / "refs"),
-        ):
-            with self.subTest(f"p2_unrelated_{label}_unlocked_and_recovery"):
-                self.lock.unlink(missing_ok=True)
-                try:
-                    with self._git_update_ref_tx(["git", "update-ref", "--stdin"], cwd=bare_cwd):
-                        self.assertFalse(self.module._worktree_has_live_process(self.workspace))
-                        ok, error, request = self.prepare()
-                        self.assertTrue(ok, error)
-                        self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
-                        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
-                finally:
-                    self.leases[self.task["id"]] = dict(initial_lease)
-
-                info = self._setup_clean_zero_lock()
-                aged = self._aged_time_ns(info, 4560)
-                try:
-                    with self._git_update_ref_tx(["git", "update-ref", "--stdin"], cwd=bare_cwd):
-                        self.assertFalse(self.module._worktree_has_live_process(self.workspace))
-                        assert_recovered_clean()
-                finally:
-                    self.leases[self.task["id"]] = dict(initial_lease)
-
-        with self.subTest("p2_ambiguous_bare_dotgit_unlinked_fails_closed"):
-            ambig_bare = self.root / "ambig-bare.git"
-            self.fixture._git(self.root, "init", "--bare", "-q", "-b", "main", str(ambig_bare))
-            (ambig_bare / ".git").write_bytes(target_ptr_bytes)
-            time.sleep(0.05)
-            info = self._setup_clean_zero_lock()
-            aged = self._aged_time_ns(info, 4560)
-            prior_lease = dict(self.leases[self.task["id"]])
-            with self._git_update_ref_tx(["git", "update-ref", "--stdin"], cwd=ambig_bare) as proc:
-                (ambig_bare / ".git").unlink()
-                self.assertTrue(self.module._worktree_has_live_process(self.workspace))
-                assert_refused_clean("index_lock_process_view_unknown", info.st_ino, prior_lease)
-                assert_live_target_prepare(proc)
-            self.assertFalse((gitdir / "HEAD.lock").exists())
-
-        with self.subTest("p2_target_gitdir_cwd_refused"):
-            info = self._setup_clean_zero_lock()
-            aged = self._aged_time_ns(info, 4560)
-            prior_lease = dict(self.leases[self.task["id"]])
-            with self._git_update_ref_tx(["git", "update-ref", "--stdin"], cwd=gitdir) as proc:
-                self.assertTrue(self.module._worktree_has_live_process(self.workspace))
-                assert_refused_clean("index_lock_in_use", info.st_ino, prior_lease)
-                assert_live_target_prepare(proc)
-            self.assertFalse((gitdir / "HEAD.lock").exists())
 
     def test_stale_zero_index_lock_refuses_live_git_started_during_private_index_status(self):
         real_index_git = self.module._index_git
@@ -4493,18 +3992,18 @@ class ReviewIndexLockTests(unittest.TestCase):
             try:
                 info = self._setup_clean_zero_lock()
                 aged = self._aged_time_ns(info, 4560)
-                with self._git_ref_update_tx(other_ref, parent_sha, self.head):
-                    self.assertTrue(other_lock.exists())
-                    self.assertEqual(other_lock.parent, ref_lock.parent)
-                    with mock.patch.object(self.module.time, "time_ns", return_value=aged):
-                        ok, error, request = self.prepare()
-                    self.assertTrue(ok, error)
-                    self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
-                    self.assertFalse(self.lock.exists())
-                    self.assertEqual(self.index.read_bytes(), self.original)
-                    self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
-                    self.assertTrue(other_lock.exists())
+                other_lock.write_text(f"{self.head}\n", encoding="utf-8")
+                self.assertEqual(other_lock.parent, ref_lock.parent)
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                    ok, error, request = self.prepare()
+                self.assertTrue(ok, error)
+                self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+                self.assertFalse(self.lock.exists())
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+                self.assertTrue(other_lock.exists())
             finally:
+                other_lock.unlink(missing_ok=True)
                 self.fixture._git(self.repo, "update-ref", "-d", other_ref)
                 self.leases[self.task["id"]] = dict(initial_lease)
 
@@ -4652,19 +4151,18 @@ class ReviewIndexLockTests(unittest.TestCase):
             aged = self._aged_time_ns(info, 4560)
             main_probe_lock = common_dir / "refs/worktree/probe.lock"
             try:
-                with self._git_repo_update_ref_prepare(
-                    [f"create refs/worktree/probe {self.head}"],
-                ):
-                    self.assertTrue(main_probe_lock.exists())
-                    with mock.patch.object(self.module.time, "time_ns", return_value=aged):
-                        ok, error, request = self.prepare()
-                    self.assertTrue(ok, error)
-                    self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
-                    self.assertFalse(self.lock.exists())
-                    self.assertEqual(self.index.read_bytes(), self.original)
-                    self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
-                    self.assertTrue(main_probe_lock.exists())
+                main_probe_lock.parent.mkdir(parents=True, exist_ok=True)
+                main_probe_lock.write_text(f"{self.head}\n", encoding="utf-8")
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                    ok, error, request = self.prepare()
+                self.assertTrue(ok, error)
+                self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+                self.assertFalse(self.lock.exists())
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+                self.assertTrue(main_probe_lock.exists())
             finally:
+                main_probe_lock.unlink(missing_ok=True)
                 self.leases[self.task["id"]] = dict(initial_lease)
 
         with self.subTest("sibling_worktree_private_ref_control"):
@@ -4678,21 +4176,20 @@ class ReviewIndexLockTests(unittest.TestCase):
                     self.fixture._git(sibling_path, "rev-parse", "--absolute-git-dir")
                 )
                 sibling_probe_lock = sibling_gitdir / "refs/worktree/probe.lock"
+                sibling_probe_lock.parent.mkdir(parents=True, exist_ok=True)
+                sibling_probe_lock.write_text(f"{self.head}\n", encoding="utf-8")
                 info = self._setup_clean_zero_lock()
                 aged = self._aged_time_ns(info, 4560)
-                with self._git_repo_update_ref_prepare(
-                    [f"create worktrees/{sibling_gitdir.name}/refs/worktree/probe {self.head}"],
-                ):
-                    self.assertTrue(sibling_probe_lock.exists())
-                    with mock.patch.object(self.module.time, "time_ns", return_value=aged):
-                        ok, error, request = self.prepare()
-                    self.assertTrue(ok, error)
-                    self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
-                    self.assertFalse(self.lock.exists())
-                    self.assertEqual(self.index.read_bytes(), self.original)
-                    self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
-                    self.assertTrue(sibling_probe_lock.exists())
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                    ok, error, request = self.prepare()
+                self.assertTrue(ok, error)
+                self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+                self.assertFalse(self.lock.exists())
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+                self.assertTrue(sibling_probe_lock.exists())
             finally:
+                sibling_probe_lock.unlink(missing_ok=True)
                 self.leases[self.task["id"]] = dict(initial_lease)
                 self.fixture._git(self.repo, "worktree", "remove", "--force", str(sibling_path))
                 self.fixture._git(self.repo, "branch", "-D", "sibling-probe-branch")
