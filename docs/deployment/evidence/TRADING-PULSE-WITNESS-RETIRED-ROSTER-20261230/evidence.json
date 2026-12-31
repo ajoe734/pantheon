@@ -5,7 +5,7 @@
  "phase": "RC6 WP6.5",
  "recorded_at": "2026-12-30",
  "base_commit": "6e6f14bf978321772c4db385437d90161b025fb7",
- "code_commit": "15478d5cde2d885eaf970299564abf9470e2a5ef",
+ "code_commit": "dfacbefc0107a3bcab4da38b949cddf1ebfd6e04",
  "delivery_state": "open_pr_pending_review",
  "prior_same_source_fix": "none on origin/dev. PERSONA-CASE-FILE-OUTCOMES-NOOP-WRITE-20261125 stopped a producer rewriting trading Personas' updated_at; it does not change how either witness compares reads.",
  "historical_failures": {
@@ -25,7 +25,7 @@
   "claim": "These failures remain failed and unexplained. Nothing here shows they came from a retired binding or list order."
  },
  "change": {
-  "rule": "Both witnesses compare the two registry reads by unique persona_id/id and unique binding id. List order is ignored. Only the top-level updated_at value of a binding with status retired or a retired_at is ignored. Every other field, and field presence, must be equal. A list without one unique identity per object is compared exactly.",
+  "rule": "Both witnesses compare the two registry reads by persona_id/id and binding id. A key must be non-blank text, unique after stripping surrounding space as ambiguous_registry_identity does, and a binding's id claims must agree. List order is then ignored, as is the top-level updated_at value of a binding with status retired or a retired_at. Every other field, and field presence, must be equal. A list without such identities is compared exactly.",
   "order_has_no_meaning_because": "Both witnesses key personas and bindings by identity, reject repeated admitted identities before telemetry reads, and build rows and totals from the first read only.",
   "unchanged": [
    "error code",
@@ -36,21 +36,21 @@
  },
  "verification": {
   "before_fix": "new cases: 6 failed (retired updated_at, bindings reorder, personas reorder, on each witness), 32 refusal cases passed",
+  "base": "6db0b4286321cff02657559b6368c3be36e9b9f5",
+  "code_commit": "dfacbefc0107a3bcab4da38b949cddf1ebfd6e04",
   "witness_suites": {
    "command": "pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py",
-   "result": "1561 passed"
+   "result": "1571 passed, exit 0"
+  },
+  "release_suites": {
+   "command": "pytest -q scripts/test_cross_repo_release_controller.py scripts/test_dev_acceptance_stage.py",
+   "result": "661 passed, exit 0"
   },
   "adjacent_suites": {
-   "command": "pytest -q scripts/test_cross_repo_release_controller.py scripts/test_dev_acceptance_stage.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py",
-   "result": "671 passed (run on the code before merging origin/dev db030ad81d, which touched only the supervisor and its own evidence)"
+   "command": "pytest -q services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/telemetry/test_runtime_summary_projection.py",
+   "result": "158 passed, 60 subtests passed, exit 0"
   },
-  "hosted": "not run; no VM, hosted or external data read, no login",
-  "after_merging_dev": {
-   "base": "6db0b4286321cff02657559b6368c3be36e9b9f5",
-   "recorded_at": "2026-12-31",
-   "command": "pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py scripts/test_cross_repo_release_controller.py scripts/test_dev_acceptance_stage.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/telemetry/test_runtime_summary_projection.py",
-   "result": "2380 passed, 60 subtests passed, exit 0"
-  }
+  "hosted": "not run; no VM, hosted or external data read, no login"
  },
  "pending_formal_acceptance": [
   "zh-TW/1440",
@@ -63,5 +63,13 @@
   "added_reads": 0,
   "retained_data": 0
  },
- "manifest_sync_required": false
+ "manifest_sync_required": false,
+ "review_followup": {
+  "reviewed_head": "fb94d175f555c7f0f3c10e5b92983c20d973cf72",
+  "findings": [
+   "A retired binding id equal to an effective id after stripping let a changed retired updated_at pass both witnesses.",
+   "A list or object persona_id on the closing read raised TypeError instead of roster_changed_during_read."
+  ],
+  "before_fix": "new cases on both witnesses: 8 failed, 33 selected cases passed (exact duplicate ids were already refused)"
+ }
 }
