@@ -4548,3 +4548,504 @@ def test_readme_intake_script_stores_the_history_and_a_resent_bundle_once(ingest
     exec(compile(script, "README.md", "exec"), {})
     assert "completed 2026-12-25T03:00:00Z#backfill-2024-11-12" in capsys.readouterr().out
     assert _flow_partitions(store) == first
+
+
+# Offline MI_INDEX replay. Generate one bundle at a time from the recorded tables,
+# so a 3,660-day measurement does not include an in-memory archive of 208,620 rows.
+_BREADTH = "tw_market_breadth_daily"
+_MI = _REGIME_SOURCES[0]
+_REPORT_DAY = "2026-11-10"
+
+
+def _mi_template(*, correction=False):
+    fixture = Path(__file__).resolve().parents[3] / "deploy/collector/tests/fixtures/twse_mi_index_full_20261110.json"
+    tables = json.loads(fixture.read_bytes())["tables"]
+    index = next(t for t in tables if t["title"].endswith("價格指數(臺灣證券交易所)"))
+    breadth = next(t for t in tables if t["title"] == "漲跌證券數合計")
+    if correction:
+        # Recompute raw, item and bundle digests for a changed report.
+        value = breadth["data"][0][1]
+        breadth["data"][0][1] = "10,251(" + value.split("(", 1)[1]
+    rows, items, raw = [], [], {}
+    url = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=20261110&type=ALLBUT0999&response=json"
+
+    def add(item_id, dataset, table, data, **values):
+        source = {"fields": table["fields"], "data": data, "title": table["title"]}
+        body = json.dumps(source, ensure_ascii=False).encode()
+        sha = hashlib.sha256(body).hexdigest()
+        path = f"raw/{sha}.json"
+        raw[path] = body
+        items.append(dict(item_id=item_id, url=url, http_status=200, content_sha256=sha, raw_path=path, bytes=len(body)))
+        rows.append(dict(id=item_id, url=url, dataset=dataset, exchange="TWSE", source_dataset="MI_INDEX",
+                         trade_date=_REPORT_DAY, published_at=_REPORT_DAY + "T06:30:00Z", fetched_at="CAPTURE",
+                         text=f"TWSE MI_INDEX {values.get('index_name', 'market breadth')} {_REPORT_DAY}",
+                         lang="zh-TW", hashed_author=None, metrics={}, raw_values=source, **values))
+
+    for line in index["data"]:
+        name, close, sign, points, percent, _ = line
+        add(f"twse-index-{_REPORT_DAY}-{name}", "tw_index_daily", index, [line], index_name=name,
+            close=float(close.replace(",", "")), change_points=float(points.replace(",", "")) * (-1 if ">-" in sign else 1),
+            change_percent=float(percent))
+    groups = {}
+    for i, group in enumerate(("whole_market", "stocks"), 1):
+        up, down, flat, idle, other = [r[i].replace(",", "") for r in breadth["data"]]
+        adv, limit_up = map(int, up[:-1].split("("))
+        dec, limit_down = map(int, down[:-1].split("("))
+        groups[group] = dict(advancers=adv, limit_up=limit_up, decliners=dec, limit_down=limit_down,
+                             unchanged=int(flat), untraded=int(idle), no_comparison=int(other))
+    add(f"twse-breadth-{_REPORT_DAY}", _BREADTH, breadth, breadth["data"], **groups)
+    assert len(rows) == 57
+    return rows, items, raw
+
+
+class _MiReplay(BundleTransport):
+    def __init__(self, days, *, daily=(), defect=None, correction=False,
+                 start=datetime(2026, 12, 30, 7, tzinfo=timezone.utc)):
+        rows, items, self.raw = _mi_template(correction=correction)
+        if defect == "missing":
+            rows.pop()
+            items.pop()
+        elif defect == "missing-index":
+            rows, items = rows[-1:], items[-1:]
+        elif defect == "partial":
+            rows.clear()
+            items.clear()
+        elif defect:
+            rows[-1]["whole_market"]["advancers"] = defect
+        status = "partial" if defect == "partial" else "complete"
+        manifest = dict(schema_version="collector_bundle.v1", source_id=_MI, run_id="RUN_ID",
+                        collector_version="1.0.0", started_at="CAPTURE", finished_at="CAPTURE",
+                        fetch_policy_hash="a" * 64, robots_decision="allowed", terms_ref="https://www.twse.com.tw/",
+                        attribution="TWSE", items=items, status=status,
+                        bundle_sha256=compute_bundle_sha256([i["content_sha256"] for i in items]))
+        if status == "partial":
+            manifest["reason"] = "parse_failed: MI_INDEX: invalid integer count '--'"
+        self.template = {"manifest.json": json.dumps(manifest, ensure_ascii=False).encode(),
+                         "items.jsonl": b"".join((json.dumps(r, ensure_ascii=False) + "\n").encode() for r in rows)}
+        self.overrides = {}
+        self.entries = {}
+        for i, day in enumerate(days):
+            stamp = start + timedelta(seconds=i * 5)
+            run = ("close-" if day in daily else "backfill-") + day
+            self.entries[run] = dict(source_id=_MI, run_id=run, date=stamp.date().isoformat(), status=status,
+                                     finished_at=stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                     bundle_sha256=manifest["bundle_sha256"])
+
+    def mark_partial(self, run, *, reason=None, nonempty=False):
+        template = self.template if nonempty else _MiReplay([], defect="partial").template
+        manifest = json.loads(template["manifest.json"])
+        manifest["status"] = "partial"
+        if reason:
+            manifest["reason"] = reason
+        self.entries[run].update(status="partial", bundle_sha256=manifest["bundle_sha256"])
+        self.overrides[run] = {**template, "manifest.json": json.dumps(manifest, ensure_ascii=False).encode()}
+
+    def read(self, relative_path, *, max_bytes):
+        if relative_path == "bundles/index.json":
+            data = json.dumps({"bundles": list(self.entries.values())}).encode()
+        elif relative_path == "status.json":
+            last = next(reversed(self.entries.values()))
+            data = json.dumps({"sources": {_MI: dict(status=last["status"], last_run_id=last["run_id"],
+                                                       last_run_at=last["finished_at"], cadence_seconds=86400)}}).encode()
+        else:
+            _, source, folder, run, name = relative_path.split("/", 4)
+            assert source == _MI and folder == self.entries[run]["date"]
+            day = run[-10:]
+            if name in self.raw:
+                data = self.raw[name]
+            else:
+                data = (self.overrides.get(run, self.template)[name].replace(_REPORT_DAY.encode(), day.encode())
+                        .replace(b"date=20261110", b"date=" + day.replace("-", "").encode())
+                        .replace(b"RUN_ID", run.encode()).replace(b"CAPTURE", self.entries[run]["finished_at"].encode()))
+        assert len(data) <= max_bytes
+        return data
+
+
+def _mi_adapter(root, transport):
+    return CollectorBundleAdapter(connector_id=_MI, source_id=_MI, source_type="market", dataset="tw_index_daily",
+                                  transport=transport, raw_root=str(root), attribution_required=True)
+
+
+def _mi_intake(adapter, writer, cursor=None, run="intake"):
+    from types import SimpleNamespace
+    from services.source_ingestion.connectors.collector_bundle import deferred_collector_acknowledgement
+
+    with deferred_collector_acknowledgement():
+        pull = adapter.pull(cursor=cursor, trace_id="mi-replay")
+    assert pull.delivery is not None
+    pull.delivery.validate(pull.records)
+    receipt = writer.write_run(result=SimpleNamespace(records=pull.records, run=SimpleNamespace(ingest_run_id=run)),
+                               connector=adapter.connector()).to_dict()
+    pull.delivery.acknowledge()
+    return pull, receipt
+
+
+def test_mi_daily_index_bytes_match_995c15d752(tmp_path, monkeypatch):
+    from services.source_ingestion import connectors
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 31, 0, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(connectors.collector_bundle, "datetime", Frozen)
+    adapter = _mi_adapter(tmp_path, _MiReplay([_REPORT_DAY], daily=[_REPORT_DAY]))
+    pull, _ = _mi_intake(adapter, MarketDataStorageWriter(tmp_path))
+    assert len(pull.records) == 57
+    index = (tmp_path / "normalized/tw_index_daily/date=2026-11-10/intake.jsonl").read_bytes()
+    assert len(index.splitlines()) == 56
+    assert hashlib.sha256(index).hexdigest() == "d7c09f2dc98edd723c42365bba4ea32c25ed2b2f92dd5d96bf486464edc90033"
+    assert (tmp_path / "normalized" / _BREADTH / "date=2026-11-10/intake.jsonl").is_file()
+
+
+def _run_real_mi_bundle(
+    tmp_path: Path,
+    replacements: list[list[str]] = (),
+    *,
+    aliases: dict[str, str] | None = None,
+    fixed_manifest: bool = False,
+):
+    import sys
+
+    repo = Path(__file__).resolve().parents[3]
+    fixture_bytes = (repo / "deploy/collector/tests/fixtures/twse_mi_index_full_20261110.json").read_bytes()
+    if replacements:
+        payload = json.loads(fixture_bytes)
+        alias_map = aliases or {}
+        by_slot = {alias_map.get(row[0], row[0]): list(row) for row in replacements}
+        found = set()
+        for idx, row in enumerate(payload["tables"][0]["data"]):
+            if row[0] in by_slot:
+                payload["tables"][0]["data"][idx] = by_slot[row[0]]
+                found.add(row[0])
+        assert found == set(by_slot), f"missing rows in fixture: {set(by_slot) - found}"
+        fixture_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    sys.path.insert(0, str(repo / "deploy/collector"))
+    try:
+        from collector_stack.config import DEFAULT_POLICY_PATH, load_collector_config
+        from collector_stack.fetchers import FixtureTransport
+        from collector_stack.privacy import AuthorHasher
+        from collector_stack.runner import CollectorRunner
+        from collector_stack.spiders import TwseIndexBreadthSpider
+    finally:
+        sys.path.remove(str(repo / "deploy/collector"))
+
+    transport = FixtureTransport({TwseIndexBreadthSpider.build_date_url(_REPORT_DAY): fixture_bytes})
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    salt = tmp_path / "salt"
+    salt.write_bytes(b"baseline-digest-salt-0123456789abcdef-0123456789")
+    root = tmp_path / "collector_root"
+    runner = CollectorRunner(
+        load_collector_config(DEFAULT_POLICY_PATH, env={}),
+        root_dir=root,
+        hasher=AuthorHasher.from_file(salt),
+        transport=transport,
+    )
+    outcome = runner.run_source(
+        _MI,
+        run_id="close-2026-11-10",
+        started_at="2026-12-30T07:00:00Z",
+        finished_at="2026-12-30T07:00:00Z",
+        collect_kwargs={"dates": [_REPORT_DAY]},
+    )
+    assert outcome.status == "complete"
+    files = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    if fixed_manifest:
+        mkey = next(k for k in files if k.endswith("/manifest.json"))
+        manifest = json.loads(files[mkey])
+        manifest["fetch_policy_hash"] = "a" * 64
+        manifest["attribution"] = "TWSE"
+        manifest["terms_ref"] = "https://www.twse.com.tw/"
+        files[mkey] = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+        files["bundles/index.json"] = json.dumps(json.loads(files["bundles/index.json"])).encode("utf-8")
+    return outcome, files
+
+
+def test_mi_index_dash_change_bundle_ingests_stores_and_yields_catalogue_observations(tmp_path, monkeypatch):
+    from services.source_ingestion import feature_catalogue as fc
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    class _MemTransport(BundleTransport):
+        def __init__(self, files):
+            self.files = files
+
+        def read(self, relative_path: str, *, max_bytes: int) -> bytes:
+            data = self.files[relative_path]
+            assert len(data) <= max_bytes
+            return data
+
+    real_rows = [
+        ["運動休閒類指數", "99.44", "", "--", "--", ""],
+        ["通信網路類指數", "125.53", " ", "--", "--", ""],
+        ["臺灣50指數", "6,393.45", "<p style ='color:red'>+</p>", "0.28", "--", ""],
+        ["航運類指數", "208.87", "<p style ='color:green'>-</p>", "0.01", "--", ""],
+    ]
+
+    triple_dash_rows = [
+        ["未含金融電子股指數", "10,554.55", "<p style ='color:green'>-</p>", "0.07", "---", ""],
+        ["臺灣高股息指數", "6,288.84", "<p style ='color:green'>-</p>", "0.15", "---", ""],
+        ["運動休閒類指數", "99.44", "", "---", "---", ""],
+    ]
+
+    for case, extra_rows, aliases in (
+        ("real_four", real_rows, None),
+        ("real_triple_dash", triple_dash_rows, {"未含金融電子股指數": "未含金融電子指數"}),
+        ("taiex_unchanged", [["發行量加權股價指數", "21,000.00", "", "--", "--", ""]], None),
+        ("taiex_tiny_negative", [["發行量加權股價指數", "21,000.01", "<p style ='color:green'>-</p>", "0.01", "--", ""]], None),
+    ):
+        case_dir = tmp_path / case
+        _, files = _run_real_mi_bundle(case_dir / "collector", extra_rows, aliases=aliases)
+        store = case_dir / "store"
+        adapter = _mi_adapter(store, _MemTransport(files))
+        pull, _ = _mi_intake(adapter, MarketDataStorageWriter(store))
+        assert len(pull.records) == 57
+
+        norm_path = store / "normalized/tw_index_daily/date=2026-11-10/intake.jsonl"
+        assert norm_path.is_file()
+        assert (store / "normalized" / _BREADTH / "date=2026-11-10/intake.jsonl").is_file()
+        stored_lines = [json.loads(line) for line in norm_path.read_text(encoding="utf-8").splitlines()]
+        assert len(stored_lines) == 56
+        by_name = {rec["metadata"]["normalized_row"]["index_name"]: rec for rec in stored_lines}
+
+        obs: list[dict] = []
+        for rec in stored_lines:
+            row_with_times = {
+                **rec["metadata"]["normalized_row"],
+                "available_time": rec["metadata"]["available_time"],
+                "ingest_time": rec["metadata"]["ingest_time"],
+            }
+            obs.extend(fc.observations_from_row("tw_index_daily", row_with_times))
+
+        decision = "2026-12-31T23:59:59Z"
+
+        def obs_map(entity: str) -> dict[str, float]:
+            return {
+                field: fc.read_feature_series(obs, "tw_index_daily", field, decision_time=decision, entity=entity)[0]["value"]
+                for field in ("close", "change_points", "change_percent")
+                if fc.read_feature_series(obs, "tw_index_daily", field, decision_time=decision, entity=entity)
+            }
+
+        if case == "real_four":
+            for name, close_val in (("運動休閒類指數", 99.44), ("通信網路類指數", 125.53)):
+                rec = by_name[name]
+                norm = rec["metadata"]["normalized_row"]
+                assert norm["close"] == close_val
+                assert "change_points" not in norm and "change_percent" not in norm
+                assert "change_points" not in rec["metadata"] and "change_percent" not in rec["metadata"]
+                assert obs_map(name) == {"close": close_val}
+            for name, close_val, pts_val in (("臺灣50指數", 6393.45, 0.28), ("航運類指數", 208.87, -0.01)):
+                rec = by_name[name]
+                norm = rec["metadata"]["normalized_row"]
+                assert norm["close"] == close_val and norm["change_points"] == pts_val
+                assert "change_percent" not in norm and "change_percent" not in rec["metadata"]
+                assert obs_map(name) == {"close": close_val, "change_points": pts_val}
+            assert obs_map("食品類指數") == {"close": 1863.4, "change_points": -20.37, "change_percent": -1.08}
+        elif case == "real_triple_dash":
+            for name, close_val, pts_val in (
+                ("未含金融電子股指數", 10554.55, -0.07),
+                ("臺灣高股息指數", 6288.84, -0.15),
+            ):
+                rec = by_name[name]
+                norm = rec["metadata"]["normalized_row"]
+                assert norm["close"] == close_val and norm["change_points"] == pts_val
+                assert "change_percent" not in norm and "change_percent" not in rec["metadata"]
+                assert obs_map(name) == {"close": close_val, "change_points": pts_val}
+            rec = by_name["運動休閒類指數"]
+            norm = rec["metadata"]["normalized_row"]
+            assert norm["close"] == 99.44
+            assert "change_points" not in norm and "change_percent" not in norm
+            assert "change_points" not in rec["metadata"] and "change_percent" not in rec["metadata"]
+            assert obs_map("運動休閒類指數") == {"close": 99.44}
+        elif case == "taiex_unchanged":
+            norm = by_name["發行量加權股價指數"]["metadata"]["normalized_row"]
+            assert norm["close"] == 21000.0
+            assert "change_points" not in norm and "change_percent" not in norm
+            assert obs_map("發行量加權股價指數") == {"close": 21000.0}
+        else:
+            norm = by_name["發行量加權股價指數"]["metadata"]["normalized_row"]
+            assert norm["close"] == 21000.01 and norm["change_points"] == -0.01
+            assert "change_percent" not in norm
+            assert obs_map("發行量加權股價指數") == {"close": 21000.01, "change_points": -0.01}
+
+
+def test_mi_scheduled_bundle_without_dash_matches_d7c31611fd_bytes(tmp_path, monkeypatch):
+    from services.source_ingestion import connectors
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    class _MemTransport(BundleTransport):
+        def __init__(self, files):
+            self.files = files
+
+        def read(self, relative_path: str, *, max_bytes: int) -> bytes:
+            data = self.files[relative_path]
+            assert len(data) <= max_bytes
+            return data
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 31, 0, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(connectors.collector_bundle, "datetime", Frozen)
+
+    # Fixed manifest fields matching _MiReplay at d7c31611fd
+    outcome_fixed, files_fixed = _run_real_mi_bundle(tmp_path / "fixed", fixed_manifest=True)
+    index_lines = [l for l in outcome_fixed.bundle.items_path.read_bytes().splitlines(keepends=True)
+                   if json.loads(l)["dataset"] == "tw_index_daily"]
+    assert hashlib.sha256(b"".join(index_lines)).hexdigest() == (
+        "107316404becf936211638ed75987bd330bfd907e6ca4e3740114295a84eaf4a"
+    )
+    store_fixed = tmp_path / "store_fixed"
+    _mi_intake(_mi_adapter(store_fixed, _MemTransport(files_fixed)), MarketDataStorageWriter(store_fixed))
+    norm_fixed = (store_fixed / "normalized/tw_index_daily/date=2026-11-10/intake.jsonl").read_bytes()
+    assert len(norm_fixed.splitlines()) == 56
+    assert hashlib.sha256(norm_fixed).hexdigest() == (
+        "d7c09f2dc98edd723c42365bba4ea32c25ed2b2f92dd5d96bf486464edc90033"
+    )
+
+
+@pytest.mark.parametrize("mode", ["dual", "run_files", "keyed_only"])
+def test_mi_backfill_provenance_no_raw_or_run_files_and_no_rewrite(tmp_path, monkeypatch, mode):
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", mode)
+    day = "2012-01-02"
+    transport = _MiReplay([day])
+    adapter = _mi_adapter(tmp_path, transport)
+    writer = MarketDataStorageWriter(tmp_path)
+    pull, receipt = _mi_intake(adapter, writer)
+    assert pull.complete and len(pull.records) == 1
+    assert receipt["summary"]["skipped_index_rows"] == 56
+    assert receipt["raw_refs"] == receipt["normalized_refs"] == receipt["feature_refs"] == []
+    assert receipt["keyed_receipts"][0]["status"] == "written"
+    store = keyed_dataset_store(tmp_path, _BREADTH)
+    assert store.verify_partition(day)["verified"]
+    meta = store.records(day)[0]["metadata"]
+    assert meta["normalized_row"]["whole_market_advancers"] == 10250
+    assert meta["available_time"] == meta["pit"]["available_time"] == day + "T06:30:00Z"
+    assert meta["collector_capture_time"] == "2026-12-30T07:00:00Z"
+    assert "raw_uri" not in meta and "MI_INDEX?date=20120102" in meta["source_uri"]
+    assert meta["collector"]["run_id"] == "backfill-" + day
+    assert meta["collector"]["bundle_sha256"] == transport.entries["backfill-" + day]["bundle_sha256"]
+    assert meta["content_hash"] == "sha256:" + _mi_template()[1][-1]["content_sha256"]
+
+    def snapshot():
+        return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in tmp_path.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    assert len(before) == 3 and all(store.base in p.parents for p in before)
+    _, repeat = _mi_intake(adapter, writer, run="repeat")
+    assert repeat["keyed_receipts"][0]["status"] == "unchanged"
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("defect,reason", [("missing", "breadth table"), ("missing-index", "index table"),
+                                           ("--", "whole_market.advancers"),
+                                           (-1, "whole_market.advancers"), ("partial", "parse_failed")])
+def test_mi_refuses_bad_date_without_filling(tmp_path, defect, reason):
+    pull = _mi_adapter(tmp_path, _MiReplay(["2012-01-02"], defect=defect)).pull()
+    assert not pull.records and not list(tmp_path.rglob("*"))
+    rejection, = pull.observed["rejected_items"]
+    assert rejection["trade_date"] == "2012-01-02" and reason in rejection["reason"]
+    assert pull.complete and pull.next_cursor == rejection["cursor"]
+    assert not pull.no_new_data
+
+
+def test_mi_partial_backfill_does_not_strand_history_daily_or_retry(tmp_path):
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    days = ["2012-01-02", "2012-01-03", "2012-01-04", "2012-01-05", "2026-12-30"]
+    first, bad, third, fourth, daily = days
+    transport = _MiReplay(days, daily=[daily])
+    transport.mark_partial("backfill-" + bad)
+    writer = MarketDataStorageWriter(tmp_path)
+    store = keyed_dataset_store(tmp_path, _BREADTH)
+    pull, receipt = _mi_intake(_mi_adapter(tmp_path, transport), writer)
+    assert store.partitions() == [first, third, fourth, daily]
+    assert pull.complete and pull.next_cursor.endswith("#close-" + daily)
+    assert receipt["summary"]["skipped_index_rows"] == 3 * 56
+    index = tmp_path / "normalized/tw_index_daily" / f"date={daily}/intake.jsonl"
+    assert len(index.read_bytes().splitlines()) == 56
+    rejection, = pull.observed["rejected_items"]
+    assert rejection["trade_date"] == bad and "parse_failed" in rejection["reason"] and "--" in rejection["reason"]
+
+    retry = _MiReplay([bad], start=datetime(2026, 12, 31, 7, tzinfo=timezone.utc))
+    repaired, _ = _mi_intake(_mi_adapter(tmp_path, retry), writer, pull.next_cursor, "retry")
+    assert repaired.complete and len(repaired.records) == 1
+    assert store.partitions() == days and store.verify_partition(bad)["verified"]
+
+
+@pytest.mark.parametrize("prefix,reason,nonempty", [
+    ("close-", "parse_failed", False), ("backfill-", "fetch_failed", False),
+    ("backfill-", "parse_failed", True), ("backfill-", "parse_zero", False),
+])
+def test_mi_other_partials_still_block(tmp_path, prefix, reason, nonempty):
+    day = "2026-12-29"
+    transport = _MiReplay([day, "2026-12-30"], daily=[day] if prefix == "close-" else [])
+    transport.mark_partial(prefix + day, reason=reason, nonempty=nonempty)
+    pull = _mi_adapter(tmp_path, transport).pull()
+    assert not pull.records and not pull.complete
+    assert pull.next_cursor.endswith(f"#{prefix}{day}|items=0")
+
+
+def measure_mi_history(root):
+    """Offline Linux benchmark in a fresh process. Use a new empty scratch directory."""
+    import resource
+    import time
+    from services.source_ingestion.controller_worker import next_tick_sleep_seconds
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    start = datetime(2012, 1, 2)
+    weekdays = [(start + timedelta(days=i)).date().isoformat() for i in range((datetime(2026, 12, 30) - start).days)
+                if (start + timedelta(days=i)).weekday() < 5]
+    days = [weekdays[i * len(weekdays) // 3660] for i in range(3660)]
+    daily = "2026-12-30"
+    transport = _MiReplay([*days[:1830], daily, *days[1830:]], daily=[daily])
+    # Publish the second half and the daily panel while the first half is still queued.
+    full = transport.entries
+    transport.entries = dict(list(full.items())[:1830])
+    adapter = _mi_adapter(root, transport)
+    writer = MarketDataStorageWriter(root)
+    store = keyed_dataset_store(root, _BREADTH)
+    cursor = daily_run = None
+    started = time.monotonic()
+    sizes, skipped, pause, latency = [], 0, 0, None
+    for run in range(1, 100):
+        if run == 2:
+            arrival = time.monotonic()
+            transport.entries = full
+        pull, receipt = _mi_intake(adapter, writer, cursor, f"pull-{run}")
+        assert not pull.observed.get("rejected_items") and pull.next_cursor != cursor
+        cursor = pull.next_cursor
+        skipped += receipt["summary"].get("skipped_index_rows", 0)
+        sizes.append(len(pull.records))
+        if latency is None and store.read_manifest(daily):
+            assert list((root / "normalized/tw_index_daily" / f"date={daily}").glob("*.jsonl"))
+            latency = time.monotonic() - arrival + pause
+            daily_run = run
+        if pull.complete:
+            break
+        assert pull.observed["continuation_pending"]
+        pause += next_tick_sleep_seconds(tick=run, startup_missed_ticks=0, interval_seconds=86400,
+                                         continuation_pending=True)
+    elapsed = time.monotonic() - started
+    # Check queue progress deterministically. Compare the measured latency
+    # against the daily schedule in the evidence run outside the test suite.
+    assert pull.complete and skipped == 3660 * 56
+    assert daily_run == 4 and daily_run < run
+    assert store.partitions() == sorted([*days, daily])
+    assert not list((root / "raw").rglob("*backfill*"))
+    for tree in ("normalized/tw_index_daily", "normalized/tw_market_breadth_daily"):
+        assert [p.name for p in (root / tree).iterdir()] == [f"date={daily}"]
+    files = [p for p in store.base.rglob("*") if p.is_file() and f"date={daily}" not in p.parts
+             and p.name != f"date={daily}.json"]
+    assert len(files) == 7321
+    print(json.dumps(dict(history_files=len(files), history_bytes=sum(p.stat().st_size for p in files),
+                          intake_runs=run, records_per_run=sizes, skipped_index_rows=skipped, wall_seconds=elapsed,
+                          peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                          daily_run=daily_run, daily_latency_with_controller_pauses_seconds=latency)))

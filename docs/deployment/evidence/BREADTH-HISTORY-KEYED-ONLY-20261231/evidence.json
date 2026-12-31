@@ -1,0 +1,191 @@
+{
+  "task_id": "BREADTH-HISTORY-KEYED-ONLY-20261231",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "register_class": "RC2 market data",
+  "evidence_type": "functional",
+  "scope": "Local replay and tests only. No VM, SSH, collector invocation, exchange requests, historical intake on hosted, deployment or hosted acceptance. The statistics below describe generated records and do not establish exchange coverage, model approval or trading performance.",
+  "prerequisites": [
+    "REGIME-EVALUATE-REREADS-HISTORY-20261231 (#9616)",
+    "BREADTH-HISTORY-KEYED-ONLY-20261231-DEV (#9617)"
+  ],
+  "rollout": "The dispatch brief reports 26 keyed dates and 27 normalized dates. 2026-11-13 is normalized-only. With keyed-only reads that session is absent until the separately authorized historical intake covers it again. Fetching the pages and admitting them on hosted require a separate operator decision. TAIEX remains at normalized/tw_index_daily by default.",
+  "acceptance": {
+    "backfill": "test_mi_backfill_provenance_no_raw_or_run_files_and_no_rewrite checks all three write modes. For a verified backfill-2012-01-02 report the writer stores one breadth row and reports 56 skipped index rows. The only files are the gzip, manifest and shared lock. No raw pointer or invented index, normalized or feature output. A repeated delivery leaves contents and mtimes unchanged.",
+    "daily": "test_mi_daily_index_bytes_match_995c15d752 freezes the adapter clock and hashes the entire 56-line normalized index file. Loaded daily_bars_store, market_data_storage and connectors.collector_bundle from git show 995c15d752527910e0cdacc39667b0b537fbe19b in a separate process and ran the same digest test. Both produced SHA-256 d7c09f2dc98edd723c42365bba4ea32c25ed2b2f92dd5d96bf486464edc90033. The daily breadth run file remains in the default dual mode.",
+    "point_in_time": "The historical report follows MI_INDEX at 14:30 Taipei (06:30 UTC) on the trade date. Verified metadata keeps collector_capture_time separately, source_uri, content_hash with SHA-256, collector run_id, bundle_sha256 and manifest_sha256. Scheduled breadth retains capture availability.",
+    "reader": "test_mi_overlap_revision_and_registry_cache seeds 26 keyed dates and overlaps all 26 with history plus 2012-01-02 and 2026-11-13. Only 28 observation sets (14 fields each) are read despite invalid normalized input. Second scan opens zero parts. A later 10250 to 10251 correction opens one part and preserves the earlier publication. Replaying history opens zero parts and keeps both versions. Uncached and cached readers follow only committed manifests.",
+    "validation": "test_mi_refuses_bad_date_without_filling verifies that missing tables, negative counts, -- and an empty producer parse failure each yield one dated rejection, no records and no files. This source’s exact backfill-D bypasses the usual recovery rule only for an empty partial whose reason is parse_failed or starts with parse_failed:. test_mi_other_partials_still_block covers close-D, fetch_failed, parse_zero and nonempty partials.",
+    "scheduled": "test_scheduled_breadth_ack_uses_committed_keyed_boundary exercises controller, local API, pipeline, durable receipt and watermark, then an empty tick. test_breadth_scheduled_proof_and_mixed_receipt_replay verifies 200 backfills plus one scheduled panel, 11200 skipped index rows, bounded journal lines, all 57 daily records reused after reload, no added bundle evidence on replay and no distillation. The existing scheduler still records operational receipts. No new evidence store.",
+    "publisher": "services/source_ingestion/research_store/publish.py lines 53-64 and 170-182 include nested keyed datasets in TW_MARKET_SCOPE. list_datasets on the replay returned keyed/tw_market_breadth_daily.",
+    "retention": "Already present on dev via the prerequisite. KEYED_DATASETS sets retention=None for tw_market_breadth_daily and leaves the 10000-byte gzip limit in place. SD_MARKET_DATA_ONE_WRITE_PER_DAY_2026-11-16.md lines 184 and 342 cover size and training window, pending operator decision. test_keyed_plan_keeps_breadth_training_history_and_expires_community expects zero breadth deletions among 3660 dates beginning 2012-01-02 and only the expired community partition selected (1/3661).",
+    "assertion_changes": "test_datasets_keyed_write now requires keyed for breadth under default and explicit run_files and keeps the previous roots for every other dataset. Registry, persona and research fixtures create the physical breadth directory or write real keyed partitions with market=TW. The registry test removes that one directory before checking absence under the global keyed setting. All existing absence, revision order, PIT, fit and route assertions remain. No tests removed. The refusal test added in this PR originally expected a producer parse failure to hold the cursor. The review correction now requires complete traversal at the rejected cursor, with no_new_data set to false, while retaining the no-record, no-file and reason assertions. This describes queue progress only. The missing date has no data receipt.",
+    "cleanup_reader_assertion": "Branch CI 52985575290 job 164055691648 had one failing case at 84cf110e8ae9. In scripts/test_cleanup_market_run_files.py the dual-write test expected normalized files by default for tw_market_breadth_daily. AC4 requires the keyed partitions even when the daily normalized copy exists because only keyed includes backfill. The test compares exact partition paths under both default and explicit keyed settings. Other datasets keep their prior expectations. AC8 coverage still requires both run files, deletion of exactly those two paths, byte-identical neighbours and keyed parts, and all six keyed records after cleanup.",
+    "partial_recovery": "test_mi_partial_backfill_does_not_strand_history_daily_or_retry reproduced #9624 review on the previous implementation. Only 2012-01-02 was stored. After the fix, the same queue stores Jan 2, 4 and 5, rejects Jan 3 with its -- reason, skips 168 historical index rows and writes all 56 daily indices plus breadth on 2026-12-30. A later complete backfill-2012-01-03 with a new finished_at writes the missing partition. A separate local pull starting at 2026-12-30T07:00:00Z#backfill-2012-01-03|items=0 with bare parse_failed reached #close-2026-12-30 and delivered 59 rows."
+  },
+  "replay": {
+    "method": "measure_mi_history uses deploy/collector/tests/fixtures/twse_mi_index_full_20261110.json to generate 3660 historical bundles, each with 56 indices and one breadth row. Weekdays and capture times are simulated. Real ordered adapter, delivery validation, MarketDataStorageWriter, acknowledgement and cursor. No network, controller HTTP or evidence database time included. A daily panel joins the queue after pull one behind 1830 historical bundles. Latency adds the continuation pauses from next_tick_sleep_seconds to measured time. Count excludes the scheduled date and includes the shared lock. Peak RSS is Linux process high water in KiB.",
+    "command": "python -c 'import sys; from pathlib import Path; from services.source_ingestion.tests.test_collector_bundle_connector import measure_mi_history; measure_mi_history(Path(sys.argv[1]))' \"$(mktemp -d)\"",
+    "reader_cross_check": "On the post-review replay, list_datasets included keyed/tw_market_breadth_daily. Two load_governed_observations calls sharing one NormalizedFileCache returned 51254 identical observations across 3661 dates including the daily report. Cold 4.521 s, warm 0.637 s, 3661 cache entries, zero withheld.",
+    "initial_run": {
+      "history_files": 7321,
+      "history_bytes": 5664960,
+      "intake_runs": 8,
+      "skipped_index_rows": 204960,
+      "wall_seconds": 71.18343088799156,
+      "peak_rss_kib": 145816,
+      "daily_run": 4,
+      "daily_latency_with_controller_pauses_seconds": 31.164296585018747
+    },
+    "latency_check": "The measured daily latency including controller pauses was between 0 and 86400 seconds in each run. The helper asserts deterministic intake order. No clock assertion in test sources.",
+    "pre_review_run": {
+      "history_files": 7321,
+      "history_bytes": 5665412,
+      "intake_runs": 8,
+      "records_per_run": [
+        500,
+        500,
+        500,
+        500,
+        500,
+        500,
+        500,
+        217
+      ],
+      "skipped_index_rows": 204960,
+      "wall_seconds": 82.90373613999691,
+      "peak_rss_kib": 146624,
+      "daily_run": 4,
+      "daily_latency_with_controller_pauses_seconds": 37.68081355700269
+    },
+    "final_run": {
+      "history_files": 7321,
+      "history_bytes": 5666779,
+      "intake_runs": 8,
+      "records_per_run": [
+        500,
+        500,
+        500,
+        500,
+        500,
+        500,
+        500,
+        217
+      ],
+      "skipped_index_rows": 204960,
+      "wall_seconds": 58.11839828197844,
+      "peak_rss_kib": 146060,
+      "daily_run": 4,
+      "daily_latency_with_controller_pauses_seconds": 25.447527465992607
+    },
+    "partial_run": {
+      "method": "Additional local run with the same 3660 days, daily insertion and timing as measure_mi_history. Set transport.mark_partial('backfill-' + days[500]) before pull one. The first pull stopped at days[499], the second passed the empty page and reached days[1000]. Checked all 3659 other dates, the daily partition and its 56 normalized indices. Counts exclude daily storage.",
+      "rejected_items": [
+        {
+          "run_id": "backfill-2014-01-17",
+          "trade_date": "2014-01-17",
+          "reason": "parse_failed: MI_INDEX: invalid integer count '--'"
+        }
+      ],
+      "history_files": 7319,
+      "history_bytes": 5664924,
+      "intake_runs": 8,
+      "records_per_run": [
+        500,
+        500,
+        500,
+        500,
+        500,
+        500,
+        500,
+        216
+      ],
+      "skipped_index_rows": 204904,
+      "wall_seconds": 61.584001044975594,
+      "peak_rss_kib": 147296,
+      "daily_run": 4,
+      "daily_latency_with_controller_pauses_seconds": 26.21670542191714
+    }
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [],
+  "ci_repair": {
+    "failure": "GitHub run 52985575290 job 164055691646 failed on 84cf110e8a. Reproduced on 46981b1d82 in a Python 3.12 venv with requirements.txt and services/source_ingestion/requirements.txt. The Source test imported regime.features at line 4789 and failed with ModuleNotFoundError for numpy. Confirmed both numpy and pandas absent.",
+    "change": "Moved test_mi_overlap_revision_and_registry_cache to services/research/regime/tests/test_features.py, covered by the Run research suite step in .github/workflows/branch-ci.yml. It imports the same Source _MiReplay, _mi_adapter, _mi_intake and _BREADTH. Compared the function AST with 46981b1d82 after excluding imports and normalizing the features alias to F. Every executable statement and assertion matched. No new skip, dependency, workflow or product change.",
+    "source": {
+      "collection": "timeout 210 python -m pytest -q -p no:cacheprovider --confcutdir=services/source_ingestion --import-mode=importlib --collect-only services/source_ingestion/tests services/source_ingestion/test_*.py",
+      "result": "7721 tests collected, including 14 test_mi_ cases in test_collector_bundle_connector.py and zero instances of the moved case. All 14 passed with timeout 100 python -m pytest -q -rs --tb=short services/source_ingestion/tests/test_collector_bundle_connector.py -k test_mi_.",
+      "connector_result": "197 passed including the 14 MI_INDEX cases. One existing skip for the private native RSS pack. Nine deselected locally.",
+      "connector": "timeout 480 python -m pytest -q -p no:cacheprovider --confcutdir=services/source_ingestion --import-mode=importlib -v -rs --tb=short services/source_ingestion/tests/test_collector_bundle_connector.py -k 'not production_pull_of_real_collector_bundles and not status_only_bundle_uses_normal_intake and not newest_price_precedes_recollection and not configured_provider_entry_accepts_status_bundle and not status_capture_keeps_capture_time and not index_rows_take_publication_time and not tpex_flow_history and not tpex_flow_intake and not readme_intake_script'"
+    },
+    "research": {
+      "command": "timeout 180 python -m pytest -v -n 4 --dist=loadfile --tb=short services/research/regime/tests/test_features.py",
+      "result": "30 passed with pytest-xdist 3.6.1. The worker reported PASSED for test_mi_overlap_revision_and_registry_cache.",
+      "minimal_environment": "Another fresh Python 3.12 venv with root requirements, numpy 2.4.6 and pandas 3.0.6, without google or pyarrow. timeout 100 python -m pytest -q --tb=short services/research/regime/tests/test_features.py::test_mi_overlap_revision_and_registry_cache passed."
+    },
+    "limits": "Local verification only. Earlier 120-second connector and 45-second collection attempts timed out and are excluded. Nine cases invoking collector code were excluded locally per the brief. No CI job was rerun or cancelled manually."
+  },
+  "validation": {
+    "environment": "Python 3.12 via scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d. All commands run from checkout root.",
+    "passed": [
+      {
+        "command": "timeout 60 python -m pytest -q -rs --tb=short scripts/test_cleanup_market_run_files.py",
+        "passed": 62
+      },
+      {
+        "command": "export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1; timeout 180 python -m pytest -q --tb=short scripts/test_cleanup_market_run_files.py services/source_ingestion/tests/test_datasets_keyed_write.py",
+        "passed": 141
+      },
+      {
+        "command": "export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1; timeout 240 python -m pytest -q --tb=short --disable-warnings services/source_ingestion/tests/test_collector_{bundle_connector,market_provenance_bound}.py services/source_ingestion/tests/test_datasets_keyed_write.py -k 'test_mi_ or test_breadth_scheduled or scheduled_breadth_ack or regime_rows_fail_closed or tw_market_breadth_daily or every_keyed_dataset_reader or retention_is_declared'",
+        "passed": 23
+      },
+      {
+        "command": "timeout 210 python -m pytest -q --tb=short --disable-warnings services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_market_provenance_bound.py -k 'partial_bundle_resolution or scheduled_taiex or receipt_replay or same_session_overlap or partition_sibling or partial_replay or scheduled_breadth_ack'",
+        "passed": 70
+      },
+      {
+        "command": "timeout 240 python -m pytest -q --tb=short --disable-warnings services/source_ingestion/tests/test_retention.py::test_keyed_plan_keeps_breadth_training_history_and_expires_community services/source_ingestion/tests/test_collector_index_row_event_time.py services/source_ingestion/tests/test_market_data_storage.py",
+        "passed": 52
+      },
+      {
+        "command": "export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1; timeout 320 python -m pytest -q --tb=short --disable-warnings services/research/regime/tests/test_features.py services/registry/regime/tests/test_routes.py services/research/tests/test_regime_research_route.py::test_fit_request_registers_models_through_the_registry_owner services/persona/test_persona_cycle_controller.py::test_daily_cycle_distinguishes_missing_datasets_from_invisible_close_over_real_registry_route",
+        "passed": 53
+      },
+      {
+        "command": "python scripts/check_storage_manifest.py",
+        "result": "408 entries, zero failures"
+      },
+      {
+        "command": "python scripts/check_test_wall_clock.py check",
+        "result": "ok"
+      }
+    ],
+    "limits": "Focused batches overlap. A wider 420-second pytest invocation including all retention tests timed out (exit 124) and is not counted. Three optional PostgreSQL tests skipped without a test DSN. Tests invoking CollectorRunner were excluded per task. No full service-suite claim."
+  },
+  "runtime_budget": {
+    "name": "keyed/tw_market_breadth_daily/date=YYYY-MM-DD/part-g*.jsonl.gz and _manifest/date=YYYY-MM-DD.json",
+    "task": "BREADTH-HISTORY-KEYED-ONLY-20261231",
+    "owner": "market data / source_ingestion",
+    "writer": "MarketDataStorageWriter.write_run via KeyedDatasetStore._write_partition",
+    "register_class": "RC2",
+    "kind": "jsonl",
+    "bound_status": "bounded",
+    "cadence": "Existing collector-tw-twse-index-breadth schedule every 86400 seconds plus one operator-approved backfill if authorized. No new job. Daily index and breadth run files follow the existing write mode.",
+    "count_at_hosted_scale": "3660 dates, one TW row per date, 3660 gzip parts, 3660 manifests and one shared lock. Overlaps reuse the same partitions.",
+    "size": "Two offline MI_INDEX replays measured 5664960 and 5665412 bytes across 7321 files each, about 6 MB. This excludes the separate scheduled panel.",
+    "growth_driver": "One new market date. Corrections retain earlier available_time versions inside the same compressed row.",
+    "growth_per_day": "About 1548 bytes and two files per new trading day at replay density. Identical replay writes zero market data bytes. Backfill creates no raw, normalized or feature run files.",
+    "cap": "10000 compressed bytes per date including revisions, enforced before commit, plus one manifest. At 3660 dates up to 36.6 MB of parts plus manifests. No aggregate date cap.",
+    "cleanup": "Atomic manifest replacement retires obsolete generations. No age expiry (retention_days=None) to protect the 2450-session training minimum, pending operator decision. No deletion of legacy run files.",
+    "readers": [
+      "services/research/regime/features.py",
+      "services/source_ingestion/pipeline.py",
+      "services/source_ingestion/research_store/publish.py"
+    ],
+    "bound_proof": {
+      "file": "services/source_ingestion/daily_bars_store.py",
+      "contains": "retention=None, budget=10_000,"
+    }
+  }
+}
