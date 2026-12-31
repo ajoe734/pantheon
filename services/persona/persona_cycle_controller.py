@@ -1845,7 +1845,11 @@ class RegimeOriginals:
             total -= sizes[day]
 
 
-def http_transport(base_url: str, token: str, tenant: str, *, timeout: float = 20) -> Transport:
+_REGIME_EVALUATE_PATH = "/api/registry/regime/evaluate"
+
+
+def http_transport(base_url: str, token: str, tenant: str, *, timeout: float = 20,
+                   evaluate_timeout: float | None = None) -> Transport:
     def call(method: str, path: str, body: dict | None = None) -> tuple[int, Any]:
         data = json.dumps(body).encode() if body is not None else None
         headers = {"Authorization": f"Bearer {token}", "X-Tenant-Id": tenant}
@@ -1854,9 +1858,12 @@ def http_transport(base_url: str, token: str, tenant: str, *, timeout: float = 2
         if method == "POST":
             # The id this request really carries; a saved evaluate receipt quotes it.
             call.last_request_id = headers["X-Request-Id"] = str(uuid.uuid4())
+        budget = timeout
+        if method == "POST" and path == _REGIME_EVALUATE_PATH and evaluate_timeout is not None:
+            budget = evaluate_timeout
         try:
             with urlopen(Request(base_url.rstrip("/") + path, data=data, headers=headers, method=method),
-                         timeout=timeout) as response:
+                         timeout=budget) as response:
                 return response.status, json.load(response)
         except HTTPError as exc:
             try:
@@ -1869,7 +1876,8 @@ def http_transport(base_url: str, token: str, tenant: str, *, timeout: float = 2
 def transport_from_env(env: Mapping[str, str], tenant: str) -> Transport | None:
     base = next((env[k] for k in ("PANTHEON_REGISTRY_API_URL", "REGISTRY_URL") if env.get(k)), "")
     token = next((env[k] for k in ("PANTHEON_REGISTRY_SERVICE_TOKEN", "PERSONA_REGISTRY_SERVICE_TOKEN") if env.get(k)), "")
-    return http_transport(base, token, tenant) if base and token else None
+    # The first evaluation after a Registry restart must read the full governed history.
+    return http_transport(base, token, tenant, evaluate_timeout=90) if base and token else None
 
 
 def _unavailable(reason: str, session: str, requested: str | None = None) -> dict[str, Any]:
@@ -2063,7 +2071,7 @@ def observe_regime(transport: Transport | None, *, session: str, strategy_ids: S
     requested = session
     try:
         try:
-            status, body = transport("POST", "/api/registry/regime/evaluate",
+            status, body = transport("POST", _REGIME_EVALUATE_PATH,
                                      {"session": requested, "market": MARKET, "latest_complete_session": True})
         except TimeoutError:
             return _unavailable("registry_unavailable:TimeoutError:evaluate", session)
