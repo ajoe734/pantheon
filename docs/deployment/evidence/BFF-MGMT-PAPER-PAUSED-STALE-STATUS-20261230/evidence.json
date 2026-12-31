@@ -8,7 +8,7 @@
   ],
   "reproduced_before_fix": "With the two product files reverted, the new stale-block and marks-gap cases gave 24 failed (20 unfresh-block, 4 superseded-gap) and 19 passed; the two cross-page superseded-gap cases also failed.",
   "verification": [
-    {"head": "9ad1f027b8 (with origin/dev merged)", "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider acceptance/test_trading_pulse_operator.py services/control-plane/bff/tests/test_trading_performance_account_lineage.py services/control-plane/bff/tests/test_bff_pm12_persona_league.py", "result": "1711 passed, exit 0"},
+    {"head": "9ad1f027b8 and b08ff03d92 (each with origin/dev merged)", "command": "$PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider acceptance/test_trading_pulse_operator.py services/control-plane/bff/tests/test_trading_performance_account_lineage.py services/control-plane/bff/tests/test_bff_pm12_persona_league.py", "result": "1711 passed, exit 0"},
     {"head": "b93b7ea83c", "command": "same interpreter: scripts/test_probe_management_cross_page_invariants.py, scripts/test_run_dev_trading_pulse_readonly_qa.py, bff tests test_bff_b3_trading_pulse, test_trading_pulse_*, test_trading_performance_*, test_portfolio_book_flat_exposure, test_strategy_metrics_truth, test_management_read_models_router, test_bff_management_cockpit", "result": "1007 passed, exit 0"},
     {"head": "b93b7ea83c", "command": "same interpreter: services/control-plane/bff/agora/performance/test_performance.py", "result": "81 passed, exit 0"},
     {"head": "b93b7ea83c", "command": "same interpreter: all 11 services/control-plane/bff/tests/test_cockpit_*.py, two batches", "result": "187 passed and 33 passed, exit 0"}
