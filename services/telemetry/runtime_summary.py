@@ -1237,6 +1237,89 @@ def _json_value_equal(left: Any, right: Any) -> bool:
     return left == right
 
 
+def _select_member_book(
+    books: list[dict[str, Any]], binding: Optional[str], order: dict[str, int],
+) -> Optional[dict[str, Any]]:
+    """Resolve one member within the latest carrier, never joining histories."""
+    current = [book for book in books if binding and book.get("binding_id") == binding]
+    if len(current) == 1:
+        return current[0]
+
+    candidates = current or books
+    # Without a unique current book, do not carry a different immutable
+    # artifact or guess which version of a member is in the pool.
+    for field in ("artifact_id", "checksum"):
+        values = {_clean_text(book.get(field)) for book in candidates}
+        if None in values or len(values) != 1:
+            return None
+    if not current:
+        # A retired book can still receive daily marks. Prefer the ledger's
+        # chronological lineage when it covers every candidate. The retired
+        # binding id set, by contrast, is sorted lexically.
+        bindings = [book.get("binding_id") for book in candidates]
+        if not all(_clean_text(value) for value in bindings):
+            return None
+        if all(value in order for value in bindings):
+            newest = max(bindings, key=order.__getitem__)
+            candidates = [book for book in candidates if book["binding_id"] == newest]
+            if len(candidates) == 1:
+                return candidates[0]
+
+    # Within a binding envelope hashes have no chronological order. A
+    # uniquely later observed window is usable, equal marks prove no order.
+    times = []
+    for book in candidates:
+        try:
+            at = _parse_rfc3339(_clean_text(book.get("as_of")))
+        except OverflowError:
+            return None
+        if at is None:
+            return None
+        times.append(at)
+    latest = max(times)
+    winners = [book for book, at in zip(candidates, times) if at == latest]
+    if all(_json_value_equal(book, winners[0]) for book in winners[1:]):
+        return winners[0]
+    return None
+
+
+def _member_book_view(summary: dict[str, Any]) -> dict[str, Any]:
+    """Filter only the returned summary, including pre-existing checkpoints."""
+    books = summary.get("member_virtual_books")
+    if not isinstance(books, list) or len(books) < 2:
+        return summary
+    groups: dict[str, list[int]] = {}
+    for index, book in enumerate(books):
+        if isinstance(book, dict):
+            member = _clean_text(book.get("member_id")) or _clean_text(book.get("artifact_id"))
+            if member:
+                groups.setdefault(member, []).append(index)
+    duplicates = {key: indices for key, indices in groups.items() if len(indices) > 1}
+    if not duplicates:
+        return summary
+
+    binding = summary.get("binding_id") or summary.get("runtime_binding_id")
+    lineage = summary.get("paper_account_lineage_binding_ids")
+    order = {}
+    if (isinstance(lineage, list) and lineage[-1:] == [binding]
+            and all(_clean_text(value) for value in lineage) and len(set(lineage)) == len(lineage)):
+        order = {value: i for i, value in enumerate(lineage)}
+    omit = set()
+    ambiguous = []
+    for member, indices in duplicates.items():
+        selected = _select_member_book([books[i] for i in indices], binding, order)
+        omit.update(i for i in indices if books[i] is not selected)
+        if selected is None:
+            ambiguous.append(member)
+    view = {**summary, "member_virtual_books": [book for i, book in enumerate(books) if i not in omit]}
+    if ambiguous:
+        view["projection_diagnostics"] = {
+            **(summary.get("projection_diagnostics") or {}),
+            "ambiguous_member_virtual_books": sorted(ambiguous),
+        }
+    return view
+
+
 _OPEN_SUMMARY_STORES: weakref.WeakSet[RuntimeSummaryProjectionStore] = weakref.WeakSet()
 
 
@@ -2591,7 +2674,7 @@ class RuntimeSummaryProjectionStore:
             current["health_summary"] = self._health_summary(current)
             self._summaries[summary_key] = current
             self._persist_summary_change(summary_key, prior_summary, current)
-            return _clone_json_value(current)
+            return _clone_json_value(_member_book_view(current))
 
     @staticmethod
     def _book_account_matches(current: dict[str, Any], event: dict[str, Any], stage: str) -> bool:
@@ -2755,7 +2838,7 @@ class RuntimeSummaryProjectionStore:
         current["projection_diagnostics"] = diagnostics
         self._summaries[summary_key] = current
         self._persist_summary_change(summary_key, prior_summary, current)
-        return _clone_json_value(current)
+        return _clone_json_value(_member_book_view(current))
 
     def backfill_missing_trade_episodes(
         self, trade_episode_store: Any, binding_events_reader: Any
@@ -3061,7 +3144,7 @@ class RuntimeSummaryProjectionStore:
         now: Optional[datetime] = None,
         include_pool_equity_history: bool = False,
     ) -> dict[str, Any]:
-        projected = _clone_json_value(_pool_risk_snapshot.served_view(summary))
+        projected = _clone_json_value(_member_book_view(_pool_risk_snapshot.served_view(summary)))
         if include_pool_equity_history:
             # From the unclipped retained rows, never from the served 20.
             history = _pool_risk_snapshot.equity_history(summary)

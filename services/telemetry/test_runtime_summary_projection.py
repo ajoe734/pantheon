@@ -5198,6 +5198,158 @@ def test_fill_rate_submission_cohort_excludes_cross_quarter_fills(tmp_path):
     assert all("paper_fill_simulated" not in event_id for event_id in result["fill_rate_details"]["sources"][0]["event_ids"])
 
 
+class TestMemberBookSummary(unittest.TestCase):
+    runtime = "rt-3b65a843"
+    old = "rb-2a0ee9b30df6470685761d85511e188f"
+    current = "rb-f9387b87d88d452d8a390e6ed976995c"
+    member = "artifact-persona-paper-a81b4fd15944698341aa"
+    capital = "pcb-persona-paper-a81b4fd15944698341aa"
+    tenant = "tenant-default"
+    persona = "persona-a81b4fd15944698341aa"
+
+    def setUp(self):
+        from datetime import timedelta
+        from services.execution.lean_runtime.member_virtual_book import MemberVirtualBooks
+
+        # Reproduce the reported snapshot shape with the runtime formatter.
+        # Fixture prices give the two reported rounded net returns. They are
+        # synthetic, as are the source refs. Only envelope prefixes were supplied.
+        runtime = MemberVirtualBooks()
+        end = datetime(2026, 12, 29, 5, 30, tzinfo=timezone.utc)
+        days = [end - timedelta(days=i) for i in range(60)]
+        sessions = [d for d in days if d.weekday() < 5 and d.day != 25][:36][::-1]
+        for binding, envelope, exposure, change in (
+            (self.old, "39414750fa5e", -0.38, 0.020031245),
+            (self.current, "307fc5109e5d", 1.0, -0.003914768),
+        ):
+            rows = []
+            for i, day in enumerate(sessions):
+                price = 100 * (1 + change) ** max(0, i - 1)
+                rows.append({"event_time": day.isoformat(), "price": price, "open": price,
+                             "source_ref": f"fixture:0050:{day.date()}", "exposure": exposure,
+                             "direction": 1 if exposure > 0 else -1,
+                             "carried": binding == self.old and day.date().isoformat() >= "2026-12-15"})
+            runtime.books[json.dumps([binding, envelope, self.member, "0050.TWSE"])] = {
+                "binding_id": binding, "envelope_checksum": envelope, "member_id": self.member,
+                "artifact_id": self.member, "version": "1.0.0", "virtual_only": False,
+                "checksum": "sha256:ac953240e1e4350c97be1ca712b350c4cb1a307efb857c2dbe75e347ced9e7f1",
+                "symbol": "0050.TWSE", "underlying_count": 1, "observations": rows,
+                "official_open": {"latest_official_bar": "2026-12-29"},
+            }
+        self.before, self.after = runtime.snapshot()
+
+    def snapshot(self, books, *, lineage=None, binding=None, revision=1):
+        event = _book_event([], runtime_id=self.runtime, binding_id=binding or self.current,
+                            tenant_id=self.tenant, capital_pool_id="pool-persona-paper-a81b4fd15944698341aa",
+                            created_at="2026-12-30T23:02:15Z", lineage=lineage, revision=revision)
+        event["persona_capital_binding_id"] = self.capital
+        event["metadata"]["member_virtual_books"] = books
+        if event["binding_id"] == self.current:
+            event["metadata"]["runtime_binding_effective_at"] = "2026-12-15T10:04:48Z"
+        return event
+
+    def test_december_snapshot_reaches_both_readers_once_in_either_order(self):
+        from unittest.mock import patch
+        from services.evolution.auto_consumer_runtime import PoolOwner
+        from services.knowledge import case_file
+
+        for book, net, exposure in ((self.before, -0.2295, -0.38), (self.after, -0.1261, 1.0)):
+            self.assertEqual(book["observation_count"], 35)
+            self.assertEqual(book["as_of"][:10], "2026-12-29")
+            self.assertAlmostEqual(book["net_of_costs"]["total_return"], net, places=4)
+            self.assertEqual(book["fills"][-1]["exposure_after"], exposure)
+        for books in ([self.before, self.after], [self.after, self.before]):
+            store = RuntimeSummaryProjectionStore()
+            result = store.project_event(self.snapshot(books))
+            self.assertEqual(result["member_virtual_books"], [self.after])
+            payload = {"summaries": store.list(tenant_id=self.tenant)}
+            pool = {"persona_id": self.persona, "members": [{"artifact_ref": self.member, "stage": "active"}]}
+            bindings = [{"persona_id": self.persona, "tenant_id": self.tenant,
+                         "binding_id": self.capital, "status": "active"}]
+            owner = PoolOwner({"EVOLUTION_DEFAULT_TENANT_ID": self.tenant})
+            with patch.object(owner, "call", side_effect=[payload, bindings]):
+                selected = owner.books(pool)
+            self.assertEqual(list(selected), [self.member])
+            self.assertAlmostEqual(selected[self.member]["total_return"], -0.1261, places=4)
+
+            def read(endpoint, path, **kwargs):
+                if path == "/api/telemetry/runtime-summaries":
+                    return payload
+                if path.endswith("/strategy-pool"):
+                    return pool
+                raise case_file.OwnerUnavailable("owner_unconfigured")
+
+            subject = case_file.Subject("consult", self.persona, self.tenant, "momentum",
+                                        member_artifact_refs=(self.member,), persona_capital_binding_id=self.capital)
+            caller = case_file.Caller(self.persona, ("persona",), "session", self.persona)
+            with patch.object(case_file, "http_json", side_effect=read):
+                case = case_file.compose_case_file(subject, caller, case_file.Owners())
+            items = [i for i in case["groups"]["facts"]["items"] if i["kind"] == "member_virtual_book"]
+            self.assertEqual([i["source_id"] for i in items], [self.member])
+            self.assertIn(self.current, items[0]["excerpt"])
+
+    def test_switch_gap_prefers_last_predecessor_even_with_equal_marks_and_replays(self):
+        ancestor = dict(self.before, binding_id="rb-ancestor", envelope_checksum="earlier")
+        lineage = ["rb-ancestor", self.old, self.current]
+        events = [
+            self.snapshot([self.before], binding=self.old),
+            self.snapshot([self.before, ancestor], lineage=lineage, revision=2),
+            self.snapshot([self.after, self.before], lineage=lineage, revision=3),
+        ]
+        original = json.dumps(events)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "runtime_summaries.json"
+            store = RuntimeSummaryProjectionStore(path)
+            for index, event in enumerate(events):
+                expected = self.after if index == 2 else self.before
+                projected = store.project_event(event)
+                self.assertEqual(projected["binding_id"], event["binding_id"])
+                self.assertEqual(projected["member_virtual_books"], [expected])
+                store.close()
+                store = RuntimeSummaryProjectionStore(path)
+                self.assertEqual(store.get(self.runtime)["member_virtual_books"], [expected])
+                replay = RuntimeSummaryProjectionStore()
+                for prior in json.loads(original)[:index + 1]:
+                    replay.project_event(prior)
+                self.assertEqual(replay.list()[0]["member_virtual_books"], [expected])
+            late = store.project_event(events[0])
+            self.assertEqual(late["member_virtual_books"], [self.after])
+            self.assertEqual(late["projection_diagnostics"]["binding_rollover_rejection_count"], 1)
+            store.close()
+        self.assertEqual(json.dumps(events), original)
+
+    def test_newest_recorded_window_and_ambiguous_envelopes(self):
+        # Envelope hashes cannot order two publications. A strictly newer
+        # window wins, while a shared carried mark gives no tie breaker.
+        for binding in (self.old, self.current):
+            latest = dict(self.after, binding_id=binding)
+            for other_binding in (binding, "rb-ancestor"):
+                if binding == self.current and other_binding != binding:
+                    continue
+                earlier = dict(self.before, binding_id=other_binding, as_of="2026-12-29T13:00:00+08:00")
+                for books in ([latest, earlier], [earlier, latest]):
+                    result = RuntimeSummaryProjectionStore().project_event(self.snapshot(books))
+                    self.assertEqual(result["member_virtual_books"], [latest])
+                for change in ({"as_of": latest["as_of"]}, {"as_of": None}, {"as_of": "unknown"},
+                               {"checksum": "changed"}, {"artifact_id": "other-artifact"}):
+                    result = RuntimeSummaryProjectionStore().project_event(
+                        self.snapshot([latest, {**earlier, **change}]))
+                    self.assertEqual(result["member_virtual_books"], [])
+                    self.assertEqual(result["projection_diagnostics"]["ambiguous_member_virtual_books"],
+                                     [self.member])
+
+    def test_unique_and_removed_member_rows_are_byte_preserved_until_omitted(self):
+        removed = dict(self.before, member_id="removed-member", artifact_id="removed-member")
+        store = RuntimeSummaryProjectionStore()
+        books = [removed, self.after]
+        result = store.project_event(self.snapshot(books))
+        self.assertEqual(json.dumps(result["member_virtual_books"]), json.dumps(books))
+        self.assertEqual(json.dumps(result), json.dumps(next(iter(store._summaries.values()))))
+        mixed = store.project_event(self.snapshot([removed, self.after, self.before], revision=2))
+        self.assertEqual(mixed["member_virtual_books"], books)
+        self.assertEqual(store.project_event(self.snapshot([], revision=3))["member_virtual_books"], [])
+
+
 # --- runtime_state_snapshot (PAPER-RUNTIME-STATE-SNAPSHOT-ON-CHANGE-20261117) ---
 
 _STATE_SEQUENCE = [
