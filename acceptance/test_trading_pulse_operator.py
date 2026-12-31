@@ -606,6 +606,16 @@ def test_probe_effective_or_unproven_roster_change_stays_unverifiable(path, rewr
         probe.check(fetch, "tenant-a")
 
 
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("closing", [1, 1.0])
+def test_probe_rejects_a_json_type_change_in_a_classifier_flag(order, closing):
+    fetch, calls = closing_read_fetcher(
+        "/api/v1/personas", lambda data: patched("p-probe", metadata={"is_probe": closing})(data)[::order])
+    with pytest.raises(probe.Unverifiable, match="roster_changed_during_read"):
+        probe.check(fetch, "tenant-a")
+    assert calls.count("/api/v1/personas") == 2
+
+
 @pytest.mark.parametrize("claim", [
     {"binding_id": " b-p1 "},
     {"binding_id": "b-p1"},

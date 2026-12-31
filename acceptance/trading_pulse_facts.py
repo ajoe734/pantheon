@@ -6,6 +6,7 @@ non-hidden regular file there as a probe declaration.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 from datetime import datetime, timedelta, timezone
@@ -358,12 +359,17 @@ def ambiguous_registry_identity(people, bindings):
             or any(not _binding_claims_match(b, _binding_id(b)) for b in bindings if _binding_id(b)))
 
 
+def _same_json(before, after):
+    """Equality that keeps JSON types apart: == reads true as 1, the probe rule does not."""
+    return json.dumps(before, sort_keys=True) == json.dumps(after, sort_keys=True)
+
+
 def _same_records(before, after, identity, view=lambda record: record):
     """True when two reads hold the same records, whatever their list order.
 
     A list without one unique, non-blank text identity per object is compared exactly.
     """
-    if before == after:
+    if _same_json(before, after):
         return True
     keyed = []
     for records in (before, after):
@@ -377,7 +383,7 @@ def _same_records(before, after, identity, view=lambda record: record):
                 return False
             by_id[key.strip()] = view(record)
         keyed.append(by_id)
-    return keyed[0] == keyed[1]
+    return _same_json(keyed[0], keyed[1])
 
 
 def _without_retired_update_time(binding):

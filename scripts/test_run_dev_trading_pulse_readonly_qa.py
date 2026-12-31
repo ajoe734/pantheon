@@ -266,6 +266,18 @@ def test_effective_or_unproven_roster_change_stays_unproven(tmp_path, path, rewr
     assert raised.value.code == "roster_changed_during_read"
 
 
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("closing", [1, 1.0])
+def test_json_type_change_in_a_classifier_flag_stays_unproven(tmp_path, order, closing):
+    flagged = patched("p2", metadata={"is_probe": True})
+    net = SecondRead("/api/v1/personas", lambda data: patched("p2", metadata={"is_probe": closing})(data)[::order], flagged)
+    caller = qa.Caller(make(tmp_path), ENV, http=net)  # real default classifier
+    caller.token = TOKEN
+    with pytest.raises(qa.Unproven) as raised:
+        caller.build_sources("https://api.dev.mvl-cap.tw")
+    assert raised.value.code == "roster_changed_during_read" and net.reads == 2
+
+
 @pytest.mark.parametrize("claim", [
     {"runtime_binding_id": " rb-1 "},
     {"runtime_binding_id": "rb-1"},
