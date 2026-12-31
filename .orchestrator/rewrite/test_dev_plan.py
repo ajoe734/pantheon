@@ -936,10 +936,15 @@ def test_no_control_plane_expansion(sandbox, path):
 
 
 # Each denial is the legal transaction below it with exactly one condition changed.
+RESUME_IDENTITY_ERROR = (
+    "a resume keeps owner, reviewer and brief. Send include, resume and cleared alone, "
+    "instructions go in next"
+)
 SIGNED_SOURCE_DENIALS = {
     "proof": "identify the verified engineering change for each current blocker",
-    "brief": "a resume keeps owner, reviewer and brief. Send include, resume and cleared alone, "
-             "instructions go in next",
+    "brief": RESUME_IDENTITY_ERROR,
+    "owner": RESUME_IDENTITY_ERROR,
+    "reviewer": RESUME_IDENTITY_ERROR,
     "receipt": "missing or stale landed receipt",
     "queue": "coordinate writer {'tests/test_filter.py': ['prior']}. Independent paths: src/query.py, src/index.py",
 }
@@ -986,6 +991,9 @@ def test_external_board_commit_with_signed_source(sandbox, monkeypatch, tmp_path
         plan["cleared"] = {"1-" + digest(blockers[0])[:12]: proof}
     if deny == "brief":
         plan["brief"] = "test the filter"
+    elif deny in ("owner", "reviewer"):
+        # A third family keeps the pair independent so only resume identity fails.
+        plan[deny] = "Claude"
 
     files = (journal, store._head_path(journal), api.STATUS_FILE, api.LOG_FILE, api.ORCHESTRATOR_STATE_FILE)
 

@@ -517,6 +517,7 @@ class EngineeringResumeWorktreeTests(unittest.TestCase):
     def _fixture(self):
         _setup_test_isolation(self)
         self.addCleanup(_teardown_test_isolation, self)
+        self.addCleanup(setattr, sys, "path", sys.path.copy())
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".orchestrator"))
         from rewrite import test_worker_workspace as workspace_tests
         import runtime_state
@@ -604,7 +605,7 @@ class EngineeringResumeWorktreeTests(unittest.TestCase):
     def _dispatch(self):
         """One supervisor round through the formal entry; returns launch count."""
         worker_workspace = sys.modules["rewrite.worker_workspace"]
-        sup, launches = self.sup, []
+        sup = self.sup
         status = self._committed()
         plan = sup.build_dispatch_plan(
             self.config, self.runtime, status, sup.queue_events(self.runtime), live_total=0)
@@ -614,7 +615,7 @@ class EngineeringResumeWorktreeTests(unittest.TestCase):
         with mock.patch.object(worker_workspace, "_fetch_worker_base_ref", return_value=(True, None)), \
                 mock.patch.object(sup, "command_runtime_dispatch_block_reason", return_value=None), \
                 mock.patch.object(sup, "start_worker_for_request",
-                                  side_effect=lambda *a, **k: launches.append(1) or (True, {}, {})), \
+                                  return_value=(True, {}, {})) as launch, \
                 mock.patch.object(sup, "write_activity_log"), \
                 mock.patch.object(worker_workspace, "write_activity_log") as log:
             sup.process_queue(self.config, self.runtime)
@@ -624,13 +625,21 @@ class EngineeringResumeWorktreeTests(unittest.TestCase):
                         if "refresh_status" in c.args[1]]
         self.messages = [c.args[1].get("message", "") for c in log.call_args_list
                          if "refresh_status" in c.args[1]]
-        return len(launches)
+        self.launches = launch.call_args_list
+        return launch.call_count
 
     def _finish_worker(self):
-        for record in self.runtime["queue"]["events"].values():
-            record["status"] = "completed"
-            # As finalize_queue_event_record does: a finished delivery is released.
-            record["processed_at"] = record["lease_released_at"] = ai_status.iso_now()
+        lease = self.runtime["worker_worktrees"]["leases"][self.git.task_id]
+        event_id = lease["last_queue_event_id"]
+        record = self.runtime["queue"]["events"][event_id]
+        self.assertTrue(record["lease_acquired_at"])
+        self.assertFalse(record.get("lease_released_at"))
+        worker = {"queue_event_id": event_id, "run_id": record["run_id"]}
+        self.sup.finalize_queue_event_record(self.config, self.runtime, worker, "completed")
+        self.assertEqual(record["status"], "completed")
+        self.assertTrue(record["processed_at"])
+        self.assertEqual(record["lease_released_at"], record["processed_at"])
+        self.assertEqual(self.runtime["seen_event_keys"][record["event_key"]], record["processed_at"])
         self.runtime_module.save_runtime_state(self.config, self.runtime)
 
     def _block_with_wip(self):
@@ -680,14 +689,39 @@ class EngineeringResumeWorktreeTests(unittest.TestCase):
         return (self.git._snapshot(), index,
                 (self.git.worktree / self.NEW_SCOPE).read_bytes())
 
-    def _assert_refused_twice(self, before, reason=None, status="skipped_dirty_worktree"):
+    def _assert_preserved(self, before):
+        self.assertEqual(self._preserved(), before)
+        self.assertEqual(self.git._git(self.git.worktree, "stash", "list"), "")
+
+    def _assert_refused_twice(self, before, reason=None, status="skipped_dirty_worktree",
+                              *, workspace_error=None):
+        leases = deepcopy(self.runtime["worker_worktrees"]["leases"])
         for _ in range(2):
             self.assertEqual(self._dispatch(), 0)
-            self.assertIn(status, self.refresh)
+            self.assertEqual(self.refresh, [status])
             self.assertEqual(self.refusals, [reason] if reason else [])
-        self.git._assert_wip_preserved(before[0])
-        self.assertEqual(self._preserved()[1:], before[1:])
-        self.assertEqual(self.git._git(self.git.worktree, "stash", "list"), "")
+            if workspace_error:
+                self.assertEqual(self.messages, [
+                    f"Cannot reuse task workspace for {self.git.task_id}: {workspace_error}"])
+            self.assertEqual(self.runtime["worker_worktrees"]["leases"], leases)
+            self._assert_preserved(before)
+
+    def _assert_original_writer_once(self, before):
+        self.assertEqual(self._dispatch(), 1, (self.refresh, self.refusals))
+        call, = self.launches
+        request = call.args[2]
+        self.assertEqual((request.task_id, request.agent_id.casefold()),
+                         (self.git.task_id, self.OWNER.casefold()))
+        self.assertEqual(request.metadata["task_generation"], 2)
+        self.assertTrue(request.metadata["owner_wip_resume_admitted"])
+        lease = self.runtime["worker_worktrees"]["leases"][self.git.task_id]
+        self.assertEqual(lease["last_target_agent"].casefold(), self.OWNER.casefold())
+        self.assertEqual(lease["last_queue_event_id"], call.kwargs["queue_event_id"])
+        self._assert_preserved(before)
+        queued = set(self.runtime["queue"]["events"])
+        self.assertEqual(self._dispatch(), 0)
+        self.assertEqual(set(self.runtime["queue"]["events"]), queued)
+        self._assert_preserved(before)
 
     def test_amended_scope_launches_original_writer_once_and_keeps_wip(self):
         self._fixture()
@@ -705,15 +739,28 @@ class EngineeringResumeWorktreeTests(unittest.TestCase):
         self.assertEqual([b["status"] for b in resumed["blockers"]], ["resolved"])
         self.assertNotIn("review_requeue_intent", task)
 
-        self.assertEqual(self._dispatch(), 1, (self.refresh, self.refusals))
+        self._assert_original_writer_once(before)
         self.git._assert_wip_preserved(before[0])
-        self.assertEqual(self._preserved()[1:], before[1:])
-        self.assertEqual(self.git._git(self.git.worktree, "stash", "list"), "")
+
+    def test_completed_without_release_refuses_until_finalized(self):
+        self._fixture()
+        self._block_with_wip()
+        self._resume()
+        # Keep the completed event and its original run. Remove only release proof.
         lease = self.runtime["worker_worktrees"]["leases"][self.git.task_id]
-        self.assertEqual(lease["last_target_agent"].casefold(), self.OWNER.casefold())
-        queued = len(self.runtime["queue"]["events"])
-        self.assertEqual(self._dispatch(), 0)
-        self.assertEqual(len(self.runtime["queue"]["events"]), queued)
+        record = self.runtime["queue"]["events"][lease["last_queue_event_id"]]
+        del record["lease_released_at"]
+        self.runtime_module.save_runtime_state(self.config, self.runtime)
+        tree = self.git.worktree
+        self.git._git(tree, "add", "--", "scoped_service.py")
+        with (tree / "scoped_service.py").open("a") as stream:
+            stream.write("# unstaged change\n")
+        before = self._preserved()
+        self.assertIn("MM scoped_service.py", before[0]["status"].splitlines())
+        self.assertIn("?? docs/evidence/new.json", before[0]["status"].splitlines())
+        self._assert_refused_twice(before, status="skipped_dirty_worktree: queue.unreleased_lease")
+        self._finish_worker()
+        self._assert_original_writer_once(before)
 
     def test_unamended_scope_keeps_out_of_scope_edit(self):
         self._fixture()
@@ -775,40 +822,62 @@ class EngineeringResumeWorktreeTests(unittest.TestCase):
         self._assert_refused_twice(self._preserved(), "blocker.resolution")
 
     def test_lease_and_queue_ownership_must_be_exact(self):
+        for key, reason in (
+            ("last_target_agent", None),
+            ("path", "lease.shared_root"),
+            ("branch", "lease.branch"),
+            ("source_root", "lease.source_root"),
+            ("base_ref", "lease.base_ref"),
+            ("last_queue_event_id", "lease.last_queue_event_id"),
+            ("task_generation", "writer_identity_conflict"),
+            ("target_agent", "writer_identity_conflict"),
+            ("workspace_branch", "writer_identity_conflict"),
+            ("OTHER", "conflicting_lease"),
+        ):
+            with self.subTest(key=key, reason=reason):
+                # Each refusal can leave a failed dispatch in the runtime. Even a
+                # failing subtest must release its own store, patches and worktree.
+                try:
+                    self._check_ownership_conflict(key, reason)
+                finally:
+                    self.doCleanups()
+
+    def _check_ownership_conflict(self, key, reason):
         self._fixture()
         self._block_with_wip()
         self._resume()
         before = self._preserved()
-        lease = self.runtime["worker_worktrees"]["leases"][self.git.task_id]
-        record = self.runtime["queue"]["events"][lease["last_queue_event_id"]]
-        other = {"path": lease["path"], "task_id": "OTHER"}
-        cases = [
-            (lease, "last_target_agent", self.REVIEWER, None),
-            (lease, "path", str(self.git.repo), None),
-            (lease, "source_root", str(self.git.root), "lease.source_root"),
-            (lease, "base_ref", "origin/other", "lease.base_ref"),
-            (lease, "last_queue_event_id", "evt-missing", "lease.last_queue_event_id"),
-            (record["intent"], "task_generation", 2, "writer_identity_conflict"),
-            (record["intent"], "target_agent", self.REVIEWER, "writer_identity_conflict"),
-            (self.runtime["worker_worktrees"]["leases"], "OTHER", other, None),
-        ]
-        for target, key, value, reason in cases:
-            with self.subTest(key=key, reason=reason):
-                saved = deepcopy(self.runtime)
-                target[key] = value
-                status = ("leased_workspace_rejected" if key in ("path", "OTHER")
-                          else "skipped_dirty_worktree")
-                self._assert_refused_twice(before, reason, status)
-                if key == "OTHER":
-                    self.assertTrue(self.messages[0].endswith(": conflicting_lease"), self.messages)
-                # Restore in place so the references above stay valid.
-                if key in saved["worker_worktrees"]["leases"].get(self.git.task_id, {}) and target is lease:
-                    lease[key] = saved["worker_worktrees"]["leases"][self.git.task_id][key]
-                elif target is record["intent"]:
-                    target[key] = saved["queue"]["events"][lease["last_queue_event_id"]]["intent"][key]
-                else:
-                    del target[key]
-        self.assertEqual(self._dispatch(), 1, (self.refresh, self.refusals))
+        leases = self.runtime["worker_worktrees"]["leases"]
+        lease = leases[self.git.task_id]
+        intent = self.runtime["queue"]["events"][lease["last_queue_event_id"]]["intent"]
+        target, value = {
+            "last_target_agent": (lease, self.REVIEWER),
+            "path": (lease, str(self.git.repo)),
+            "branch": (lease, "task/OTHER"),
+            "source_root": (lease, str(self.git.root)),
+            "base_ref": (lease, "origin/other"),
+            "last_queue_event_id": (lease, "evt-missing"),
+            "task_generation": (intent, 2),
+            "target_agent": (intent, self.REVIEWER),
+            "workspace_branch": (intent, "task/OTHER"),
+            "OTHER": (leases, {"path": lease["path"], "task_id": "OTHER"}),
+        }[key]
+        with mock.patch.dict(target, {key: value}):
+            if key in ("path", "branch", "OTHER"):
+                self._assert_refused_twice(before, status="leased_workspace_rejected",
+                                           workspace_error=reason)
+            else:
+                if key == "last_target_agent":
+                    # Dispatch short-circuits before emitting resume_refusal.
+                    # Check attribution separately against the same lease.
+                    workspace = sys.modules["rewrite.worker_workspace"]
+                    self.assertEqual(workspace._owner_lease_refusal(
+                        self.config, self.runtime, task_id=self.git.task_id, actor=self.OWNER,
+                        repository_id=lease["repository_id"], branch=lease["branch"],
+                        worktree_path=self.git.worktree, source_root=self.git.repo,
+                        base_ref=lease["base_ref"]), "lease.last_target_agent")
+                self._assert_refused_twice(before, reason)
+        self._assert_original_writer_once(before)
 
 
 class DependencyContractBatchTests(unittest.TestCase):
