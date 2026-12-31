@@ -46,7 +46,12 @@ from services.source_ingestion.active_universe import (
 )
 from services.source_ingestion.api_models import RunScheduledRequest
 from services.source_ingestion.chip_publication_schedule import expected_finmind_fundamental_period_ends
-from services.source_ingestion.configured import ConfiguredConnectorFetcher, JsonlConfiguredConnectorStore
+from services.source_ingestion.configured import (
+    ConfiguredConnectorFetcher,
+    JsonlConfiguredConnectorStore,
+    _advance_finmind_gate_cursor,
+    _execute_isolated_finmind_gate_fetch,
+)
 from services.source_ingestion.connector_definitions import TW_CHIP_REFRESH_PROFILES
 from services.source_ingestion.connectors.base import SourceEvidenceError
 from services.source_ingestion.connectors.finmind_taiwan import (
@@ -59,6 +64,7 @@ from services.source_ingestion.connectors.finmind_taiwan import (
     FinMindLiveFetcher,
     FinMindQuotaError,
     FinMindTaiwanFundamentalsAdapter,
+    FinMindTransientError,
     finmind_fundamental_windows,
 )
 from services.source_ingestion.controller_worker import _validate_terminal_readback
@@ -2948,3 +2954,581 @@ def test_real_get_frontier_route_status_filter_matches_preflight_contract(
     r_bad = client.get("/api/source-ingest/frontier?status=bogus")
     assert r_bad.status_code == 422
     clear_finmind_gate_universe_cache(wait_seconds=5.0)
+
+
+# ---------------------------------------------------------------------------
+# 8. FINMIND-GATE-TRANSIENT-STRIKES-20261231: transient errors do not count
+#    as missing-data strikes
+# ---------------------------------------------------------------------------
+
+
+def _build_gate_control_setup(connector_id: str, dataset: str, active: tuple[str, ...]):
+    rule = next(r for r in DEFAULT_SOURCE_UPDATE_RULES if r.connector_id == connector_id and r.dataset == dataset)
+    adapter = FinMindTaiwanFundamentalsAdapter(connector_id=connector_id, max_records=500)
+    connector = adapter.connector()
+    fetch_raw = dict(adapter.fetch_config())
+    fetch_cfg = {
+        **{k: fetch_raw[k] for k in ("mode", "adapter", "adapter_config", "next_watermark") if k in fetch_raw},
+        "request": {"dataset": dataset, "symbols": list(active)},
+        "max_records": 500,
+    }
+    return rule, connector, fetch_cfg
+
+
+def _run_gate_control_step(
+    *,
+    rule: Any,
+    connector: Any,
+    fetch_cfg: dict[str, Any],
+    dataset: str,
+    active: tuple[str, ...],
+    resolved: dict[str, Any],
+    watermark: str | None,
+    day: str,
+    trace_id: str,
+    max_records: int = 500,
+):
+    plan = _plan_finmind_gate_rotation(
+        rule=rule,
+        active_symbols=active,
+        resolved=resolved,
+        watermark=watermark,
+        run_date=day,
+        max_records=max_records,
+    )
+    rotation = plan["rotation"]
+    params = {
+        "dataset": dataset,
+        "symbols": list(plan["job_symbols"]),
+        "run_date": day,
+        "symbol_history_starts": dict(plan["symbol_history_starts"]),
+        "gate_coverage_rotation": rotation,
+    }
+    records = _execute_isolated_finmind_gate_fetch(
+        connector=connector,
+        fetch=fetch_cfg,
+        trace_id=trace_id,
+        job_parameters=params,
+        rotation=rotation,
+    )
+    next_wm = _advance_finmind_gate_cursor(watermark=watermark, records=records, rotation=rotation)
+    return plan, records, next_wm
+
+
+def _parsed_finmind_error(status: object, msg: str = "unavailable") -> FinMindFetchError:
+    raw = json.dumps({"status": status, "msg": msg, "data": []}).encode()
+    with pytest.raises(FinMindFetchError) as caught:
+        FinMindLiveFetcher().parse_json_payload(raw, {"http_status": 200})
+    return caught.value
+
+
+@pytest.mark.parametrize("app_status", [None, 500, 503, "503", 599], ids=["transport", "500", "503", "str503", "599"])
+@pytest.mark.parametrize(
+    ("connector_id", "dataset"),
+    [(MONTHLY, "tw_monthly_revenue"), (QUARTERLY, "tw_financial_statement")],
+)
+def test_transient_error_three_runs_does_not_defer_and_recovers_on_day4(
+    app_status: int | str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    connector_id: str,
+    dataset: str,
+) -> None:
+    monkeypatch.setenv("FINMIND_API_TOKEN", "test-token")
+    active = ("2330.TW", "2317.TWSE")
+    non_active = ["2454.TWSE", "2000.TWSE"]
+    resolved = {
+        "status": "ok",
+        "reason": None,
+        "gate_filers": ["2330.TWSE", "2317.TWSE", *non_active],
+        "active_filers": ["2330.TWSE", "2317.TWSE"],
+        "target_symbols": [*active, *non_active],
+    }
+    rule, connector, fetch_cfg = _build_gate_control_setup(connector_id, dataset, active)
+    transient_msgs = {
+        "2026-12-28": "FinMind API error HTTP 503: Service Unavailable",
+        "2026-12-29": "FinMind connection error: connection reset",
+        "2026-12-30": "FinMind connection error: TimeoutError: timed out",
+    }
+    wm: str | None = None
+
+    for day in ("2026-12-28", "2026-12-29", "2026-12-30"):
+        calls: list[tuple[str, str | None, str | None, str | None]] = []
+        base = _fake_finmind_fetch(calls=calls)
+
+        error = FinMindTransientError(transient_msgs[day]) if app_status is None else _parsed_finmind_error(app_status)
+        if app_status is not None:
+            # Only rotation may skip these. Broker retries FinMindTransientError.
+            assert type(error) is FinMindFetchError
+            assert error.quota_meta == {"http_status": 200}
+
+        def _fetch(self, ds_name, *, symbol=None, start_date=None, end_date=None):
+            # On day two fail only the quarterly companion, after the main dataset succeeded.
+            companion_only = day == "2026-12-29" and dataset == "tw_financial_statement"
+            if symbol == "2454" and (not companion_only or ds_name == FINMIND_BALANCE_SHEET_DATASET):
+                calls.append((ds_name, symbol, start_date, end_date))
+                raise error
+            return base(self, ds_name, symbol=symbol, start_date=start_date, end_date=end_date)
+
+        prev_wm = wm
+        with patch.object(FinMindLiveFetcher, "fetch_dataset", _fetch):
+            plan, records, wm = _run_gate_control_step(
+                rule=rule,
+                connector=connector,
+                fetch_cfg=fetch_cfg,
+                dataset=dataset,
+                active=active,
+                resolved=resolved,
+                watermark=wm,
+                day=day,
+                trace_id=f"transient-{connector_id}-{day}",
+            )
+
+        assert plan["mode"] == "backfill"
+        assert "2454.TWSE" in plan["page_symbols"]
+        calls_2454 = [c for c in calls if c[1] == "2454"]
+        if day == "2026-12-29" and dataset == "tw_financial_statement":
+            assert [c[0] for c in calls_2454] == [
+                FINMIND_FINANCIAL_STATEMENTS_DATASET,
+                FINMIND_BALANCE_SHEET_DATASET,
+            ]
+        else:
+            assert len(calls_2454) == 1
+
+        record_syms = {str(r.metadata.get("symbol")) for r in records}
+        expected_syms = {"2330", "2317", "2000"} if day == "2026-12-28" else {"2330", "2317"}
+        assert expected_syms.issubset(record_syms)
+        assert "2454" not in record_syms
+
+        cov = records[0].metadata["refresh_coverage"]
+        assert cov["status"] == "partial"
+        assert "2454" in cov["missing_symbols"]
+        assert "2454" in cov["failed_symbols"]
+        assert "2454" not in cov["covered_symbols"]
+        ps_2454 = cov["per_symbol"]["2454"]
+        assert ps_2454["covered"] is False
+        assert ps_2454["row_count"] == 0
+        assert ps_2454["missing"] is True
+        assert ps_2454["skipped_reason"] == "transient_fetch_error"
+        assert "failure_reason" not in ps_2454
+
+        cur = parse_finmind_fundamental_cursor(wm)
+        assert "2454.TWSE" not in cur["backfilled"]
+        assert "2454.TWSE" not in cur["incomplete"]
+        assert cur["incomplete"] == {}
+        if day == "2026-12-28":
+            assert {"2330.TWSE", "2317.TWSE", "2000.TWSE"}.issubset(set(cur["backfilled"]))
+        else:
+            assert wm == prev_wm
+
+    # Day 4 (2026-12-31): source recovers; 2454 stays in backfill page and completes.
+    with patch.object(FinMindLiveFetcher, "fetch_dataset", _fake_finmind_fetch()):
+        plan4, records4, wm4 = _run_gate_control_step(
+            rule=rule,
+            connector=connector,
+            fetch_cfg=fetch_cfg,
+            dataset=dataset,
+            active=active,
+            resolved=resolved,
+            watermark=wm,
+            day="2026-12-31",
+            trace_id=f"transient-recover-{connector_id}-2026-12-31",
+        )
+    assert plan4["mode"] == "backfill"
+    assert "2454.TWSE" in plan4["page_symbols"]
+    assert plan4["symbol_history_starts"]["2454.TWSE"] == "2022-01"
+    cov4 = records4[0].metadata["refresh_coverage"]
+    assert cov4["status"] == "complete"
+    assert "2454" in cov4["covered_symbols"]
+    cur4 = parse_finmind_fundamental_cursor(wm4)
+    assert "2454.TWSE" in cur4["backfilled"]
+    assert cur4["incomplete"] == {}
+
+
+@pytest.mark.parametrize(
+    ("connector_id", "dataset"),
+    [(MONTHLY, "tw_monthly_revenue"), (QUARTERLY, "tw_financial_statement")],
+)
+def test_transient_error_preserves_prior_strikes_via_real_live_fetcher_http5xx_and_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+    connector_id: str,
+    dataset: str,
+) -> None:
+    import io
+    import urllib.error
+    from urllib.parse import parse_qsl, urlsplit
+
+    monkeypatch.setenv("FINMIND_API_TOKEN", "test-token")
+    active = ("2330.TW", "2317.TWSE")
+    non_active = ["2454.TWSE", "2000.TWSE"]
+    resolved = {
+        "status": "ok",
+        "reason": None,
+        "gate_filers": ["2330.TWSE", "2317.TWSE", *non_active],
+        "active_filers": ["2330.TWSE", "2317.TWSE"],
+        "target_symbols": [*active, *non_active],
+    }
+    prior_strike = {
+        "attempts": 2,
+        "last_attempt_date": "2026-12-24",
+        "deferred_until": None,
+        "reason": "no_rows",
+    }
+    wm = serialize_finmind_fundamental_cursor(
+        {
+            "v": 1,
+            "start": "2022-01",
+            "backfilled": ["2000.TWSE", "2317.TWSE", "2330.TWSE"],
+            "incomplete": {"2454.TWSE": dict(prior_strike)},
+            "maint_after": None,
+            "last_run_date": "2026-12-24",
+        },
+        target_universe=[*active, *non_active],
+    )
+    rule, connector, fetch_cfg = _build_gate_control_setup(connector_id, dataset, active)
+    base_fake = _fake_finmind_fetch()
+
+    class _FakeResp:
+        def __init__(self, payload_bytes: bytes) -> None:
+            self._data = payload_bytes
+            self.headers: dict[str, str] = {}
+            self.status = 200
+
+        def read(self, _max_bytes: int = -1) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc: object) -> bool:
+            return False
+
+    def _make_urlopen(day_mode: str):
+        def _fake_open(request, *, caller: str, timeout: float):
+            params = dict(parse_qsl(urlsplit(request.full_url).query))
+            sym = params.get("data_id")
+            if sym == "2454":
+                if day_mode == "app_503":
+                    return _FakeResp(b'{"status":"503","msg":"unavailable"}')
+                if day_mode == "http_503":
+                    raise urllib.error.HTTPError(
+                        request.full_url,
+                        503,
+                        "Service Unavailable",
+                        {},
+                        io.BytesIO(b'{"msg":"upstream 503"}'),
+                    )
+                if day_mode == "disconnect":
+                    raise urllib.error.URLError("connection reset by peer")
+                return _FakeResp(json.dumps({"status": 200, "msg": "success", "data": []}).encode("utf-8"))
+            payload, _meta = base_fake(
+                None,
+                params["dataset"],
+                symbol=sym,
+                start_date=params.get("start_date"),
+                end_date=params.get("end_date"),
+            )
+            return _FakeResp(json.dumps({"status": 200, "msg": "success", "data": payload["data"]}).encode("utf-8"))
+
+        return _fake_open
+
+    for day, mode in (("2026-12-25", "http_503"), ("2026-12-28", "disconnect"), ("2026-12-29", "app_503")):
+        with patch("services.source_ingestion.connectors.finmind_taiwan.open_external_url", _make_urlopen(mode)):
+            _plan, records, wm = _run_gate_control_step(
+                rule=rule,
+                connector=connector,
+                fetch_cfg=fetch_cfg,
+                dataset=dataset,
+                active=active,
+                resolved=resolved,
+                watermark=wm,
+                day=day,
+                trace_id=f"live-fetcher-{mode}-{connector_id}-{day}",
+            )
+        cov = records[0].metadata["refresh_coverage"]
+        assert cov["per_symbol"]["2454"]["skipped_reason"] == "transient_fetch_error"
+        assert cov["per_symbol"]["2454"]["covered"] is False
+        assert "2454" in cov["missing_symbols"]
+        assert "2454" in cov["failed_symbols"]
+        cur = parse_finmind_fundamental_cursor(wm)
+        assert "2454.TWSE" not in cur["backfilled"]
+        assert cur["incomplete"]["2454.TWSE"] == prior_strike
+
+    # 3rd REAL missing-data strike (empty data) on 2026-12-30 defers until 2027-01-29.
+    with patch("services.source_ingestion.connectors.finmind_taiwan.open_external_url", _make_urlopen("empty")):
+        _plan3, records3, wm3 = _run_gate_control_step(
+            rule=rule,
+            connector=connector,
+            fetch_cfg=fetch_cfg,
+            dataset=dataset,
+            active=active,
+            resolved=resolved,
+            watermark=wm,
+            day="2026-12-30",
+            trace_id=f"live-fetcher-empty-{connector_id}-2026-12-30",
+        )
+    assert records3[0].metadata["refresh_coverage"]["per_symbol"]["2454"]["failure_reason"] == "no_rows"
+    cur3 = parse_finmind_fundamental_cursor(wm3)
+    assert cur3["incomplete"]["2454.TWSE"] == {
+        "attempts": 3,
+        "last_attempt_date": "2026-12-30",
+        "deferred_until": "2027-01-29",
+        "reason": "no_rows",
+    }
+    plan4 = _plan_finmind_gate_rotation(
+        rule=rule, active_symbols=active, resolved=resolved, watermark=wm3, run_date="2026-12-31"
+    )
+    assert "2454.TWSE" not in plan4["page_symbols"]
+
+
+@pytest.mark.parametrize(
+    ("connector_id", "dataset"),
+    [(MONTHLY, "tw_monthly_revenue"), (QUARTERLY, "tw_financial_statement")],
+)
+def test_non_transient_errors_and_text_not_relaxed_keep_strikes_and_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    connector_id: str,
+    dataset: str,
+) -> None:
+    monkeypatch.setenv("FINMIND_API_TOKEN", "test-token")
+    active = ("2330.TW", "2317.TWSE")
+    non_active = ["2454.TWSE", "2000.TWSE"]
+    resolved = {
+        "status": "ok",
+        "reason": None,
+        "gate_filers": ["2330.TWSE", "2317.TWSE", *non_active],
+        "active_filers": ["2330.TWSE", "2317.TWSE"],
+        "target_symbols": [*active, *non_active],
+    }
+    rule, connector, fetch_cfg = _build_gate_control_setup(connector_id, dataset, active)
+    seed_wm = serialize_finmind_fundamental_cursor(
+        {
+            "v": 1,
+            "start": "2022-01",
+            "backfilled": ["2330.TWSE", "2317.TWSE"],
+            "incomplete": {},
+            "maint_after": None,
+            "last_run_date": "2026-12-27",
+        },
+        target_universe=[*active, *non_active],
+    )
+
+    # 1. Permanent HTTP 400 (FinMindFetchError) defers after 3 strikes.
+    wm_400: str | None = seed_wm
+    for day in ("2026-12-28", "2026-12-29", "2026-12-30"):
+        with patch.object(
+            FinMindLiveFetcher,
+            "fetch_dataset",
+            _fake_finmind_fetch_with_errors(error_for={"2454": FinMindFetchError("FinMind API error HTTP 400: bad")}),
+        ):
+            _p, _r, wm_400 = _run_gate_control_step(
+                rule=rule, connector=connector, fetch_cfg=fetch_cfg, dataset=dataset,
+                active=active, resolved=resolved, watermark=wm_400, day=day, trace_id=f"http400-{day}",
+            )
+    cur_400 = parse_finmind_fundamental_cursor(wm_400)
+    assert cur_400["incomplete"]["2454.TWSE"] == {
+        "attempts": 3,
+        "last_attempt_date": "2026-12-30",
+        "deferred_until": "2027-01-29",
+        "reason": "fetch_error",
+    }
+    assert "2454.TWSE" not in _plan_finmind_gate_rotation(
+        rule=rule, active_symbols=active, resolved=resolved, watermark=wm_400, run_date="2026-12-31"
+    )["page_symbols"]
+
+    # 2. Plain FinMindFetchError with "HTTP 503 service unavailable timeout" text MUST still count as fetch_error.
+    errors = [FinMindFetchError("HTTP 503 service unavailable timeout")]
+    for status in (400, 499, 600, True, 503.0, 503.9, " 503", "+503", "0503", "5_03", "５０３", "unknown", [503], {}):
+        errors.append(_parsed_finmind_error(status, "HTTP 503 service unavailable timeout"))
+    for error in errors:
+        fetch = _fake_finmind_fetch_with_errors(error_for={"2454": error})
+        with patch.object(FinMindLiveFetcher, "fetch_dataset", fetch):
+            _p, r_text, wm_text = _run_gate_control_step(
+                rule=rule, connector=connector, fetch_cfg=fetch_cfg, dataset=dataset,
+                active=active, resolved=resolved, watermark=seed_wm, day="2026-12-28", trace_id="text-not-relaxed",
+            )
+        assert r_text[0].metadata["refresh_coverage"]["per_symbol"]["2454"]["failure_reason"] == "fetch_error"
+        assert parse_finmind_fundamental_cursor(wm_text)["incomplete"]["2454.TWSE"]["attempts"] == 1
+
+    # 3. Empty rows (no_rows) still counts as a real strike.
+    with patch.object(FinMindLiveFetcher, "fetch_dataset", _fake_finmind_fetch(empty_for={"2454"})):
+        _p, r_empty, wm_empty = _run_gate_control_step(
+            rule=rule, connector=connector, fetch_cfg=fetch_cfg, dataset=dataset,
+            active=active, resolved=resolved, watermark=seed_wm, day="2026-12-28", trace_id="empty-strike",
+        )
+    assert r_empty[0].metadata["refresh_coverage"]["per_symbol"]["2454"]["failure_reason"] == "no_rows"
+    assert parse_finmind_fundamental_cursor(wm_empty)["incomplete"]["2454.TWSE"]["reason"] == "no_rows"
+
+    # 4. Missing companion balance sheet on quarterly still counts as a real strike.
+    if dataset == "tw_financial_statement":
+        with patch.object(FinMindLiveFetcher, "fetch_dataset", _fake_finmind_fetch(missing_balance_for={"2454"})):
+            _p, _r_miss, wm_miss = _run_gate_control_step(
+                rule=rule, connector=connector, fetch_cfg=fetch_cfg, dataset=dataset,
+                active=active, resolved=resolved, watermark=seed_wm, day="2026-12-28", trace_id="missing-bs",
+            )
+        assert parse_finmind_fundamental_cursor(wm_miss)["incomplete"]["2454.TWSE"]["reason"] == (
+            f"missing_datasets:{FINMIND_BALANCE_SHEET_DATASET}"
+        )
+
+    # 5. Quota error halts peer 2000 without adding incomplete strikes.
+    calls_q: list[tuple[str, str | None]] = []
+    with patch.object(
+        FinMindLiveFetcher,
+        "fetch_dataset",
+        _fake_finmind_fetch_with_errors(error_for={"2454": _parsed_finmind_error(429)}, calls=calls_q),
+    ):
+        _p, r_q, wm_q = _run_gate_control_step(
+            rule=rule, connector=connector, fetch_cfg=fetch_cfg, dataset=dataset,
+            active=active, resolved=resolved, watermark=seed_wm, day="2026-12-28", trace_id="quota-halt",
+        )
+    assert "2000" not in {sym for _ds, sym in calls_q}
+    assert r_q[0].metadata["refresh_coverage"]["per_symbol"]["2454"]["skipped_reason"] == "quota_exhausted"
+    assert r_q[0].metadata["refresh_coverage"]["per_symbol"]["2000"]["skipped_reason"] == "quota_exhausted"
+    assert parse_finmind_fundamental_cursor(wm_q)["incomplete"] == {}
+
+    # 6. Credential error on non-active symbol propagates unchanged.
+    with patch.object(
+        FinMindLiveFetcher,
+        "fetch_dataset",
+        _fake_finmind_fetch_with_errors(error_for={"2454": _parsed_finmind_error(503, "Your level is insufficient")}),
+    ):
+        with pytest.raises(FinMindCredentialError):
+            _run_gate_control_step(
+                rule=rule, connector=connector, fetch_cfg=fetch_cfg, dataset=dataset,
+                active=active, resolved=resolved, watermark=seed_wm, day="2026-12-28", trace_id="cred-fail",
+            )
+
+    # 7. Both active failures propagate with the original cause.
+    for error in (FinMindTransientError("HTTP 503"), _parsed_finmind_error(503)):
+        fetch = _fake_finmind_fetch_with_errors(error_for={"2330": error})
+        with patch.object(FinMindLiveFetcher, "fetch_dataset", fetch):
+            with pytest.raises(SourceEvidenceError) as active_exc:
+                _run_gate_control_step(
+                    rule=rule, connector=connector, fetch_cfg=fetch_cfg, dataset=dataset,
+                    active=active, resolved=resolved, watermark=seed_wm, day="2026-12-28", trace_id="active-503",
+                )
+        assert active_exc.value.__cause__ is error
+
+    # 8. max_records budget cap on non-active symbol skips without adding incomplete strike.
+    tight_cap = (76 if dataset == "tw_monthly_revenue" else 18) + 1
+    tight_fetch_cfg = {**fetch_cfg, "max_records": tight_cap}
+    plan_tight = _plan_finmind_gate_rotation(
+        rule=rule, active_symbols=active, resolved=resolved, watermark=seed_wm, run_date="2026-12-28", max_records=500
+    )
+    with patch.object(FinMindLiveFetcher, "fetch_dataset", _fake_finmind_fetch()):
+        r_cap = _execute_isolated_finmind_gate_fetch(
+            connector=connector,
+            fetch=tight_fetch_cfg,
+            trace_id="cap-skip",
+            job_parameters={
+                "dataset": dataset,
+                "symbols": list(plan_tight["job_symbols"]),
+                "run_date": "2026-12-28",
+                "symbol_history_starts": dict(plan_tight["symbol_history_starts"]),
+                "gate_coverage_rotation": plan_tight["rotation"],
+            },
+            rotation=plan_tight["rotation"],
+        )
+    wm_cap = _advance_finmind_gate_cursor(watermark=seed_wm, records=r_cap, rotation=plan_tight["rotation"])
+    assert r_cap[0].metadata["refresh_coverage"]["per_symbol"]["2454"]["skipped_reason"] == "over_max_records_budget"
+    assert parse_finmind_fundamental_cursor(wm_cap)["incomplete"] == {}
+
+
+@pytest.mark.parametrize("app_status", [None, 503])
+def test_transient_error_runtime_write_before_cursor_and_peer_storage(
+    app_status: int | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_universe_fixture: dict[str, Any],
+) -> None:
+    isolated_root = tmp_path / "isolated_transient" / "market_data_store"
+    isolated_root.mkdir(parents=True)
+    (isolated_root / "daily_bars").symlink_to(settled_universe_fixture["store_root"] / "daily_bars")
+    shutil.copy2(
+        settled_universe_fixture["base"] / HOSTED_STATE_FILENAME,
+        isolated_root.parent / HOSTED_STATE_FILENAME,
+    )
+    rt, client = _setup_runtime(tmp_path, monkeypatch, isolated_root)
+    headers = {"Authorization": f"Bearer {rt.controller_token}"}
+
+    error = FinMindTransientError("HTTP 503") if app_status is None else _parsed_finmind_error(app_status)
+
+    # Write failure MUST leave watermark as None (write-before-cursor preserved).
+    rt_wfail, client_wfail = _setup_runtime(tmp_path / "write_fail", monkeypatch, isolated_root)
+    headers_wfail = {"Authorization": f"Bearer {rt_wfail.controller_token}"}
+    r_wf = client_wfail.post(
+        "/api/source-ingest/active-universe/schedule",
+        json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+        headers=headers_wfail,
+    )
+    assert r_wf.status_code == 200, r_wf.text
+    assert "2454.TWSE" in r_wf.json()["jobs"][0]["gate_coverage"]["page_symbols"]
+    with (
+        patch.object(
+            FinMindLiveFetcher,
+            "fetch_dataset",
+            _fake_finmind_fetch_with_errors(error_for={"2454": error}),
+        ),
+        patch.object(MarketDataStorageWriter, "write_run", side_effect=OSError("disk full")),
+    ):
+        sched_wfail = rt_wfail.run_scheduled_connectors(
+            RunScheduledRequest(max_concurrency=1, force_connector_ids=[MONTHLY], exclusive_connector_ids=[MONTHLY])
+        )
+    assert sched_wfail["summary"]["total_failed"] == 1
+    assert rt_wfail.store.get_watermark(MONTHLY) is None
+
+    # Normal run with 2454 experiencing transient error -> healthy peers land, 2454 gets 0 strikes.
+    r2 = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, RUN_DATE),
+        headers=headers,
+    )
+    assert r2.status_code == 200, r2.text
+    assert "2454.TWSE" in r2.json()["jobs"][0]["gate_coverage"]["page_symbols"]
+    with patch.object(
+        FinMindLiveFetcher,
+        "fetch_dataset",
+        _fake_finmind_fetch_with_errors(error_for={"2454": error}),
+    ):
+        sched_ok = rt.run_scheduled_connectors(
+            RunScheduledRequest(max_concurrency=1, force_connector_ids=[MONTHLY], exclusive_connector_ids=[MONTHLY])
+        )
+    assert sched_ok["summary"]["total_ran"] == 1
+    assert sched_ok["summary"]["total_failed"] == 0
+
+    norm_dir = isolated_root / "normalized" / "tw_monthly_revenue"
+    stored_symbols = {
+        row["metadata"]["symbol"]
+        for p in sorted(norm_dir.glob("date=*/*.jsonl*"))
+        for row in _iter_normalized_rows(p)
+    }
+    assert {"2330", "2317", "2000"}.issubset(stored_symbols)
+    assert "2454" not in stored_symbols
+
+    cur1 = parse_finmind_fundamental_cursor(rt.store.get_watermark(MONTHLY).value)
+    assert {"2330.TWSE", "2317.TWSE", "2000.TWSE"}.issubset(set(cur1["backfilled"]))
+    assert "2454.TWSE" not in cur1["backfilled"]
+    assert "2454.TWSE" not in cur1["incomplete"]
+
+    # Next run with upstream healthy backfills 2454 and persists it to normalized storage.
+    r3 = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json=_deploy_schedule_payload(MONTHLY, "tw_monthly_revenue", ACTIVE_INPUT, "2026-12-23"),
+        headers=headers,
+    )
+    assert r3.status_code == 200, r3.text
+    assert "2454.TWSE" in r3.json()["jobs"][0]["gate_coverage"]["page_symbols"]
+    with patch.object(FinMindLiveFetcher, "fetch_dataset", _fake_finmind_fetch()):
+        sched_rec = rt.run_scheduled_connectors(
+            RunScheduledRequest(max_concurrency=1, force_connector_ids=[MONTHLY], exclusive_connector_ids=[MONTHLY])
+        )
+    assert sched_rec["summary"]["total_failed"] == 0
+
+    stored_symbols_after = {
+        row["metadata"]["symbol"]
+        for p in sorted(norm_dir.glob("date=*/*.jsonl*"))
+        for row in _iter_normalized_rows(p)
+    }
+    assert "2454" in stored_symbols_after
+    cur2 = parse_finmind_fundamental_cursor(rt.store.get_watermark(MONTHLY).value)
+    assert "2454.TWSE" in cur2["backfilled"]
+    assert cur2["incomplete"] == {}

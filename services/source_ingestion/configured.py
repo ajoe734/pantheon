@@ -38,6 +38,7 @@ from .connectors.finmind_taiwan import (
     FinMindLiveFetcher,
     FinMindQuotaError,
     FinMindTaiwanKBarAdapter,
+    FinMindTransientError,
 )
 from .external_sources import validate_external_source_connector, validate_external_source_record
 from .intraday_backfill import DEFAULT_UNIVERSE_SIZE, POST_CLOSE_OUTCOME_SCHEMA, run_post_close_session
@@ -988,6 +989,16 @@ class ConfiguredConnectorFetcher:
         return validate_external_source_record(record, connector=connector)
 
 
+def _is_finmind_rotation_transient(error: BaseException | None) -> bool:
+    # Broker retries transport errors. Only fundamentals rotation skips JSON 5xx too.
+    return isinstance(error, FinMindTransientError) or (
+        type(error) is FinMindFetchError
+        and error.quota_meta.get("http_status") == 200
+        and error.api_status is not None
+        and 500 <= error.api_status <= 599
+    )
+
+
 def _execute_isolated_finmind_gate_fetch(
     *,
     connector: SourceConnector,
@@ -1002,7 +1013,9 @@ def _execute_isolated_finmind_gate_fetch(
     companion dataset) are recorded in ``refresh_coverage.per_symbol`` and never
     prevent active symbols or healthy peer rotation symbols from committing.
     ``FinMindCredentialError`` always propagates; ``FinMindQuotaError`` halts
-    remaining rotation calls without marking skipped symbols incomplete.
+    remaining rotation calls without marking skipped symbols incomplete;
+    transport failures and explicit JSON 5xx skip only the affected non-active symbol without
+    halting peer symbols or marking it incomplete.
     """
     params = dict(job_parameters or {})
     merged_req = {
@@ -1158,6 +1171,18 @@ def _execute_isolated_finmind_gate_fetch(
                     "skipped_reason": "quota_exhausted",
                     "error": msg[:200],
                 }
+            elif _is_finmind_rotation_transient(exc) or _is_finmind_rotation_transient(cause):
+                merged_per_symbol[code] = {
+                    "symbol_canonical": canon,
+                    "requested_start": rot_start,
+                    "covered": False,
+                    "row_count": 0,
+                    "missing": True,
+                    "skipped_reason": "transient_fetch_error",
+                    "error": msg[:200],
+                }
+                if code and code not in failed_symbols:
+                    failed_symbols.append(code)
             elif "max_records cannot hold the complete window" in msg:
                 merged_per_symbol[code] = {
                     "symbol_canonical": canon,

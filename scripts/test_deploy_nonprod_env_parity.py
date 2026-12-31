@@ -216,6 +216,7 @@ error() {{ echo "$*" >&2; exit 1; }}
 rollback_dev_bff_on_failure() {{ echo "rollback: $*" >&2; exit 1; }}
 validate_dev_candidate_override() {{ return 0; }}
 cleanup_stale_compose_replacement_containers() {{ :; }}
+prepare_dev_root_search_dependency() {{ :; }}
 retire_unselected_one_shot_service_containers() {{ :; }}
 cap_dev_docker_builder_cache_after_build() {{ :; }}
 
@@ -273,6 +274,7 @@ error() {{ echo "$*" >&2; exit 1; }}
 rollback_dev_bff_on_failure() {{ echo "rollback: $*" >&2; exit 1; }}
 validate_dev_candidate_override() {{ return 0; }}
 cleanup_stale_compose_replacement_containers() {{ :; }}
+prepare_dev_root_search_dependency() {{ :; }}
 retire_unselected_one_shot_service_containers() {{ :; }}
 cap_dev_docker_builder_cache_after_build() {{ :; }}
 
@@ -288,6 +290,122 @@ cap_dev_docker_builder_cache_after_build() {{ :; }}
     rec_env = events[0]["env"]
     assert rec_env["COMPOSE_PROFILES"] == "root,dev-paper-principals"
     assert rec_env["PANTHEON_TJ_E2E_FIXTURE_INGEST_ENABLED"] == "true"
+
+
+def test_root_search_dependency_prestart_env_parity_and_rollback(tmp_path: Path) -> None:
+    """Real prepare_dev_root_search_dependency runs before full root up with identical runtime env,
+    and rolls back without invoking full up when search-svc wait fails."""
+    search_bin = tmp_path / "search_bin"
+    search_bin.mkdir(parents=True, exist_ok=True)
+    events_file = tmp_path / "search_stub_events.jsonl"
+    compose_json = {
+        "services": {
+            "operator-bff": {
+                "depends_on": {"search-svc": {"condition": "service_healthy"}}
+            },
+            "search-svc": {
+                "depends_on": {
+                    "postgres": {"condition": "service_healthy"},
+                    "source-ingest": {"condition": "service_healthy"},
+                }
+            },
+            "postgres": {},
+            "source-ingest": {},
+        }
+    }
+    docker_stub = f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+events_file = Path({repr(str(events_file))})
+compose_json = {repr(json.dumps(compose_json))}
+args = sys.argv[1:]
+if args and args[0] == "compose":
+    with events_file.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({{
+            "command": "docker_compose",
+            "argv": args,
+            "env": dict(os.environ),
+        }}) + "\\n")
+    if "config" in args and "--format" in args and "json" in args:
+        sys.stdout.write(compose_json)
+        sys.exit(0)
+    if "up" in args and "--wait" in args and os.environ.get("STUB_SEARCH_WAIT_FAIL") == "1":
+        sys.exit(1)
+    sys.exit(0)
+sys.exit(0)
+"""
+    docker_bin = search_bin / "docker"
+    docker_bin.write_text(docker_stub, encoding="utf-8")
+    docker_bin.chmod(0o755)
+
+    source = _read_deploy_script()
+    with_env_func = _extract_function(source, "with_dev_bff_runtime_env")
+    run_candidate_func = _extract_function(source, "run_dev_candidate_compose")
+    prepare_search_func = _extract_function(source, "prepare_dev_root_search_dependency")
+    root_invocation = _extract_root_rollout_invocation(source)
+
+    script_payload = f"""#!/bin/bash
+set -euo pipefail
+info() {{ :; }}
+error() {{ echo "$*" >&2; exit 1; }}
+rollback_dev_bff_on_failure() {{ echo "rollback: $*" >&2; exit 1; }}
+validate_dev_candidate_override() {{ return 0; }}
+cleanup_stale_compose_replacement_containers() {{ :; }}
+retire_unselected_one_shot_service_containers() {{ :; }}
+cap_dev_docker_builder_cache_after_build() {{ :; }}
+memory_llm_bridge_env() {{ :; }}
+
+{with_env_func}
+{run_candidate_func}
+{prepare_search_func}
+
+{root_invocation}
+"""
+
+    env = _build_test_env(tmp_path, search_bin)
+    env["PANTHEON_DEV_COMPOSE_PROFILES"] = "root,dev-paper-principals"
+    env["PANTHEON_DEV_PAPER_EXPRESSION_LAYER"] = "on"
+
+    # Positive case: config -> search-svc pre-start -> full root up with identical env
+    result = subprocess.run(["bash", "-s"], input=script_payload, env=env, text=True, capture_output=True)
+    assert result.returncode == 0, f"Root search pre-start rollout failed: {result.stderr}"
+
+    events = _read_recorded_events(events_file)
+    compose_events = [e for e in events if e.get("command") == "docker_compose"]
+    assert len(compose_events) == 3, f"Expected 3 docker compose invocations, got {len(compose_events)}"
+    assert compose_events[0]["argv"][-3:] == ["config", "--format", "json"]
+    assert compose_events[1]["argv"][-6:] == ["up", "-d", "--wait", "--wait-timeout", "660", "search-svc"]
+    assert "operator-bff" not in compose_events[1]["argv"]
+    assert compose_events[2]["argv"][-2:] == ["up", "-d"]
+
+    expected_vars = {
+        "PANTHEON_TJ_E2E_FIXTURE_INGEST_ENABLED": "true",
+        "COMPOSE_PROFILES": "root,dev-paper-principals",
+        "PANTHEON_PAPER_EXPRESSION_LAYER": "on",
+        "PANTHEON_BFF_CORS_ORIGINS": "https://app.dev.mvl-cap.tw",
+        "PANTHEON_BFF_AUTH_MODE": "strict",
+        "PANTHEON_BFF_AUTH_STUB": "false",
+        "PANTHEON_EXTERNAL_EGRESS": "deny",
+        "SOURCE_INGEST_CONTROLLER_MODE": "reconcile_only",
+        "GIT_SHA": env["PANTHEON_DEPLOY_SHA"],
+        "PANTHEON_PPL_ALLOC_009_DEV_PROOF_ENABLED": "false",
+    }
+    _assert_expected_env_parity(compose_events[1]["env"], expected_vars, (), "search_prestart")
+    _assert_expected_env_parity(compose_events[2]["env"], expected_vars, (), "root_rollout")
+
+    # Failure case: search-svc wait fails -> rollback without invoking full up -d
+    events_file.unlink()
+    fail_env = dict(env, STUB_SEARCH_WAIT_FAIL="1")
+    fail_result = subprocess.run(["bash", "-s"], input=script_payload, env=fail_env, text=True, capture_output=True)
+    assert fail_result.returncode != 0
+    assert "rollback: search_dependency_prestart" in fail_result.stderr
+
+    fail_events = [e for e in _read_recorded_events(events_file) if e.get("command") == "docker_compose"]
+    assert len(fail_events) == 2, f"Expected config + failing search-svc up only, got {len(fail_events)}"
+    assert fail_events[0]["argv"][-3:] == ["config", "--format", "json"]
+    assert fail_events[1]["argv"][-6:] == ["up", "-d", "--wait", "--wait-timeout", "660", "search-svc"]
+    assert "operator-bff" not in fail_events[1]["argv"]
 
 
 def test_bff_only_recreate_runs_without_profiles_and_without_tj_fixture(tmp_path: Path) -> None:
@@ -485,6 +603,7 @@ error() {{ echo "$*" >&2; exit 1; }}
 rollback_dev_bff_on_failure() {{ echo "rollback: $*" >&2; exit 1; }}
 validate_dev_candidate_override() {{ return 0; }}
 cleanup_stale_compose_replacement_containers() {{ :; }}
+prepare_dev_root_search_dependency() {{ :; }}
 retire_unselected_one_shot_service_containers() {{ :; }}
 cap_dev_docker_builder_cache_after_build() {{ :; }}
 
@@ -553,6 +672,7 @@ error() {{ echo "$*" >&2; exit 1; }}
 rollback_dev_bff_on_failure() {{ echo "rollback: $*" >&2; exit 1; }}
 validate_dev_candidate_override() {{ return 0; }}
 cleanup_stale_compose_replacement_containers() {{ :; }}
+prepare_dev_root_search_dependency() {{ :; }}
 retire_unselected_one_shot_service_containers() {{ :; }}
 cap_dev_docker_builder_cache_after_build() {{ :; }}
 
@@ -687,6 +807,7 @@ error() {{ echo "$*" >&2; exit 1; }}
 rollback_dev_bff_on_failure() {{ echo "rollback: $*" >&2; exit 1; }}
 validate_dev_candidate_override() {{ return 0; }}
 cleanup_stale_compose_replacement_containers() {{ :; }}
+prepare_dev_root_search_dependency() {{ :; }}
 retire_unselected_one_shot_service_containers() {{ :; }}
 cap_dev_docker_builder_cache_after_build() {{ :; }}
 

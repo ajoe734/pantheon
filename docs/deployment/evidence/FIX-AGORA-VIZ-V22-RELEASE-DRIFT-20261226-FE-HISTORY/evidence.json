@@ -1,0 +1,91 @@
+{
+  "task_id": "FIX-AGORA-VIZ-V22-RELEASE-DRIFT-20261226-FE-HISTORY",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "class": "RC2 WP2.3, Acceptance probe class, instance 2026-12-24, follow-up to #9359",
+  "incident_from_dispatch": {
+    "run": 52971293938,
+    "job": 164007656004,
+    "artifact": 18333425605,
+    "time_utc": "13:22:08",
+    "same_fe_previous_pass": 52960072196,
+    "evidence_frontend_sha": "3e7414bb17f9a2b9e73f36608f05a1b725420c99",
+    "served_frontend_sha": "9aca629d1cf2bf5719775c0ee20b73933f3a95fc",
+    "served_backend_sha": "75f0996b6dc2e63ad8e537b1d29330372127535d",
+    "failure": "All five live assertions passed. Only the FE ancestry was unknown. The runner recorded no HTTP cause.",
+    "prior_control": "Dispatch reports FE and BE distances of 170 and 2542 commits. At 13:24:37 UTC the same manifest and verifier with --fe-repo returned live_passed with both ancestors true, exact=false and accepted=no.",
+    "prior_control_sha256": "10c1e20375e7114fee3a8eb05b43f1da976e3e34f48db417abd17e2c350a57f7"
+  },
+  "offline_verification": {
+    "verifier_sha256": "1e9c1930d921d41e15791afdda28025646f60b13b422bf8106abb111cec614a4",
+    "same_pair_control": "Replayed the incident SHAs with checked-in evidence, simulated healthy live responses, no FE repo and a positive BFF comparison. FE 403, 429, 500 and incomplete 200 ({}) each gave exit 1 with five clean live assertions, frontend_sha=null, backend_sha=true and only FE ancestry unknown. These responses are test inputs.",
+    "workflow_replay": "Replaced only the public clone URL with a local file URI for the normal path. A bare, treeless clone preserved the entire dev graph without tags, other refs or a remote. A forced depth-one result was withheld. The cleanup step removed the directory.",
+    "state_replay": "The real stage runner and Agora wrapper used fixture evidence and simulated HTTP. A second-parent ancestor passed live with no compare call. Reverse and diverged histories failed locally. A missing commit or failed clone reached the fixed FE compare URL and failed on simulated 429. A valid compare recovered after a failed clone. A live error failed despite positive ancestry. Every changed pair kept accepted=no and the sibling probe ran.",
+    "unchanged": "Served backend source, SHA bindings, verifier, owner token isolation, permissions, triggers and verdict upload.",
+    "hosted": "No hosted probe, VM access, deployment or manual workflow dispatch. Operational follow-up belongs to the next normal Dev State run."
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "new_jobs": 0,
+    "persistent_bytes_per_day": 0,
+    "local_measurement": {
+      "source": "Synthetic Git fast-import history on dev with 20000 linear commits, each with 256 seeded random bytes rendered as hex in the message. Local file transport with uploadpack.allowfilter=true. This measures a complete fixture graph. Actual public repository size and network latency were not measured.",
+      "git": "2.43.0",
+      "commits": 20000,
+      "object_types": [
+        "commit"
+      ],
+      "shallow": false,
+      "apparent_bytes": 10092244,
+      "allocated_bytes": 10203136,
+      "preparation_seconds": 1.231,
+      "checks": "The full rev-list matched the source and merge-base confirmed dev~170. Separate trials reducing the admission limit to 1024 bytes or timeout to 1 ms published no repo output. Cleanup removed each result."
+    },
+    "proposed_manifest_entry": {
+      "task": "FIX-AGORA-VIZ-V22-RELEASE-DRIFT-20261226-FE-HISTORY",
+      "owner": "RC2 WP2.3 Dev State Probes",
+      "kind": "temporary_directory",
+      "pattern": "$RUNNER_TEMP/pantheon-fe-history-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT",
+      "cadence": "Once per existing state-probes job attempt. Weekdays 11:30 UTC, successful manually dispatched dev Nonprod Deploy completions, and manual Dev State dispatches.",
+      "count_at_hosted_scale": "At most one runner-local bare repository per attempt in the serialized Dev State group, zero on the dev VM.",
+      "growth_per_day": "For N attempts, about 10092244 x N apparent transient bytes at fixture scale, up to 67108864 x N admitted bytes. A weekday with only the scheduled run admits at most 64 MiB. Zero retained bytes per day.",
+      "cap": "90 seconds plus 5 seconds to kill. Bash ulimit -f 65536 limits each file to 64 MiB during transfer. The directory must be at most 67108864 apparent bytes before use. Transient pack and index combined may exceed the admission size during preparation.",
+      "cleanup": "The job's always() cleanup removes the attempt path, including incomplete clones. The disposable GitHub-hosted runner is discarded after the job (60 minute job timeout). No cache or history upload.",
+      "bound_status": "bounded",
+      "bound_proof": {
+        "file": ".github/workflows/dev-state-probes-acceptance.yml",
+        "contains": "(( commits > 0 && bytes > 0 && bytes <= 64 * 1024 * 1024 ))"
+      }
+    }
+  },
+  "validation": [
+    {
+      "command": "python -m pytest -q -x --tb=short scripts/test_dev_acceptance_stage.py -k state_fe_history",
+      "passed": 9
+    },
+    {
+      "command": "timeout 270 python -m pytest -q -rs --tb=short scripts/test_acceptance_workflows_truthful.py scripts/test_dev_acceptance_served_imports.py scripts/test_dev_acceptance_stage.py scripts/test_verify_agora_viz_v22_hosted_acceptance.py",
+      "exit_code": 124,
+      "result": "Timed out. Excluded from pass counts. Split into the following bounded batches."
+    },
+    {
+      "command": "timeout 420 python -m pytest -q -rs --tb=short scripts/test_acceptance_workflows_truthful.py scripts/test_dev_acceptance_served_imports.py scripts/test_verify_agora_viz_v22_hosted_acceptance.py scripts/test_dev_acceptance_stage.py -k 'acceptance_workflows_truthful or dev_acceptance_served_imports or verify_agora_viz_v22_hosted_acceptance or state_fe_history or workflow_owner_inputs or state_workflow or pinned_state or agora_viz_v22_probe or state_probe_ids_match'",
+      "exit_code": 0,
+      "passed": 301,
+      "deselected": 491
+    },
+    {
+      "command": "timeout 900 python -m pytest -q -rs --tb=short scripts/test_dev_acceptance_stage.py -k 'not (state_fe_history or workflow_owner_inputs or state_workflow or pinned_state or agora_viz_v22_probe or state_probe_ids_match)'",
+      "exit_code": 0,
+      "passed": 491,
+      "deselected": 45,
+      "warning": "Existing Starlette TestClient httpx deprecation."
+    },
+    {
+      "command": "timeout 100 python -m pytest -q --tb=short scripts/test_dev_acceptance_stage.py -k state_fe_history",
+      "exit_code": 0,
+      "passed": 9,
+      "context": "After rebase onto 3e50cc66cf. Workflow and test file digests were unchanged. The two disjoint batches above cover 792 tests in total."
+    }
+  ]
+}

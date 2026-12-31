@@ -969,7 +969,13 @@ def _run_embedded_preflight(
 
     script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     body = script.split("<<'PREFLIGHT_PY'\n", 1)[1].split("\nPREFLIGHT_PY", 1)[0]
+    from scripts.test_dev_tw_market_refresh import _ssf_readback_evidence
+
     requested_paths: list[str] = []
+    stored_receipts: list[dict] = []
+    if taifex_readback_connector is not None:
+        readback, stored_receipts = _ssf_readback_evidence({"connectors": [taifex_readback_connector]})
+        taifex_readback_connector = readback["connectors"][0]
 
     # The preflight exec()s the helpers its caller passes in; produce them with
     # the script's own emitter, exactly as check_taiwan_refresh_preflight does.
@@ -992,6 +998,12 @@ def _run_embedded_preflight(
             if parsed.path == "/api/source-ingest/snapshots/latest":
                 payload = json.dumps(twse_snapshot if twse_snapshot is not None else {"detail": "not found"}).encode()
                 self.send_response(200 if twse_snapshot is not None else 404)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            elif parsed.path == "/api/source-ingest/receipts":
+                payload = json.dumps({"receipts": stored_receipts}).encode()
+                self.send_response(200)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
@@ -1020,6 +1032,12 @@ def _run_embedded_preflight(
         "SOURCE_INGEST_BOUNDED_DATASET": dataset,
         "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers,
     }
+    import tempfile
+    from pathlib import Path
+
+    from scripts.test_dev_tw_market_refresh import _child_store_env
+
+    env.update(_child_store_env(Path(tempfile.mkdtemp())))
     try:
         proc = subprocess.run(
             ["python3", "-c", f"import sys\nexec(compile({body!r}, 'preflight', 'exec'))\n", "true" if force else "false"],
@@ -1085,12 +1103,29 @@ def test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_
     def ssf_connector(session: str) -> dict:
         return {
             "connector_id": "tw-taifex-futures-options-chip",
-            "freshness": {"last_success_at": f"{session}T07:30:00Z"},
+            "freshness": {
+                "last_success_at": f"{session}T07:30:00Z",
+                "latest_receipt": {"ingest_run_id": "run-ssf-diag", "normalized_count": 1},
+                "source_timestamp_status": "valid",
+            },
             "latest_source_record": {
                 "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
                 "status": "normalized",
-                "metadata": {"date": session, "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
-                "provenance": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+                "metadata": {
+                    "underlying_code": "2330", "date": session,
+                    "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1",
+                    "normalized_row": {
+                        "date": session, "underlying_code": "2330",
+                        "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"],
+                        "snapshot_observed_underlyings": ["2330"], "snapshot_empty_underlyings": [],
+                        "snapshot_contract_ids": ["ssf:QFF:202611"],
+                        "snapshot_contracts": ["QFF"],
+                        "snapshot_contract_underlyings": {"QFF": "2330"},
+                        "snapshot_record_count": 1,
+                        "snapshot_market_date": session,
+                    },
+                },
+                "provenance": {"source_ingest_run_id": "run-ssf-diag", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
             },
         }
 
@@ -1126,12 +1161,29 @@ def test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_
     # 4. Fresh TAIFEX SSF readback for closed session -> noop/already_fresh
     fresh_ssf_connector = {
         "connector_id": "tw-taifex-futures-options-chip",
-        "freshness": {"last_success_at": "2026-11-06T07:30:00Z"},
+        "freshness": {
+            "last_success_at": "2026-11-06T07:30:00Z",
+            "latest_receipt": {"ingest_run_id": "run-ssf-diag", "normalized_count": 1},
+            "source_timestamp_status": "valid",
+        },
         "latest_source_record": {
             "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
             "status": "normalized",
-            "metadata": {"date": "2026-11-06", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
-            "provenance": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+            "metadata": {
+                "underlying_code": "2330", "date": "2026-11-06",
+                "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1",
+                "normalized_row": {
+                    "date": "2026-11-06", "underlying_code": "2330",
+                    "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"],
+                    "snapshot_observed_underlyings": ["2330"], "snapshot_empty_underlyings": [],
+                    "snapshot_contract_ids": ["ssf:QFF:202611"],
+                    "snapshot_contracts": ["QFF"],
+                    "snapshot_contract_underlyings": {"QFF": "2330"},
+                    "snapshot_record_count": 1,
+                    "snapshot_market_date": "2026-11-06",
+                },
+            },
+            "provenance": {"source_ingest_run_id": "run-ssf-diag", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
         },
     }
     res_fresh, _ = _run_embedded_preflight(
@@ -1147,6 +1199,44 @@ def test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_
 def test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_session() -> None:
     from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
 
+    def _complete_ssf_connector(session_date: str, last_success_at: str) -> dict:
+        return {
+            "connector_id": "tw-taifex-futures-options-chip",
+            "freshness": {
+                "last_success_at": last_success_at,
+                "latest_receipt": {"ingest_run_id": "run-ssf-diag", "normalized_count": 1},
+                "source_timestamp_status": "valid",
+            },
+            "latest_source_record": {
+                "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
+                "status": "normalized",
+                "metadata": {
+                    "date": session_date,
+                    "underlying_code": "2330",
+                    "dataset": "taifex_ssf_contracts",
+                    "schema_hash": "tw_taifex_ssf_contracts.v1",
+                    "normalized_row": {
+                        "date": session_date,
+                        "underlying_code": "2330",
+                        "snapshot_scope_mode": "scoped",
+                        "snapshot_scope": ["2330"],
+                        "snapshot_observed_underlyings": ["2330"],
+                        "snapshot_empty_underlyings": [],
+                        "snapshot_contract_ids": ["ssf:QFF:202611"],
+                        "snapshot_contracts": ["QFF"],
+                        "snapshot_contract_underlyings": {"QFF": "2330"},
+                        "snapshot_record_count": 1,
+                        "snapshot_market_date": session_date,
+                    },
+                },
+                "provenance": {
+                    "source_ingest_run_id": "run-ssf-diag",
+                    "dataset": "taifex_ssf_contracts",
+                    "schema_hash": "tw_taifex_ssf_contracts.v1",
+                },
+            },
+        }
+
     fresh_friday_twse_snapshot = {
         "snapshot_id": "snap-2026-11-06",
         "event_time": "2026-11-06T06:30:00Z",
@@ -1158,29 +1248,46 @@ def test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_sessi
         },
     }
 
-    # 1. Sunday 2026-11-08 (run 42488948670 timestamp) with missing TAIFEX dataset skips with reason=weekend
-    res_sun, paths_sun = _run_embedded_preflight(
+    # 1. Sunday 2026-11-08 (run 42488948670 timestamp) with missing TAIFEX dataset checks internal readback once and proceeds to catch up 2026-11-06.
+    res_sun_missing, paths_sun_missing = _run_embedded_preflight(
         now_utc="2026-11-08T14:21:20Z",
         twse_snapshot=fresh_friday_twse_snapshot,
         taifex_readback_connector=None,
     )
-    assert res_sun["status"] == "skipped"
-    assert res_sun["reason"] == "weekend"
-    assert res_sun["connector_id"] == "tw-taifex-futures-options-chip"
-    assert res_sun["dataset"] == "taifex_ssf_contracts"
-    assert not any("/api/source-ingest/controller/readback" in p for p in paths_sun)
+    assert res_sun_missing["status"] == "proceed"
+    assert res_sun_missing["reason"] == "dataset_missing"
+    assert res_sun_missing["connector_id"] == "tw-taifex-futures-options-chip"
+    assert res_sun_missing["dataset"] == "taifex_ssf_contracts"
+    assert res_sun_missing["session_date"] == "2026-11-06"
+    assert sum(1 for p in paths_sun_missing if "/api/source-ingest/controller/readback" in p) == 1
 
-    # 2. Morning recovery must pull the previous closed session when its dataset is missing.
-    res_open, _ = _run_embedded_preflight(
+    # 2. Sunday 2026-11-08 with complete TAIFEX SSF for 2026-11-06 checks internal readback once and skips with reason=weekend.
+    res_sun_complete, paths_sun_complete = _run_embedded_preflight(
+        now_utc="2026-11-08T14:21:20Z",
+        twse_snapshot=fresh_friday_twse_snapshot,
+        taifex_readback_connector=_complete_ssf_connector("2026-11-06", "2026-11-07T00:05:00Z"),
+    )
+    assert res_sun_complete["status"] == "skipped"
+    assert res_sun_complete["reason"] == "weekend"
+    assert res_sun_complete["connector_id"] == "tw-taifex-futures-options-chip"
+    assert res_sun_complete["dataset"] == "taifex_ssf_contracts"
+    assert res_sun_complete["session_date"] == "2026-11-06"
+    assert sum(1 for p in paths_sun_complete if "/api/source-ingest/controller/readback" in p) == 1
+
+    # 3. Morning recovery must pull the previous closed session when its dataset is missing.
+    res_open, paths_open = _run_embedded_preflight(
         now_utc="2026-11-06T04:00:00Z",
         twse_snapshot=fresh_friday_twse_snapshot,
         taifex_readback_connector=None,
     )
     assert res_open["status"] == "proceed"
     assert res_open["reason"] == "dataset_missing"
+    assert res_open["connector_id"] == "tw-taifex-futures-options-chip"
+    assert res_open["dataset"] == "taifex_ssf_contracts"
     assert res_open["session_date"] == "2026-11-05"
+    assert sum(1 for p in paths_open if "/api/source-ingest/controller/readback" in p) == 1
 
-    # 3. Evidenced Taiwan holiday (2026-10-09 Double Ten observed) skips with reason=holiday
+    # 4. Evidenced Taiwan holiday (2026-10-09 Double Ten observed) with missing TAIFEX dataset checks internal readback once and proceeds to catch up 2026-10-08.
     holiday_prev_snapshot = {
         "snapshot_id": "snap-2026-10-08",
         "event_time": "2026-10-08T06:30:00Z",
@@ -1191,13 +1298,30 @@ def test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_sessi
             "connector_ids": ["tw-twse-tpex-official-market"],
         },
     }
-    res_holiday, _ = _run_embedded_preflight(
+    res_holiday_missing, paths_holiday_missing = _run_embedded_preflight(
         now_utc="2026-10-09T08:00:00Z",
         twse_snapshot=holiday_prev_snapshot,
         taifex_readback_connector=None,
     )
-    assert res_holiday["status"] == "skipped"
-    assert res_holiday["reason"] == "holiday"
+    assert res_holiday_missing["status"] == "proceed"
+    assert res_holiday_missing["reason"] == "dataset_missing"
+    assert res_holiday_missing["connector_id"] == "tw-taifex-futures-options-chip"
+    assert res_holiday_missing["dataset"] == "taifex_ssf_contracts"
+    assert res_holiday_missing["session_date"] == "2026-10-08"
+    assert sum(1 for p in paths_holiday_missing if "/api/source-ingest/controller/readback" in p) == 1
+
+    # 5. Evidenced Taiwan holiday (2026-10-09) with complete TAIFEX SSF for 2026-10-08 checks internal readback once and skips with reason=holiday.
+    res_holiday_complete, paths_holiday_complete = _run_embedded_preflight(
+        now_utc="2026-10-09T08:00:00Z",
+        twse_snapshot=holiday_prev_snapshot,
+        taifex_readback_connector=_complete_ssf_connector("2026-10-08", "2026-10-09T00:05:00Z"),
+    )
+    assert res_holiday_complete["status"] == "skipped"
+    assert res_holiday_complete["reason"] == "holiday"
+    assert res_holiday_complete["connector_id"] == "tw-taifex-futures-options-chip"
+    assert res_holiday_complete["dataset"] == "taifex_ssf_contracts"
+    assert res_holiday_complete["session_date"] == "2026-10-08"
+    assert sum(1 for p in paths_holiday_complete if "/api/source-ingest/controller/readback" in p) == 1
 
 
 def test_prepare_bounded_source_refresh_dataset_wires_ssf_through_scheduler_and_adapter(
@@ -1307,8 +1431,9 @@ assert preparation_urls == [
     "http://127.0.0.1:18097/api/source-ingest/persona-source-provisioning/reconcile",
     "http://127.0.0.1:18097/api/source-ingest/connectors",
     "http://127.0.0.1:18097/api/source-ingest/connectors/tw-taifex-futures-options-chip/schedule",
+    "http://127.0.0.1:18097/api/source-ingest/frontier",
     "http://127.0.0.1:18097/api/source-ingest/active-universe/schedule",
-], f"Expected all four preparation requests to target default host URL 18097, got: {preparation_urls}"
+], f"Expected all preparation requests to target default host URL 18097, got: {preparation_urls}"
 
 frontier_resp = client.get(
     "/api/source-ingest/frontier",
@@ -1433,12 +1558,14 @@ def test_prepare_bounded_source_refresh_dataset_re_resolves_cid_and_fails_closed
                             "enqueued_count": 1,
                             "enqueued_items": [
                                 {
+                                    "frontier_id": "fr-diag-1",
                                     "connector_id": "tw-taifex-futures-options-chip",
                                     "job_parameters": {
                                         "connector_id": "tw-taifex-futures-options-chip",
                                         "dataset": "taifex_ssf_contracts",
                                         "contracts": ["2330"],
                                         "symbols": ["2330"],
+                                        "run_date": body.get("run_date"),
                                     },
                                 }
                             ],
@@ -1453,6 +1580,9 @@ def test_prepare_bounded_source_refresh_dataset_re_resolves_cid_and_fails_closed
 
         def do_PUT(self) -> None:
             self._handle("PUT")
+
+        def do_GET(self) -> None:
+            self._handle("GET")
 
         def log_message(self, *args) -> None:
             pass
