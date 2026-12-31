@@ -1,0 +1,124 @@
+{
+ "schema_version": "pantheon.task_evidence.v1",
+ "task_id": "RC3-STORAGE-MANIFEST-SYNC-20261231",
+ "owner": "Claude2",
+ "reviewer": "Antigravity",
+ "base_dev_sha": "d7c31611fd499e1becdbeaa1a10e8529fda72825",
+ "scope": "Documentation only: docs/operations/storage-manifest.json and this file. No VM, SSH, hosted, live market or credential access; no deploy, backfill, writer, schedule, waiver or code change.",
+ "manifest_sync_required": false,
+ "obligations": [
+  {
+   "source_task": "TW-MARGIN-CHAIN-BLANK-ROWS-REFUSED-20261231",
+   "source": {
+    "pr": 9610,
+    "head_sha": "afb23d62327b3b4995d7705f764992bbb435fde1",
+    "merge_sha": "fe3405aa9623808b3645a8dff02313652d85e056"
+   },
+   "disposition": "updated existing",
+   "entry": "entries[part-g{generation}.jsonl].scoped_budgets[keyed/tw_margin_short_balance partitions]",
+   "changes": [
+    "task keeps the original source and appends this one",
+    "size adds the uncomparable_count delta",
+    "cap and cleanup now say enforce, matching docker-compose.yml:390; the old text said dry_run"
+   ],
+   "checked": "cadence, hosted count, growth per day, 1,000,000 B per-partition cap, 2555-day retention and bound_proof are unchanged."
+  },
+  {
+   "source_task": "TW-MARKET-REFRESH-LEASE-NOT-RUN-L09-20261230",
+   "source": {
+    "pr": 9611,
+    "head_sha": "989ea80a0128e8a61feb11c59a8f3b2dc4a9dc3e",
+    "merge_sha": "46c64cce4843dcd0118991f83189676f510131f4"
+   },
+   "later_change": {
+    "pr": 9620,
+    "head_sha": "b70a892f3fa70cab31416295f73dfc8aca745f27",
+    "merge_sha": "947e77049fa173f05719d8caa31620ae24b4f00a"
+   },
+   "disposition": "added one runtime_budgets entry",
+   "checked": "write_lease_outcome() is the only receipt writer function; #9620 adds no second writer or cap change (its evidence records manifest_sync_required=false). It adds exit-79 waiting and one log line per rate-limited poll in the existing Actions job log. Five dev-host refresh slots are documented in deploy/dev-host/README.md as existing host units; only the broker timer unit is in the repository. Saturday pre-open slots are added to the source evidence's weekday count."
+  },
+  {
+   "source_task": "REGIME-EVALUATE-REREADS-HISTORY-20261231",
+   "source": {
+    "pr": 9616,
+    "head_sha": "af2f6b9e900ec610232c93de88c36fc93528837e",
+    "merge_sha": "06203f0c94539aba2a06d9a701631487f0038a91"
+   },
+   "disposition": "added one runtime_budgets entry",
+   "checked": "Process memory only, 0 persistent bytes per day. Only the Registry regime route passes REGISTRY_FILE_CACHE. The three daily persona requests are the source evidence's estimate. #9616 also raises the persona evaluate timeout to 90 s and adds no writer."
+  },
+  {
+   "source_task": "FIX-AGORA-VIZ-V22-RELEASE-DRIFT-20261226-FE-HISTORY",
+   "source": {
+    "pr": 9623,
+    "head_sha": "70cb5da6b52d6e3c20d971820707782245a3b56b",
+    "merge_sha": "b00ce92a92b1b4773022c9ab31a9604d90446746"
+   },
+   "disposition": "added one runtime_budgets entry",
+   "checked": "Workflow unchanged since the merge. 90 s is a time limit, ulimit is per file, 64 MiB for the directory is checked before use; peak transfer disk is not capped at 64 MiB. Cleanup is the job's final always() step and runner disposal."
+  }
+ ],
+ "excluded": "BREADTH-HISTORY-KEYED-ONLY-20261231 (#9617/#9624) keeps its own registration; its scoped budget is untouched.",
+ "counts": {
+  "entries": [
+   408,
+   408
+  ],
+  "runtime_budgets": [
+   108,
+   111
+  ],
+  "waivers": [
+   4,
+   4
+  ],
+  "bound_status_entries": {
+   "bounded": [
+    52,
+    52
+   ],
+   "unbounded": [
+    22,
+    22
+   ],
+   "unreviewed": [
+    334,
+    334
+   ]
+  },
+  "note": "Order is [before, after]. check_storage_manifest.py validates entries and waivers only, so runtime_budgets were checked directly from the raw JSON."
+ },
+ "verification": [
+  {
+   "command": "python3 scripts/check_storage_manifest.py (before and after)",
+   "exit": 0,
+   "result": "passed, no failures, identical discovered/entry/waiver/status counts"
+  },
+  {
+   "command": "direct read of runtime_budgets: each new bound_proof.contains is present in its file",
+   "exit": 0,
+   "result": "3 of 3"
+  },
+  {
+   "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_measure_hosted_storage.py services/control-plane/bff/agora/trading_room/test_library_persistence.py services/execution/lean_runtime/test_agora_paper_intent_consumer.py scripts/test_check_storage_manifest.py",
+   "exit": 0,
+   "result": "169 passed, 3 skipped"
+  },
+  {
+   "command": "python3 scripts/audit_canonical_docs.py",
+   "exit": 1,
+   "result": "one finding: ai-activity-log.jsonl is absent from this task worktree; unrelated to the two changed files"
+  },
+  {
+   "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+   "result": "run on the delivery commit; CI repeats it on the PR head"
+  }
+ ],
+ "residual_findings": [
+  {
+   "id": "RESIDUAL-FLOW-RETENTION-MODE-STALE",
+   "summary": "The keyed/tw_institutional_flow scoped budget still says docker-compose.yml sets dry_run, but it sets enforce. It is outside the four obligations and was left unchanged."
+  }
+ ]
+}
