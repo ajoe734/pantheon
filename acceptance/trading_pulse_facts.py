@@ -361,17 +361,21 @@ def ambiguous_registry_identity(people, bindings):
 def _same_records(before, after, identity, view=lambda record: record):
     """True when two reads hold the same records, whatever their list order.
 
-    A list without one unique identity per object is compared exactly.
+    A list without one unique, non-blank text identity per object is compared exactly.
     """
     if before == after:
         return True
     keyed = []
     for records in (before, after):
-        if not isinstance(records, list) or not all(isinstance(r, dict) and identity(r) for r in records):
+        if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
             return False
-        by_id = {identity(r): view(r) for r in records}
-        if len(by_id) != len(records):
-            return False
+        by_id = {}
+        for record in records:
+            key = identity(record)
+            # Unique as ambiguous_registry_identity reads it: without surrounding space.
+            if not isinstance(key, str) or not key.strip() or key.strip() in by_id:
+                return False
+            by_id[key.strip()] = view(record)
         keyed.append(by_id)
     return keyed[0] == keyed[1]
 
@@ -392,7 +396,11 @@ def same_runtime_bindings(before, after):
     So list order and a retired binding's updated_at value carry nothing; every
     other field must be equal.
     """
-    return _same_records(before, after, _binding_id, _without_retired_update_time)
+    def identity(binding):
+        claimed = _binding_id(binding)
+        return claimed if _binding_claims_match(binding, claimed) else None
+
+    return _same_records(before, after, identity, _without_retired_update_time)
 
 
 def market_input_pause_withholds_rank(binding):

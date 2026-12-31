@@ -546,11 +546,11 @@ def test_lost_or_moving_sources_are_unverifiable(change):
         probe.check(fetch, "tenant-a")
 
 
-def closing_read_fetcher(path, rewrite):
+def closing_read_fetcher(path, rewrite, **retired):
     """The fixture plus one retired binding, where only the closing read of `path` is rewritten."""
     world = fixture()
     world["bindings"].append({"runtime_id": "r-old", "binding_id": "b-old", "persona_id": "p1", "status": "retired",
-                              "metadata": {"tenant_id": "tenant-a"}, "deployment_stage": "paper", "updated_at": START})
+                              "metadata": {"tenant_id": "tenant-a"}, "deployment_stage": "paper", "updated_at": START, **retired})
     base, calls = fetcher(world), []
 
     def fetch(requested):
@@ -564,6 +564,10 @@ def closing_read_fetcher(path, rewrite):
 
 def patched(key, **change):
     return lambda data: [{**r, **change} if key in r.values() else r for r in data]
+
+
+def first_patched(**change):
+    return lambda data: [{**data[0], **change}, *data[1:]]
 
 
 @pytest.mark.parametrize("path,rewrite", [
@@ -593,9 +597,22 @@ def test_probe_ignores_retired_timestamp_and_order_changes(path, rewrite):
     ("/api/v1/runtime-bindings", lambda data: data + [data[-1]]),
     ("/api/v1/personas", patched("p1", updated_at=AT)),
     ("/api/v1/personas", lambda data: data + [data[0]]),
+    ("/api/v1/personas", first_patched(persona_id=["p1"])),
+    ("/api/v1/personas", first_patched(persona_id={"id": "p1"})),
 ])
 def test_probe_effective_or_unproven_roster_change_stays_unverifiable(path, rewrite):
     fetch, _ = closing_read_fetcher(path, rewrite)
+    with pytest.raises(probe.Unverifiable, match="roster_changed_during_read"):
+        probe.check(fetch, "tenant-a")
+
+
+@pytest.mark.parametrize("claim", [
+    {"binding_id": " b-p1 "},
+    {"binding_id": "b-p1"},
+    {"runtime_binding_id": "b-old", "binding_id": "b-p1"},
+])
+def test_probe_compares_a_retired_binding_without_its_own_identity_exactly(claim):
+    fetch, _ = closing_read_fetcher("/api/v1/runtime-bindings", patched("r-old", updated_at=AT), **claim)
     with pytest.raises(probe.Unverifiable, match="roster_changed_during_read"):
         probe.check(fetch, "tenant-a")
 
