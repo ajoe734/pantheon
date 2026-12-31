@@ -4,14 +4,14 @@
   "reviewer": "Codex",
   "phase": "RC4 WP4.3",
   "delivery_state": "in_review_candidate",
-  "base_sha": "0f32facd0d94f86f5f57798e4e12985802f43192",
-  "code_commit_sha": "09a630a3ebf3981e38bd4f2d606459e6a440a8f0",
+  "base_sha": "9505e03516f201022ad4b8db5d1bc0d1ddb13cc9",
+  "code_commit_sha": "6af9b0750223fd81d86b2b4a51ccce1a722e6e19",
   "round_3_fix_commit_sha": "04c522400e54394a4ce25bce2356bfada515aad0",
   "round_4_fix_commit_sha": "4b50d3cbe2eee43a53cf818fe5334edd15a97595",
-  "previous_reviewed_head_sha": "cc1be403ffe1e8f89c41972389d112c00a6d9a5a",
+  "previous_reviewed_head_sha": "e4a3128f230e312a039dc44de1031a53cec8fcac",
   "blob_shas": {
-    ".orchestrator/supervisor.py": "bd1942b60e186636c0884f2228e93af2406f8893",
-    ".orchestrator/test_supervisor_recovery_process_e2e.py": "c393c4e22bf9d23f8763f47a2c183d2d16a10670"
+    ".orchestrator/supervisor.py": "b114a95bbb19ad06aedb5e9680ea4e994a0978d6",
+    ".orchestrator/test_supervisor_recovery_process_e2e.py": "a94f36a411379bddb03cf51e60dbd3b58c423f1e"
   },
   "related_work_packages": [
     "RC4 WP4.3 promotion drain / worker recovery",
@@ -57,7 +57,7 @@
   },
   "root_cause": {
     "summary": "Inside _run_reserved_runtime_phase(config, 'process_queue', ...), start_worker_for_request called mark_worker_recovery_materialized immediately after _persist_runtime_phase_launch_receipt, before whole-state CAS commit. When another writer updated runtime state before the final CAS lock, the uncommitted process was terminated and scratch was discarded, but canonical TaskStore already recorded materialized with the discarded worker_run_id.",
-    "secondary_gap": "Crash/promotion reservation adoption (_recover_runtime_phase_reservation), boot queue resets, and post-CAS todo materialization failure lacked full protection for live recovery leases/markers, legacy durable launch_receipt historical handoffs, and idempotent todo->in_progress backfill."
+    "secondary_gap": "Crash/promotion reservation adoption (_recover_runtime_phase_reservation), boot queue resets, post-CAS todo materialization failure, and direct launch re-entry with stale snapshots or unadopted runtime_phase_reservations lacked full fail-closed protection against duplicate dispatch and whole-state overwrites."
   },
   "changes": [
     "Deferred canonical mark_worker_recovery_materialized via _DEFERRED_RECOVERY_MATERIALIZATIONS ContextVar until reserved runtime phase whole-state CAS commit succeeds.",
@@ -66,7 +66,8 @@
     "Added _is_recovery_queue_record and guarded reconcile_runtime_on_boot before stale/reset paths using _recovery_queue_record_has_protected_lease so recovery queue records with live PIDs/markers or valid leases are never reset while normal lost-lease recovery remains intact.",
     "Enforced inner/outer receipt_id match via expected_receipt_id in _recovery_replacement_identity_matches and _runtime_recovery_receipt_conflicts_with_canonical (plus pre-queue runtime check in reserve_dispatch_plan).",
     "Distinguished historical materialized recovery handoffs for both marker-reconstructed workers and durable launch_receipt workers in _recover_runtime_phase_reservation (using full handoff_task_map and clearing stale queue/intent recovery_receipt_id) while keeping same-event replay fail-closed.",
-    "Added _sync_started_todo_worker_status / _sync_started_todo_workers_status (lease-, PID-generation-, assignment-, and receipt-verified) invoked from reconcile_pending_worker_recoveries and process_queue so post-CAS todo materialization failures idempotently backfill in_progress without redispatch or duplicate worker_started events."
+    "Added _sync_started_todo_worker_status / _sync_started_todo_workers_status (lease-, PID-generation-, assignment-, and receipt-verified) invoked from reconcile_pending_worker_recoveries and process_queue so post-CAS todo materialization failures idempotently backfill in_progress without redispatch or duplicate worker_started events.",
+    "Added DirectLaunchRuntimeConflict(StaleDispatchBeforeLaunch), _pending_runtime_phase_launch_reservation, _direct_launch_runtime_conflict_reason, and _merge_direct_launch_into_committed_state; wired latest committed-state load/check/merge into start_worker_for_request and reservation/pre-workspace conflict guards (preserving historical materialized handoffs and direct first-launch) into process_queue."
   ],
   "rework_after_reopen": {
     "reopened_pr": 9594,
@@ -97,7 +98,16 @@
       "test_legacy_persisted_launch_receipt_review_handoff_adoption_restart_and_promotion",
       "test_todo_post_cas_materialization_failure_backfills_in_progress_idempotently"
     ],
-    "upstream_base_refresh": "Merged origin/dev 0f32facd0d94f86f5f57798e4e12985802f43192 cleanly as 09a630a3ebf3981e38bd4f2d606459e6a440a8f0 with zero overlap in the 3 declared task artifacts."
+    "upstream_base_refresh": "Merged origin/dev 9505e03516f201022ad4b8db5d1bc0d1ddb13cc9 cleanly as 6af9b0750223fd81d86b2b4a51ccce1a722e6e19 with zero overlap in the 3 declared task artifacts.",
+    "round_5_reopened_head_sha": "e4a3128f230e312a039dc44de1031a53cec8fcac",
+    "round_5_p1_fixes": {
+      "p1_1_direct_launch_committed_state_and_merge": "Direct start_worker_for_request loads latest committed runtime state under runtime_state_lock before acquiring canonical_task_state_lock_file, rejects stale/conflicting queue, active worker, or recovery receipt bindings before spawn with DirectLaunchRuntimeConflict, and merges only the new launch records into committed state instead of saving the caller's stale snapshot.",
+      "p1_2_unadopted_reservation_blocks_direct_reentry": "Direct process_queue and start_worker_for_request reject launches whenever any runtime_phase_reservations entry holds launch_intent or launch_receipt, keeping unadopted reservations intact for _recover_runtime_phase_reservation while preserving normal first direct launch, adoption, historical handoffs, and backfill."
+    },
+    "added_tests_round_5": [
+      "test_direct_reentry_with_stale_snapshot_cannot_override_committed_recovery_run",
+      "test_direct_reentry_blocked_by_unadopted_reservation_preserves_adoption"
+    ]
   },
   "verification": {
     "python_interpreter": "/tmp/pantheon-worker-worktrees/pantheon/sup-promotion-recovery-commit-20261231/.venv-pantheon/bin/python3",
@@ -105,33 +115,29 @@
       "original_cas_conflict": "7 failed, 1 passed, 12 deselected in 6.22s",
       "round_2_p1_reproduction": "P1 #1 planned_handoff and legacy_queued_review_handoff failed; P1 #2 reconcile_and_process_queue and crash_adopt failed; P1 #3 both restart and promotion failed.",
       "round_3_p1_reproduction": "11 failed, 4 passed, 11 deselected, 3 subtests passed in 8.56s.",
-      "round_4_p1_reproduction": "P1 #1 boot_started_valid_lease_and_live_marker & boot_expired_lease_with_live_marker failed (AssertionError: True is not false on outcome.launched); P1 #2 legacy_durable_launch_receipt_review locked=False/True failed (AssertionError: False is not true on adopted); P1 #3 mark_materialized_raises_once & batch_sync_fails_round1_then_recovers_round2 failed (AssertionError: 'todo' != 'in_progress'). Control/negative subtests passed pre-fix."
+      "round_4_p1_reproduction": "P1 #1 boot_started_valid_lease_and_live_marker & boot_expired_lease_with_live_marker failed (AssertionError: True is not false on outcome.launched); P1 #2 legacy_durable_launch_receipt_review locked=False/True failed (AssertionError: False is not true on adopted); P1 #3 mark_materialized_raises_once & batch_sync_fails_round1_then_recovers_round2 failed (AssertionError: 'todo' != 'in_progress'). Control/negative subtests passed pre-fix.",
+      "round_5_p1_reproduction": "All 4 subtests failed pre-fix with BEFORE_PIDS=/AFTER_PIDS= empty: unadopted_launch_receipt_blocks_direct_reentry_and_adopts (AssertionError: True is not false), unadopted_launch_intent_only_blocks_direct_reentry (AssertionError: True is not false), stale_snapshot_direct_process_queue_and_start_worker (AssertionError: True is not false), direct_first_launch_preserves_unrelated_committed_runtime_state (AssertionError: unrelated-run-1 clobbered)."
     },
     "post_fix_commands": [
       {
         "command": "$PANTHEON_PY -m pytest -v .orchestrator/test_supervisor_recovery_process_e2e.py (with pgrep BEFORE/AFTER)",
         "exit_code": 0,
-        "summary": "18 passed, 45 subtests passed in 93.82s (0:01:33); BEFORE_PIDS= AFTER_PIDS="
+        "summary": "20 passed, 49 subtests passed in 80.49s (0:01:20); BEFORE_PIDS= AFTER_PIDS="
       },
       {
         "command": "$PANTHEON_PY -m pytest -q .orchestrator/test_supervisor.py -k \"SupervisorRecoveryDispatchCostTests or DurableWorkerRecoveryTests or RuntimeAdmissionReentryTests or test_lost_reserved_phase or test_spawn_boundary or test_promotion_launch_guard or test_boot_reconciliation\"",
         "exit_code": 0,
-        "summary": "89 passed, 435 deselected, 41 subtests passed in 52.67s"
+        "summary": "89 passed, 435 deselected, 41 subtests passed in 66.53s (0:01:06)"
       },
       {
-        "command": "$PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_worker_recovery.py",
+        "command": "$PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_recovery_contract_boundaries.py",
         "exit_code": 0,
-        "summary": "19 passed, 112 subtests passed in 7.40s"
-      },
-      {
-        "command": "$PANTHEON_PY -m pytest -q .orchestrator/test_recovery_contract_boundaries.py",
-        "exit_code": 0,
-        "summary": "26 passed in 7.62s"
+        "summary": "45 passed, 112 subtests passed in 21.93s"
       },
       {
         "command": "$PANTHEON_PY -m pytest -q scripts/test_promote_supervisor_runtime.py -k \"reservation or recovery or drain\"",
         "exit_code": 0,
-        "summary": "80 passed, 94 deselected in 9.20s"
+        "summary": "80 passed, 94 deselected in 9.43s"
       },
       {
         "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor_recovery_process_e2e.py",
@@ -151,7 +157,7 @@
       {
         "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
         "exit_code": 0,
-        "summary": "production +1842/-100 (net +1742), test +3659/-1 (net +3658), docs/evidence +160/-0 (net +160)"
+        "summary": "production +2270/-85 (net +2185), test +4220/-1 (net +4219), docs/evidence +186/-0 (net +186)"
       }
     ]
   },
@@ -175,5 +181,6 @@
   "independent_review": {
     "status": "pending_codex_review",
     "reviewer": "Codex"
-  }
+  },
+  "round_5_fix_commit_sha": "baec0afc40f4e114fde428db4368fdbe0e765ed5"
 }
