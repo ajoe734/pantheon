@@ -647,19 +647,19 @@ def test_interrupted_stream_502_waits_for_durable_retry_before_accepting_card(tm
     first = worker.run_pending()
     job = queue.get("src-1")
     assert first.extraction_retried == 1 and first.created == first.model_answer_shape_retried == 0
-    assert job.status == "retry_wait" and _epoch(job.next_attempt_at) == clock[0] + 5
+    assert job.status == "retry_wait" and _epoch(job.next_attempt_at) == clock[0] + 60
     assert job.error.startswith("hypothesis_extraction_unavailable: transport_error:") and code in job.error
     (event,) = ledger.events("src-1")
     assert event["outcome"] == "unavailable" and code in event["detail"]
     assert ledger.get_card("src-1", job.source_digest) is None
     assert ledger.summary()["unsent_calls"] == 0
-    assert http.call_count == ledger.calls_today() == ledger.record_attempts("src-1", job.source_digest)["total"] == 1
+    assert http.call_count == ledger.calls_today() == ledger.record_attempts("src-1")["total"] == 1
 
     worker, queue, ledger, _ = _queue_worker(tmp_path, None, cap=2, clock=clock, client_kw=client_kw)
     assert worker.run_pending().processed == 0 and http.call_count == 1
     clock[0] = _epoch(job.next_attempt_at)
     assert worker.run_pending().created == 1 and queue.get("src-1").status == "done"
-    assert http.call_count == ledger.calls_today() == ledger.record_attempts("src-1", job.source_digest)["total"] == 2
+    assert http.call_count == ledger.calls_today() == ledger.record_attempts("src-1")["total"] == 2
     assert [e["outcome"] for e in ledger.events("src-1")] == ["unavailable", "card"]
 
 
