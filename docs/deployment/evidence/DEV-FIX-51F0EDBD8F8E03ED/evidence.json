@@ -257,7 +257,9 @@
       "ci": "Same-head CI is required and had not run when this file was committed."
     },
     "residuals": [
-      "A live process in the checkout of a card called <slug><digits> also holds dispatch of card <slug> until it exits."
+      "A live process in the checkout of a card called <slug><digits> also holds dispatch of card <slug> until it exits.",
+      "R34-1: a live writer under a moved checkout with gitdir <slug>1 on the branch of card <slug>1 (needs git worktree move; non-blocking per the 2026-12-31 clarification; small fix kept, not extended).",
+      "R34-2: card <slug>1 could hide card <slug> from cleanup of a moved checkout (needs git worktree move; non-blocking per the 2026-12-31 clarification; small fix kept, not extended)."
     ]
   }
 }
