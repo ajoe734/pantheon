@@ -3530,6 +3530,39 @@ def _checkout_writer_refusal(
     return None
 
 
+def _other_tree_writer_refusal(
+    config: dict[str, Any], state: Mapping[str, Any], *,
+    source_root: Path, branch: str, paths: tuple[Path, ...], selected: Path,
+) -> str | None:
+    """Why another registered checkout of this card may still have a writer.
+
+    ``selected`` is judged by its own checks. A registration is this card's by
+    branch family, or by gitdir name unless it is now on another task's branch.
+    """
+    names = {path.name for path in paths}
+    for admin, target, head in _task_registrations(source_root, branch, paths):
+        if target is None or target == selected.resolve():
+            continue
+        current = head.removeprefix("ref: refs/heads/")
+        if not (
+            task_branch_matches(current, branch)
+            or target in paths
+            or admin.name in names
+            or not current.startswith("task/")
+        ):
+            continue
+        if any(
+            _paths_overlap(target, active)
+            for active in active_worker_workspace_roots(config, state)
+        ):
+            return f"active_worker: {target}"
+        if _checkout_gone(target):
+            _scan_process_users((str(target),), prefix="checkout")
+        elif _worktree_has_live_process(target):
+            return f"live_process: {target}"
+    return None
+
+
 def _branch_version(name: str, canonical_branch: str) -> int | None:
     if not task_branch_matches(name, canonical_branch):
         return None
@@ -5251,6 +5284,28 @@ def prepare_worker_workspace(
     if existing:
         worktree_path = existing
         reused = True
+    # Before a checkout is reused or created, no other one of this card may
+    # still be written: restarts lose the records, not the processes.
+    try:
+        canonical = worker_task_branch(config, workspace_task_id)
+        default_path = worker_task_worktree_path(
+            config, workspace_task_id, settings, repository_id=repository_id,
+        )
+        other_writer = _other_tree_writer_refusal(
+            config, state, source_root=repo_root, branch=canonical,
+            paths=tuple(
+                Path(path).resolve()
+                for path in (default_path, recorded_path) if path
+            ),
+            selected=worktree_path,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        other_writer = str(exc)
+    if other_writer:
+        return refuse(
+            "other_checkout_in_use",
+            f"Cannot dispatch {workspace_task_id} in {worktree_path}: {other_writer}.",
+        )
     if worktree_path.resolve() in {status_root, repo_root.resolve()}:
         return refuse(
             "shared_checkout_rejected",
@@ -6473,6 +6528,21 @@ def _cleanup_activity_protection(
     return None
 
 
+def _has_ignored_artifact_wip(worktree_path: Path, artifacts: Any) -> bool:
+    """True if Git ignores a file the card declares: status never shows it."""
+    # A repository prefix is dropped whichever it names: looking here is harmless.
+    paths = [re.sub(r"^[\w.-]+:", "", str(item)).rstrip("/") for item in (artifacts or [])]
+    paths = [path for path in paths if path]
+    if not paths:
+        return False
+    listed = _index_git(
+        worktree_path, "ls-files", "-z",
+        "--others", "--ignored", "--exclude-standard", "--", *paths,
+    )
+    # Interpreter caches under a declared directory are not anyone's draft.
+    return any("__pycache__" not in Path(name).parts for name in listed.split("\0") if name)
+
+
 def _cleanup_worktree_protection(
     config: dict[str, Any],
     state: Mapping[str, Any],
@@ -6561,7 +6631,9 @@ def _cleanup_worktree_protection(
             return "skipped", "branch_attribution_pending"
         if exists and (is_non_terminal_task or effective_task_id or lease):
             try:
-                if _git_porcelain_z_entries(wt_path):
+                if _git_porcelain_z_entries(wt_path) or _has_ignored_artifact_wip(
+                    wt_path, _layer(task_row).get("artifacts"),
+                ):
                     return "skipped", "resumable_wip"
             except (OSError, RuntimeError):
                 return "skipped", "resumable_git_state"

@@ -2447,6 +2447,37 @@ class CleanupFinalJudgmentTests(unittest.TestCase):
         worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state)
         self.assertTrue(workspace.exists())
 
+    def test_ignored_artifact_draft_of_a_live_card_is_kept(self) -> None:
+        name = "docs/evidence/approval-notes.md"
+        for entry, draft in itertools.product(
+            ("inactive lease", "merged, no lease", "unmerged, no lease"), (True, False),
+        ):
+            with self.subTest(entry, draft=draft):
+                if entry == "unmerged, no lease":
+                    fixture, task, state, workspace = self._unleased(
+                        status="in_progress", dirty=False,
+                    )
+                else:
+                    fixture, task, state, workspace = self._cleanup_fixture(status="in_progress")
+                    if entry == "merged, no lease":
+                        state["worker_worktrees"]["leases"].clear()
+                task["artifacts"] = [f"pantheon:{name}"]
+                fixture._seed_status(fixture.config, task)
+                common = Path(fixture._git(workspace, "rev-parse", "--git-common-dir").strip())
+                exclude = (workspace / common).resolve() / "info" / "exclude"
+                exclude.parent.mkdir(exist_ok=True)
+                exclude.write_text(f"{name}\n", encoding="utf-8")
+                if draft:
+                    (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+                    (workspace / name).write_text("only copy\n", encoding="utf-8")
+                if entry == "inactive lease":
+                    worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state)
+                    summary = state["worker_worktree_cleanup"]["last_run"]
+                else:
+                    summary = self._prune(fixture, state)
+                self.assertEqual(summary["removed"], 0 if draft else 1, summary)
+                self.assertEqual((workspace / name).exists(), draft)
+
     def _unleased(self, *, status: str, dirty: bool = True):
         """An old, unmerged checkout of the card's branch with no lease."""
         fixture, task, state, workspace = self._cleanup_fixture(status=status)
@@ -4211,11 +4242,66 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
             if corrupt:
                 corrupt(state)
-            lease = dict(state["worker_worktrees"]["leases"][self.task_id])
+            lease = dict(state["worker_worktrees"]["leases"].get(self.task_id) or {})
             sup.process_queue(config, state)
         if not launches and lease_kept:
             self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
         return launches, before, state
+
+    def test_writer_in_another_checkout_of_the_card_blocks_dispatch(self) -> None:
+        def tree(suffix):
+            path = self.root / "worktrees" / f"card{suffix}"
+            path.parent.mkdir(exist_ok=True)
+            return path
+
+        def split(written, used, *, lease="cleared", writer=True):
+            def corrupt(state):
+                self._git(self.worktree, "stash", "push", "-u")
+                if written:
+                    self._git(self.worktree, "switch", "-qc", self.source_branch + written)
+                moved = tree(written or "-base")
+                self._git(self.repo, "worktree", "move", str(self.worktree), str(moved))
+                if used:
+                    self._git(
+                        self.repo, "worktree", "add", "-qb", self.source_branch + used,
+                        str(tree(used)), self.source_head,
+                    )
+                leases = state["worker_worktrees"]["leases"]
+                row = dict(leases[self.task_id], branch=self.source_branch + (used or ""))
+                if lease == "kept":
+                    row["path"] = str(tree(used))
+                    leases[self.task_id] = row
+                else:
+                    # A restart loses the records, not the registrations.
+                    state["workers"].clear()
+                    del state["queue"]["events"]["evt-0"]
+                    leases.clear()
+                if lease == "bound":
+                    for record in state["queue"]["events"].values():
+                        record["intent"]["metadata"]["workspace_path"] = str(tree(used))
+                if writer:
+                    self._hold_wip_writer(cwd=moved)
+            return corrupt
+
+        cases = (
+            ("-v2", "", {}),
+            ("", "-v2", {"lease": "kept"}),
+            ("-v3", "-v2", {"lease": "kept"}),
+            ("-v3", "-v2", {}),
+            ("", "-v2", {"lease": "bound"}),
+        )
+        for requeue, (written, used, extra) in itertools.product((False, True), cases):
+            with self.subTest(written=written, used=used, requeue=requeue, **extra):
+                launches, _, _ = self._planned_exit_resume(
+                    split(written, used, **extra), requeue=requeue, lease_kept=False,
+                )
+                self.assertEqual(launches, [])
+        for written, used, extra in cases:
+            with self.subTest("no writer", written=written, used=used, **extra):
+                launches, _, state = self._planned_exit_resume(
+                    split(written, used, writer=False, **extra), lease_kept=False,
+                )
+                self.assertEqual(launches, [1], state["queue"]["events"])
 
     def _at_archive_compare(self, call, action):
         real, calls = worker_workspace._owner_archive_matches, []
