@@ -4,8 +4,8 @@
  "reviewer": "Codex",
  "phase": "RC6 WP6.5",
  "recorded_at": "2026-12-30",
- "base_commit": "6e6f14bf978321772c4db385437d90161b025fb7",
- "code_commit": "dfacbefc0107a3bcab4da38b949cddf1ebfd6e04",
+ "base_commit": "6db0b4286321cff02657559b6368c3be36e9b9f5",
+ "code_commit": "e8095e5672f061edfebbf2451da2c6ba0e46c8a2",
  "delivery_state": "open_pr_pending_review",
  "prior_same_source_fix": "none on origin/dev. PERSONA-CASE-FILE-OUTCOMES-NOOP-WRITE-20261125 stopped a producer rewriting trading Personas' updated_at; it does not change how either witness compares reads.",
  "historical_failures": {
@@ -25,7 +25,7 @@
   "claim": "These failures remain failed and unexplained. Nothing here shows they came from a retired binding or list order."
  },
  "change": {
-  "rule": "Both witnesses compare the two registry reads by persona_id/id and binding id. A key must be non-blank text, unique after stripping surrounding space as ambiguous_registry_identity does, and a binding's id claims must agree. List order is then ignored, as is the top-level updated_at value of a binding with status retired or a retired_at. Every other field, and field presence, must be equal. A list without such identities is compared exactly.",
+  "rule": "Both witnesses compare the two registry reads by persona_id/id and binding id. A key must be non-blank text, unique after stripping surrounding space as ambiguous_registry_identity does, and a binding's id claims must agree. List order is then ignored, as is the top-level updated_at value of a binding with status retired or a retired_at. Every other field, and field presence, must be equal. A list without such identities is compared exactly. Both the whole-list and the keyed comparison keep JSON types apart, so true, 1 and 1.0 are different values.",
   "order_has_no_meaning_because": "Both witnesses key personas and bindings by identity, reject repeated admitted identities before telemetry reads, and build rows and totals from the first read only.",
   "unchanged": [
    "error code",
@@ -37,14 +37,14 @@
  "verification": {
   "before_fix": "new cases: 6 failed (retired updated_at, bindings reorder, personas reorder, on each witness), 32 refusal cases passed",
   "base": "6db0b4286321cff02657559b6368c3be36e9b9f5",
-  "code_commit": "dfacbefc0107a3bcab4da38b949cddf1ebfd6e04",
+  "code_commit": "e8095e5672f061edfebbf2451da2c6ba0e46c8a2",
   "witness_suites": {
    "command": "pytest -q scripts/test_run_dev_trading_pulse_readonly_qa.py acceptance/test_trading_pulse_operator.py",
-   "result": "1571 passed, exit 0"
+   "result": "1579 passed, exit 0"
   },
   "release_suites": {
    "command": "pytest -q scripts/test_cross_repo_release_controller.py scripts/test_dev_acceptance_stage.py",
-   "result": "661 passed, exit 0"
+   "result": "661 passed, exit 0 (the preceding full run had 1 failure in test_paper_ledger_replacement_continuity_accepts_owner_tenant_stamped_redelivery, which passed alone and in the full rerun; cause not determined)"
   },
   "adjacent_suites": {
    "command": "pytest -q services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/telemetry/test_runtime_summary_projection.py",
@@ -71,5 +71,10 @@
    "A list or object persona_id on the closing read raised TypeError instead of roster_changed_during_read."
   ],
   "before_fix": "new cases on both witnesses: 8 failed, 33 selected cases passed (exact duplicate ids were already refused)"
+ },
+ "review_followup_type_strict": {
+  "reviewed_head": "9621f0488c8d5a8ede6a38cd388fccf0b81b6846",
+  "finding": "== read a metadata.is_probe change from true to 1 as no change, so a member moved from excluded to included without either witness refusing.",
+  "before_fix": "new cases on both witnesses against the reviewed head: 8 failed"
  }
 }
