@@ -4356,8 +4356,26 @@ if not is_fund and rp is not None:
 request_json(f"{api_url}/api/source-ingest/connectors",method="POST",payload={"connector":conn_dict,"fetch":fetch_cfg})
 request_json(f"{api_url}/api/source-ingest/connectors/{connector_id}/schedule",method="PUT",payload={"interval_seconds":iv,"enabled":True})
 schedule_payload={"members":[{"symbol":s,"tier":"core_universe","market":"TW","reason":"paper_active","metadata":{"mode":"paper","status":"active"}} for s in contracts],"rules":[sr.to_dict()],"run_date":run_date,"enqueue":True,**({} if is_finmind else {"default_max_symbols_per_job":ssf_bs})}
-schedule_resp=request_json(f"{api_url}/api/source-ingest/active-universe/schedule",method="POST",payload=schedule_payload)
 sm_path=os.environ.get("BOUNDED_PREPARE_SCHEDULE_META_PATH","").strip()
+# A chip job left by an earlier run (queued, due retry, or expired running) with another date or scope is finished
+# first under its own date, and nothing new is enqueued; identical jobs are deduplicated by the scheduler.
+left=[]
+if not is_fund:
+ _ttl=max(1,int(os.environ.get("SOURCE_INGEST_FRONTIER_RUNNING_TIMEOUT_SECONDS") or 300))
+ _at=lambda v:datetime.fromisoformat(str(v).replace("Z","+00:00"))
+ _jp=lambda it:it.get("job_parameters") or {}
+ _key=lambda p:(str(p.get("run_date") or ""),tuple(str(x).strip() for x in((p.get("symbols") or p.get("contracts") or []) if is_finmind else (p.get("contracts") or p.get("symbols") or []))))
+ def _claimable(it):
+  if it.get("status") in("queued","retry"):return not it.get("available_at") or _at(it["available_at"])<=_now
+  return it.get("status")=="running" and int(it.get("attempts") or 0)<int(it.get("max_attempts") or 0) and (_now-_at(it.get("updated_at"))).total_seconds()>=_ttl
+ left=sorted((it for it in(request_json(f"{api_url}/api/source-ingest/frontier").get("frontier") or []) if isinstance(it,dict) and it.get("connector_id")==connector_id and _jp(it).get("dataset")==dataset and "" < str(_jp(it).get("run_date") or "")<=run_date and _claimable(it)),key=lambda it:(it.get("status")=="running",str(it.get("available_at") or it.get("created_at") or ""),str(it.get("frontier_id") or "")))
+ if {_key(_jp(it)) for it in left}<={_key({**j,"run_date":run_date}) for j in mj}:left=[]
+if left:
+ ex_rd=str(_jp(left[0])["run_date"])
+ sel=[str(it.get("frontier_id") or "").strip() for it in left if str(_jp(it)["run_date"])==ex_rd]
+ if sm_path:Path(sm_path).write_text(json.dumps({"enqueue_status":"pending_frontier_exists","deferred_older_session":ex_rd<run_date,"existing_frontier_id":sel[0],"existing_run_date":ex_rd,"requested_run_date":run_date,"selected_frontier_ids":sel,"selected_run_date":ex_rd},sort_keys=True),encoding="utf-8")
+ print(json.dumps(desired_payload));raise SystemExit(0)
+schedule_resp=request_json(f"{api_url}/api/source-ingest/active-universe/schedule",method="POST",payload=schedule_payload)
 enq_st=str(schedule_resp.get("enqueue_status") or "").strip()
 if enq_st=="pending_frontier_exists":
  if not(is_fund and connector_id in("tw-finmind-monthly-revenue","tw-finmind-quarterly-statements")):raise SystemExit(f"Unexpected pending_frontier_exists: {schedule_resp}")
@@ -6281,6 +6299,11 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
     local finmind_symbol_count finmind_batch_count
     finmind_symbol_count="$(printf '%s' "${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" | tr ',' '\n' | sed '/^[[:space:]]*$/d' | sort -u | wc -l | tr -d ' ')"
     finmind_batch_count=$(( (finmind_symbol_count + 24) / 25 ))
+    # One tick set per selected job: a left-over job being finished may hold fewer batches than today's symbols.
+    if [[ -n "${BOUNDED_REFRESH_SELECTED_FRONTIER_IDS:-}" ]]; then
+      finmind_batch_count="$(printf '%s' "${BOUNDED_REFRESH_SELECTED_FRONTIER_IDS}" | tr ',' '\n' | sed '/^[[:space:]]*$/d' | wc -l | tr -d ' ')"
+      (( finmind_batch_count >= 1 )) || finmind_batch_count=1
+    fi
     (( finmind_batch_count >= 1 )) || finmind_batch_count=1
     # Stay within the source-ingest API cap or the API rejects the run with HTTP 400;
     # read the real cap from the running container (Compose default 2).

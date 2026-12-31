@@ -11494,3 +11494,244 @@ def test_r27_cut_http_response_stores_nothing_and_date_stays_due(
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("cut,again,symbols", [
+    ("before_claim", "2026-12-25T15:00:00+08:00", "2330.TW"),
+    ("source_timeout", "2026-12-25T15:00:00+08:00", "2330.TW"),
+    ("after_claim", "2026-12-25T15:00:00+08:00", "2330.TW"),
+    ("before_claim", "2026-12-25T15:00:00+08:00", "2330.TW,2317.TW"),
+    ("before_claim", "2026-12-24T16:30:00+08:00", "2330.TW"),
+    ("after_claim", "2026-12-24T16:30:00+08:00", "2330.TW"),
+    ("source_timeout", "2026-12-24T16:30:00+08:00", "2330.TW"),
+])
+def test_r28_left_over_ssf_job_never_blocks_the_published_session(
+        tmp_path: Path, monkeypatch, cut: str, again: str, symbols: str) -> None:
+    """A run cut off part-way leaves its job; later runs finish it and store the published session."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from services.source_ingestion import controller_worker as cw
+    from services.source_ingestion import pipeline, scheduler
+    from services.source_ingestion.connectors import taiwan_official
+    from services.source_ingestion.connectors.base import SourceConnector
+    from services.source_ingestion.routers import catalog_controller
+    from services.source_ingestion.routers.ingest_operations import create_ingest_operations_router
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+
+    cid, ds = "tw-taifex-futures-options-chip", "taifex_ssf_contracts"
+    clock = {"now": datetime.fromisoformat("2026-12-24T16:00:00+08:00"), "served": "20261223", "fetches": 0,
+             "down": False}
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"].astimezone(tz) if tz else clock["now"].astimezone(timezone.utc).replace(tzinfo=None)
+
+    def _stamp(delta: int = 0) -> str:
+        return (clock["now"].astimezone(timezone.utc) + timedelta(seconds=delta)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _fetch(self, **_kwargs) -> dict[str, Any]:
+        clock["fetches"] += 1
+        if clock["down"]:
+            raise TimeoutError("source timeout")
+        day = clock["served"]
+        pairs = (("AAF", "2330"), ("ABF", "2317"))
+        return {
+            "SingleStockFuturesMargining": [{"Contract": c, "UnderlyingSecurityCode": u, "Date": day} for c, u in pairs],
+            "SingleStockFuturesETFMargining": [],
+            "DailyMarketReportFut": [{
+                "Date": day, "Contract": c, "ContractMonth(Week)": "202701", "TradingSession": "一般",
+                "SettlementPrice": "100", "Volume": "1", "OpenInterest": "1"} for c, _ in pairs],
+            "FinalSettlementPriceSSF": [],
+            "stockLists": {c[:2]: {"unit": 2000, "underlying_code": u} for c, u in pairs},
+        }
+
+    store = tmp_path / "store"
+    token = "r28-offline-controller-token-000000"
+    auth = {"Authorization": f"Bearer {token}"}
+    monkeypatch.setenv("SOURCE_INGEST_CONTROLLER_TOKEN", token)
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT", str(store))
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "dual")
+    monkeypatch.setattr(taiwan_official.TaifexDerivativesChipAdapter, "_fetch_ssf_payload", _fetch)
+    monkeypatch.setattr(scheduler, "_utc_now", _stamp)
+    monkeypatch.setattr(scheduler, "_utc_after", _stamp)
+    monkeypatch.setattr(pipeline, "datetime", _Clock)
+    monkeypatch.setattr(catalog_controller, "datetime", _Clock)
+
+    runtime = SourceIngestionRuntime()
+    app = FastAPI()
+    app.include_router(create_ingest_operations_router(runtime))
+    app.include_router(catalog_controller.create_catalog_controller_router(runtime))
+    client = TestClient(app)
+
+    def _urlopen(req, *, timeout=30.0):
+        path = urllib.parse.urlparse(req.full_url).path
+        # Provisioning writes (tenant-JWT fenced) go straight to the runtime stores; scheduling is the real API.
+        if path.endswith("/reconcile"):
+            payload: Any = {}
+        elif path == "/api/source-ingest/connectors":
+            body = json.loads(req.data)
+            runtime.connector_store.upsert_config(SourceConnector.from_dict(body["connector"]), body["fetch"])
+            payload = {}
+        elif req.get_method() == "PUT":
+            runtime.schedule_config_store.upsert_schedule(cid, **json.loads(req.data))
+            payload = {}
+        else:
+            answer = client.request(req.get_method(), path, content=req.data,
+                                    headers={"Content-Type": "application/json", **auth})
+            assert answer.status_code < 300, (path, answer.text)
+            payload = answer.json()
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+        return response
+
+    script = _deploy_script_text()
+    prepare_body = script.split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
+    verify_body = script.split("verify_bounded_source_refresh_readback() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+
+    def _readback() -> tuple[dict, list]:
+        return (client.get("/api/source-ingest/controller/readback",
+                           params={"connector_id": cid, "dataset": ds}).json(),
+                client.get("/api/source-ingest/receipts", params={"connector_id": cid}).json()["receipts"])
+
+    def _preflight(active: str) -> dict[str, Any]:
+        readback, receipts = _readback()
+        today = clock["now"].date().isoformat()
+        return _run_preflight_script(
+            False, clock["now"], _preflight_snapshot("2026-12-24", calendar_day=today), profile=(cid, ds),
+            readback=readback, receipts=receipts, active_symbols=active)
+
+    def _prepare(active: str) -> dict[str, Any]:
+        meta_path = tmp_path / "meta.json"
+        with patch("urllib.request.urlopen", side_effect=_urlopen):
+            proc = _exec_embedded_python(
+                prepare_body, [cid, ds, active], label="r28-prepare", fixed_now=clock["now"].isoformat(),
+                env={"SOURCE_INGEST_API_URL": "http://prepare.test", "SOURCE_INGEST_CONTROLLER_TOKEN": token,
+                     "BOUNDED_PREPARE_SCHEDULE_META_PATH": str(meta_path)})
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(meta_path.read_text(encoding="utf-8"))
+
+    def _tick_and_verify(active: str, meta: dict[str, Any]) -> Any:
+        cw._validate_expected_frontier_queue_head(
+            frontier_items=client.get("/api/source-ingest/frontier").json()["frontier"],
+            exclusive_connector_ids=[cid], expected_frontier_ids=meta["selected_frontier_ids"],
+            expected_run_date=meta["selected_run_date"], max_concurrency=1, now_dt=clock["now"])
+        started = _stamp()
+        answer = client.post("/api/source-ingest/run-scheduled", headers=auth, json={
+            "max_concurrency": 1, "force_connector_ids": [cid], "exclusive_connector_ids": [cid]})
+        assert answer.status_code == 200, answer.text
+        (tmp_path / "scheduler.log").write_text(
+            json.dumps({"ran_frontier_runs": cw._extract_ran_frontier_runs(answer.json(), [cid])}) + "\n")
+        readback, receipts = _readback()
+        for name, payload in (("receipts", {"receipts": receipts}), ("readback", readback), ("projection", {})):
+            (tmp_path / f"{name}.json").write_text(json.dumps(payload), encoding="utf-8")
+        return _exec_embedded_python(
+            verify_body, [cid, started, str(tmp_path / "receipts.json"), str(tmp_path / "readback.json"),
+                          str(tmp_path / "projection.json"), active, ds],
+            label="r28-verify", fixed_now=_stamp(),
+            env={"TW_REFRESH_SHARED_HELPERS_PY": _shared_tw_refresh_helpers_py(script),
+                 "BOUNDED_REFRESH_SCHEDULER_LOG_PATH": str(tmp_path / "scheduler.log"),
+                 "BOUNDED_REFRESH_SELECTED_FRONTIER_IDS": ",".join(meta["selected_frontier_ids"]),
+                 "BOUNDED_REFRESH_SELECTED_RUN_DATE": meta["selected_run_date"]})
+
+    # Run 1 is cut off: before the claim, after it, or by a source timeout that leaves a retry.
+    left = _prepare("2330.TW")["selected_frontier_ids"]
+    if cut == "after_claim":
+        assert [f.frontier_id for f in runtime.store.claim_due_frontier(limit=1, now=_stamp())] == left
+    elif cut == "source_timeout":
+        clock["down"] = True
+        client.post("/api/source-ingest/run-scheduled", headers=auth, json={
+            "max_concurrency": 1, "force_connector_ids": [cid], "exclusive_connector_ids": [cid]})
+        assert runtime.store.get_frontier(left[0]).status == "retry"
+        clock["down"] = False
+
+    clock["now"] = datetime.fromisoformat(again)
+    next_day = clock["now"].day == 25
+    clock["served"] = "20261224" if next_day else "20261223"
+    wanted = "2026-12-24" if next_day else "2026-12-23"
+    runs = 0
+    while _preflight(symbols)["status"] == "proceed":
+        runs += 1
+        assert runs <= 2, "the published session must be stored one run later at most"
+        meta = _prepare(symbols)
+        if runs == 1:
+            assert meta["selected_frontier_ids"] == left, meta
+        before = clock["fetches"]
+        proc = _tick_and_verify(symbols, meta)
+        assert clock["fetches"] - before == 1, proc.stderr
+        if runs == 1 and "," in symbols:  # The left-over job lacks the added symbol: never reported as covered.
+            assert proc.returncode != 0 and "outside active scope" in proc.stderr, proc.stderr
+        else:
+            assert proc.returncode == 0, proc.stderr
+        clock["now"] += timedelta(minutes=10)
+        time_mod.sleep(1.1)  # Receipt finish times are real, whole-second clock readings.
+    assert runs == (2 if "," in symbols else 1)
+    assert runtime.store.get_frontier(left[0]).status == "done"
+    partition = store / "normalized" / ds / f"date={wanted}"
+    assert list(partition.iterdir()), proc.stderr
+    final = _preflight(symbols)
+    assert final["status"] in {"skipped", "noop"}, final
+
+
+def test_r28_guard_keeps_a_live_running_job_exclusive() -> None:
+    from services.source_ingestion import controller_worker as cw
+
+    now = datetime.fromisoformat("2026-12-25T07:00:00+00:00")
+    item = {"frontier_id": "old", "connector_id": "c", "status": "running", "attempts": 1, "max_attempts": 2,
+            "updated_at": "2026-12-25T06:56:00Z", "job_parameters": {"run_date": "2026-12-23"}}
+    new = {"frontier_id": "new", "connector_id": "c", "status": "queued",
+           "available_at": "2026-12-25T06:59:00Z", "job_parameters": {"run_date": "2026-12-24"}}
+    kwargs = dict(exclusive_connector_ids=["c"], expected_frontier_ids=["new"], expected_run_date="2026-12-24",
+                  max_concurrency=1, now_dt=now)
+    with pytest.raises(cw.ControllerTickError, match="running"):
+        cw._validate_expected_frontier_queue_head(frontier_items=[item, new], **kwargs)
+    for attempts in (1, 2):
+        expired = {**item, "updated_at": "2026-12-25T06:55:00Z", "attempts": attempts}
+        cw._validate_expected_frontier_queue_head(frontier_items=[expired, new], **kwargs)
+
+
+@pytest.mark.parametrize("change,drained", [
+    ({}, True),
+    ({"status": "retry", "available_at": "2026-12-25T06:00:00Z"}, True),
+    ({"status": "running", "updated_at": "2026-12-25T06:00:00Z", "attempts": 1, "max_attempts": 2}, True),
+    ({"status": "retry", "available_at": "2026-12-25T08:00:00Z"}, False),
+    ({"status": "running", "updated_at": "2026-12-25T06:58:00Z", "attempts": 1, "max_attempts": 2}, False),
+    ({"status": "running", "updated_at": "2026-12-25T06:00:00Z", "attempts": 2, "max_attempts": 2}, False),
+    ({"status": "done"}, False),
+])
+def test_r28_prepare_finishes_left_over_broker_batches_before_enqueueing(
+        tmp_path: Path, change: dict, drained: bool) -> None:
+    cid, ds = "tw-finmind-broker-daily-report", "tw_broker_top"
+    left = [{"frontier_id": f"old-{i}", "connector_id": cid, "status": "queued", "available_at": "2026-12-25T05:00:00Z",
+             "job_parameters": {"dataset": ds, "symbols": [f"{2300 + i}.TW"], "run_date": "2026-12-23"}, **change}
+            for i in range(2)]
+    posted: list[str] = []
+
+    def _urlopen(req, *, timeout=30.0):
+        path = urllib.parse.urlparse(req.full_url).path
+        posted.append(path)
+        payload: dict[str, Any] = {}
+        if path.endswith("/frontier"):
+            payload = {"frontier": left}
+        elif path.endswith("/active-universe/schedule"):
+            body = json.loads(req.data)
+            payload = {"enqueued": [{"frontier_id": "new", "connector_id": cid, "job_parameters": {
+                "dataset": ds, "symbols": [m["symbol"] for m in body["members"]], "run_date": body["run_date"]}}]}
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+        return response
+
+    meta_path = tmp_path / "meta.json"
+    body = _deploy_script_text().split("<<'PREPARE_DATASET_PY'\n", 1)[1].split("\nPREPARE_DATASET_PY", 1)[0]
+    with patch("urllib.request.urlopen", side_effect=_urlopen):
+        proc = _exec_embedded_python(
+            body, [cid, ds, "2330.TW"], label="r28-broker", fixed_now="2026-12-25T07:00:00Z",
+            env={"SOURCE_INGEST_API_URL": "http://prepare.test", "SOURCE_INGEST_CONTROLLER_TOKEN": "t",
+                 "SOURCE_INGEST_BOUNDED_TRADE_DATE": "", "BOUNDED_PREPARE_SCHEDULE_META_PATH": str(meta_path)})
+    assert proc.returncode == 0, proc.stderr
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert any(p.endswith("/active-universe/schedule") for p in posted) is not drained
+    assert meta["selected_frontier_ids"] == (["old-0", "old-1"] if drained else ["new"]), meta
+    assert meta["deferred_older_session"] is drained

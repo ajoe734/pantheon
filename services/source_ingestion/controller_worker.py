@@ -1064,7 +1064,11 @@ def _validate_expected_frontier_queue_head(
             return f"frontier {fid!r} run_date {rd!r} != expected {exp_rd!r}"
         return None
 
+    # A running item past this age is recovered by the schedule tick itself (recover_stale_running),
+    # so it is judged as the retry it becomes and no longer as an active job.
+    stale_after = max(1, int(os.getenv("SOURCE_INGEST_FRONTIER_RUNNING_TIMEOUT_SECONDS", "300")))
     due: list[Mapping[str, Any]] = []
+    recoverable: list[Mapping[str, Any]] = []
     for item in frontier_items:
         if not isinstance(item, Mapping):
             continue
@@ -1073,6 +1077,13 @@ def _validate_expected_frontier_queue_head(
             continue
         status = str(item.get("status") or "").strip()
         if status == "running":
+            updated = parse_utc(str(item.get("updated_at") or ""))
+            if updated is not None and (now_dt - updated).total_seconds() >= stale_after:
+                attempts_left = int(item.get("attempts") or 0) < int(item.get("max_attempts") or 0)
+                # An exhausted item reaches the tick only when it is the prepared one, so the tick can fail it.
+                if attempts_left or str(item.get("frontier_id") or "").strip() in exp_fids:
+                    recoverable.append(item)
+                continue
             err = _matches(item)
             if err:
                 raise ControllerTickError("pre_schedule_frontier", f"running {err}")
@@ -1085,7 +1096,7 @@ def _validate_expected_frontier_queue_head(
             due.append(item)
 
     due.sort(key=lambda item: (str(item.get("available_at") or item.get("created_at") or ""), str(item.get("frontier_id") or "")))
-    next_claim = due[: max(1, int(max_concurrency))]
+    next_claim = (due + recoverable)[: max(1, int(max_concurrency))]
     if not next_claim:
         raise ControllerTickError(
             "pre_schedule_frontier",
