@@ -7494,6 +7494,534 @@ class SupervisorRecoveryCommitProcessE2ETests(unittest.TestCase):
                             (c_after.get("replacement") or {}).get("queue_event_id")
                         )
 
+    def test_same_event_replay_blocks_missing_empty_or_conflicting_receipt_preserves_handoff(
+        self,
+    ) -> None:
+        cases = (
+            "empty_intent_metadata_receipt",
+            "removed_intent_and_metadata_receipt",
+            "removed_all_queue_and_intent_receipts",
+            "conflicting_intent_metadata_receipt",
+            "positive_different_event_review_handoff",
+        )
+        for case in cases:
+            with self.subTest(case=case), self._case_env() as case_processes:
+                self._seed_restored_workers(
+                    [("TASK-1", "Codex", "Codex2", "in_progress")]
+                )
+                stack, fake_drain, fake_batch = self._run_cycle_patches()
+                with (
+                    stack,
+                    mock.patch.object(
+                        supervisor,
+                        "build_adapter",
+                        side_effect=self._adapter_factory(case_processes),
+                    ),
+                    mock.patch.object(
+                        supervisor, "sync_status_pipeline", side_effect=fake_drain
+                    ),
+                    mock.patch.object(
+                        supervisor,
+                        "sync_dispatched_task_status_batch",
+                        side_effect=fake_batch,
+                    ),
+                ):
+                    outcome: dict[str, bool] = {}
+                    self.assertTrue(
+                        supervisor._run_reserved_runtime_phase(
+                            self.config,
+                            "process_queue",
+                            lambda scratch: supervisor.process_queue(
+                                self.config, scratch, delivery_outcome=outcome
+                            ),
+                        )
+                    )
+                    self.assertTrue(outcome.get("launched"))
+                    self.assertEqual(len(case_processes), 1)
+                    owner_proc = case_processes[0]
+                    owner_run_id = f"replacement-{owner_proc.pid}"
+
+                    self._terminate_and_reap([owner_proc])
+                    with runtime_state.runtime_state_update(self.config) as rt:
+                        rt["workers"][owner_run_id]["status"] = "completed"
+                        q_old = rt["queue"]["events"]["evt-restore-1"]
+                        q_old["status"] = "completed"
+
+                    if case == "positive_different_event_review_handoff":
+                        status = supervisor.load_status(self.config)
+                        task = next(t for t in status["tasks"] if t["id"] == "TASK-1")
+                        task["status"] = "review"
+                        task["delivery_binding"] = (
+                            test_supervisor.review_admission_binding()
+                        )
+                        self._seed_canonical(status)
+
+                        rt_plan = runtime_state.load_runtime_state(self.config)
+                        status_plan = supervisor.load_status(self.config)
+                        plan = supervisor.build_dispatch_plan(
+                            self.config,
+                            rt_plan,
+                            status_plan,
+                            supervisor.queue_events(rt_plan),
+                            live_total=0,
+                        )
+                        self.assertEqual(len(plan["events"]), 1)
+                        self.assertEqual(
+                            plan["events"][0]["reason"], supervisor.REASON_REVIEW_READY
+                        )
+                        self.assertEqual(plan["events"][0]["target_agent"], "Codex2")
+                        self.assertTrue(
+                            supervisor.reserve_dispatch_plan(
+                                self.config, rt_plan, plan
+                            )
+                        )
+                        review_event_id = next(
+                            eid
+                            for eid in rt_plan["queue"]["events"]
+                            if eid != "evt-restore-1"
+                        )
+                        runtime_state.save_runtime_state(self.config, rt_plan)
+
+                        review_outcome: dict[str, bool] = {}
+                        self.assertTrue(
+                            supervisor._run_reserved_runtime_phase(
+                                self.config,
+                                "process_queue",
+                                lambda scratch: supervisor.process_queue(
+                                    self.config, scratch, delivery_outcome=review_outcome
+                                ),
+                            )
+                        )
+                        self.assertTrue(review_outcome.get("launched"))
+                        self.assertEqual(len(case_processes), 2)
+                        reviewer_proc = case_processes[1]
+                        reviewer_run_id = f"replacement-{reviewer_proc.pid}"
+                        self.assertTrue(supervisor.pid_is_alive(reviewer_proc.pid))
+                        rt_after = runtime_state.load_runtime_state(self.config)
+                        self.assertEqual(
+                            rt_after["queue"]["events"][review_event_id]["run_id"],
+                            reviewer_run_id,
+                        )
+                        self.assertEqual(
+                            rt_after["workers"][reviewer_run_id]["agent_id"],
+                            "codex2",
+                        )
+                    else:
+                        with runtime_state.runtime_state_update(self.config) as rt:
+                            q_old = rt["queue"]["events"]["evt-restore-1"]
+                            q_old["status"] = "queued"
+                            q_old["run_id"] = None
+                            q_old["lease_owner"] = None
+                            intent = q_old.setdefault("intent", {})
+                            intent_meta = intent.setdefault("metadata", {})
+                            if case == "empty_intent_metadata_receipt":
+                                q_old["recovery_receipt_id"] = "rcpt-TASK-1"
+                                intent["recovery_receipt_id"] = "rcpt-TASK-1"
+                                intent_meta["recovery_receipt_id"] = ""
+                            elif case == "removed_intent_and_metadata_receipt":
+                                q_old["recovery_receipt_id"] = "rcpt-TASK-1"
+                                intent.pop("recovery_receipt_id", None)
+                                intent_meta.pop("recovery_receipt_id", None)
+                            elif case == "removed_all_queue_and_intent_receipts":
+                                q_old.pop("recovery_receipt_id", None)
+                                intent.pop("recovery_receipt_id", None)
+                                intent_meta.pop("recovery_receipt_id", None)
+                            elif case == "conflicting_intent_metadata_receipt":
+                                q_old["recovery_receipt_id"] = "rcpt-TASK-1"
+                                intent["recovery_receipt_id"] = "rcpt-TASK-1"
+                                intent_meta["recovery_receipt_id"] = "rcpt-OTHER"
+
+                        replay_outcome: dict[str, bool] = {}
+                        supervisor._run_reserved_runtime_phase(
+                            self.config,
+                            "process_queue",
+                            lambda scratch: supervisor.process_queue(
+                                self.config, scratch, delivery_outcome=replay_outcome
+                            ),
+                        )
+                        self.assertFalse(replay_outcome.get("launched", False))
+                        self.assertEqual(len(case_processes), 1)
+                        started_events = [
+                            ev
+                            for ev in self._read_activity_events()
+                            if ev.get("type") == "worker_started"
+                        ]
+                        self.assertEqual(len(started_events), 1)
+                        rt_after = runtime_state.load_runtime_state(self.config)
+                        q_after = rt_after["queue"]["events"]["evt-restore-1"]
+                        self.assertEqual(q_after["status"], "completed")
+                        self.assertEqual(
+                            q_after.get("skip_reason"),
+                            "task_generation_changed_before_launch",
+                        )
+
+                    rt_final = runtime_state.load_runtime_state(self.config)
+                    r_final = rt_final[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][
+                        "rcpt-TASK-1"
+                    ]
+                    self.assertEqual(r_final["runtime_status"], "materialized")
+                    self.assertEqual(
+                        r_final["replacement"]["queue_event_id"], "evt-restore-1"
+                    )
+                    self.assertEqual(
+                        r_final["replacement"]["worker_run_id"], owner_run_id
+                    )
+                    c_final = supervisor.load_status(self.config)[
+                        supervisor.WORKER_RECOVERY_RECEIPTS_KEY
+                    ]["rcpt-TASK-1"]
+                    self.assertEqual(c_final["status"], "materialized")
+                    self.assertEqual(
+                        c_final["replacement"]["queue_event_id"], "evt-restore-1"
+                    )
+                    self.assertEqual(
+                        c_final["replacement"]["worker_run_id"], owner_run_id
+                    )
+
+    def test_reservation_adoption_validates_process_generation_actor_and_active_peer(
+        self,
+    ) -> None:
+        cases = (
+            "mutated_run_id_stale_process_generation",
+            "mutated_worker_agent_id",
+            "concurrent_active_same_task_receipt_other_event",
+            "positive_legacy_without_process_fields",
+            "positive_terminal_completed_worker_without_process_fields",
+        )
+        for mode in ("restart", "locked_promotion"):
+            locked = mode == "locked_promotion"
+            for case in cases:
+                with (
+                    self.subTest(mode=mode, case=case),
+                    self._case_env() as case_processes,
+                ):
+                    self._seed_restored_workers(
+                        [("TASK-1", "Codex", "Codex2", "in_progress")]
+                    )
+                    stack, fake_drain, fake_batch = self._run_cycle_patches()
+                    with (
+                        stack,
+                        mock.patch.object(
+                            supervisor,
+                            "build_adapter",
+                            side_effect=self._adapter_factory(case_processes),
+                        ),
+                        mock.patch.object(
+                            supervisor, "sync_status_pipeline", side_effect=fake_drain
+                        ),
+                        mock.patch.object(
+                            supervisor,
+                            "sync_dispatched_task_status_batch",
+                            side_effect=fake_batch,
+                        ),
+                    ):
+                        def _launch_then_crash(scratch: dict[str, object]) -> bool:
+                            self.assertTrue(
+                                supervisor.process_queue(self.config, scratch)
+                            )
+                            raise RuntimeError(f"simulated crash for {case}")
+
+                        with self.assertRaisesRegex(
+                            RuntimeError, f"simulated crash for {case}"
+                        ):
+                            supervisor._run_reserved_runtime_phase(
+                                self.config, "process_queue", _launch_then_crash
+                            )
+
+                        self.assertEqual(len(case_processes), 1)
+                        crashed_proc = case_processes[0]
+                        crashed_run_id = f"replacement-{crashed_proc.pid}"
+                        peer_run_id = ""
+                        if case == "concurrent_active_same_task_receipt_other_event":
+                            peer_proc = subprocess.Popen(
+                                [sys.executable, "-c", "import time; time.sleep(300)"],
+                                start_new_session=True,
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                            case_processes.append(peer_proc)
+                            self._all_spawned_processes.append(peer_proc)
+                            peer_run_id = f"replacement-{peer_proc.pid}"
+                            peer_ticks = supervisor.worker_pid_start_ticks(peer_proc.pid)
+                            self.assertIsNotNone(peer_ticks)
+                            peer_proc_gen = supervisor.worker_process_generation_id(
+                                task_id="TASK-1",
+                                worker_run_id=peer_run_id,
+                                queue_event_id="evt-restore-other",
+                                pid=peer_proc.pid,
+                                pid_start_ticks=int(peer_ticks),
+                            )
+                        elif (
+                            case
+                            == "positive_terminal_completed_worker_without_process_fields"
+                        ):
+                            self._terminate_and_reap([crashed_proc])
+
+                        with runtime_state.runtime_state_update(self.config) as rt:
+                            res = rt["supervisor"]["runtime_phase_reservations"][
+                                "process_queue"
+                            ]
+                            worker = res["launch_receipt"]["worker"]
+                            if case == "mutated_run_id_stale_process_generation":
+                                worker["run_id"] = "foreign-run"
+                            elif case == "mutated_worker_agent_id":
+                                worker["agent_id"] = "codex2"
+                            elif (
+                                case
+                                == "concurrent_active_same_task_receipt_other_event"
+                            ):
+                                future_expiry = _iso_after(1800)
+                                peer_worker = copy.deepcopy(worker)
+                                peer_worker.update(
+                                    {
+                                        "run_id": peer_run_id,
+                                        "queue_event_id": "evt-restore-other",
+                                        "pid": case_processes[1].pid,
+                                        "pid_start_ticks": peer_ticks,
+                                        "process_generation": peer_proc_gen,
+                                        "status": "running",
+                                        "agent_id": "codex",
+                                        "logical_agent_id": "codex",
+                                        "recovery_receipt_id": "rcpt-TASK-1",
+                                        "lease_expires_at": future_expiry,
+                                    }
+                                )
+                                rt.setdefault("workers", {})[peer_run_id] = peer_worker
+                                base_q = copy.deepcopy(
+                                    rt["queue"]["events"]["evt-restore-1"]
+                                )
+                                base_q.update(
+                                    {
+                                        "event_id": "evt-restore-other",
+                                        "status": "started",
+                                        "run_id": peer_run_id,
+                                        "lease_owner": peer_run_id,
+                                        "lease_expires_at": future_expiry,
+                                        "recovery_receipt_id": "rcpt-TASK-1",
+                                    }
+                                )
+                                if isinstance(base_q.get("intent"), dict):
+                                    base_q["intent"]["event_id"] = "evt-restore-other"
+                                    base_q["intent"]["recovery_receipt_id"] = (
+                                        "rcpt-TASK-1"
+                                    )
+                                rt["queue"]["events"]["evt-restore-other"] = base_q
+                            elif case == "positive_legacy_without_process_fields":
+                                worker.pop("pid_start_ticks", None)
+                                worker.pop("process_generation", None)
+                            elif (
+                                case
+                                == "positive_terminal_completed_worker_without_process_fields"
+                            ):
+                                worker["status"] = "completed"
+                                worker["pid"] = None
+                                worker["pid_start_ticks"] = None
+                                worker["process_generation"] = None
+
+                        if locked:
+                            collected: list[dict[str, object]] = []
+                            with (
+                                supervisor.runtime_state_lock(self.config),
+                                supervisor.deferred_dispatch_status_syncs(collected),
+                            ):
+                                outcome = supervisor._recover_runtime_phase_reservation(
+                                    self.config,
+                                    "process_queue",
+                                    runtime_admission_locked=True,
+                                )
+                        else:
+                            outcome = supervisor._recover_runtime_phase_reservation(
+                                self.config,
+                                "process_queue",
+                                runtime_admission_locked=False,
+                            )
+
+                        is_positive = case.startswith("positive_")
+                        if is_positive:
+                            self.assertIs(outcome, True)
+                            rt_after = runtime_state.load_runtime_state(self.config)
+                            self.assertNotIn(
+                                "process_queue",
+                                (rt_after.get("supervisor") or {}).get(
+                                    "runtime_phase_reservations"
+                                )
+                                or {},
+                            )
+                            q_after = rt_after["queue"]["events"]["evt-restore-1"]
+                            expected_q_status = (
+                                "completed"
+                                if case
+                                == "positive_terminal_completed_worker_without_process_fields"
+                                else "started"
+                            )
+                            self.assertEqual(q_after["status"], expected_q_status)
+                            self.assertEqual(q_after["run_id"], crashed_run_id)
+                            if case == "positive_legacy_without_process_fields":
+                                self.assertIn(crashed_run_id, rt_after["workers"])
+                            c_after = supervisor.load_status(self.config)[
+                                supervisor.WORKER_RECOVERY_RECEIPTS_KEY
+                            ]["rcpt-TASK-1"]
+                            self.assertEqual(c_after["status"], "materialized")
+                            self.assertEqual(
+                                c_after["replacement"]["worker_run_id"], crashed_run_id
+                            )
+                            self.assertEqual(
+                                c_after["replacement"]["queue_event_id"],
+                                "evt-restore-1",
+                            )
+                        else:
+                            self.assertIs(outcome, False)
+                            c_after_reject = supervisor.load_status(self.config)[
+                                supervisor.WORKER_RECOVERY_RECEIPTS_KEY
+                            ]["rcpt-TASK-1"]
+                            self.assertEqual(c_after_reject["status"], "reassigned")
+                            self.assertFalse(
+                                (c_after_reject.get("replacement") or {}).get(
+                                    "worker_run_id"
+                                )
+                            )
+                            expected_proc_count = (
+                                2
+                                if case
+                                == "concurrent_active_same_task_receipt_other_event"
+                                else 1
+                            )
+                            supervisor.run_once(self.config, quiet=True)
+                            supervisor.run_once(self.config, quiet=True)
+                            self.assertEqual(len(case_processes), expected_proc_count)
+                            rt_after = runtime_state.load_runtime_state(self.config)
+                            self.assertIn(
+                                "process_queue",
+                                (rt_after.get("supervisor") or {}).get(
+                                    "runtime_phase_reservations"
+                                )
+                                or {},
+                            )
+                            self.assertNotIn("foreign-run", rt_after.get("workers") or {})
+                            self.assertNotIn(
+                                crashed_run_id, rt_after.get("workers") or {}
+                            )
+                            c_after = supervisor.load_status(self.config)[
+                                supervisor.WORKER_RECOVERY_RECEIPTS_KEY
+                            ]["rcpt-TASK-1"]
+                            if (
+                                case
+                                == "concurrent_active_same_task_receipt_other_event"
+                            ):
+                                self.assertEqual(
+                                    set(rt_after.get("workers") or {}), {peer_run_id}
+                                )
+                                self.assertEqual(c_after["status"], "materialized")
+                                self.assertEqual(
+                                    c_after["replacement"]["worker_run_id"], peer_run_id
+                                )
+                                self.assertEqual(
+                                    c_after["replacement"]["queue_event_id"],
+                                    "evt-restore-other",
+                                )
+                            else:
+                                self.assertEqual(c_after["status"], "reassigned")
+                                self.assertFalse(
+                                    (c_after.get("replacement") or {}).get(
+                                        "worker_run_id"
+                                    )
+                                )
+
+    def test_reconcile_backfill_rejects_contradictory_generation_or_actor_and_allows_valid(
+        self,
+    ) -> None:
+        cases = (
+            "worker_snapshot_meta_generation_mismatch",
+            "worker_agent_id_mismatch",
+            "positive_valid_committed_worker",
+        )
+        for case in cases:
+            with self.subTest(case=case), self._case_env() as case_processes:
+                self._seed_restored_workers(
+                    [("TASK-1", "Codex", "Codex2", "in_progress")]
+                )
+                orig_mark = supervisor.mark_worker_recovery_materialized
+                calls = {"count": 0}
+
+                def _fail_first_mark(*args, **kwargs):
+                    calls["count"] += 1
+                    if calls["count"] == 1:
+                        raise RuntimeError("injected post-CAS materialization error")
+                    return orig_mark(*args, **kwargs)
+
+                stack, fake_drain, fake_batch = self._run_cycle_patches()
+                with (
+                    stack,
+                    mock.patch.object(
+                        supervisor,
+                        "build_adapter",
+                        side_effect=self._adapter_factory(case_processes),
+                    ),
+                    mock.patch.object(
+                        supervisor, "sync_status_pipeline", side_effect=fake_drain
+                    ),
+                    mock.patch.object(
+                        supervisor,
+                        "sync_dispatched_task_status_batch",
+                        side_effect=fake_batch,
+                    ),
+                    mock.patch.object(
+                        supervisor,
+                        "mark_worker_recovery_materialized",
+                        side_effect=_fail_first_mark,
+                    ),
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "injected post-CAS materialization error"
+                    ):
+                        supervisor._run_reserved_runtime_phase(
+                            self.config,
+                            "process_queue",
+                            lambda scratch: supervisor.process_queue(
+                                self.config, scratch
+                            ),
+                        )
+                    self.assertEqual(len(case_processes), 1)
+                    owner_run_id = f"replacement-{case_processes[0].pid}"
+
+                    with runtime_state.runtime_state_update(self.config) as rt:
+                        worker = rt["workers"][owner_run_id]
+                        if case == "worker_snapshot_meta_generation_mismatch":
+                            worker["request_snapshot"]["metadata"][
+                                "task_generation"
+                            ] = 2
+                        elif case == "worker_agent_id_mismatch":
+                            worker["agent_id"] = "codex2"
+
+                    rt_for_reconcile = runtime_state.load_runtime_state(self.config)
+                    supervisor.reconcile_pending_worker_recoveries(
+                        self.config, rt_for_reconcile
+                    )
+                    runtime_state.save_runtime_state(self.config, rt_for_reconcile)
+
+                    if case == "positive_valid_committed_worker":
+                        c_after = supervisor.load_status(self.config)[
+                            supervisor.WORKER_RECOVERY_RECEIPTS_KEY
+                        ]["rcpt-TASK-1"]
+                        self.assertEqual(c_after["status"], "materialized")
+                        self.assertEqual(
+                            c_after["replacement"]["worker_run_id"], owner_run_id
+                        )
+                        self.assertEqual(
+                            c_after["replacement"]["queue_event_id"], "evt-restore-1"
+                        )
+                        self.assertEqual(len(case_processes), 1)
+                    else:
+                        supervisor.run_once(self.config, quiet=True)
+                        c_after = supervisor.load_status(self.config)[
+                            supervisor.WORKER_RECOVERY_RECEIPTS_KEY
+                        ]["rcpt-TASK-1"]
+                        self.assertEqual(c_after["status"], "reassigned")
+                        self.assertFalse(
+                            (c_after.get("replacement") or {}).get("worker_run_id")
+                        )
+                        self.assertEqual(len(case_processes), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

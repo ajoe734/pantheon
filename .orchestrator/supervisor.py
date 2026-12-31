@@ -2966,8 +2966,8 @@ def build_request(
     if "task_generation" in event:
         metadata.setdefault("task_generation", event.get("task_generation"))
     recovery_receipt_id = str(event.get("recovery_receipt_id") or "").strip()
-    if recovery_receipt_id:
-        metadata.setdefault("recovery_receipt_id", recovery_receipt_id)
+    if recovery_receipt_id and not str(metadata.get("recovery_receipt_id") or "").strip():
+        metadata["recovery_receipt_id"] = recovery_receipt_id
     model_preference = resolve_agent_model_preference(config, agent)
     if model_preference and "model_preference" not in metadata:
         metadata["model_preference"] = model_preference
@@ -3840,6 +3840,17 @@ def _extract_pending_launch_reservation_identity(
     if intent is None and receipt_worker is None:
         return None
 
+    if receipt_worker is not None and not _worker_has_valid_optional_process_identity(
+        receipt_worker
+    ):
+        return None
+    if (
+        receipt_worker is not None
+        and isinstance(receipt_worker.get("request_snapshot"), Mapping)
+        and not str(receipt_worker.get("agent_id") or "").strip()
+    ):
+        return None
+
     worker_metadata = (
         receipt_worker.get("metadata")
         if receipt_worker is not None
@@ -3904,17 +3915,6 @@ def _extract_pending_launch_reservation_identity(
         return None
     task_id = next(iter(all_task_ids)) if all_task_ids else ""
 
-    def _parse_pos_gen(raw_val: Any) -> int | None:
-        if isinstance(raw_val, bool):
-            return None
-        if isinstance(raw_val, str) and not raw_val.strip():
-            return None
-        try:
-            parsed = int(raw_val)
-        except (TypeError, ValueError):
-            return None
-        return parsed if parsed >= 1 else None
-
     gen_slots = [
         (receipt_worker.get("task_generation") if receipt_worker is not None else None),
         worker_metadata.get("task_generation"),
@@ -3929,7 +3929,7 @@ def _extract_pending_launch_reservation_identity(
     for raw_gen in gen_slots:
         if raw_gen is None:
             continue
-        parsed_gen = _parse_pos_gen(raw_gen)
+        parsed_gen = _parse_positive_int_generation(raw_gen)
         if parsed_gen is None:
             return None
         observed_gens.add(parsed_gen)
@@ -3989,23 +3989,30 @@ def _extract_pending_launch_reservation_identity(
     else:
         recovery_receipt_id = ""
 
-    worker_agent = (
-        _recovery_worker_actor(config, receipt_worker)
-        if receipt_worker is not None
-        else ""
-    )
-    intent_agent = (
-        _recovery_canonical_agent(
+    worker_agent = ""
+    if receipt_worker is not None:
+        worker_agent, w_actor_ok = _strict_worker_actor(config, receipt_worker)
+        if not w_actor_ok:
+            return None
+    intent_agent = ""
+    if intent is not None:
+        intent_agent, i_actor_ok = _collect_consistent_actor(
             config,
-            intent_snapshot_meta.get("logical_agent_id")
-            or intent.get("agent_id")
-            or intent_snapshot.get("agent_id")
-            or intent_event.get("target_agent")
-            or intent.get("provider"),
+            (
+                intent.get("agent_id"),
+                intent_snapshot.get("agent_id"),
+                intent_snapshot_meta.get("logical_agent_id"),
+                intent_snapshot_meta.get("dispatch_slot_id"),
+                intent_event.get("target_agent"),
+            ),
+            fallback_values=(
+                intent.get("provider"),
+                intent_snapshot.get("provider"),
+                intent_event.get("provider"),
+            ),
         )
-        if intent is not None
-        else ""
-    )
+        if not i_actor_ok:
+            return None
     if (
         worker_agent
         and intent_agent
@@ -5283,10 +5290,22 @@ def start_worker_for_request(
         and config.get("paths", {}).get("state_file")
         else None
     )
-    active_recovery_receipt_id = str(
-        request.metadata.get("recovery_receipt_id") or ""
-    ).strip()
-    if active_recovery_receipt_id and config.get("paths", {}).get("status_file"):
+    (
+        active_recovery_receipt_id,
+        launch_rcpt_conflict,
+        launch_rcpt_missing_or_empty,
+    ) = _resolve_launch_recovery_receipt_id(
+        state,
+        queue_event_id=str(queue_event_id or ""),
+        dispatch_event=dispatch_event,
+        request=request,
+        committed_state=direct_committed_state,
+    )
+    if (
+        active_recovery_receipt_id
+        and not launch_rcpt_conflict
+        and config.get("paths", {}).get("status_file")
+    ):
         with canonical_task_state_lock_file(
             config_path(config, "status_file"),
             shared=True,
@@ -5351,24 +5370,29 @@ def start_worker_for_request(
             )
             if stale_message:
                 raise StaleDispatchBeforeLaunch(stale_message)
+            if launch_rcpt_conflict:
+                raise StaleDispatchBeforeLaunch(
+                    f"Skipped recovery dispatch for {request.task_id or queue_event_id}: "
+                    "conflicting recovery_receipt_id across queue, request, and dispatch event."
+                )
+            pre_task_id = str(request.task_id or "")
+            pre_task_gen = _parse_positive_int_generation(
+                request.metadata.get("task_generation")
+            ) or 0
+            pre_actor = _recovery_canonical_agent(
+                config,
+                request.metadata.get("logical_agent_id") or request.agent_id,
+            )
+            pre_role = _recovery_role_from_reason(request.reason)
+            pre_task = latest_task_map.get(pre_task_id)
+            pre_canonical_receipt = (
+                _canonical_worker_recovery_receipt(latest_status, pre_task)
+                if isinstance(pre_task, Mapping)
+                else None
+            )
+            historical_handoff_cleared = False
             pre_recovery_receipt_id = active_recovery_receipt_id
             if pre_recovery_receipt_id:
-                pre_task_id = str(request.task_id or "")
-                try:
-                    pre_task_gen = int(request.metadata.get("task_generation") or 0)
-                except (TypeError, ValueError):
-                    pre_task_gen = 0
-                pre_actor = _recovery_canonical_agent(
-                    config,
-                    request.metadata.get("logical_agent_id") or request.agent_id,
-                )
-                pre_role = _recovery_role_from_reason(request.reason)
-                pre_task = latest_task_map.get(pre_task_id)
-                pre_canonical_receipt = (
-                    _canonical_worker_recovery_receipt(latest_status, pre_task)
-                    if isinstance(pre_task, Mapping)
-                    else None
-                )
                 if _is_historical_materialized_recovery_handoff(
                     config,
                     pre_task,
@@ -5380,7 +5404,14 @@ def start_worker_for_request(
                     dispatch_event=dispatch_event,
                 ):
                     active_recovery_receipt_id = ""
+                    historical_handoff_cleared = True
                 else:
+                    if launch_rcpt_missing_or_empty:
+                        raise StaleDispatchBeforeLaunch(
+                            f"Skipped recovery dispatch for {pre_task_id}: "
+                            f"recovery receipt {pre_recovery_receipt_id} is missing or empty "
+                            "in queue/request/event metadata."
+                        )
                     pre_queue_ok = _recovery_queue_identity_matches(
                         config,
                         state,
@@ -5451,6 +5482,30 @@ def start_worker_for_request(
                             f"recovery receipt {pre_recovery_receipt_id} identity "
                             "or existing binding conflicts."
                         )
+            elif not historical_handoff_cleared:
+                if _unscoped_recovery_receipt_conflict(
+                    state,
+                    canonical_receipt=pre_canonical_receipt,
+                    task_id=pre_task_id,
+                    task_generation=pre_task_gen,
+                    queue_event_id=str(queue_event_id or ""),
+                    worker_run_id=None,
+                ) or (
+                    direct_committed_state is not None
+                    and _unscoped_recovery_receipt_conflict(
+                        direct_committed_state,
+                        canonical_receipt=pre_canonical_receipt,
+                        task_id=pre_task_id,
+                        task_generation=pre_task_gen,
+                        queue_event_id=str(queue_event_id or ""),
+                        worker_run_id=None,
+                    )
+                ):
+                    raise StaleDispatchBeforeLaunch(
+                        f"Skipped dispatch for {pre_task_id}: "
+                        "existing canonical or runtime recovery receipt conflicts "
+                        "with this queue event."
+                    )
             if direct_committed_state is not None:
                 direct_task_id = str(request.task_id or "")
                 try:
@@ -6124,7 +6179,18 @@ def process_queue(
             and config.get("paths", {}).get("state_file")
         ):
             pq_task = task_map.get(task_id)
-            pq_receipt_id = str(event.get("recovery_receipt_id") or "").strip()
+            (
+                pq_receipt_id,
+                pq_rcpt_conflict,
+                _pq_rcpt_missing,
+            ) = _resolve_launch_recovery_receipt_id(
+                state,
+                queue_event_id=str(event_id or ""),
+                dispatch_event=event,
+                committed_state=current,
+            )
+            if pq_rcpt_conflict:
+                pq_receipt_id = ""
             pq_role = _recovery_role_from_reason(event.get("reason"))
             if pq_receipt_id and isinstance(pq_task, Mapping):
                 pq_canonical_receipt = _canonical_worker_recovery_receipt(
@@ -10172,6 +10238,8 @@ def _recover_runtime_phase_reservation(
     event_id = str(worker.get("queue_event_id") or intent.get("queue_event_id") or "")
     if not run_id or not event_id:
         return False
+    if not _worker_has_valid_optional_process_identity(worker):
+        return False
 
     reservation_token = str(reservation_snapshot.get("token") or "")
     if runtime_admission_locked and _DEFERRED_DISPATCH_STATUS_SYNCS.get() is None:
@@ -10268,17 +10336,6 @@ def _recover_runtime_phase_reservation(
     if status_file and not worker_task_id:
         return False
 
-    def _parse_pos_gen(raw_val: Any) -> int | None:
-        if isinstance(raw_val, bool):
-            return None
-        if isinstance(raw_val, str) and not raw_val.strip():
-            return None
-        try:
-            parsed = int(raw_val)
-        except (TypeError, ValueError):
-            return None
-        return parsed if parsed >= 1 else None
-
     observed_gens: set[int] = set()
     for raw_gen in (
         worker.get("task_generation"),
@@ -10292,7 +10349,7 @@ def _recover_runtime_phase_reservation(
     ):
         if raw_gen is None:
             continue
-        parsed_gen = _parse_pos_gen(raw_gen)
+        parsed_gen = _parse_positive_int_generation(raw_gen)
         if parsed_gen is None:
             return False
         observed_gens.add(parsed_gen)
@@ -10330,34 +10387,33 @@ def _recover_runtime_phase_reservation(
         return False
     candidate_rcpt = next(iter(all_res_rcpts)) if all_res_rcpts else ""
 
-    observed_actors = {
-        actor.casefold()
-        for actor in (
-            _recovery_worker_actor(config, worker),
-            _recovery_canonical_agent(
-                config,
-                worker_snapshot_meta.get("logical_agent_id")
-                or worker_snapshot.get("agent_id")
-                or worker_snapshot.get("provider"),
-            ),
-            _recovery_canonical_agent(
-                config,
-                intent_snapshot_meta.get("logical_agent_id")
-                or intent.get("agent_id")
-                or intent.get("provider"),
-            ),
-            _recovery_canonical_agent(
-                config,
-                intent_snapshot.get("agent_id") or intent_snapshot.get("provider"),
-            ),
-            _recovery_canonical_agent(
-                config,
-                intent_event.get("target_agent") or intent_event.get("provider"),
-            ),
-        )
-        if actor
-    }
-    if len(observed_actors) > 1:
+    worker_actor, worker_actor_ok = _strict_worker_actor(config, worker)
+    if not worker_actor_ok:
+        return False
+    if raw_worker_snapshot is not None and not str(worker.get("agent_id") or "").strip():
+        return False
+    intent_actor, intent_actor_ok = _collect_consistent_actor(
+        config,
+        (
+            intent.get("agent_id"),
+            intent_snapshot.get("agent_id"),
+            intent_snapshot_meta.get("logical_agent_id"),
+            intent_snapshot_meta.get("dispatch_slot_id"),
+            intent_event.get("target_agent"),
+        ),
+        fallback_values=(
+            intent.get("provider"),
+            intent_snapshot.get("provider"),
+            intent_event.get("provider"),
+        ),
+    )
+    if not intent_actor_ok:
+        return False
+    if (
+        worker_actor
+        and intent_actor
+        and worker_actor.casefold() != intent_actor.casefold()
+    ):
         return False
     observed_roles = {
         _recovery_role_from_reason(reason_val)
@@ -10389,7 +10445,6 @@ def _recover_runtime_phase_reservation(
         )
         if current_reservation is None:
             return False
-        worker_actor = _recovery_worker_actor(config, worker)
         worker_role = _recovery_worker_role(worker, intent_event.get("reason"))
 
         # Unconditional queue identity & conflict check (read-only).
@@ -10434,7 +10489,7 @@ def _recover_runtime_phase_reservation(
                 if qi_task_id and worker_task_id and qi_task_id != worker_task_id:
                     return False
                 if raw_qi.get("task_generation") is not None:
-                    qi_gen = _parse_pos_gen(raw_qi.get("task_generation"))
+                    qi_gen = _parse_positive_int_generation(raw_qi.get("task_generation"))
                     if qi_gen is None or (
                         worker_task_generation > 0 and qi_gen != worker_task_generation
                     ):
@@ -10469,6 +10524,7 @@ def _recover_runtime_phase_reservation(
         # Unconditional canonical identity & recovery receipt check.
         expected_owner: str | None = None
         expected_reviewer: str | None = None
+        canonical_receipt_for_unscoped: Any = None
         effective_check_rcpt = candidate_rcpt or queue_rcpt
         if status_file:
             with canonical_task_state_lock_file(
@@ -10508,6 +10564,7 @@ def _recover_runtime_phase_reservation(
                 canonical_receipt = _canonical_worker_recovery_receipt(
                     canonical_status, canonical_task
                 )
+                canonical_receipt_for_unscoped = canonical_receipt
                 if effective_check_rcpt:
                     handoff_event = dict(intent_event)
                     if not str(handoff_event.get("review_requeue_intent_id") or "").strip():
@@ -10586,29 +10643,15 @@ def _recover_runtime_phase_reservation(
                             )
                         ):
                             return False
-                elif isinstance(canonical_receipt, Mapping):
-                    c_status = str(canonical_receipt.get("status") or "").strip().lower()
-                    c_rep = (
-                        canonical_receipt.get("replacement")
-                        if isinstance(canonical_receipt.get("replacement"), Mapping)
-                        else {}
-                    )
-                    try:
-                        c_rep_gen = int(c_rep.get("task_generation") or 0)
-                    except (TypeError, ValueError):
-                        c_rep_gen = 0
-                    if c_rep_gen == worker_task_generation and c_status in {
-                        "pending",
-                        "reassigned",
-                        "held",
-                    }:
-                        return False
-                    if (
-                        c_status == "materialized"
-                        and str(c_rep.get("queue_event_id") or "").strip() == event_id
-                        and str(c_rep.get("worker_run_id") or "").strip() != run_id
-                    ):
-                        return False
+                elif _unscoped_recovery_receipt_conflict(
+                    {},
+                    canonical_receipt=canonical_receipt,
+                    task_id=worker_task_id,
+                    task_generation=worker_task_generation,
+                    queue_event_id=event_id,
+                    worker_run_id=run_id,
+                ):
+                    return False
         elif effective_check_rcpt:
             if (
                 ("recovery_receipt_id" in worker and not w_rcpt)
@@ -10622,6 +10665,13 @@ def _recover_runtime_phase_reservation(
                 return False
             recovery_receipt_id = candidate_rcpt
 
+        active_statuses = {
+            str(value)
+            for value in ready_dispatch_settings(config).get(
+                "active_worker_statuses", []
+            )
+        }
+        worker_is_active = str(worker.get("status") or "") in active_statuses
         existing_workers = current.get("workers")
         if isinstance(existing_workers, Mapping):
             if run_id in existing_workers and not _persisted_worker_matches_reservation_identity(
@@ -10637,18 +10687,97 @@ def _recover_runtime_phase_reservation(
                 recovery_receipt_id=recovery_receipt_id,
             ):
                 return False
-            active_statuses = {
-                str(value)
-                for value in ready_dispatch_settings(config).get(
-                    "active_worker_statuses", []
-                )
-            }
             for other_run_id, other_worker in existing_workers.items():
                 if other_run_id == run_id or not isinstance(other_worker, Mapping):
                     continue
                 if str(other_worker.get("status") or "") not in active_statuses:
                     continue
                 if str(other_worker.get("queue_event_id") or "").strip() == event_id:
+                    return False
+                other_meta = (
+                    other_worker.get("metadata")
+                    if isinstance(other_worker.get("metadata"), Mapping)
+                    else {}
+                )
+                other_snap = (
+                    other_worker.get("request_snapshot")
+                    if isinstance(other_worker.get("request_snapshot"), Mapping)
+                    else {}
+                )
+                other_snap_meta = (
+                    other_snap.get("metadata")
+                    if isinstance(other_snap.get("metadata"), Mapping)
+                    else {}
+                )
+                other_rcpts = {
+                    str(v).strip()
+                    for v in (
+                        other_worker.get("recovery_receipt_id"),
+                        other_meta.get("recovery_receipt_id"),
+                        other_snap_meta.get("recovery_receipt_id"),
+                    )
+                    if str(v or "").strip()
+                }
+                if recovery_receipt_id and recovery_receipt_id in other_rcpts:
+                    return False
+                if (
+                    worker_is_active
+                    and worker_task_id
+                    and str(other_worker.get("task_id") or "").strip() == worker_task_id
+                ):
+                    other_gen = (
+                        _parse_positive_int_generation(
+                            other_worker.get("task_generation")
+                        )
+                        or 0
+                    )
+                    if (
+                        worker_task_generation <= 0
+                        or other_gen <= 0
+                        or other_gen == worker_task_generation
+                        or pid_is_alive(other_worker.get("pid"))
+                    ):
+                        return False
+
+        if isinstance(queue_events_map, Mapping):
+            for other_ev_id, other_q in queue_events_map.items():
+                if str(other_ev_id) == event_id or not isinstance(other_q, Mapping):
+                    continue
+                other_q_status = str(other_q.get("status") or "").strip().lower()
+                if other_q_status not in {"started", "waiting_approval"}:
+                    continue
+                other_q_run = str(
+                    other_q.get("run_id") or other_q.get("lease_owner") or ""
+                ).strip()
+                if other_q_run and other_q_run == run_id:
+                    continue
+                other_qi = (
+                    other_q.get("intent")
+                    if isinstance(other_q.get("intent"), Mapping)
+                    else {}
+                )
+                other_q_rcpt = str(
+                    other_q.get("recovery_receipt_id")
+                    or other_qi.get("recovery_receipt_id")
+                    or ""
+                ).strip()
+                if recovery_receipt_id and other_q_rcpt == recovery_receipt_id:
+                    return False
+                other_q_task = str(other_qi.get("task_id") or "").strip()
+                other_q_gen = (
+                    _parse_positive_int_generation(other_qi.get("task_generation"))
+                    or 0
+                )
+                if (
+                    worker_is_active
+                    and worker_task_id
+                    and other_q_task == worker_task_id
+                    and (
+                        worker_task_generation <= 0
+                        or other_q_gen <= 0
+                        or other_q_gen == worker_task_generation
+                    )
+                ):
                     return False
 
         has_runtime_receipt = False
@@ -10685,41 +10814,15 @@ def _recover_runtime_phase_reservation(
                 dry_run=True,
             ):
                 return False
-        elif not historical_handoff_cleared:
-            rt_receipts = current.get(WORKER_RECOVERY_RECEIPTS_KEY)
-            if isinstance(rt_receipts, Mapping):
-                for _rid, rt_rcpt in rt_receipts.items():
-                    if not isinstance(rt_rcpt, Mapping):
-                        continue
-                    if str(rt_rcpt.get("task_id") or "").strip() != worker_task_id:
-                        continue
-                    rt_rep = rt_rcpt.get("replacement")
-                    if not isinstance(rt_rep, Mapping):
-                        continue
-                    try:
-                        rt_rep_gen = int(rt_rep.get("task_generation") or 0)
-                    except (TypeError, ValueError):
-                        rt_rep_gen = 0
-                    if worker_task_generation > 0 and rt_rep_gen != worker_task_generation:
-                        continue
-                    rt_rep_ev = str(rt_rep.get("queue_event_id") or "").strip()
-                    rt_rep_worker = str(rt_rep.get("worker_run_id") or "").strip()
-                    rt_status = str(rt_rcpt.get("status") or "").strip().lower()
-                    rt_rstatus = str(rt_rcpt.get("runtime_status") or "").strip().lower()
-                    rt_is_materialized = (
-                        rt_rstatus == "materialized" or rt_status == "materialized"
-                    )
-                    if not rt_is_materialized and (
-                        rt_status in {"pending", "reassigned", "held"}
-                        or rt_rstatus in {"pending", "reassigned", "held"}
-                    ):
-                        return False
-                    if (
-                        rt_rep_ev == event_id
-                        and rt_rep_worker
-                        and rt_rep_worker != run_id
-                    ):
-                        return False
+        elif not historical_handoff_cleared and _unscoped_recovery_receipt_conflict(
+            current,
+            canonical_receipt=canonical_receipt_for_unscoped,
+            task_id=worker_task_id,
+            task_generation=worker_task_generation,
+            queue_event_id=event_id,
+            worker_run_id=run_id,
+        ):
+            return False
         ws_ok, adopted_ws_task_id, adopted_ws_lease = (
             _validate_reservation_workspace_lease_for_adoption(
                 current,
@@ -14060,6 +14163,242 @@ def persist_task_reassignment(
     if not applied:
         return False
     return sync_status_pipeline(config)
+
+
+def _parse_positive_int_generation(raw_val: Any) -> int | None:
+    if isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, str) and not raw_val.strip():
+        return None
+    try:
+        parsed = int(raw_val)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 1 else None
+
+
+def _worker_has_valid_optional_process_identity(worker: Mapping[str, Any]) -> bool:
+    raw_pid = worker.get("pid")
+    if raw_pid is not None and (
+        isinstance(raw_pid, bool)
+        or not isinstance(raw_pid, int)
+        or raw_pid <= 0
+    ):
+        return False
+    has_proc_gen = (
+        worker.get("process_generation") not in (None, "")
+        or worker.get("pid_start_ticks") is not None
+    )
+    if has_proc_gen:
+        return worker_process_identity(worker) is not None
+    return True
+
+
+def _collect_consistent_actor(
+    config: Mapping[str, Any] | None,
+    primary_values: Iterable[Any],
+    *,
+    fallback_values: Iterable[Any] = (),
+) -> tuple[str, bool]:
+    observed = [
+        canonical
+        for raw in primary_values
+        if (canonical := _recovery_canonical_agent(config, raw))
+    ]
+    if not observed:
+        observed = [
+            canonical
+            for raw in fallback_values
+            if (canonical := _recovery_canonical_agent(config, raw))
+        ]
+    if len({val.casefold() for val in observed}) > 1:
+        return "", False
+    return (observed[0] if observed else ""), True
+
+
+def _strict_worker_actor(
+    config: Mapping[str, Any] | None,
+    worker: Mapping[str, Any],
+) -> tuple[str, bool]:
+    if not isinstance(worker, Mapping):
+        return "", False
+    if "agent_id" in worker and not str(worker.get("agent_id") or "").strip():
+        return "", False
+    snapshot = (
+        worker.get("request_snapshot")
+        if isinstance(worker.get("request_snapshot"), Mapping)
+        else {}
+    )
+    snap_meta = (
+        snapshot.get("metadata")
+        if isinstance(snapshot.get("metadata"), Mapping)
+        else {}
+    )
+    return _collect_consistent_actor(
+        config,
+        (
+            worker.get("agent_id"),
+            worker.get("logical_agent_id"),
+            worker.get("dispatch_slot_id"),
+            snapshot.get("agent_id"),
+            snap_meta.get("logical_agent_id"),
+            snap_meta.get("dispatch_slot_id"),
+        ),
+        fallback_values=(worker.get("provider"), snapshot.get("provider")),
+    )
+
+
+def _resolve_launch_recovery_receipt_id(
+    state: Mapping[str, Any],
+    *,
+    queue_event_id: str,
+    dispatch_event: Mapping[str, Any],
+    request: DeliveryRequest | None = None,
+    committed_state: Mapping[str, Any] | None = None,
+) -> tuple[str, bool, bool]:
+    req_meta = (
+        request.metadata
+        if request is not None and isinstance(request.metadata, Mapping)
+        else None
+    )
+    ev_meta = (
+        dispatch_event.get("metadata")
+        if isinstance(dispatch_event, Mapping)
+        and isinstance(dispatch_event.get("metadata"), Mapping)
+        else None
+    )
+
+    def _queue_sources(source_state: Mapping[str, Any] | None) -> tuple[
+        Mapping[str, Any] | None,
+        Mapping[str, Any] | None,
+        Mapping[str, Any] | None,
+    ]:
+        if not queue_event_id or not isinstance(source_state, Mapping):
+            return None, None, None
+        q_events = (
+            source_state.get("queue", {}).get("events")
+            if isinstance(source_state.get("queue"), Mapping)
+            else None
+        )
+        q_rec = (
+            q_events.get(queue_event_id)
+            if isinstance(q_events, Mapping)
+            else None
+        )
+        if not isinstance(q_rec, Mapping):
+            return None, None, None
+        qi = q_rec.get("intent") if isinstance(q_rec.get("intent"), Mapping) else None
+        qi_meta = (
+            qi.get("metadata")
+            if isinstance(qi, Mapping) and isinstance(qi.get("metadata"), Mapping)
+            else None
+        )
+        return q_rec, qi, qi_meta
+
+    q_rec, qi, qi_meta = _queue_sources(state)
+    cq_rec, cqi, cqi_meta = _queue_sources(committed_state)
+    sources = (req_meta, dispatch_event, ev_meta, q_rec, qi, qi_meta, cq_rec, cqi, cqi_meta)
+    observed = {
+        str(src.get("recovery_receipt_id") or "").strip()
+        for src in sources
+        if isinstance(src, Mapping) and str(src.get("recovery_receipt_id") or "").strip()
+    }
+    if len(observed) > 1:
+        return "", True, False
+    resolved = next(iter(observed)) if observed else ""
+    if not resolved:
+        return "", False, False
+
+    has_missing_or_empty = any(
+        isinstance(src, Mapping)
+        and "recovery_receipt_id" in src
+        and not str(src.get("recovery_receipt_id") or "").strip()
+        for src in sources
+    )
+    q_has_id = any(
+        isinstance(src, Mapping) and str(src.get("recovery_receipt_id") or "").strip() == resolved
+        for src in (q_rec, qi, qi_meta, cq_rec, cqi, cqi_meta)
+    )
+    ev_has_id = any(
+        isinstance(src, Mapping) and str(src.get("recovery_receipt_id") or "").strip() == resolved
+        for src in (dispatch_event, ev_meta)
+    )
+    req_has_id = (
+        isinstance(req_meta, Mapping)
+        and str(req_meta.get("recovery_receipt_id") or "").strip() == resolved
+    )
+    if (q_has_id and not ev_has_id) or (request is not None and not req_has_id):
+        has_missing_or_empty = True
+    return resolved, False, has_missing_or_empty
+
+
+def _unscoped_recovery_receipt_conflict(
+    state: Mapping[str, Any],
+    *,
+    canonical_receipt: Any,
+    task_id: str,
+    task_generation: int,
+    queue_event_id: str,
+    worker_run_id: str | None = None,
+) -> bool:
+    if isinstance(canonical_receipt, Mapping):
+        c_status = str(canonical_receipt.get("status") or "").strip().lower()
+        c_rep = (
+            canonical_receipt.get("replacement")
+            if isinstance(canonical_receipt.get("replacement"), Mapping)
+            else {}
+        )
+        c_rep_gen = _parse_positive_int_generation(c_rep.get("task_generation")) or 0
+        c_rep_ev = str(c_rep.get("queue_event_id") or "").strip()
+        c_rep_worker = str(c_rep.get("worker_run_id") or "").strip()
+        if (
+            task_generation > 0
+            and c_rep_gen == task_generation
+            and c_status in {"pending", "reassigned", "held"}
+        ):
+            return True
+        if queue_event_id and c_rep_ev == queue_event_id and (
+            worker_run_id is None
+            or (c_status == "materialized" and c_rep_worker != worker_run_id)
+        ):
+            return True
+    rt_receipts = (
+        state.get(WORKER_RECOVERY_RECEIPTS_KEY)
+        if isinstance(state, Mapping)
+        else None
+    )
+    if isinstance(rt_receipts, Mapping):
+        for rt_rcpt in rt_receipts.values():
+            if not isinstance(rt_rcpt, Mapping):
+                continue
+            if str(rt_rcpt.get("task_id") or "").strip() != task_id:
+                continue
+            rt_rep = rt_rcpt.get("replacement")
+            if not isinstance(rt_rep, Mapping):
+                continue
+            rt_rep_gen = _parse_positive_int_generation(rt_rep.get("task_generation")) or 0
+            rt_rep_ev = str(rt_rep.get("queue_event_id") or "").strip()
+            rt_rep_worker = str(rt_rep.get("worker_run_id") or "").strip()
+            rt_status = str(rt_rcpt.get("status") or "").strip().lower()
+            rt_rstatus = str(rt_rcpt.get("runtime_status") or "").strip().lower()
+            rt_is_materialized = (
+                rt_rstatus == "materialized" or rt_status == "materialized"
+            )
+            if (
+                (task_generation <= 0 or rt_rep_gen == task_generation)
+                and not rt_is_materialized
+                and (
+                    rt_status in {"pending", "reassigned", "held"}
+                    or rt_rstatus in {"pending", "reassigned", "held"}
+                )
+            ):
+                return True
+            if queue_event_id and rt_rep_ev == queue_event_id and (
+                worker_run_id is None
+                or (rt_rep_worker and rt_rep_worker != worker_run_id)
+            ):
+                return True
+    return False
 
 
 def _recovery_canonical_agent(
@@ -19342,7 +19681,41 @@ def reconcile_pending_worker_recoveries(
                         and worker_run_id
                     ):
                         continue
-                    candidate_actor = _recovery_worker_actor(config, worker)
+                    if not _worker_has_valid_optional_process_identity(worker):
+                        continue
+                    raw_worker_snapshot = worker.get("request_snapshot")
+                    if raw_worker_snapshot is not None:
+                        if not isinstance(raw_worker_snapshot, Mapping):
+                            continue
+                        if not worker_matches_current_task_generation(worker, task):
+                            continue
+                        snap_task_id = str(
+                            raw_worker_snapshot.get("task_id") or ""
+                        ).strip()
+                        if snap_task_id and snap_task_id != task_id:
+                            continue
+                        if not str(worker.get("agent_id") or "").strip():
+                            continue
+                        snap_meta = raw_worker_snapshot.get("metadata")
+                        if isinstance(snap_meta, Mapping):
+                            snap_rcpt = str(
+                                snap_meta.get("recovery_receipt_id") or ""
+                            ).strip()
+                            if snap_rcpt and snap_rcpt != receipt_id:
+                                continue
+                    worker_meta = worker.get("metadata")
+                    if (
+                        isinstance(worker_meta, Mapping)
+                        and worker_meta.get("task_generation") is not None
+                        and _parse_positive_int_generation(
+                            worker_meta.get("task_generation")
+                        )
+                        != generation
+                    ):
+                        continue
+                    candidate_actor, actor_ok = _strict_worker_actor(config, worker)
+                    if not actor_ok:
+                        continue
                     candidate_role = _recovery_worker_role(
                         worker, queue_intent.get("reason")
                     )
