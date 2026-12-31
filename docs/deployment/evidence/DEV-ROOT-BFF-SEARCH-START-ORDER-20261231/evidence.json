@@ -1,0 +1,179 @@
+{
+  "task_id": "DEV-ROOT-BFF-SEARCH-START-ORDER-20261231",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "phase": "RC1",
+  "register_class": "RC1/WP1.6",
+  "delivery_state": "source_ready_for_review",
+  "hosted_deployed": false,
+  "hosted_accepted": false,
+  "summary": "In scripts/deploy_nonprod_vm.sh root), pre-start candidate search-svc and its existing Compose dependencies (postgres, retrieval-postgres, source-ingest) with --wait --wait-timeout before full run_dev_candidate_compose up -d replaces operator-bff.",
+  "root_cause_reproduction": {
+    "docker_compose_sha256": "bb7155f6e5da7e108e24b1aa747260ae9faa157be0ed4792ee805f9e63c95423",
+    "mechanism": "Running run_dev_candidate_compose up -d across the full root profile causes Docker Compose to replace operator-bff into Created state immediately and hold it unstarted until all 25 direct depends_on conditions (24 service_healthy + 1 service_started) are satisfied, causing Caddy connection refused / HTTP 502 on /bff/version and /bff/management/trading-pulse.",
+    "baseline_roots": [
+      {
+        "run_id": "52950934142",
+        "bff_sha": "36ca5c4c77",
+        "fe_sha": "9aca629d1c",
+        "caddy_connection_refused_from_utc": "2026-12-31T11:18:17Z",
+        "new_bff_container": "ba0801528b83",
+        "new_bff_created_utc": "2026-12-31T11:18:13.388Z",
+        "new_bff_still_created_utc": "2026-12-31T11:20:41.718Z",
+        "search_svc_container": "1427fad8f7d0",
+        "search_svc_started_utc": "2026-12-31T11:19:56.369Z",
+        "search_svc_first_health_success_utc": "2026-12-31T11:20:43.703Z",
+        "new_bff_started_utc": "2026-12-31T11:20:44.139Z",
+        "new_bff_created_to_start_seconds": 150.751,
+        "new_bff_healthy_utc": "2026-12-31T11:21:11.225Z",
+        "external_http_200_utc": "2026-12-31T11:21:17Z",
+        "bff_version_probe_502_window_utc": "2026-12-31T11:18:48Z..2026-12-31T11:20:54Z",
+        "bff_version_first_new_200_utc": "2026-12-31T11:21:09Z"
+      },
+      {
+        "run_id": "52933886212",
+        "job_id": "163883122268",
+        "new_bff_created_to_start_seconds": 129.521,
+        "last_dependency_waited_on": "search-svc"
+      },
+      {
+        "run_id": "52913564215",
+        "job_id": "163816535349",
+        "new_bff_created_to_start_window_utc": "06:32:34.366Z..06:34:22.927Z",
+        "new_bff_created_to_start_seconds": 108.561,
+        "last_dependency_waited_on": "reconciliation-drift-svc",
+        "in_search_svc_dependency_tree": false
+      }
+    ]
+  },
+  "compose_dependency_analysis": {
+    "operator_bff_direct_depends_on_count": 25,
+    "operator_bff_direct_service_healthy_count": 24,
+    "operator_bff_direct_service_started_count": 1,
+    "operator_bff_transitive_depends_on_count": 29,
+    "search_svc_transitive_depends_on": [
+      "postgres",
+      "retrieval-postgres",
+      "source-ingest"
+    ],
+    "search_svc_depends_on_operator_bff": false,
+    "remaining_direct_depends_on_count": 22,
+    "remaining_direct_service_healthy": [
+      "capital",
+      "consultation-svc",
+      "deployment",
+      "evolution",
+      "governance",
+      "incidents",
+      "lineage-read",
+      "memory",
+      "nats",
+      "openclaw-gateway-adapter",
+      "paper-fleet-reconciler",
+      "persona",
+      "policy-learning-svc",
+      "postmortems",
+      "reconciliation-drift-svc",
+      "registry",
+      "research-orchestrator-svc",
+      "research-worker-gateway-svc",
+      "runtime-manager",
+      "telemetry",
+      "training-session-svc"
+    ],
+    "remaining_direct_service_started": [
+      "loop-run-projector-scheduler"
+    ],
+    "effect_comparison": {
+      "search_svc_tree": "Moved before operator-bff replacement via prepare_dev_root_search_dependency using run_dev_candidate_compose up -d --wait --wait-timeout 660 search-svc. The prior operator-bff remains running and serving while source-ingest warms up and search-svc starts and becomes healthy.",
+      "other_22_direct_dependencies": "Unchanged; still rolled out during the subsequent full run_dev_candidate_compose up -d. Any slow remaining service_healthy dependency (such as reconciliation-drift-svc, 108.561s in Root 52913564215) plus operator-bff startup (~27s) can still cause a 502 window. Zero downtime is not claimed."
+    }
+  },
+  "change_summary": {
+    "modified_files": [
+      "scripts/deploy_nonprod_vm.sh",
+      "scripts/test_deploy_nonprod_vm.py",
+      "docs/deployment/evidence/DEV-ROOT-BFF-SEARCH-START-ORDER-20261231/evidence.json"
+    ],
+    "deploy_script_changes": [
+      "Added search_dependency_prestart) echo \"search-svc\" ;; to post_up_stage_services().",
+      "Added prepare_dev_root_search_dependency() after start_dev_paper_principal_issuer() (validates timeout 1..1800 default 660s, inspects rendered compose config --format json, skips cleanly if search-svc or operator-bff is absent or not a dependency, fails closed if search-svc transitively depends on operator-bff, and runs run_dev_candidate_compose up -d --wait --wait-timeout \"${wt}\" search-svc with identical root runtime env via _rsc helper).",
+      "In root), placed cleanup_stale_compose_replacement_containers and prepare_dev_root_search_dependency || rollback_dev_bff_on_failure \"search_dependency_prestart\" immediately before '# Phase 3: Rollout persistent root runtime.' without altering Phase 3 command, bff), refresh-only), --artifact-restore, --artifact-verify, staging/prod, release selection, or restart checks."
+    ],
+    "build_time_recreate_check": "BUILD_TIME is used only by source-ingest-scheduler, source-ingest-agora-projector, and build args of operator-bff and loop-run-projector-scheduler; none of postgres, retrieval-postgres, source-ingest, or search-svc uses BUILD_TIME in runtime environment, so the subsequent full up -d does not recreate them due to BUILD_TIME drift.",
+    "unchanged_surfaces": [
+      "with_dev_bff_runtime_env",
+      "memory_llm_bridge_env",
+      "run_dev_artifact_driver",
+      "ssh_bash",
+      "bff)",
+      "refresh-only)",
+      "--artifact-restore / --artifact-verify",
+      "staging/prod",
+      "verify_steady_stack_complete",
+      "rollback_dev_bff_on_failure"
+    ]
+  },
+  "residual_findings": [
+    {
+      "register_class": "RC1/WP1.6",
+      "severity": "medium",
+      "summary": "The remaining 21 direct service_healthy dependencies of operator-bff outside the search-svc tree (including reconciliation-drift-svc, which held BFF in Created for 108.561s in Root 52913564215, plus telemetry, consultation-svc, runtime-manager, and openclaw-gateway-adapter) are still recreated alongside operator-bff in the full run_dev_candidate_compose up -d. This task intentionally only reorders the proven search-svc dependency tree and does not eliminate 502 windows caused by those remaining dependencies or operator-bff startup."
+    }
+  ],
+  "runtime_budget": {
+    "new_or_changed_writers": false,
+    "manifest_sync_required": false,
+    "note": "No recurring jobs, emitters, files, tables, queues, caches, images, or persistent directories added or modified."
+  },
+  "hosted_acceptance_requirements": [
+    "This delivery is source/test only; live hosted dev environment lease is held by the current Root rollout.",
+    "After merge, ordinary Dev Root deployment must verify exact FE/BFF pair, verify_steady_stack_complete across all steady services, baseline vs. new Root HTTP 502 interval, and same-version authenticated GET /bff/management/trading-pulse (do not substitute HTML 200, /bff/version alone, or local tests)."
+  ],
+  "verification": {
+    "status": "passed",
+    "commands": [
+      {
+        "command": "bash -n scripts/deploy_nonprod_vm.sh",
+        "exit_code": 0,
+        "result": "ok"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -s scripts/test_deploy_script_size_bounds.py",
+        "exit_code": 0,
+        "result": "6 passed in 1.69s",
+        "headroom": {
+          "restore_memory_llm_bridge_env": {"bytes": 1265, "limit": 24576, "left": 23311},
+          "restore_with_dev_bff_runtime_env": {"bytes": 8185, "limit": 24576, "left": 16391},
+          "restore_run_dev_artifact_driver": {"bytes": 9345, "limit": 24576, "left": 15231},
+          "transport": {"bytes": 500977, "limit": 524288, "left": 23311, "prefix_allowance_bytes": 49152}
+        }
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"search_dependency or search_start_order or projector_freshness or syntax_and_vacuum\"",
+        "exit_code": 0,
+        "result": "14 passed, 363 deselected in 9.94s"
+      },
+      {
+        "command": "docker compose --env-file /dev/null -p pantheon -f docker-compose.yml --profile root config --format json | <inline search-order check>",
+        "exit_code": 0,
+        "result": "prestart:postgres,retrieval-postgres,source-ingest"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_bootstrap_contract.py scripts/test_nonprod_dev_artifact_workflow.py scripts/test_deploy_nonprod_env_parity.py scripts/test_deploy_nonprod_artifact_restore.py scripts/test_deploy_nonprod_bff_source_sha_contract.py scripts/test_evolution_daily_sweep_deploy_contract.py scripts/test_paper_runtime_topology_contract.py scripts/test_wait_for_bff_lifecycle_readiness.py scripts/test_compensation_restores_steady_services.py scripts/test_dev_paper_principal_renewal.py",
+        "exit_code": 0,
+        "result": "457 passed, 2 skipped in 175.19s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_environment_lease_deploy_contract.py scripts/test_source_ingest_deploy_diagnostics_contract.py",
+        "exit_code": 0,
+        "result": "374 passed in 311.20s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py",
+        "exit_code": 0,
+        "result": "375 passed, 2 skipped in 1233.95s"
+      }
+    ]
+  }
+}
