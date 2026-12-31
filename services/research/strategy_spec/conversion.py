@@ -420,13 +420,18 @@ def _apply_hypothesis_card(
         "dataset_id": dataset_id,
         "source_dataset_refs": list(dataset_binding.get("source_dataset_refs") or [dataset_id]),
         "binding": "governed_reference",
+        # The binding's own list, kept apart from artifact.parameters so registration can re-derive the
+        # artifact from it (verify_card_artifact_identity).
+        "symbols": copy.deepcopy(dataset_binding["symbols"]),
     }
     # Keep the governed choice with the compiled reference, before the StrategySpec checksum is built.
-    # Legacy callers without this evidence retain their existing binding shape.
-    if "market_boundary" in dataset_binding:
-        for key in ("symbols", "scope", "market_boundary", "price_adjustment"):
-            if key in dataset_binding:
-                metadata["backtest_dataset"][key] = copy.deepcopy(dataset_binding[key])
+    for key in ("scope", "market_boundary", "price_adjustment"):
+        if key in dataset_binding:
+            metadata["backtest_dataset"][key] = copy.deepcopy(dataset_binding[key])
+    # "1d" is the compiler and verifier default and is left implicit, so drafts already written with it
+    # still compare equal on a source replay.
+    if artifact["parameters"]["bar_frequency"] != "1d":
+        metadata["backtest_dataset"]["bar_frequency"] = artifact["parameters"]["bar_frequency"]
     metadata[CARD_WIRING_KEY] = {"status": CARD_STATUS_GATE_READY, "reason": "compiled_rule_bound"}
     return [{"ref": dataset_id, "kind": "dataset"}]
 

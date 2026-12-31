@@ -350,6 +350,13 @@ class CardSpecAdmissionOwner:
                        if d.get("tenant_id") == tenant_id and self._matcher(entry, d)), None)
         if demand is None:
             return {"status": "draft", "reason": "no_open_demand_match", "registry_id": registry_id}
+        # A card whose stored binding cannot re-derive its artifact would be rejected at registration, after
+        # Governance and queue writes. Hold it here; "held" (not "draft") keeps it visible in the tick results.
+        spec_meta = ((entry.get("metadata") or {}).get("strategy_spec") or {}).get("metadata") or {}
+        try:
+            verify_card_artifact_identity(entry, spec_meta.get("strategy_artifact") or {})
+        except CardAdmissionError as exc:
+            return {"status": "held", "reason": str(exc), "registry_id": registry_id}
         existing = self._store.get_admission(tenant_id, registry_id)
         if existing is not None:
             return {"status": "admitted", "admission": existing, "registry_id": registry_id}
@@ -527,6 +534,8 @@ def verify_card_artifact_identity(entry: Mapping[str, Any], artifact: Mapping[st
     lineage.source_strategy_spec_id, governed binding symbols/refs, and the full
     type-sensitive canonical JSON of the compiler-derived artifact must match.
     """
+    if not isinstance(artifact, Mapping):
+        raise CardAdmissionError("card_identity_inputs_missing")
     raw_sid = entry.get("strategy_id")
     if not isinstance(raw_sid, str) or not raw_sid.strip() or raw_sid != raw_sid.strip():
         raise CardAdmissionError("card_identity_strategy_id_missing")

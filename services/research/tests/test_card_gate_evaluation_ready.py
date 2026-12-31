@@ -46,6 +46,7 @@ from services.research.alpha_replication.revalidation_worker import (
     EvaluationDeferred,
     memory_refusal,
 )
+from services.research.strategy_spec.conversion import build_card_strategy_artifact
 from services.research.alpha_replication.test_revalidation_worker import (
     FakeAuthority,
     FakeGateResponse,
@@ -386,6 +387,28 @@ def test_a_resolver_that_returns_nothing_defers_and_the_next_tick_evaluates_when
     assert "deferred_reason" not in stored  # cleared once it was evaluated
 
 
+def _compiled_card_draft(registry_id: str) -> dict[str, Any]:
+    """A gate_ready draft in the compiler's own shape, bound to a governed symbol list declared here."""
+    from services.research.vectorbt.adapter.vectorbt_adapter import build_canonical_tw_strategy_artifact
+
+    symbols = ["2330.TW", "2317.TW"]
+    spec = _strategy_spec(strategy_id=f"strat-{registry_id}")
+    source = build_canonical_tw_strategy_artifact(strategy_id=spec["strategy_id"], symbols=symbols)
+    rule = {key: source[key] for key in ("strategy_logic", "parameters", "mutation_surface")}
+    binding = {"dataset_id": PIN, "symbols": symbols, "source_dataset_refs": [f"daily_bars:{PIN}"]}
+    spec["metadata"] = {
+        "card_wiring": {"status": "gate_ready"},
+        "factor_rule_v1": rule,
+        "strategy_artifact": build_card_strategy_artifact(
+            rule, strategy_id=spec["strategy_id"], dataset_binding=binding,
+            source_ids=spec["provenance"]["source_refs"]),
+        "backtest_dataset": {**binding, "binding": "governed_reference", "scope": "all_governed_tw"},
+    }
+    return {"registry_id": registry_id, "strategy_id": spec["strategy_id"], "artifact_type": "strategy_spec",
+            "artifact_state": "draft", "checksum": "c", "version": "1",
+            "metadata": {"tenant_id": "tenant-a", "strategy_spec": spec}}
+
+
 def test_the_reason_reaches_the_controller_state_and_the_card_is_not_approved_while_data_is_unavailable(tmp_path):
     state = ControllerState(controller_id="c", controller_name="n", environment="t", tenant_id="tenant-a",
                             deployment={"git_sha": "x"})
@@ -406,9 +429,7 @@ def test_the_reason_reaches_the_controller_state_and_the_card_is_not_approved_wh
 
     config.dataset_resolver = down
     config.memory_probe = lambda: (100 * MIB, 1024 * MIB)
-    draft = {"registry_id": "reg-draft", "artifact_type": "strategy_spec", "artifact_state": "draft", "checksum": "c",
-             "version": "1", "metadata": {"tenant_id": "tenant-a", "strategy_spec": {"metadata": {
-                 "card_wiring": {"status": "gate_ready"}}}}}
+    draft = _compiled_card_draft("reg-draft")
     with mock.patch("services.research.alpha_replication.replication_controller._list_card_admission_drafts",
                     return_value=[draft]):
         result = run_controller_tick(config=config, state=state, store=store, writer=None)
@@ -424,9 +445,7 @@ def test_a_readiness_refusal_stops_admission_before_any_owner_call():
     registrar._read_optional.side_effect = AssertionError("no owner call")
     owner = CardSpecAdmissionOwner(registrar=registrar, store=mock.Mock(get_admission=lambda *a: None),
                                    matcher=lambda e, d: True, readiness=lambda e, d: "evaluation_data_unavailable:x")
-    entry = {"registry_id": "r", "artifact_type": "strategy_spec", "checksum": "c", "version": "1",
-             "metadata": {"tenant_id": "t", "strategy_spec": {"metadata": {"card_wiring": {"status": "gate_ready"}}}}}
-    out = owner.admit(entry, [{"tenant_id": "t", "demand_id": "d", "persona_id": "p"}])
+    out = owner.admit(_compiled_card_draft("r"), [{"tenant_id": "tenant-a", "demand_id": "d", "persona_id": "p"}])
     assert out == {"status": "deferred", "reason": "evaluation_data_unavailable:x", "registry_id": "r"}
 
 
