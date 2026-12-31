@@ -1466,3 +1466,322 @@ def test_record_engineering_sync_never_relabels_one_terminal_state_as_another():
                                             content_digest="d", actor_id="a")
         assert out is current
     assert calls == []
+
+
+def test_r1_p1a_engineering_gap_compatibility_across_validator_broker_controller_http_and_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Engineering gap inputs must match DEV-A intake preconditions pre-submission while preserving
+    valid combos, all four non-engineering gap types, and legacy stored record read/revoke access."""
+    from services.foundation.reliable_delivery import AtomicJsonRecordStore
+
+    monkeypatch.setenv("PERSONA_AUTH_MODE", "strict")
+    monkeypatch.setenv("PERSONA_JWT_SECRET", PERSONA_SECRET)
+    owner, cap_owner, _, _, req_path = _make_persona_and_snapshot(tmp_path)
+    monkeypatch.setenv("PERSONA_TOOL_CAPABILITY_REQUEST_STORE_BACKEND", "json")
+    monkeypatch.setenv("PERSONA_TOOL_CAPABILITY_REQUEST_STORE_PATH", str(req_path))
+
+    before_persona = owner.get(PERSONA_ID).model_dump(mode="json")
+    gov_calls: list[dict[str, Any]] = []
+
+    def _gov(payload: dict[str, Any]) -> dict[str, Any]:
+        gov_calls.append(payload)
+        return {
+            "decision_id": payload["decision_id"],
+            "tenant_id": payload["tenant_id"],
+            "target_type": payload["target_type"],
+            "target_id": payload["target_id"],
+            "target_version": payload["target_version"],
+            "persona_id": payload["persona_id"],
+            "proposal_content_digest": payload["proposal_content_digest"],
+            "decision_state": "proposed",
+        }
+
+    records = AtomicJsonRecordStore(req_path)
+    tcr_owner = PersistentToolCapabilityRequestOwner(
+        records,
+        owner,
+        capability_owner=cap_owner,
+        governance_sender=_gov,
+    )
+    client = TestClient(create_app(owner=owner, capability_owner=cap_owner, tool_capability_request_owner=tcr_owner))
+
+    # Real Broker setup (with own-bank recall completed so only parameter validation decides).
+    agent_entry = {
+        "id": PERSONA_ID,
+        "persona_id": PERSONA_ID,
+        "tenant_id": TENANT_A,
+        "tools": copy.deepcopy(PERSONA_AGENT_TOOL_PROFILE),
+    }
+    broker = PersonaToolBroker(
+        BrokerConfig(enabled=True, token="broker-r1-secret", state_path=str(tmp_path / "broker-r1.sqlite3")),
+        agent_lookup=lambda aid: agent_entry if aid == PERSONA_ID else None,
+        memory_get=lambda path, params, **kw: {
+            "hits": [{"type": "persona", "source_id": "pmem-1", "canonical_ref": "persona:pmem-1", "text": "prior"}]
+        },
+        capability_get=lambda pid, **kw: {
+            "status": "allowed",
+            "executable": True,
+            "persona_id": pid,
+            "snapshot_id": "snap-alpha-1",
+            "profile_revision": PROFILE_REV,
+            "effective_tools": ["read", PERSONA_MEMORY_RECALL_TOOL, PERSONA_CAPABILITY_SNAPSHOT_TOOL, PERSONA_PROPOSAL_TOOL],
+            "source_refs": ["persona-svc:snap-alpha-1"],
+        },
+    )
+    run = broker.register_run(
+        PERSONA_ID,
+        PURPOSE_DAILY_CYCLE,
+        "sess-r1-compat",
+        tenant_id=TENANT_A,
+        snapshot_id="snap-alpha-1",
+        profile_revision=PROFILE_REV,
+    )
+    session_key = f"agent:{PERSONA_ID}:openai-user:sess-r1-compat"
+    hdr_auth = "Bearer broker-r1-secret"
+    recall_body = {
+        "tool": PERSONA_MEMORY_RECALL_TOOL,
+        "agent_id": PERSONA_ID,
+        "run_id": "run-r1-compat",
+        "session_key": session_key,
+        "tool_call_id": "tc-recall",
+        "params": {"query": "tools", "bank": "own"},
+    }
+    assert broker.handle(authorization=hdr_auth, authorize_only=True, body=recall_body).status_code == 200
+    recall_res = broker.handle(authorization=hdr_auth, authorize_only=False, body=recall_body)
+    assert recall_res.status_code == 200
+
+    # Real Controller setup with a sentinel owner that would fail if any rejected case reached HTTP/Governance.
+    controller_owners = CycleOwners(owner, pool_store=None, env={})
+    controller_http_calls: list[Any] = []
+    controller_owners.submit_tool_capability_request = lambda *a, **kw: controller_http_calls.append((a, kw)) or {}  # type: ignore[method-assign]
+    controller = PersonaCycleController(
+        registrar=None,  # type: ignore[arg-type]
+        owners=controller_owners,
+        store_path=tmp_path / "ooda_r1_compat.jsonl",
+    )
+    persona_dict = owner.get(PERSONA_ID).model_dump(mode="json")
+
+    def _base_params(gap_type: str, op: str, **overrides: Any) -> dict[str, Any]:
+        params = _valid_request_params(
+            gap_type,
+            requested_operation=op,
+            existing_adapter_ref=None,
+            underlying_oss_candidate=None,
+            snapshot_id="snap-alpha-1",
+        )
+        params.update(overrides)
+        return params
+
+    def _broker_submit(call_id: str, params: dict[str, Any]):
+        body = {
+            "tool": PERSONA_PROPOSAL_TOOL,
+            "agent_id": PERSONA_ID,
+            "run_id": "run-r1-compat",
+            "session_key": session_key,
+            "tool_call_id": call_id,
+            "params": {
+                "kind": "tool_capability_request",
+                "reason": "Bounded research tool gap",
+                "evidence_refs": ["persona:pmem-1", "capability_snapshot:snap-alpha-1"],
+                "case_file_item_ids": ["facts:pool_shortfall:p-alpha"],
+                "parameters": params,
+            },
+        }
+        auth = broker.handle(authorization=hdr_auth, authorize_only=True, body=body)
+        if auth.status_code != 200:
+            return auth
+        return broker.handle(authorization=hdr_auth, authorize_only=False, body=body)
+
+    def _controller_submit(params: dict[str, Any], idx: int) -> dict[str, Any]:
+        proposal = SimpleNamespace(
+            kind="tool_capability_request",
+            reason="Bounded research tool gap",
+            evidence_refs=["persona:pmem-1"],
+            case_file_item_ids=["facts:pool_shortfall:p-alpha"],
+            parameters=params,
+        )
+        return controller._execute_tool_capability_request(
+            persona_dict,
+            {"persona_id": PERSONA_ID, "tenant_id": TENANT_A},
+            {"packet_id": "pkt-r1-compat"},
+            proposal,
+            idx,
+            {"case_file_id": "cf-r1-compat"},
+            {"run_ref": run["run_ref"], "snapshot_id": "snap-alpha-1", "profile_revision": PROFILE_REV},
+        )
+
+    incompatible_cases = [
+        (
+            "adapter_gap_missing_both",
+            _base_params("adapter_gap", "compat.adapter_missing_both"),
+            ["adapter_gap_requires_existing_adapter_or_oss_ref"],
+        ),
+        (
+            "missing_mcp_facade_missing_both",
+            _base_params("missing_mcp_facade", "compat.mcp_missing_both"),
+            ["missing_mcp_facade_requires_existing_oss_or_adapter_ref"],
+        ),
+        (
+            "underlying_oss_gap_no_alternatives",
+            _base_params("underlying_oss_gap", "compat.oss_no_alt", alternatives=[], acceptance_cases=["pos: ok", "neg: fail"]),
+            ["underlying_oss_gap_requires_evaluated_alternatives"],
+        ),
+        (
+            "underlying_oss_gap_one_case",
+            _base_params("underlying_oss_gap", "compat.oss_one_case", alternatives=["checked OSS"], acceptance_cases=["only one"]),
+            ["underlying_oss_gap_requires_positive_and_negative_acceptance_cases"],
+        ),
+        (
+            "underlying_oss_gap_missing_both",
+            _base_params("underlying_oss_gap", "compat.oss_missing_both", alternatives=[], acceptance_cases=["only one"]),
+            [
+                "underlying_oss_gap_requires_evaluated_alternatives",
+                "underlying_oss_gap_requires_positive_and_negative_acceptance_cases",
+            ],
+        ),
+    ]
+
+    for idx, (label, params, expected_errors) in enumerate(incompatible_cases):
+        with pytest.raises(ValueError) as exc_info:
+            validate_tool_capability_proposal_parameters(params)
+        for code in expected_errors:
+            assert code in str(exc_info.value), (label, code, str(exc_info.value))
+
+        b_res = _broker_submit(f"tc-bad-{idx}", params)
+        assert b_res.status_code == 422, (label, b_res.body)
+        assert b_res.body["reason"] == "invalid_parameters"
+        for code in expected_errors:
+            assert code in b_res.body["message"], (label, code, b_res.body)
+
+        c_res = _controller_submit(params, idx)
+        assert c_res["status"] == "rejected", (label, c_res)
+        for code in expected_errors:
+            assert code in c_res["reason"], (label, code, c_res)
+
+        h_res = client.post(
+            f"/api/personas/{PERSONA_ID}/tool-capability-requests",
+            headers=_persona_headers(idempotency_key=f"idem-bad-{label}"),
+            json=_valid_create_body(gap_type=params["capability_gap_type"], request_overrides=params),
+        )
+        assert h_res.status_code == 422, (label, h_res.status_code, h_res.text)
+        for code in expected_errors:
+            assert code in h_res.text, (label, code, h_res.text)
+
+    # Zero bad requests reached Broker record, Controller HTTP sink, owner store, or Governance.
+    assert (broker.run_record(run["run_ref"]) or {}).get("proposals", []) == []
+    assert controller_http_calls == []
+    assert records.list_all() == []
+    assert gov_calls == []
+
+    # 5 valid engineering combos + 4 non-engineering gap types (without refs/alternatives & with 1 acceptance case).
+    valid_cases = [
+        ("missing_mcp_facade_adapter_only", _base_params("missing_mcp_facade", "compat.mcp_adapter", existing_adapter_ref="services/research/adapters/statsmodels_adapter.py")),
+        ("missing_mcp_facade_oss_only", _base_params("missing_mcp_facade", "compat.mcp_oss", underlying_oss_candidate="statsmodels")),
+        ("adapter_gap_adapter_only", _base_params("adapter_gap", "compat.adapter_adapter", existing_adapter_ref="services/research/adapters/statsmodels_adapter.py")),
+        ("adapter_gap_oss_only", _base_params("adapter_gap", "compat.adapter_oss", underlying_oss_candidate="statsmodels")),
+        ("underlying_oss_gap_complete_no_refs", _base_params("underlying_oss_gap", "compat.oss_complete", alternatives=["checked existing OSS"], acceptance_cases=["pos: ok", "neg: fail"])),
+        ("noneng_existing_tool_permission", _base_params("existing_tool_permission", "compat.noneng_perm", alternatives=[], acceptance_cases=["single case"])),
+        ("noneng_worker_activation", _base_params("worker_activation", "compat.noneng_worker", alternatives=[], acceptance_cases=["single case"])),
+        ("noneng_source_or_entitlement_gap", _base_params("source_or_entitlement_gap", "compat.noneng_source", alternatives=[], acceptance_cases=["single case"])),
+        ("noneng_one_off_research_compute", _base_params("one_off_research_compute", "compat.noneng_oneoff", alternatives=[], acceptance_cases=["single case"])),
+    ]
+
+    for idx, (label, params) in enumerate(valid_cases):
+        parsed = validate_tool_capability_proposal_parameters(params)
+        assert parsed.capability_gap_type == params["capability_gap_type"]
+        b_ok = _broker_submit(f"tc-ok-{idx}", params)
+        assert b_ok.status_code == 200 and b_ok.body["result"]["recorded"] is True and b_ok.body["result"]["applied"] is False, (label, b_ok.body)
+        h_ok = client.post(
+            f"/api/personas/{PERSONA_ID}/tool-capability-requests",
+            headers=_persona_headers(idempotency_key=f"idem-ok-{label}"),
+            json=_valid_create_body(gap_type=params["capability_gap_type"], request_overrides=params),
+        )
+        assert h_ok.status_code == 201, (label, h_ok.status_code, h_ok.text)
+        assert h_ok.json()["profile_changed"] is False
+
+    assert len((broker.run_record(run["run_ref"]) or {}).get("proposals", [])) == len(valid_cases)
+    assert len(gov_calls) == len(valid_cases)
+
+    # Controller accepts valid parameters (reaches owners.submit_tool_capability_request once per valid case).
+    for idx, (label, params) in enumerate(valid_cases):
+        controller_owners.submit_tool_capability_request = lambda *a, **kw: {  # type: ignore[method-assign]
+            "persona_id": PERSONA_ID,
+            "tenant_id": TENANT_A,
+            "request_id": f"tcr-ctrl-{idx}",
+            "governance_decision_id": f"toolcap-ctrl-{idx}",
+            "content_digest": "c" * 64,
+            "profile_changed": False,
+        }
+        c_ok = _controller_submit(params, idx)
+        assert c_ok["status"] == "capability_request_recorded", (label, c_ok)
+        assert c_ok["profile_changed"] is False
+
+    # Legacy incompatible stored records remain readable (unmodified), cross-tenant hidden (404), and revocable.
+    for legacy_id, legacy_gap in (("tcr-legacy-adapter-001", "adapter_gap"), ("tcr-legacy-mcp-001", "missing_mcp_facade")):
+        legacy_row = {
+            "schema_version": "persona_tool_capability_request.v1",
+            "request_id": legacy_id,
+            "version": 1,
+            "tenant_id": TENANT_A,
+            "persona_id": PERSONA_ID,
+            "idempotency_key": f"legacy-{legacy_id}",
+            "content_digest": "a" * 64,
+            "status": "under_review",
+            "run_purpose": "daily_cycle",
+            "session_ref": "sess-legacy",
+            "run_ref": "run-legacy",
+            "packet_id": "pkt-legacy",
+            "case_file_id": "cf-legacy",
+            "proposal_index": 0,
+            "snapshot_id": "snap-alpha-1",
+            "profile_revision_at_submit": PROFILE_REV,
+            "profile_changed": False,
+            "evidence_refs": ["capability_snapshot:snap-alpha-1"],
+            "cited_case_file_item_ids": ["facts:pool_shortfall:p-alpha"],
+            "reason": "Legacy pre-fix record without adapter or OSS ref",
+            "request": _base_params(legacy_gap, f"legacy.{legacy_gap}"),
+            "governance_decision_id": f"toolcap-{legacy_id}",
+            "governance_decision_state": "proposed",
+            "governance_delivery_status": "submitted",
+            "governance_last_error": None,
+            "governance_rationale": None,
+            "persona_summary": "Legacy summary preserved verbatim.",
+            "created_by": "persona-cycle-controller",
+            "created_at": "2026-12-30T00:00:00Z",
+            "updated_at": "2026-12-30T00:00:00Z",
+            "audit": [],
+        }
+        assert records.compare_and_set(legacy_id, None, legacy_row)[0]
+
+        g_ok = client.get(
+            f"/api/personas/{PERSONA_ID}/tool-capability-requests/{legacy_id}",
+            headers=_persona_headers(roles=["viewer"]),
+        )
+        assert g_ok.status_code == 200
+        assert g_ok.json()["content_digest"] == "a" * 64
+        assert g_ok.json()["persona_summary"] == "Legacy summary preserved verbatim."
+
+        g_cross = client.get(
+            f"/api/personas/{PERSONA_ID}/tool-capability-requests/{legacy_id}",
+            headers=_persona_headers(tenant=TENANT_B, roles=["viewer"]),
+        )
+        assert g_cross.status_code == 404
+
+        rev = client.post(
+            f"/api/personas/{PERSONA_ID}/tool-capability-requests/{legacy_id}/status",
+            headers=_persona_headers(tenant=TENANT_A),
+            json={"status": "revoked", "reason": "legacy incompatible record revoked"},
+        )
+        assert rev.status_code == 200
+        assert rev.json()["status"] == "revoked"
+        assert rev.json()["profile_changed"] is False
+        assert rev.json()["content_digest"] == "a" * 64
+
+    listing = client.get(
+        f"/api/personas/{PERSONA_ID}/tool-capability-requests",
+        headers=_persona_headers(roles=["viewer"]),
+    )
+    assert listing.status_code == 200
+    assert {r["request_id"] for r in listing.json()["requests"]} >= {"tcr-legacy-adapter-001", "tcr-legacy-mcp-001"}
+    assert owner.get(PERSONA_ID).model_dump(mode="json") == before_persona

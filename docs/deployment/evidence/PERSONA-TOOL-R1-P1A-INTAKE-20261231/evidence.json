@@ -1,0 +1,195 @@
+{
+  "task_id": "PERSONA-TOOL-R1-P1A-INTAKE-20261231",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "register_class": "RC2 R1 P1-A -> TOOL-DEV-A (docs/operations/problem-register.md line 1569; #8523/#8530/#9553 archived)",
+  "source_base": "4d9779aeb1e994136167dc8d7ebf5e4597fe514b",
+  "source_commit": "a209ed91e8f73e3b4ba017e97b9d4987e1ddf095",
+  "source_blobs": {
+    "services/persona/tool_capability_requests.py": "d70af874cbefd6960677c802fbeb2af2dd180d08",
+    "services/persona/test_tool_capability_requests.py": "735f3ffa9453af00b24dfaafed3185cf013bdb75",
+    "services/persona/test_tool_profile_revisions.py": "f9a1f0a1df760044cd1b1aa5f82f52d60795d8cf",
+    "integrations/openclaw/persona_ooda_runtime.py": "6f934494a10733d7cf5ae4ad8ed4fa13130c134a",
+    "integrations/openclaw/test_persona_ooda_runtime.py": "53e865a8784fcdf13c122a47ccb301f2ff124d8a",
+    ".orchestrator/development_bridge/tests/test_persona_tool_gap_intake.py": "533c3951f4d9a077cab8df0bb4af4554cdec0fcf"
+  },
+  "isolated_reproduction_before": {
+    "base": "4d9779aeb1e994136167dc8d7ebf5e4597fe514b",
+    "method": "Ran isolated FastAPI Persona owner + Governance CAS store + Ed25519 dev-bridge intake script under mktemp inside $TMPDIR using checkout-scoped .venv-pantheon before any source edits.",
+    "baseline_prompt_bytes": 5567,
+    "incompatible_cases": [
+      {
+        "case": "adapter_gap_missing_both",
+        "validator_passed": true,
+        "http_status": 201,
+        "intake_status": "rejected",
+        "intake_errors": [
+          "adapter_gap_requires_existing_adapter_or_oss_ref"
+        ]
+      },
+      {
+        "case": "missing_mcp_facade_missing_both",
+        "validator_passed": true,
+        "http_status": 201,
+        "intake_status": "rejected",
+        "intake_errors": [
+          "missing_mcp_facade_requires_existing_oss_or_adapter_ref"
+        ]
+      },
+      {
+        "case": "underlying_oss_gap_no_alternatives",
+        "validator_passed": true,
+        "http_status": 201,
+        "intake_status": "rejected",
+        "intake_errors": [
+          "underlying_oss_gap_requires_evaluated_alternatives"
+        ]
+      },
+      {
+        "case": "underlying_oss_gap_one_case",
+        "validator_passed": true,
+        "http_status": 201,
+        "intake_status": "rejected",
+        "intake_errors": [
+          "underlying_oss_gap_requires_positive_and_negative_acceptance_cases"
+        ]
+      }
+    ],
+    "valid_cases": [
+      {
+        "case": "missing_mcp_facade_adapter_only",
+        "http_status": 201,
+        "first_status": "queued",
+        "retry_status": "duplicate_pending",
+        "same_signed_sha256": true,
+        "same_task_id": true
+      },
+      {
+        "case": "missing_mcp_facade_oss_only",
+        "http_status": 201,
+        "first_status": "queued",
+        "retry_status": "duplicate_pending",
+        "same_signed_sha256": true,
+        "same_task_id": true
+      },
+      {
+        "case": "adapter_gap_adapter_only",
+        "http_status": 201,
+        "first_status": "queued",
+        "retry_status": "duplicate_pending",
+        "same_signed_sha256": true,
+        "same_task_id": true
+      },
+      {
+        "case": "adapter_gap_oss_only",
+        "http_status": 201,
+        "first_status": "queued",
+        "retry_status": "duplicate_pending",
+        "same_signed_sha256": true,
+        "same_task_id": true
+      },
+      {
+        "case": "underlying_oss_gap_complete_no_refs",
+        "http_status": 201,
+        "first_status": "queued",
+        "retry_status": "duplicate_pending",
+        "same_signed_sha256": true,
+        "same_task_id": true
+      }
+    ]
+  },
+  "controlled_verification_after": {
+    "shared_parameter_owner": "services/persona/tool_capability_requests.py::ToolCapabilityProposalParameters._validate_safety_surface enforces the exact DEV-A intake rules matching .orchestrator/development_bridge/persona_tool_gap_intake.py lines 1242-1257 without adding any content classifier.",
+    "pre_submission_rejection": "All 4 incompatible inputs plus combined underlying_oss_gap (missing both alternatives and 2nd acceptance case) are rejected with exact shortfall codes across validate_tool_capability_proposal_parameters (ValueError), real PersonaToolBroker.handle (422 invalid_parameters, 0 recorded proposals), real PersonaCycleController._execute_tool_capability_request (status=rejected, 0 HTTP/Governance calls), and real HTTP POST /api/personas/{persona_id}/tool-capability-requests (422, 0 stored rows, 0 Governance decisions).",
+    "valid_combinations_preserved": "All 5 valid engineering combinations (missing_mcp_facade and adapter_gap with adapter-only or OSS-only; underlying_oss_gap with alternatives and >=2 acceptance_cases and neither ref) return HTTP 201, pass engineering_approval, queue once, and replay identically with duplicate_pending and same signed_bytes_sha256/task_id. All 4 non-engineering gap types (existing_tool_permission, worker_activation, source_or_entitlement_gap, one_off_research_compute) remain accepted without refs/alternatives and with a single acceptance case.",
+    "security_and_non_grant_controls_preserved": "Cross-tenant 404 hiding, role/purpose gating, declined/rejected/expired/revoked terminal transitions, profile_changed=false immutability, and non-grant control (engineering_approval -> 422 decision_not_tool_use_grant in test_tool_profile_revisions.py) all remain intact.",
+    "legacy_records_preserved": "Pre-existing stored incompatible adapter_gap and missing_mcp_facade records remain readable via GET /{request_id} and GET / with unchanged content_digest and persona_summary, hidden cross-tenant (404), revocable via POST /{request_id}/status without mutating the persona profile, and still rejected downstream by unchanged .orchestrator/development_bridge/persona_tool_gap_intake.py lines 1242-1257."
+  },
+  "prompt_utf8_bytes": {
+    "baseline": 5567,
+    "after": 5567,
+    "delta_bytes": 0,
+    "static_limit": 6000,
+    "turn_budget_limit": 65536,
+    "neutral_turn_raw": [116028, 116243],
+    "notes": "Replaced the 882-byte blanket-optional Verified blocking gap clause in build_brokered_cycle_prompt with an exact 882-byte category-specific clause stating missing_mcp_facade/adapter_gap need existing_adapter_ref or underlying_oss_candidate, underlying_oss_gap needs alternatives & >=2 pos/neg cases, and never to fake refs/perms/type or force tools. Preserves projection, conditional tool_experiences, citation rules, and exact byte budgets without touching test_persona_cycle_controller.py."
+  },
+  "deletion_and_retention_rationale": {
+    "deleted": [
+      "Blanket-optional wording 'optional candidate_capability_ref/underlying_oss_candidate/existing_adapter_ref/alternatives/expiry' in integrations/openclaw/persona_ooda_runtime.py::build_brokered_cycle_prompt."
+    ],
+    "retained": [
+      ".orchestrator/development_bridge/persona_tool_gap_intake.py lines 1242-1257 left untouched as downstream defense-in-depth for pre-existing legacy records.",
+      "Legacy stored records and their summaries/digests/governance decisions remain untouched (readable and revocable via existing owner routes).",
+      "Existing Persona validation, Broker authorization, Controller receipt binding, and P1-B non-grant controls remain intact.",
+      "Zero new services, schedulers, polling loops, or persistent writers added."
+    ]
+  },
+  "validation": [
+    {
+      "batch": 1,
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -p no:cacheprovider --tb=short -q -rs --disable-warnings services/persona/test_tool_capability_requests.py integrations/openclaw/test_persona_ooda_runtime.py",
+      "exit_code": 0,
+      "passed": 72,
+      "warnings": 1,
+      "duration_seconds": 17.53
+    },
+    {
+      "batch": 2,
+      "command": "timeout 360 .venv-pantheon/bin/python3 -m pytest -p no:cacheprovider --tb=short -q -rs --disable-warnings services/persona/test_tool_profile_revisions.py",
+      "exit_code": 0,
+      "passed": 31,
+      "warnings": 5,
+      "duration_seconds": 76.48
+    },
+    {
+      "batch": 3,
+      "command": "PYTHONPATH=.orchestrator:. timeout 300 .venv-pantheon/bin/python3 -m pytest -p no:cacheprovider --tb=short -q -rs --disable-warnings .orchestrator/development_bridge/tests/test_persona_tool_gap_intake.py .orchestrator/development_bridge/tests/test_persona_tool_gap_pump.py",
+      "exit_code": 0,
+      "passed": 17,
+      "warnings": 1,
+      "duration_seconds": 10.51
+    },
+    {
+      "batch": 4,
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -p no:cacheprovider --tb=short -q -rs --disable-warnings services/openclaw-gateway-adapter/test_persona_tool_broker.py -k \"p1a or tool_capability or tdb\"",
+      "exit_code": 0,
+      "passed": 2,
+      "skipped": 1,
+      "skip_reason": "pantheon-persona-tools dist/node_modules unavailable in offline CI",
+      "deselected": 148,
+      "warnings": 1,
+      "duration_seconds": 18.97
+    },
+    {
+      "batch": 5,
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -p no:cacheprovider --tb=short -q -rs --disable-warnings services/persona/test_persona_cycle_controller.py -k \"tool_capability or neutral_turn_decision_view_and_floor or updated_guidance_preserves_65536_budget or prompt_budget\"",
+      "exit_code": 0,
+      "passed": 6,
+      "deselected": 269,
+      "duration_seconds": 12.91
+    },
+    {
+      "batch": 6,
+      "command": "git diff --check",
+      "exit_code": 0
+    }
+  ],
+  "runtime_budget": {
+    "new_or_changed_jobs_emitters_or_writers": 0,
+    "extra_calls_per_day": 0,
+    "extra_persistent_rows_per_day": 0,
+    "extra_persistent_bytes_per_day": 0,
+    "retention_and_cleanup": "Pure in-process validation and 0-byte-delta prompt wording replacement. Zero new tables, files, queues, caches, or recurring jobs."
+  },
+  "manifest_sync_required": false,
+  "remaining_limits": [
+    "All validation is offline/service-bound deterministic verification; it does not measure live LLM compliance or establish natural-model pass rate.",
+    "The two existing pending requests on hosted d0342a4622 are intentionally untouched; this change is not deployed or hosted-accepted yet.",
+    "Offline test environment skipped 1 node-based broker test (pantheon-persona-tools dist/node_modules unavailable in offline CI); same-version CI and independent review remain required before merge.",
+    "No natural-event waiting gate is set or claimed."
+  ],
+  "residual_findings": [
+    "None newly discovered outside task scope during this change. Existing residual findings from PERSONA-TOOL-R1-SNAPSHOT-CITATION-20261230 remain tracked separately under RC2 WP2.3."
+  ]
+}
