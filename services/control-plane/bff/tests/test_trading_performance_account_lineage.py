@@ -1,6 +1,8 @@
 """Trading performance read model honours the verified paper-account lineage (#8370)."""
 from __future__ import annotations
 
+import pytest
+
 from services.control_plane.bff.management_read_models.service import (
     _pulse_performance,
     _trading_pulse_ranked_items,
@@ -110,3 +112,59 @@ def test_currency_resolution_honours_lineage_observations():
     raw = _raw(obs, lineage=None)
     raw["pnl_at"] = "2026-12-03T23:36:20Z"
     assert resolve_ledger_pnl_currency(raw, binding_id=NEW)[0] is None
+
+
+_VALUED_AT = "2026-12-08T10:00:00Z"
+
+
+def _gap(at, bid=NEW, **patch):
+    return {"runtime_id": "rt-3b65a843", "binding_id": bid, "status": "unknown",
+            "reason": "marks_unavailable", "as_of": at, **patch}
+
+
+@pytest.mark.parametrize("newest_first", [False, True])
+@pytest.mark.parametrize("failed_bid", [NEW, OLD])
+def test_marks_gap_older_than_the_served_sample_is_history(failed_bid, newest_first):
+    observations = [_gap("2026-12-08T09:00:00Z", failed_bid), _obs(NEW, _VALUED_AT, 117000.0)]
+    raw = _raw(observations[::-1] if newest_first else observations)
+    clean = _perf(_raw([_obs(NEW, _VALUED_AT, 117000.0)]))
+    perf = _perf(raw)
+    assert perf["valuation_status"] == "current"
+    assert perf["valuation_failure_reason"] is None
+    assert (perf["as_of"], perf["pnl"]) == (clean["as_of"], clean["pnl"])
+    assert len(raw["quarter_equity_observations"]) == 2
+    assert _row(raw)["performance_context"]["valuation_status"] == "current"
+
+
+@pytest.mark.parametrize("gap", [
+    _gap("2026-12-08T11:00:00Z"),
+    _gap(_VALUED_AT),
+    _gap("2026-12-08T18:00:00+08:00"),
+    _gap(None),
+    _gap("not-a-time"),
+    _gap("2026-12-08T09:00:00Z", ""),
+], ids=["newer", "same_instant", "same_instant_offset", "undated", "unreadable", "unowned"])
+@pytest.mark.parametrize("newest_first", [False, True])
+def test_marks_gap_not_provably_superseded_stays_current_failure(gap, newest_first):
+    observations = [gap, _obs(NEW, _VALUED_AT, 117000.0)]
+    perf = _perf(_raw(observations[::-1] if newest_first else observations))
+    assert perf["valuation_status"] == "last_valued_sample"
+    assert perf["valuation_failure_reason"] == "marks_unavailable"
+
+
+@pytest.mark.parametrize("sample", [
+    _obs("rb-other", "2026-12-08T12:00:00Z", 118000.0),
+    _obs(NEW, "2026-12-08T12:00:00Z", 118000.0, runtime_id="rt-other"),
+    _obs("", "2026-12-08T12:00:00Z", 118000.0),
+], ids=["other_binding", "other_runtime", "unowned"])
+def test_another_books_later_sample_supersedes_nothing(sample):
+    perf = _perf(_raw([_obs(NEW, _VALUED_AT, 117000.0), _gap("2026-12-08T11:00:00Z"), sample]))
+    assert perf["valuation_status"] == "last_valued_sample"
+
+
+def test_an_outstanding_valuation_failure_outlives_a_superseded_gap():
+    raw = _raw([_gap("2026-12-08T09:00:00Z"), _obs(NEW, _VALUED_AT, 117000.0)])
+    raw["_valuation_failure"] = {"code": "missing_market_marks", "at": "2026-12-08T11:00:00Z"}
+    perf = _perf(raw)
+    assert perf["valuation_status"] == "last_valued_sample"
+    assert perf["valuation_failure_reason"] == "missing_market_marks"

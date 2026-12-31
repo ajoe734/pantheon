@@ -3720,8 +3720,15 @@ def test_formal_witness_attributes_a_report_within_its_binding(case, field, scal
     report = probe.check(after_close_fetcher(world), "tenant-dev")
     subtotal_codes = [code for code in report["failed"] if "pnl_group_" in code]
     if case == "block_known_only":
-        # The product counts the same three but serves this row as current.
-        assert group["covered_runtime_count"] == members and group["stale_runtime_count"] == 2
+        assert group["covered_runtime_count"] == group["stale_runtime_count"] == members
+        assert report["passed"], report
+        # The witness must still reject a product serving this carried row as current.
+        rid = _PAUSED_ROOT_ROWS[0][2]
+        for entry in world["pulse"]["runtime_rows"] + world["pulse"]["rankings"]:
+            if entry["runtime_id"] == rid:
+                entry["performance_context"] = {
+                    **entry["performance_context"], "source_status": "available", "valuation_status": "current"}
+        report = probe.check(after_close_fetcher(world), "tenant-dev")
         assert {"row_stale_claimed_current", "inline_stale_claimed_current"} <= set(report["failed"]), report
         return
     assert bool(subtotal_codes) is (group["covered_runtime_count"] != members), report

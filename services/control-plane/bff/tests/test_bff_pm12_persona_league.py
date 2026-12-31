@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 from datetime import datetime, timezone, timedelta
 from functools import partial
 import json
@@ -3776,3 +3777,106 @@ def test_close_pause_refuses_a_ledger_whose_earlier_valuation_names_another_curr
     group, = pulse["pnl_groups"]
     assert (group["currency"], group["covered_runtime_count"]) == ("TWD", 2)
     assert group["value"] == pytest.approx(1316.522438) and pulse["total_pnl"] is None
+
+
+_EXPIRED_BEAT = "2026-12-29T06:11:29.500000Z"
+_AT_THRESHOLD = {"age_seconds": 90, "threshold_seconds": 90}
+# rt-close-b's blocks that cannot show freshness; only the agreeing one dates the book.
+_UNFRESH_BLOCKS = {
+    "block_age_at_threshold": _AT_THRESHOLD,
+    "block_null_known": {**_AT_THRESHOLD, "last_known_at": None},
+    "block_empty": {},
+    "block_known_only": {"last_known_at": _EXPIRED_BEAT},
+    "block_not_an_object": "expired",
+}
+
+
+def _close_ranking_blocks(store):
+    from services.control_plane.bff.core.owner_reads import selected_tenant
+    from services.control_plane.bff.management_read_models.service import ManagementService
+
+    token = selected_tenant.set("pantheon-dev")
+    try:
+        return ManagementService(read_store=store).get_trading_pulse_rankings(snapshot_at=_CLOSE_SNAP)["data"]["items"]
+    finally:
+        selected_tenant.reset(token)
+
+
+@pytest.mark.parametrize("history_only", [(), ("close-b",)], ids=["scalar", "history_only"])
+@pytest.mark.parametrize("start", ["activated_at", "created_at"])
+@pytest.mark.parametrize("case", sorted(_UNFRESH_BLOCKS))
+def test_close_pause_never_calls_an_unfresh_block_current(case, start, history_only):
+    def apply(summary):
+        summary.pop("health_summary", None)
+        summary.update(last_heartbeat_at=_EXPIRED_BEAT, staleness=copy.deepcopy(_UNFRESH_BLOCKS[case]))
+
+    store = _ClosePauseStore()
+    _close_history_only(store, *history_only)
+    store.runtime_bindings[1][start] = _HEARTBEATS[0]
+    summary = store.summaries["rt-close-b"]
+    for key in ("collected_at", "last_event_at", "_binding_latest_event_at"):
+        summary.pop(key, None)
+    apply(summary)
+    data = _close_pulse(store)
+    row = next(r for r in data["runtime_rows"] if r["runtime_id"] == "rt-close-b")
+    assert row["performance_context"]["source_status"] == "stale"
+    assert row["performance_context"]["valuation_status"] != "current"
+    assert all(item["runtime_id"] != "rt-close-b"
+               for block in _close_ranking_blocks(store) for item in block["items"])
+    if case != "block_known_only":
+        _close_assert_uncovered(data["summary"])
+        return
+    group, = data["summary"]["pnl_groups"]
+    assert group["covered_runtime_count"] == group["stale_runtime_count"] == 3
+    assert data["summary"]["total_pnl"] == pytest.approx(sum(_CLOSE_PNL.values()))
+
+
+@pytest.mark.parametrize("block,expired", [
+    ({"age_seconds": 89, "threshold_seconds": 90}, False),
+    ({"is_stale": False, "age_seconds": 0, "threshold_seconds": 60}, False),
+    ({"age_seconds": 301, "threshold_seconds": 300, "last_known_at": _HEARTBEATS[0]}, True),
+], ids=["under_threshold", "explicitly_fresh", "expired_complete"])
+def test_close_pause_complete_block_keeps_its_verdict(block, expired):
+    store = _ClosePauseStore()
+    # A current beat and healthy owner, so only the block can mark the row.
+    store.summaries["rt-close-b"].update(
+        staleness=block, last_heartbeat_at=_HEARTBEATS[1], health_summary={"telemetry": "ok"})
+    row = next(r for r in _close_pulse(store)["runtime_rows"] if r["runtime_id"] == "rt-close-b")
+    assert (row["performance_context"]["source_status"] == "stale") is expired
+
+
+@pytest.mark.parametrize("newest_first", [False, True])
+def test_close_pages_read_a_superseded_marks_gap_as_history(tmp_path, newest_first):
+    from services.control_plane.bff.test_bff_pm12_portfolio_book_contract import _build_pm12_app
+
+    def pages(gap):
+        store = _ClosePauseStore()
+        for binding in store.runtime_bindings:
+            binding.update(status="active", metadata={})
+        for name, summary in ((n, store.summaries[f"rt-{n}"]) for n in _CLOSE_PNL):
+            del summary["staleness"]
+            summary.update(last_heartbeat_at=_HEARTBEATS[1], health_summary={"telemetry": "ok"})
+            if gap:
+                history = summary["quarter_equity_observations"]
+                history.append({"runtime_id": f"rt-{name}", "binding_id": f"rb-{name}", "status": "unknown",
+                                "reason": "marks_unavailable", "as_of": "2026-12-28T01:00:00Z"})
+                history.sort(key=lambda o: o["as_of"], reverse=newest_first)
+        pulse = _close_pulse(store)
+        response = TestClient(_build_pm12_app(store)).get(
+            "/bff/management/portfolio-book/exposure",
+            headers={"Authorization": "Bearer op-pm12:operator:pantheon-dev"})
+        assert response.status_code == 200, response.text
+        return (
+            [(r["runtime_id"], r["performance_context"]["valuation_status"],
+              r["performance_context"]["valuation_failure_reason"], r["performance_context"]["as_of"],
+              r["return_on_capital"]) for r in pulse["runtime_rows"]],
+            pulse["summary"]["total_pnl"],
+            [(i["persona_id"], i["eligible"], i["rank"], i["exclusion_codes"])
+             for i in _close_ranking(store, tmp_path)["items"]],
+            response.json()["data"],
+        )
+
+    clean, gapped = pages(False), pages(True)
+    assert {row[1:3] for row in clean[0]} == {("current", None)}
+    assert gapped[:3] == clean[:3]
+    assert gapped[3] == clean[3]
