@@ -1,0 +1,161 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "FINMIND-GATE-TRANSIENT-STRIKES-20261231",
+  "owner": "Antigravity2",
+  "reviewer": "Claude",
+  "review_independence": "Antigravity2 (Antigravity family) -> Claude (Claude family)",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_commit": "fe3405aa9623808b3645a8dff02313652d85e056",
+  "problem_register_class": "RC2",
+  "problem_register_ref": "docs/operations/problem-register.md:1557",
+  "related_refs": [
+    "PR #9179 (FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222/evidence.json:201 transient_provider_errors_count_as_missing_data_strikes)",
+    "PR #9398 (FINMIND-GATE-PENDING-PAGE-20261226 rotation responsibility)",
+    "offline control baseline commits 383dc342a2 and 995c15d752 (digest 91adc4d3420d518a)"
+  ],
+  "local_offline_only": true,
+  "hosted_writes": false,
+  "new_schedulers_jobs_or_writers": false,
+  "manifest_sync_required": false,
+  "changed_files": [
+    "services/source_ingestion/configured.py",
+    "services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py",
+    "docs/deployment/evidence/FINMIND-GATE-TRANSIENT-STRIKES-20261231/evidence.json"
+  ],
+  "untouched_paths": [
+    "services/source_ingestion/active_universe.py",
+    "services/source_ingestion/provider_adapters.py",
+    "services/source_ingestion/connectors/finmind_taiwan.py",
+    "docs/operations/storage-manifest.json",
+    "scripts/deploy_nonprod_vm.sh"
+  ],
+  "control_group_disclaimer": "Synthetic offline control reproduction only; no hosted symbol is claimed to have been affected on the live environment.",
+  "reproduction_before_after": {
+    "setup": {
+      "active_symbols": ["2330.TW", "2317.TWSE"],
+      "non_active_filers": ["2454.TWSE", "2000.TWSE"],
+      "dates": ["2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31"],
+      "fault_injection": "Days 2026-12-28..30 raise FinMindTransientError('FinMind API error HTTP 503: Service Unavailable') only for symbol 2454; day 2026-12-31 returns normal data for all symbols.",
+      "code_path": "_plan_finmind_gate_rotation -> FinMindTaiwanFundamentalsAdapter + execute_provider_owned_adapter via _execute_isolated_finmind_gate_fetch -> _advance_finmind_gate_cursor"
+    },
+    "before_995c15d752": {
+      "tw-finmind-monthly-revenue": {
+        "2026-12-28": {"mode": "backfill", "2454_in_page": true, "coverage_status": "partial", "failure_reason": "fetch_error", "attempts": 1, "deferred_until": null, "2454_in_backfilled": false},
+        "2026-12-29": {"mode": "backfill", "2454_in_page": true, "coverage_status": "partial", "failure_reason": "fetch_error", "attempts": 2, "deferred_until": null, "2454_in_backfilled": false},
+        "2026-12-30": {"mode": "backfill", "2454_in_page": true, "coverage_status": "partial", "failure_reason": "fetch_error", "attempts": 3, "deferred_until": "2027-01-29", "2454_in_backfilled": false},
+        "2026-12-31": {"mode": "maintenance", "page_symbols": ["2000.TWSE"], "2454_in_page": false, "coverage_status": "complete", "attempts": 3, "deferred_until": "2027-01-29", "2454_in_backfilled": false}
+      },
+      "tw-finmind-quarterly-statements": {
+        "2026-12-28": {"mode": "backfill", "2454_in_page": true, "coverage_status": "partial", "failure_reason": "fetch_error", "attempts": 1, "deferred_until": null, "2454_in_backfilled": false},
+        "2026-12-29": {"mode": "backfill", "2454_in_page": true, "coverage_status": "partial", "failure_reason": "fetch_error", "attempts": 2, "deferred_until": null, "2454_in_backfilled": false},
+        "2026-12-30": {"mode": "backfill", "2454_in_page": true, "coverage_status": "partial", "failure_reason": "fetch_error", "attempts": 3, "deferred_until": "2027-01-29", "2454_in_backfilled": false},
+        "2026-12-31": {"mode": "maintenance", "page_symbols": ["2000.TWSE"], "2454_in_page": false, "coverage_status": "complete", "attempts": 3, "deferred_until": "2027-01-29", "2454_in_backfilled": false}
+      }
+    },
+    "after_fix": {
+      "tw-finmind-monthly-revenue": {
+        "2026-12-28": {"mode": "backfill", "2454_in_page": true, "coverage_status": "partial", "skipped_reason": "transient_fetch_error", "incomplete": null, "2454_in_backfilled": false},
+        "2026-12-29": {"mode": "backfill", "2454_in_page": true, "coverage_status": "partial", "skipped_reason": "transient_fetch_error", "incomplete": null, "2454_in_backfilled": false},
+        "2026-12-30": {"mode": "backfill", "2454_in_page": true, "coverage_status": "partial", "skipped_reason": "transient_fetch_error", "incomplete": null, "2454_in_backfilled": false},
+        "2026-12-31": {"mode": "backfill", "page_symbols": ["2454.TWSE"], "2454_in_page": true, "coverage_status": "complete", "row_count": 59, "incomplete": null, "2454_in_backfilled": true}
+      },
+      "tw-finmind-quarterly-statements": {
+        "2026-12-28": {"mode": "backfill", "2454_in_page": true, "coverage_status": "partial", "skipped_reason": "transient_fetch_error", "incomplete": null, "2454_in_backfilled": false},
+        "2026-12-29": {"mode": "backfill", "2454_in_page": true, "coverage_status": "partial", "skipped_reason": "transient_fetch_error", "incomplete": null, "2454_in_backfilled": false},
+        "2026-12-30": {"mode": "backfill", "2454_in_page": true, "coverage_status": "partial", "skipped_reason": "transient_fetch_error", "incomplete": null, "2454_in_backfilled": false},
+        "2026-12-31": {"mode": "backfill", "page_symbols": ["2454.TWSE"], "2454_in_page": true, "coverage_status": "complete", "row_count": 19, "incomplete": null, "2454_in_backfilled": true}
+      }
+    }
+  },
+  "fix_summary": {
+    "file": "services/source_ingestion/configured.py",
+    "change": "Imported FinMindTransientError and added an explicit type-only branch in Pass B of _execute_isolated_finmind_gate_fetch checking isinstance(exc, FinMindTransientError) or isinstance(cause, FinMindTransientError) right after FinMindQuotaError. Records skipped_reason='transient_fetch_error', covered=False, row_count=0, missing=True, appends symbol to missing_symbols and failed_symbols, and does not set quota_exhausted so peer non-active symbols continue.",
+    "invariants_preserved": [
+      "Strictly exception-type based; no error-message substring matching or relaxation.",
+      "No new same-run retries, queues, schedules, quotas, or cursor states.",
+      "Reuses existing _advance_finmind_gate_cursor skip logic (if info.get('skipped_reason'): continue): transient errors never add incomplete strikes, never clear pre-existing real incomplete strikes, never mark the symbol backfilled; in maintenance mode, preserves existing skip semantics (if a later symbol on the same page succeeds, maint_after advances to that later symbol and the skipped symbol is retried on the next full cycle; if no later symbol succeeds, maint_after does not advance).",
+      "Pass A active symbols, FinMindCredentialError propagation, FinMindQuotaError peer halt, max_records budget checks, permanent HTTP 400 fetch_error strikes, empty no_rows strikes, missing companion dataset strikes, 3-strike 30-day deferral, write-before-cursor, and existing failed_symbols/missing_symbols observability are all unchanged."
+    ]
+  },
+  "ci_and_base_refresh_receipt": {
+    "prior_head_sha": "b03285771862d6705ebafd9de20bda217442768c",
+    "prior_base_commit": "995c15d752527910e0cdacc39667b0b537fbe19b",
+    "prior_pr": 9613,
+    "prior_ci_run_id": 52955048773,
+    "attempt_1_outcome": "job 163955209417 Test sweep (shard 2) failed solely on unrelated .orchestrator/rewrite/test_worker_workspace.py TIMEOUT after 600s (shard 2/3: 323 passed, 1 failed, wall 944s); summary job 163962971066 failed; triggered auto-integrator return at 2026-12-31T12:01:15Z",
+    "attempt_2_receipt": {
+      "run_id": 52955048773,
+      "run_attempt": 2,
+      "status": "completed",
+      "conclusion": "success",
+      "updated_at": "2026-12-31T12:11:03Z",
+      "job_163972763834": {
+        "name": "Test sweep (shard 2)",
+        "conclusion": "success",
+        "started_at": "2026-12-31T12:00:43Z",
+        "completed_at": "2026-12-31T12:10:50Z",
+        "summary": "shard 2/3: 324 passed, 0 failed, wall 568s (81 batches); .orchestrator/rewrite/test_worker_workspace.py 266 passed, 785 subtests passed in 306.90s"
+      },
+      "commit_statuses": {
+        "Service suites": {"state": "success", "updated_at": "2026-12-31T12:11:00Z"},
+        "Smoke acceptance": {"state": "success", "updated_at": "2026-12-31T12:10:59Z"},
+        "Pantheon canonical review gate": {"state": "success", "updated_at": "2026-12-31T11:18:43Z"}
+      }
+    },
+    "refreshed_base_commit": "fe3405aa9623808b3645a8dff02313652d85e056",
+    "merged_origin_dev_commits": [
+      "aff15ee13bc313b75468a0adc5b3aa8e40905cac (merge c2dce34ec9)",
+      "fe3405aa9623808b3645a8dff02313652d85e056 (merge 2de9e4d720)"
+    ],
+    "code_and_test_files_unchanged_from_prior_head": true,
+    "prior_approval_reused": false
+  },
+  "runtime_budget": {
+    "unchanged": true,
+    "cadence": "Unchanged existing daily afternoon schedule slots and 1 tick / 1 page per run.",
+    "hosted_scale_and_count": "Unchanged existing 2 FinMind fundamental connectors, existing rotation page caps (monthly backfill=8/maint=24; quarterly backfill=20/maint=30), and existing cursor format (2 watermark entries).",
+    "per_request_and_row_caps": "Unchanged FINMIND_FUNDAMENTALS_MAX_RECORDS=500, no extra same-run retries, and unchanged request budget.",
+    "cursor_growth_and_cleanup": "Unchanged cursor bounds (FINMIND_CURSOR_MAX_BACKFILLED=500, FINMIND_CURSOR_MAX_INCOMPLETE=200) and existing JsonlIngestScheduleStore compaction / raw 2555-day retention metadata.",
+    "rotation_impact_of_transient_skip": "A non-active symbol experiencing FinMindTransientError is no longer prematurely deferred 30 days and re-enters the existing rotation on subsequent scheduled days, reusing existing rotation page slots within the existing daily schedule and max_records=500 cap with zero extra jobs or same-run retries.",
+    "new_jobs_or_persistent_writers": 0,
+    "manifest_sync_required": false
+  },
+  "verification": {
+    "status": "passed",
+    "runs": [
+      {"command": "inline BEFORE repro on unmodified 995c15d752 (monthly & quarterly, 12/28..31)", "exit_code": 0, "summary": "reproduced defect on both datasets: 2454 reached attempts=3, reason='fetch_error', deferred_until='2027-01-29' on 2026-12-30 and was excluded from page_symbols on 2026-12-31"},
+      {"command": "inline AFTER repro with configured.py fix (monthly & quarterly, 12/28..31)", "exit_code": 0, "summary": "both datasets: 2454 skipped with skipped_reason='transient_fetch_error' and incomplete=null on 2026-12-28..30, remained in page_symbols on 2026-12-31, and backfilled (59 monthly / 19 quarterly rows)"},
+      {"command": "python3 -m py_compile services/source_ingestion/configured.py services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py", "exit_code": 0, "summary": "PY_COMPILE=OK"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py", "exit_code": 0, "summary": "48 passed, 3 warnings in 244.25s (0:04:04); GATE_COV=OK"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_finmind_fundamentals_history_page.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_fundamentals_readback_source_age.py services/source_ingestion/tests/test_active_universe.py", "exit_code": 0, "summary": "91 passed, 1 warning in 20.95s; RELATED=OK"},
+      {"command": "python3 scripts/check_test_wall_clock.py check && python3 scripts/ci_test_inventory.py check", "exit_code": 0, "summary": "test wall-clock check: ok; test inventory ok; CHECKS=OK"},
+      {"command": "post-merge (c2dce34ec9 on aff15ee13b) python3 -m py_compile services/source_ingestion/configured.py services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py", "exit_code": 0, "summary": "PY_COMPILE=OK"},
+      {"command": "post-merge (c2dce34ec9 on aff15ee13b) .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_finmind_fundamentals_history_page.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_fundamentals_readback_source_age.py services/source_ingestion/tests/test_active_universe.py", "exit_code": 0, "summary": "91 passed, 1 warning in 27.42s; RELATED=OK"},
+      {"command": "post-merge (c2dce34ec9 on aff15ee13b) python3 scripts/check_test_wall_clock.py check && python3 scripts/ci_test_inventory.py check", "exit_code": 0, "summary": "test wall-clock check: ok; test inventory ok; CHECKS=OK"},
+      {"command": "post-merge (c2dce34ec9 on aff15ee13b) .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py", "exit_code": 0, "summary": "48 passed, 3 warnings in 258.68s (0:04:18); GATE_COV=OK"}
+    ]
+  },
+  "residual_findings": [
+    {
+      "category": "app_level_5xx_in_http_200_json_body",
+      "location": "services/source_ingestion/connectors/finmind_taiwan.py:1882-1883",
+      "disposition": "Out of 3-file scope; non-200/201 JSON status codes other than 401/402/403/429 inside HTTP 200 responses still raise FinMindFetchError rather than FinMindTransientError."
+    },
+    {
+      "category": "persistent_single_symbol_5xx_backfill_slot_occupancy",
+      "location": "services/source_ingestion/configured.py",
+      "disposition": "Intentional per no-new-state constraint; a symbol returning HTTP 5xx indefinitely remains eligible in backfill slots without 30-day deferral until upstream recovers, bounded by existing daily page caps and max_records=500."
+    },
+    {
+      "category": "pre_existing_storage_manifest_sync_obligation",
+      "location": "docs/operations/storage-manifest.json",
+      "disposition": "manifest_sync_required=false for this task (zero new writers). Pre-existing manifest_sync_required=true obligation from FINMIND-FUNDAMENTALS-GATE-COVERAGE-20261222 remains tracked for serialized manifest sync."
+    },
+    {
+      "category": "offline_control_only_no_hosted_verification",
+      "location": "docs/deployment/evidence/FINMIND-GATE-TRANSIENT-STRIKES-20261231/evidence.json",
+      "disposition": "Local offline control verification only; no hosted probe, backfill, VM/SSH action, or deployment was performed."
+    }
+  ]
+}
