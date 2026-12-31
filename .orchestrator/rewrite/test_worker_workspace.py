@@ -2405,6 +2405,7 @@ class ReviewIndexLockTests(unittest.TestCase):
         real_check = self.module._check_index_users
         real_auth = self.module._review_index_authority
         real_unlink = Path.unlink
+        real_rename = os.rename
 
         for change in (
             "replace_lock_inode",
@@ -2418,10 +2419,12 @@ class ReviewIndexLockTests(unittest.TestCase):
             "authority_string_drift",
             "replace_lock_during_final_auth",
             "unlink_oserror",
-            "unlink_missing",
+            "rename_oserror",
+            "rename_missing",
         ):
             with self.subTest(change=change):
                 info = self._setup_clean_zero_lock()
+                orig_lock_ino = info.st_ino
                 aged = self._aged_time_ns(info, 600)
                 calls = {"check": 0, "auth": 0}
                 replaced_ino = None
@@ -2470,11 +2473,21 @@ class ReviewIndexLockTests(unittest.TestCase):
                     return result
 
                 def inject_unlink(path, *args, **kwargs):
-                    if path == self.lock and change == "unlink_oserror":
+                    if (
+                        change == "unlink_oserror"
+                        and path.name == "index.lock"
+                        and path.parent != self.index.parent
+                    ):
                         raise OSError("injected unlink failure")
-                    if path == self.lock and change == "unlink_missing":
-                        raise FileNotFoundError("lock vanished")
                     return real_unlink(path, *args, **kwargs)
+
+                def inject_rename(src, dst, *args, **kwargs):
+                    if Path(src) == self.lock:
+                        if change == "rename_oserror":
+                            raise OSError("injected rename failure")
+                        if change == "rename_missing":
+                            real_unlink(self.lock)
+                    return real_rename(src, dst, *args, **kwargs)
 
                 expected = {
                     "replace_lock_inode": "index_lock_identity_changed",
@@ -2488,7 +2501,8 @@ class ReviewIndexLockTests(unittest.TestCase):
                     "authority_string_drift": "index_lock_authority_changed",
                     "replace_lock_during_final_auth": "index_lock_identity_changed",
                     "unlink_oserror": "index_lock_release_failed",
-                    "unlink_missing": "index_lock_release_failed",
+                    "rename_oserror": "index_lock_release_failed",
+                    "rename_missing": "index_lock_identity_changed",
                 }[change]
 
                 prior_lease = dict(self.leases[self.task["id"]])
@@ -2496,13 +2510,20 @@ class ReviewIndexLockTests(unittest.TestCase):
                     with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
                             mock.patch.object(self.module, "_check_index_users", inject_check), \
                             mock.patch.object(self.module, "_review_index_authority", inject_auth), \
-                            mock.patch.object(Path, "unlink", inject_unlink):
+                            mock.patch.object(Path, "unlink", inject_unlink), \
+                            mock.patch.object(self.module.os, "rename", inject_rename):
                         ok, error, request = self.prepare()
                     self.assertFalse(ok, error)
                     self.assertIn(expected, error)
                     self.assertNotIn("workspace_path", request.metadata)
                     self.assertEqual(self.leases[self.task["id"]], prior_lease)
-                    self.assertTrue(self.lock.exists())
+                    self.assertEqual(list(self.index.parent.glob("stale-lock-*")), [])
+                    if change == "rename_missing":
+                        self.assertFalse(os.path.lexists(self.lock))
+                    else:
+                        self.assertTrue(self.lock.exists())
+                    if change in ("unlink_oserror", "rename_oserror"):
+                        self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
                     if change in ("replace_lock_inode", "replace_lock_during_final_auth"):
                         self.assertEqual(self.lock.lstat().st_ino, replaced_ino)
                     if change == "write_lock_nonempty":
@@ -2515,6 +2536,178 @@ class ReviewIndexLockTests(unittest.TestCase):
                     self.source.write_bytes(b"candidate\n")
                     if self.git("rev-parse", "HEAD") != self.head:
                         self.git("update-ref", "HEAD", self.head)
+
+    def test_stale_zero_index_lock_preserves_live_and_closed_replacement_at_release(self):
+        payload = b"live replacement lock!"
+        self.assertEqual(len(payload), 22)
+        real_fcntl = fcntl.fcntl
+        real_rename = os.rename
+        child_code = (
+            "import os, sys; "
+            "path, keep_open = sys.argv[1], sys.argv[2] == '1'; "
+            "payload = b'live replacement lock!'; "
+            "os.unlink(path); "
+            "fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600); "
+            "os.write(fd, payload); "
+            "os.fsync(fd); "
+            "print(f'ready {os.fstat(fd).st_ino}', flush=True); "
+            "(\n"
+            "  sys.stdin.read(),\n"
+            "  print(f'nlink {os.fstat(fd).st_nlink}', flush=True),\n"
+            ") if keep_open else None; "
+            "os.close(fd)"
+        )
+
+        for hook in ("before_first_f_getlease", "before_release_rename"):
+            for keep_open in (True, False):
+                with self.subTest(hook=hook, keep_open=keep_open):
+                    self._setup_clean_zero_lock()
+                    info = self.lock.lstat()
+                    aged = self._aged_time_ns(info, 600)
+                    prior_lease = dict(self.leases[self.task["id"]])
+                    injected = {"done": False, "ino": None, "proc": None}
+
+                    def spawn_replacement():
+                        proc = subprocess.Popen(
+                            [sys.executable, "-c", child_code, str(self.lock), "1" if keep_open else "0"],
+                            cwd="/",
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            text=True,
+                        )
+                        line = proc.stdout.readline().strip()
+                        self.assertTrue(line.startswith("ready "), line)
+                        injected["ino"] = int(line.split()[1])
+                        injected["done"] = True
+                        if keep_open:
+                            injected["proc"] = proc
+                        else:
+                            out, _ = proc.communicate(timeout=5)
+                            self.assertEqual(proc.returncode, 0, out)
+
+                    def wrapped_fcntl(fd, command, *args):
+                        if (
+                            hook == "before_first_f_getlease"
+                            and command == fcntl.F_GETLEASE
+                            and not injected["done"]
+                        ):
+                            spawn_replacement()
+                        return real_fcntl(fd, command, *args)
+
+                    def wrapped_rename(src, dst, *args, **kwargs):
+                        if (
+                            hook == "before_release_rename"
+                            and Path(src) == self.lock
+                            and not injected["done"]
+                        ):
+                            spawn_replacement()
+                        return real_rename(src, dst, *args, **kwargs)
+
+                    try:
+                        with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                                mock.patch.object(fcntl, "fcntl", wrapped_fcntl), \
+                                mock.patch.object(self.module.os, "rename", wrapped_rename):
+                            ok, error, request = self.prepare()
+                        self.assertTrue(injected["done"])
+                        self.assertFalse(ok, error)
+                        self.assertIn("index_lock_identity_changed", error)
+                        self.assertNotIn("live_process", error)
+                        self.assertNotIn("workspace_path", request.metadata)
+                        self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                        self.assertTrue(self.lock.exists())
+                        self.assertEqual(self.lock.lstat().st_ino, injected["ino"])
+                        self.assertEqual(self.lock.read_bytes(), payload)
+                        self.assertEqual(list(self.index.parent.glob("stale-lock-*")), [])
+                        if keep_open and injected["proc"] is not None:
+                            out, _ = injected["proc"].communicate(input="\n", timeout=5)
+                            self.assertEqual(injected["proc"].returncode, 0, out)
+                            self.assertEqual(out.strip(), "nlink 1")
+                            injected["proc"] = None
+                    finally:
+                        if injected["proc"] is not None:
+                            injected["proc"].kill()
+                            injected["proc"].communicate(timeout=5)
+
+        # Symlink replacement right before os.rename must be restored and refused.
+        with self.subTest(hook="before_release_rename_symlink"):
+            self._setup_clean_zero_lock()
+            info = self.lock.lstat()
+            aged = self._aged_time_ns(info, 600)
+            prior_lease = dict(self.leases[self.task["id"]])
+            target = self.root / "symlink-target"
+            target.write_bytes(b"do not delete")
+            swapped = {"done": False}
+
+            def swap_to_symlink(src, dst, *args, **kwargs):
+                if Path(src) == self.lock and not swapped["done"]:
+                    swapped["done"] = True
+                    os.unlink(self.lock)
+                    self.lock.symlink_to(target)
+                return real_rename(src, dst, *args, **kwargs)
+
+            with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                    mock.patch.object(self.module.os, "rename", swap_to_symlink):
+                ok, error, request = self.prepare()
+            self.assertTrue(swapped["done"])
+            self.assertFalse(ok, error)
+            self.assertIn("index_unsafe_file", error)
+            self.assertNotIn("workspace_path", request.metadata)
+            self.assertEqual(self.leases[self.task["id"]], prior_lease)
+            self.assertTrue(self.lock.is_symlink())
+            self.assertEqual(Path(os.readlink(self.lock)), target)
+            self.assertEqual(target.read_bytes(), b"do not delete")
+            self.assertEqual(list(self.index.parent.glob("stale-lock-*")), [])
+
+    def test_stale_zero_index_lock_revalidates_clean_state_across_second_user_scan(self):
+        real_check = self.module._check_index_users
+        untracked = self.workspace / "late_untracked.py"
+        orig_source = self.source.read_bytes()
+
+        for mutation in ("edit_source", "untracked_file", "mode_change_filemode_false"):
+            with self.subTest(mutation=mutation):
+                info = self._setup_clean_zero_lock()
+                orig_lock_ino = info.st_ino
+                aged = self._aged_time_ns(info, 600)
+                prior_lease = dict(self.leases[self.task["id"]])
+                calls = {"check": 0}
+                if mutation == "mode_change_filemode_false":
+                    self.git("config", "core.filemode", "false")
+
+                def mutate_on_second_scan(*args):
+                    calls["check"] += 1
+                    if calls["check"] == 2:
+                        if mutation == "edit_source":
+                            self.source.write_bytes(b"dirty edit on second scan\n")
+                        elif mutation == "untracked_file":
+                            untracked.write_bytes(b"# late untracked\n")
+                        elif mutation == "mode_change_filemode_false":
+                            self.source.chmod(0o755)
+                    return real_check(*args)
+
+                try:
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                            mock.patch.object(self.module, "_check_index_users", mutate_on_second_scan):
+                        ok, error, request = self.prepare()
+                    self.assertEqual(calls["check"], 2)
+                    self.assertFalse(ok, error)
+                    self.assertIn("index_lock_worktree_changed", error)
+                    self.assertNotIn("index_lock_postcondition_failed", error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                    self.assertTrue(self.lock.exists())
+                    self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                    self.assertEqual(self.lock.read_bytes(), b"")
+                    if mutation == "edit_source":
+                        self.assertEqual(self.source.read_bytes(), b"dirty edit on second scan\n")
+                    elif mutation == "untracked_file":
+                        self.assertEqual(untracked.read_bytes(), b"# late untracked\n")
+                    elif mutation == "mode_change_filemode_false":
+                        self.assertEqual(stat.S_IMODE(self.source.lstat().st_mode), 0o755)
+                finally:
+                    self.source.write_bytes(orig_source)
+                    self.source.chmod(0o644)
+                    self.git("config", "core.filemode", "true")
+                    untracked.unlink(missing_ok=True)
 
 
 class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
@@ -5992,47 +6185,52 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         ):
             with self.subTest(label):
                 # A shell blocked on stdin keeps whatever extra argv it is given.
-                child = subprocess.Popen(
-                    [argv[0], "-c", "read line", *argv[1:]],
-                    executable="/bin/sh", stdin=subprocess.PIPE,
-                )
-                self.addCleanup(child.communicate)
-                self.addCleanup(child.kill)
-                denied = f"/proc/{child.pid}/cwd"
+                with subprocess.Popen(
+                    [argv[0], "-c", "printf 'ready\\n'; read line", *argv[1:]],
+                    executable="/bin/sh",
+                    cwd="/",
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                ) as child:
+                    try:
+                        self.assertEqual(child.stdout.readline().strip(), "ready")
+                        denied = f"/proc/{child.pid}/cwd"
 
-                def readlink(path, *args, **kwargs):
-                    if str(path) == denied:
-                        raise PermissionError(13, "Permission denied", denied)
-                    return read_link(path, *args, **kwargs)
+                        def readlink(path, *args, **kwargs):
+                            if str(path) == denied:
+                                raise PermissionError(13, "Permission denied", denied)
+                            return read_link(path, *args, **kwargs)
 
-                def capabilities(process, name):
-                    if process.name == str(child.pid):
-                        return theirs
-                    return ours if process.name == "self" else read_caps(process, name)
+                        def capabilities(process, name):
+                            if process.name == str(child.pid):
+                                return theirs
+                            return ours if process.name == "self" else read_caps(process, name)
 
-                def iterdir(path):
-                    # The mocked reader rights would otherwise apply to the host's
-                    # own processes, and one of those may be refused first.
-                    if str(path) == "/proc":
-                        return iter([path / str(child.pid)])
-                    return read_dir(path)
+                        def iterdir(path):
+                            # The mocked reader rights would otherwise apply to the host's
+                            # own processes, and one of those may be refused first.
+                            if str(path) == "/proc":
+                                return iter([path / str(child.pid)])
+                            return read_dir(path)
 
-                with mock.patch.object(worker_workspace.os, "readlink", readlink), \
-                        mock.patch.object(worker_workspace, "_capability_set", capabilities), \
-                        mock.patch.object(Path, "iterdir", iterdir):
-                    scan = lambda: worker_workspace._scan_process_users(
-                        (checkout,), prefix="checkout")
-                    if hidden:
-                        self.assertTrue(scan())
-                    else:
-                        with self.assertRaisesRegex(
-                            RuntimeError, "checkout_(process_view_unknown|in_use)",
-                        ) as refused:
-                            scan()
-                        if label.startswith(("no", "reader")):
-                            self.assertIn("CapPrm 400", str(refused.exception))
-                child.kill()
-                child.communicate()
+                        with mock.patch.object(worker_workspace.os, "readlink", readlink), \
+                                mock.patch.object(worker_workspace, "_capability_set", capabilities), \
+                                mock.patch.object(Path, "iterdir", iterdir):
+                            scan = lambda: worker_workspace._scan_process_users(
+                                (checkout,), prefix="checkout")
+                            if hidden:
+                                self.assertTrue(scan())
+                            else:
+                                with self.assertRaisesRegex(
+                                    RuntimeError, "checkout_(process_view_unknown|in_use)",
+                                ) as refused:
+                                    scan()
+                                if label.startswith(("no", "reader")):
+                                    self.assertIn("CapPrm 400", str(refused.exception))
+                    finally:
+                        child.kill()
+                        child.communicate(timeout=5)
 
     def _leased_paths(self, state):
         return state["worker_worktrees"]["leases"][self.task_id]["path"]

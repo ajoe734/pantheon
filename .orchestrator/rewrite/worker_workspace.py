@@ -1048,7 +1048,9 @@ def _index_git(worktree: Path, *args: str, index: Path | None = None) -> str:
     return proc.stdout
 
 
-def _index_matches_parent(worktree_path: Path, parent: str) -> bool:
+def _index_matches_parent(
+    worktree_path: Path, parent: str, *, index: Path | None = None,
+) -> bool:
     # Include modes, stage and flags. A clean-looking diff alone misses
     # assume-unchanged, skip-worktree and intent-to-add entries.
     # --format quotes non-ASCII paths even with -z. Parse Git's raw records.
@@ -1058,7 +1060,7 @@ def _index_matches_parent(worktree_path: Path, parent: str) -> bool:
         fields, path = entry.split("\t", 1)
         mode, _, oid = fields.split()
         expected.append(f"H {mode} {oid} 0\t{path}\0")
-    return _index_git(worktree_path, "ls-files", "-v", "--stage", "-z") == "".join(expected)
+    return _index_git(worktree_path, "ls-files", "-v", "--stage", "-z", index=index) == "".join(expected)
 
 
 def _staged_index_split_paths_matching_head(worktree_path: Path, *, locked: bool = False) -> list[str]:
@@ -1494,6 +1496,69 @@ def _is_stale_zero_index_lock(
     return now_ns >= latest_ns and (now_ns - latest_ns) >= min_age_ns
 
 
+def _release_verified_stale_lock(
+    *,
+    lock: Path,
+    index: Path,
+    leases: list[int],
+    lock_id: tuple[int, ...],
+    index_id: tuple[int, ...],
+    min_age_seconds: float,
+) -> None:
+    """Move `lock` into a private hold, re-verify identity/leases, and unlink only our stale inode."""
+    hold_dir = Path(tempfile.mkdtemp(prefix="stale-lock-", dir=index.parent))
+    moved = hold_dir / "index.lock"
+    removed = False
+    try:
+        try:
+            os.rename(lock, moved)
+        except FileNotFoundError as exc:
+            raise RuntimeError("index_lock_identity_changed") from exc
+        except OSError as exc:
+            raise RuntimeError(f"index_lock_release_failed: {exc}") from exc
+
+        moved_id = _index_identity(moved)
+        moved_stat = moved.lstat()
+        # os.rename() updates st_ctime_ns on Linux (ext4/tmpfs), so compare
+        # (dev, ino, size, mtime_ns, mode) for exact equality and require ctime_ns >= lock_id[4],
+        # plus os.path.samestat against our open F_WRLCK-leased fd `leases[0]`.
+        if (
+            (moved_id[0], moved_id[1], moved_id[2], moved_id[3], moved_id[5])
+            != (lock_id[0], lock_id[1], lock_id[2], lock_id[3], lock_id[5])
+            or moved_id[4] < lock_id[4]
+            or not os.path.samestat(os.fstat(leases[0]), moved_stat)
+            or _index_identity(index) != index_id
+            or not os.path.samestat(os.fstat(leases[1]), index.lstat())
+        ):
+            raise RuntimeError("index_lock_identity_changed")
+        if not _is_stale_zero_index_lock(lock_id, min_age_seconds=min_age_seconds):
+            raise RuntimeError("index_lock_not_stale")
+        _check_index_operation(index.parent)
+        if any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leases):
+            raise RuntimeError("index_lock_in_use: lease break requested")
+        try:
+            moved.unlink()
+        except OSError as exc:
+            raise RuntimeError(f"index_lock_release_failed: {exc}") from exc
+        removed = True
+        if os.path.lexists(lock):
+            raise RuntimeError("index_lock_identity_changed")
+    finally:
+        if not removed and os.path.lexists(moved):
+            with suppress(OSError):
+                try:
+                    os.link(moved, lock, follow_symlinks=False)
+                except PermissionError:
+                    if stat.S_ISDIR(moved.lstat().st_mode) and not os.path.lexists(lock):
+                        os.rename(moved, lock)
+                    else:
+                        raise
+                else:
+                    os.unlink(moved)
+        with suppress(OSError):
+            hold_dir.rmdir()
+
+
 def _recover_stale_zero_index_lock(
     worktree_path: Path,
     *,
@@ -1513,20 +1578,21 @@ def _recover_stale_zero_index_lock(
         raise RuntimeError("index_lock_not_stale")
     lock = index.with_name("index.lock")
 
-    def check_clean_state() -> None:
+    def check_clean_state(index_copy: Path | None = None) -> None:
         if (
             Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()) != index.parent
             or _index_git(worktree_path, "rev-parse", "HEAD").strip() != head
         ):
             raise RuntimeError("index_lock_candidate_changed")
-        _check_visible_index(worktree_path)
-        if _index_git(worktree_path, "ls-files", "-u"):
+        _check_visible_index(worktree_path, index=index_copy)
+        if _index_git(worktree_path, "ls-files", "-u", index=index_copy):
             raise RuntimeError("unmerged_index")
-        if not _index_matches_parent(worktree_path, head):
+        if not _index_matches_parent(worktree_path, head, index=index_copy):
             raise RuntimeError("index_lock_index_not_head")
         if _index_git(
             worktree_path, "-c", "core.filemode=true", "status", "--porcelain",
             "--ignore-submodules=none", "--untracked-files=all",
+            index=index_copy,
         ):
             raise RuntimeError("index_lock_worktree_changed")
         _check_index_operation(index.parent)
@@ -1539,30 +1605,55 @@ def _recover_stale_zero_index_lock(
         raise RuntimeError("index_lock_identity_changed")
     if authorize(head) != authority:
         raise RuntimeError("index_lock_authority_changed")
-    with ExitStack() as guards:
-        check_clean_state()
-        if authorize(head) != authority:
-            raise RuntimeError("index_lock_authority_changed")
-        leases = _check_index_users(worktree_path, index, guards)
-        if authorize(head) != authority:
-            raise RuntimeError("index_lock_authority_changed")
-        _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
-        _check_index_operation(index.parent)
-        if _index_identity(index) != index_id or _index_identity(lock) != lock_id:
-            raise RuntimeError("index_lock_identity_changed")
-        if (
-            not os.path.samestat(os.fstat(leases[0]), lock.lstat())
-            or not os.path.samestat(os.fstat(leases[1]), index.lstat())
-        ):
-            raise RuntimeError("index_lock_identity_changed")
-        if not _is_stale_zero_index_lock(lock_id, min_age_seconds=min_age_seconds):
-            raise RuntimeError("index_lock_not_stale")
-        if any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leases):
-            raise RuntimeError("index_lock_in_use: lease break requested")
-        try:
-            lock.unlink()
-        except OSError as exc:
-            raise RuntimeError(f"index_lock_release_failed: {exc}") from exc
+    original = read_regular_file_bytes(index, source="review index")
+    if _index_identity(index) != index_id or len(original) != index_id[2]:
+        raise RuntimeError("index_lock_identity_changed")
+    with tempfile.TemporaryDirectory(prefix="stale-lock-idx-") as idx_dir:
+        private_index = Path(idx_dir) / "index"
+        durable_write_bytes(private_index, original, mode=stat.S_IMODE(index_id[-1]))
+        private_index_id = _index_identity(private_index)
+        with ExitStack() as guards:
+            check_clean_state()
+            if authorize(head) != authority:
+                raise RuntimeError("index_lock_authority_changed")
+            leases = _check_index_users(worktree_path, index, guards)
+            # Revalidate full clean state across the second _check_index_users scan
+            # using private_index so child git never opens the leased `index` inode.
+            check_clean_state(private_index)
+            if _index_identity(private_index) != private_index_id:
+                raise RuntimeError("index_lock_identity_changed")
+            if authorize(head) != authority:
+                raise RuntimeError("index_lock_authority_changed")
+            _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
+            _check_index_operation(index.parent)
+            if _index_identity(index) != index_id or _index_identity(lock) != lock_id:
+                raise RuntimeError("index_lock_identity_changed")
+            if (
+                not os.path.samestat(os.fstat(leases[0]), lock.lstat())
+                or not os.path.samestat(os.fstat(leases[1]), index.lstat())
+            ):
+                raise RuntimeError("index_lock_identity_changed")
+            if not _is_stale_zero_index_lock(lock_id, min_age_seconds=min_age_seconds):
+                raise RuntimeError("index_lock_not_stale")
+            if any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leases):
+                raise RuntimeError("index_lock_in_use: lease break requested")
+            # Re-verify identity immediately after F_GETLEASE before moving the path so
+            # a replacement arriving before F_GETLEASE is rejected without touching `lock`.
+            if (
+                _index_identity(index) != index_id
+                or _index_identity(lock) != lock_id
+                or not os.path.samestat(os.fstat(leases[0]), lock.lstat())
+                or not os.path.samestat(os.fstat(leases[1]), index.lstat())
+            ):
+                raise RuntimeError("index_lock_identity_changed")
+            _release_verified_stale_lock(
+                lock=lock,
+                index=index,
+                leases=leases,
+                lock_id=lock_id,
+                index_id=index_id,
+                min_age_seconds=min_age_seconds,
+            )
     _fsync_directory(index.parent)
     return "stale_zero_index_lock_removed"
 
@@ -3513,23 +3604,23 @@ _GIT_REDIRECT_ENV = (
 _FULL_STATUS = ("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
 
 
-def _check_visible_index(worktree_path: Path) -> None:
+def _check_visible_index(worktree_path: Path, *, index: Path | None = None) -> None:
     """Refuse state in which git status cannot be trusted to show every change."""
     if any(name in os.environ for name in _GIT_REDIRECT_ENV):
         raise RuntimeError("git_env_override")
-    entries = _index_git(worktree_path, "ls-files", "-v", "-z").split("\0")[:-1]
+    entries = _index_git(worktree_path, "ls-files", "-v", "-z", index=index).split("\0")[:-1]
     # Lower-case tags are assume-unchanged, "S" is skip-worktree.
     if any(not entry.startswith(("H ", "M ")) for entry in entries):
         raise RuntimeError("index_hidden_entries")
-    _check_submodules(worktree_path)
+    _check_submodules(worktree_path, index=index)
 
 
-def _check_submodules(worktree_path: Path) -> None:
+def _check_submodules(worktree_path: Path, *, index: Path | None = None) -> None:
     """WIP archives cannot hold submodule content, so it must provably be unchanged.
 
     Recurses because config inside a submodule can hide its own submodules.
     """
-    for entry in _index_git(worktree_path, "ls-files", "--stage", "-z").split("\0")[:-1]:
+    for entry in _index_git(worktree_path, "ls-files", "--stage", "-z", index=index).split("\0")[:-1]:
         fields, name = entry.split("\t", 1)
         mode, oid, _ = fields.split()
         if mode != "160000":
