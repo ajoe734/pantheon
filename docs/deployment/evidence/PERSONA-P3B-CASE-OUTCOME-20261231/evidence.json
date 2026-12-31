@@ -1,0 +1,95 @@
+{
+  "task_id": "PERSONA-P3B-CASE-OUTCOME-20261231",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "register": "RC2 WP2.3 Persona P3-B and MEMORY-KNOWLEDGE-HOSTED-ACCEPTANCE-20261113 AC4, following #9559 and #9578",
+  "base_commit": "d0342a46220034b43655206f5c4958bb14652ec8",
+  "scope": "Local source and deterministic replay. No hosted reads or changes, no model, grant, scheduling, risk policy or capital changes.",
+  "baseline": {
+    "input": "The dispatch brief reported Qinghe's 12/29 third decision on dev 6db0b42863 with eight case items and two shown references. Other pool checks remained. This is context only. No inference about returns or other personas.",
+    "command": "python -m pytest -q services/persona/test_case_file_outcomes.py -k real_pool_removal --tb=short --disable-warnings",
+    "result": "Before source edits the original suite passed 32 tests. With the added comparison cases on that source the three lesson-only controls passed and the three mixed cases failed (exit 1). check_proposal_citations accepted the shown id but outcomes recorded case_file_binding_invalid and returned confounded for all three. The same comparison passed 6/6 after the fix."
+  },
+  "acceptance": [
+    {
+      "item": 1,
+      "tests": [
+        "test_real_pool_removal_routes_mark_cited_lesson_and_change_ranking",
+        "test_controller_keeps_longer_completed_prefix_without_marking_experience",
+        "test_experience_without_lesson_never_creates_an_intent",
+        "test_delivery_retry_repairs_lost_receipt_without_double_counting"
+      ],
+      "result": "Real local pool removal, Knowledge case, Persona CAS, Memory writeback and retrieval. At -1%, +1% and zero daily fixture returns the removed member yields helped, hurt and no_effect respectively, with the same results for mixed and plain citations. Only one original lesson mark survives retry and reload. Persisted packets through OutcomeTrackingController retain the longer completed prefix. Candidate facts and experiences alone produce no intent."
+    },
+    {
+      "item": 2,
+      "tests": [
+        "test_experience_requires_same_visible_proposal_and_case",
+        "test_unresolved_outcomes_never_claim_improvement",
+        "test_repeated_proposals_for_one_owner_action_do_not_multiply_harm"
+      ],
+      "result": "Require the corresponding final proposal, same kind and ordered ids, same owner and a content-addressed case. Use _shown_tool_experience_refs with the smaller removal count across completed turns. Reject absent or inconsistent evidence, foreign ownership, malformed counts, over-bound lists, dropped ids, arbitrary tool results, nested references, typos and unresolved co-citations. No change to risk attribution, deadlines or confounding logic."
+    },
+    {
+      "item": 3,
+      "tests": [
+        "test_recheck_only_identical_pending_mixed_decision",
+        "test_repair_previous_targets"
+      ],
+      "result": "Seed the old case-only behavior by returning no extra shown ids. Recreate the tracker. Compare every stored decision field except checks against a fresh capture from the owned packet at the same index, including the lesson targets and frozen pool snapshots. Only subtract case_file_binding_invalid for a verified extra reference. Preserve independent checks. No send at nine dates. Missing or changed evidence stays restricted. Already observed rows and delivered receipts remain unchanged."
+    }
+  ],
+  "design": "Retained the single case-file owner, candidate repair, lesson selector, evaluation window, CAS, delivery and Memory idempotency. Replaced only the case-only rejection and unconditional skip of affected pending rows. The controller already owns visible canonical ids. Copying its matching rules or treating tool records as lesson targets would broaden authority.",
+  "limitations": [
+    "Legacy rows store the packet key, decision identity, unique citation list and case id, not a full packet hash. Changes outside the persisted bindings and current evidence cannot be detected retrospectively. Missing packets cannot be reconstructed. A completed turn, scoped Observe and matching proposal are required for the exception.",
+    "Previously observed confounded results are final. Arbitrary broker returns outside the verified Observe prefix remain unresolved. The original hosted acceptance task retains monitoring of natural behavior. No hosted or financial result is claimed."
+  ],
+  "validation": [
+    {
+      "environment": "Supervisor dependency Python via scripts/dev/provision_python_distribution.py --venv-dir in mktemp -d. PostgreSQL 16.16 on a worker-private Unix socket with TCP disabled. PANTHEON_USEFULNESS_TEST_DSN set only for that disposable instance, stopped cleanly. Starlette TestClient deprecation warning across suites."
+    },
+    {
+      "command": "python -m pytest -q services/persona/test_case_file_outcomes.py -rs --tb=short",
+      "result": "76 passed, 81.33s",
+      "exit_code": 0
+    },
+    {
+      "command": "python -m pytest -q services/memory/test_usefulness.py services/persona/test_tool_experience.py -rs --tb=short",
+      "result": "381 passed including both PostgreSQL CAS cases, 2 skipped by test_tool_experience.py:7194 (whitespace in a natural language reason is a valid boundary), 135.49s",
+      "exit_code": 0
+    },
+    {
+      "command": "python -m pytest -q services/persona/test_persona_cycle_controller.py -k 'p3b or tool_experience or citation' -rs --tb=short",
+      "result": "38 passed, 237 deselected, 41.38s",
+      "exit_code": 0
+    }
+  ],
+  "rollback": "Revert this task's changes through the normal dev PR flow. No migration or backfill. Previously observed results, delivered receipts and already corrected pending metadata persist. A source rollback restores the old capture rule for subsequent decisions.",
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "cadence": "Same Persona controller, 120 s after a pass by default, minimum 1 s. Recheck affected pending rows only while their packets are present. Observe after 10 trading dates or apply the existing 30-day missing-data deadline. No new job or store.",
+    "hosted_scale": "Three paper personas. Up to one changed outcome CAS and five delivery updates per persona per pass, at most 15 attempts per pass or 10800 per 24 h at the default interval excluding restarts. At one daily run per persona and up to 20 proposals per run, at most 60 new decisions/day under that assumption. No additional decisions, targets or intents from the change.",
+    "size_and_count": "Local compact UTF-8 JSON via pytest teardown of the helped mixed case and legacy observed control, one decision, one target and one delivery. Persona state 5696 vs 5643 bytes, HTTP payload 737 vs 695 bytes, Memory mark 418 vs 376 bytes. Includes the additional book reference on a measured outcome. Excludes database overhead.",
+    "growth_per_day": "Example with one such correction per persona daily: 3 x 53 = 159 additional Persona bytes/day, 3 x 42 = 126 additional mark bytes/day and 126 additional HTTP bytes before retries. Actual size varies with pool, evidence, marks and reviews. Zero added rows/day. Idle passes skip unchanged state.",
+    "cap": "Five attempts per persona per pass. Memory limits each request to 100 marks and each mark to 100 cited ids. No verified byte cap or whole-history bound for legacy decision, receipt and mark data.",
+    "retention_and_cleanup": "One in-place correction per qualifying pending decision. Retries update the same intent. Existing receipt and mark identities retained for replay protection. No new cleanup process. No verified TTL on those histories.",
+    "proposed_manifest_entry": {
+      "name": "persona.personas",
+      "owner": "schema:persona",
+      "kind": "schema_table",
+      "pattern": "persona.personas.metadata.case_file_outcomes.{decisions,outbox}",
+      "writer": "services/persona/case_file_outcomes.py and its existing case_file_usefulness learn-feedback emitter. Memory remains the writer of persona and institutional marks.",
+      "bound_proof": {
+        "file": "services/persona/case_file_outcomes.py",
+        "contains": "DELIVERY_LIMIT = 5",
+        "enforcement": "nsmallest selects at most five pending sends per pass by default. CAS skips unchanged state. The repair only removes one check."
+      },
+      "registration": "Amend existing entry through serialized manifest sync. Shared manifest excluded from this task."
+    }
+  },
+  "residual_findings": [],
+  "source_sha256": {
+    "services/persona/case_file_outcomes.py": "e4db58858b96c87efb06593e97afe410d1dee9439893d915f188d01d3f2c091a",
+    "services/persona/test_case_file_outcomes.py": "a921b8bd6fe5d0b71390eb0d65d0bc4ba5a52526769cacce2525cdfcb3955b22"
+  }
+}

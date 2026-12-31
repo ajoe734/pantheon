@@ -51,6 +51,9 @@ def _is_memory_entry(item):
 
 def _experience_citations_bound(packet, index, case, row, extra):
     """Only the final proposal at this index can use this packet's shown prefix."""
+    def conflicts(source):
+        return any(source.get(key, row[key]) != row[key] for key in ("persona_id", "tenant_id"))
+
     cycle = packet["persona_cycle"]
     decision = cycle["decisions"][index]
     observe = cycle.get("observe_bundle")
@@ -61,21 +64,24 @@ def _experience_citations_bound(packet, index, case, row, extra):
             or not isinstance(proposals, list) or index >= len(proposals)):
         return False
     proposal = proposals[index]
-    if (not isinstance(proposal, dict) or not decision.get("kind")
+    if (not isinstance(proposal, dict) or not isinstance(decision.get("kind"), str) or not decision["kind"]
             or proposal.get("kind") != decision["kind"]
             or proposal.get("case_file_item_ids") != decision["cited_case_file_item_ids"]
-            or proposal.get("none_applicable_reason") or decision.get("none_applicable_reason")):
+            or proposal.get("none_applicable_reason") or decision.get("none_applicable_reason")
+            or conflicts(decision) or conflicts(proposal)):
         return False
     # A revision can retain draft citations. Cut metadata alone never proves a turn.
     experiences = observe.get("tool_experiences")
     if not isinstance(experiences, list) or not experiences:
         return False
     removed = len(experiences)
-    for prefix in ("", "revision_") if "revision_turn" in cycle else ("",):
+    prefixes = ("", "revision_") if "revision_turn" in cycle else ("",)
+    for prefix in prefixes:
         turn = cycle.get(prefix + "turn")
         cuts = cycle.get(prefix + "advisory_cuts", {})
         if (not isinstance(turn, dict) or turn.get("status") != "completed"
-                or turn.get("persona_id") != row["persona_id"] or not isinstance(cuts, dict)):
+                or turn.get("persona_id") != row["persona_id"] or not isinstance(cuts, dict)
+                or turn.get("tenant_id", row["tenant_id"]) != row["tenant_id"]):
             return False
         cut = cuts.get("tool_experiences", {"removed": 0})
         count = cut.get("removed") if isinstance(cut, dict) else None
@@ -84,10 +90,18 @@ def _experience_citations_bound(packet, index, case, row, extra):
         removed = min(removed, count)
     if not extra <= _shown_tool_experience_refs(observe, removed):
         return False
+    for item in experiences[:len(experiences) - removed]:
+        if (isinstance(item, dict) and isinstance(item.get("canonical_ref"), str)
+                and item["canonical_ref"] in extra and conflicts(item)):
+            return False
     # The legacy row retained the content-addressed id, not a separate digest.
     digest = case_files._digest({k: v for k, v in case.items() if k not in {"case_file_id", "digest"}})
     expected_type = CASE_FILE_DECISION_TYPE.get(decision["kind"])
-    return (case.get("digest") == digest and case.get("case_file_id") == row["case_file_id"] == "casefile-" + digest[:24]
+    scope = "proposal" if expected_type else "cycle"
+    return (case.get("digest") == digest
+            and case.get("case_file_id") == row["case_file_id"] == "casefile-" + digest[:24]
+            and decision.get("case_file_scope", scope) == scope
+            and decision.get("case_file_decision_type", expected_type) == expected_type
             and (not expected_type or case["subject"].get("decision_type") == expected_type))
 
 
