@@ -451,7 +451,7 @@ def _publish_later_price(host: Path) -> str:
     bundle_mod.BundleWriter(host, policies={source: policy}).write_bundle(
         policy=policy, run_id=later_price_run,
         items=spider.collect(dates=(reports_mod.DAY,), fetched_at=later_price_at),
-        started_at=later_price_at, finished_at=later_price_at, status="complete")
+        started_at=later_price_at, finished_at=later_price_at, status="complete", skip_unchanged=False)
     return later_price_run
 
 
