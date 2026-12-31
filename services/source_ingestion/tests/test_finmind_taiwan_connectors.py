@@ -131,6 +131,18 @@ def test_finmind_broker_daily_report_adapter_emits_tw_broker_top_records() -> No
     assert records[0].metadata["schema_hash"] == "tw_broker_top.v1"
 
 
+def test_finmind_broker_top_rows_reject_missing_and_stale_dates() -> None:
+    """Codex2 R1 Finding 5: adapter must never stamp caller trade_date onto dateless or stale rows."""
+    adapter = FinMindTaiwanBrokerDailyReportAdapter(max_rank=2)
+    dateless = [{"stock_id": "2330", "securities_trader": "甲", "buy": 1000, "sell": 0}]
+    assert adapter.top_rows_from_payload(dateless, symbol="2330", trade_date="2026-12-24") == ()
+    stale = [{"date": "2026-12-23", "stock_id": "2317", "securities_trader": "乙", "buy": 0, "sell": 1000}]
+    assert adapter.top_rows_from_payload(stale, symbol="2317", trade_date="2026-12-24") == ()
+    fresh = [{"date": "2026-12-24", "stock_id": "2330", "securities_trader": "甲", "buy": 1000, "sell": 0}]
+    rows = adapter.top_rows_from_payload(fresh, symbol="2330", trade_date="2026-12-24")
+    assert len(rows) == 1 and rows[0]["date"] == "2026-12-24" and rows[0]["symbol"] == "2330"
+
+
 def test_finmind_generic_dataset_adapter_emits_research_records_without_raw_token() -> None:
     adapter = FinMindTaiwanDatasetAdapter(secret_ref_id="env://FINMIND_API_TOKEN")
     records = adapter.records_from_data_payload(
@@ -628,3 +640,217 @@ def test_latest_published_broker_session_boundaries_and_metadata() -> None:
         latest_published_broker_session(datetime(2026, 11, 12, 11, 0))
     meta = FinMindTaiwanBrokerDailyReportAdapter().connector().metadata
     assert meta["update_cadence"] == "daily_after_close_18_00_taipei"
+
+
+def test_finmind_broker_top_rows_reject_suffix_alias_conflict_and_wrong_symbol() -> None:
+    """Codex2 R2 Finding 4: trailing date text, date/mdate conflict, wrong symbol, and mixed batches."""
+    adapter = FinMindTaiwanBrokerDailyReportAdapter(max_rank=2)
+    cases = [
+        [{"date": "2026-12-24wrong", "stock_id": "2330", "securities_trader": "甲", "buy": 1000, "sell": 0}],
+        [{"date": "2026-12-24", "mdate": "2026-12-23", "stock_id": "2330", "securities_trader": "甲", "buy": 1000, "sell": 0}],
+        [{"date": "2026-12-24", "stock_id": "2317", "securities_trader": "甲", "buy": 1000, "sell": 0}],
+        [
+            {"date": "2026-12-24", "stock_id": "2330", "securities_trader": "甲", "buy": 1000, "sell": 0},
+            {"date": "2026-12-24wrong", "stock_id": "2330", "securities_trader": "乙", "buy": 0, "sell": 500},
+        ],
+    ]
+    for payload in cases:
+        assert adapter.top_rows_from_payload(payload, symbol="2330", trade_date="2026-12-24") == (), payload
+
+
+@pytest.mark.parametrize("wrap", [lambda rows: rows, lambda rows: {"data": rows}, lambda rows: {"results": rows}])
+def test_non_object_row_refuses_the_whole_finmind_batch(wrap) -> None:
+    from services.source_ingestion.connectors import SourceEvidenceError
+    from services.source_ingestion.connectors.finmind_taiwan import _rows_from_payload
+
+    row = {"date": "2026-12-24", "stock_id": "2330"}
+    assert _rows_from_payload(wrap([row])) == (row,)
+    with pytest.raises(SourceEvidenceError, match="non-object"):
+        _rows_from_payload(wrap([row, None]))
+
+
+@pytest.mark.parametrize("body", [
+    b'{"status": 200, "data": [{"stock_id": "9999", "stock_id": "2330", "date": "2026-12-24"}]}',
+    b'{"status": 200, "data": [{"stock_id": "2330", "date": "2026-12-23", "date": "2026-12-24"}]}',
+    b'{"status": 500, "status": 200, "data": []}',
+])
+def test_r10_ordinary_broker_fetch_refuses_duplicate_json_keys(body) -> None:
+    fetcher = FinMindLiveFetcher()
+    fetcher.resolve_token = lambda: "token-0123456789"
+    fetcher._get_raw = lambda url, **kwargs: (body, {"http_status": 200})
+    with pytest.raises(FinMindFetchError, match="duplicate keys"):
+        fetcher.fetch_broker_report("2330", "2026-12-24")
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda rows: {"data": rows},
+    lambda rows: {"data": {"data": rows}},
+    lambda rows: {"data": {"results": rows}},
+    lambda rows: {"data": {"items": rows}},
+    lambda rows: {"results": rows},
+    lambda rows: {"items": rows},
+])
+@pytest.mark.parametrize("envelope,conflicting", [
+    ({"date": "2026-12-24", "stock_id": "2330"}, False),
+    ({"date": "2026-12-23"}, True),
+    ({"stock_id": "2331"}, True),
+])
+def test_broker_envelope_is_compared_with_rows_in_every_form(wrap, envelope, conflicting) -> None:
+    from services.source_ingestion.connectors.finmind_taiwan import broker_envelope_conflicts
+
+    rows = [{"date": "2026-12-24", "stock_id": "2330", "securities_trader_id": "1", "buy": 1, "sell": 0}]
+    assert broker_envelope_conflicts({**envelope, **wrap(rows)}) is conflicting
+
+
+@pytest.mark.parametrize("key", ["date", "mdate", "trade_date", "Date"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_r21_an_iso_datetime_is_one_date_under_every_name(key: str, nested: bool) -> None:
+    from services.source_ingestion.connectors import finmind_taiwan
+
+    adapter = finmind_taiwan.FinMindTaiwanBrokerDailyReportAdapter()
+    base = {"stock_id": "2330", "securities_trader": "A", "securities_trader_id": "1", "price": 1, "buy": 5, "sell": 0}
+    row = {**base, key: "2026-12-24T00:00:00Z", **({"raw_row": {"date": "2026-12-24"}} if nested else {})}
+    got = adapter.top_rows_from_payload({"data": [row]}, symbol="2330", trade_date="2026-12-24")
+    assert {r["date"] for r in got} == {"2026-12-24"}
+    clash = {**row, "raw_row": {"date": "2026-12-23"}}
+    assert adapter.top_rows_from_payload({"data": [clash]}, symbol="2330", trade_date="2026-12-24") == ()
+
+
+@pytest.mark.parametrize("day", ["2026-12-25", "2026-12-26", "2099-01-05"])
+def test_r22_broker_closed_or_unpublished_date_requests_and_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch, day: str,
+) -> None:
+    from services.source_ingestion.connectors.base import SourceEvidenceError
+
+    monkeypatch.setenv("FINMIND_API_TOKEN", "valid-token")
+    rows = [{**row, "date": day} for row in BROKER_DAILY_REPORT_PAYLOAD["data"]]
+    payload = {**BROKER_DAILY_REPORT_PAYLOAD, "data": rows}
+    with patch(_BROKER_TOKEN_PATH, side_effect=lambda *a, **k: _mock_http_response(payload)) as opened:
+        with pytest.raises(SourceEvidenceError, match="refused"):
+            _broker_refresh({"symbols": ["2330"], "run_date": day})
+    opened.assert_not_called()
+    adapter = FinMindTaiwanBrokerDailyReportAdapter()
+    for trade_date in (day, None):  # the request's date, or only the rows' own
+        with pytest.raises(FinMindFetchError, match="refused"):
+            adapter.records_from_daily_report_payload(payload, symbol="2330", trade_date=trade_date)
+
+
+def test_r22_broker_published_session_is_requested_and_written(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FINMIND_API_TOKEN", "valid-token")
+    rows = [{**row, "date": "2026-12-24"} for row in BROKER_DAILY_REPORT_PAYLOAD["data"]]
+    payload = {**BROKER_DAILY_REPORT_PAYLOAD, "data": rows}
+    with patch(_BROKER_TOKEN_PATH, side_effect=lambda *a, **k: _mock_http_response(payload)) as opened:
+        records = _broker_refresh({"symbols": ["2330"], "run_date": "2026-12-24"})
+    assert opened.call_count == 1
+    assert records and {r.source_id.split(":")[2] for r in records} == {"2026-12-24"}
+
+
+def test_r23_branch_detail_row_with_two_dates_is_refused() -> None:
+    from services.source_ingestion.connectors import SourceEvidenceError
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanBrokerDailyReportAdapter
+
+    row = {"date": "2026-12-24", "mdate": "2026-12-25", "stock_id": "2330", "securities_trader": "A",
+           "securities_trader_id": "1001", "buy": 1, "sell": 0}
+    adapter = FinMindTaiwanBrokerDailyReportAdapter()
+    with pytest.raises(SourceEvidenceError, match="also states dates"):
+        adapter.branch_detail_records_from_payload([row])
+    assert adapter.branch_detail_records_from_payload([{**row, "mdate": "2026-12-24"}])
+
+
+def _broker_job(request: dict, job: dict):
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    adapter = FinMindTaiwanBrokerDailyReportAdapter()
+    return execute_provider_owned_adapter(
+        connector=adapter.connector(),
+        fetch={**adapter.fetch_config(), "request": {"symbols": ["2330"], **request}},
+        trace_id="trace-r23",
+        job_parameters=job,
+    )
+
+
+@pytest.mark.parametrize("request_dates, job", [
+    ({"date": "2026-12-24"}, {"run_date": "2026-12-25"}),
+    ({"trade_date": "2026-12-24"}, {"run_date": "2026-12-25"}),
+    ({"date": "2026-12-25", "trade_date": "2026-12-24"}, {"run_date": "2026-12-24"}),
+    ({"run_date": "2026-12-23"}, {"run_date": "2026-12-24"}),  # the merge would hide this one
+    ({"date": "2026-12-23"}, {"date": "2026-12-24"}),
+    ({}, {"trade_date": "2026-12-24", "run_date": "2026-12-23"}),
+    ({"date": "not-a-date"}, {"run_date": "2026-12-24"}),
+])
+def test_r23_broker_conflicting_request_dates_make_no_request(
+    monkeypatch: pytest.MonkeyPatch, request_dates: dict, job: dict,
+) -> None:
+    from services.source_ingestion.connectors.base import SourceEvidenceError
+
+    monkeypatch.setenv("FINMIND_API_TOKEN", "valid-token")
+    rows = [{**row, "date": "2026-12-24"} for row in BROKER_DAILY_REPORT_PAYLOAD["data"]]
+    replay = {"symbol": "2330", "payload": {**BROKER_DAILY_REPORT_PAYLOAD, "data": rows}}
+    with patch(_BROKER_TOKEN_PATH) as opened:
+        for extra in ({}, replay):  # live fetch and replayed payload
+            with pytest.raises(SourceEvidenceError, match="request date"):
+                _broker_job({**request_dates, **extra}, job)
+    opened.assert_not_called()
+
+
+@pytest.mark.parametrize("request_dates, job", [
+    ({"date": "2026-12-24", "trade_date": "2026-12-24"}, {"run_date": "2026-12-24"}),
+    ({"trade_date": "2026-12-24"}, {}),
+    ({"date": "2026-12-24", "run_date": ""}, {}),
+    ({}, {"run_date": "2026-12-24"}),
+])
+def test_r23_broker_agreeing_or_single_request_date_fetches_once(
+    monkeypatch: pytest.MonkeyPatch, request_dates: dict, job: dict,
+) -> None:
+    monkeypatch.setenv("FINMIND_API_TOKEN", "valid-token")
+    rows = [{**row, "date": "2026-12-24"} for row in BROKER_DAILY_REPORT_PAYLOAD["data"]]
+    payload = {**BROKER_DAILY_REPORT_PAYLOAD, "data": rows}
+    with patch(_BROKER_TOKEN_PATH, side_effect=lambda *a, **k: _mock_http_response(payload)) as opened:
+        records = _broker_job(request_dates, job)
+    assert opened.call_count == 1
+    assert records and {r.source_id.split(":")[2] for r in records} == {"2026-12-24"}
+
+
+_R24_ROW = {"date": "2026-12-24", "stock_id": "2330", "securities_trader": "A", "securities_trader_id": "1001",
+            "buy": 1, "sell": 0}
+
+
+@pytest.mark.parametrize("payload", [
+    {"date": "2026-12-23", "data": [_R24_ROW]},
+    {"trade_date": "2026-12-23", "data": [_R24_ROW]},
+    {"data": {"date": "2026-12-23", "data": [_R24_ROW]}},
+    {"data": [_R24_ROW], "items": [{**_R24_ROW, "date": "2026-12-23"}]},
+    {"stock_id": "2317", "data": [_R24_ROW]},
+])
+def test_r24_branch_detail_judges_the_whole_envelope(payload) -> None:
+    from services.source_ingestion.connectors import SourceEvidenceError
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindTaiwanBrokerDailyReportAdapter
+
+    adapter = FinMindTaiwanBrokerDailyReportAdapter()
+    with pytest.raises(SourceEvidenceError):
+        adapter.branch_detail_records_from_payload(payload)
+    agreeing = {"date": "2026-12-24", "stock_id": "2330", "data": [_R24_ROW]}
+    assert len(adapter.branch_detail_records_from_payload(agreeing)) == 1
+
+
+@pytest.mark.parametrize("missing", ["date", "stock_id"])
+def test_r25_branch_packet_with_one_unattributable_row_is_refused_whole(missing) -> None:
+    from services.source_ingestion.connectors import finmind_taiwan as fm
+
+    good = {"stock_id": "2330", "date": "2026-06-08", "securities_trader": "甲", "buy": 1, "sell": 0}
+    bad = {k: v for k, v in good.items() if k != missing}
+    adapter = fm.FinMindTaiwanBrokerDailyReportAdapter()
+    with pytest.raises(fm.SourceEvidenceError):
+        adapter.branch_detail_records_from_payload([good, bad])
+
+
+@pytest.mark.parametrize("field", ["as_of_date", "event_time"])
+def test_r25_date_stated_above_the_rows_must_agree_with_them(field) -> None:
+    from services.source_ingestion.connectors import finmind_taiwan as fm
+
+    row = {"stock_id": "2330", "date": "2026-06-08", "securities_trader": "甲", "buy": 1, "sell": 0}
+    payload = {"status": 200, "msg": "success", "data": [row], "raw_row": {field: "2026-06-05"}}
+    adapter = fm.FinMindTaiwanBrokerDailyReportAdapter()
+    assert adapter.top_rows_from_payload(payload) == ()
+    with pytest.raises(fm.SourceEvidenceError):
+        adapter.branch_detail_records_from_payload(payload)

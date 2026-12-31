@@ -928,13 +928,10 @@ def broker_prelease_python() -> str:
     return """import json, os
 from datetime import datetime, timezone
 from pathlib import Path
+from services.source_ingestion.chip_publication_schedule import governed_chip_session_day as session_day
 from services.source_ingestion.connectors.finmind_taiwan import latest_published_broker_session
-from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
 from services.source_ingestion.finmind_broker_backfill import oldest_pending_broker_session, verify_whole_market_session
 
-def session_day(day):
-    evidence = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
-    return not evidence or day.isoformat() not in (evidence.get("holidays") or {})
 root = Path(os.environ.get("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT") or
             str(Path(os.environ.get("SOURCE_INGEST_DATA_DIR") or "/data/source-ingest") / "market_data_store"))
 latest = latest_published_broker_session(datetime.now(timezone.utc), is_session_day=session_day).isoformat()

@@ -1862,7 +1862,8 @@ def test_taifex_ssf_csv_with_bom_decodes_as_utf8_sig() -> None:
 def test_taifex_ssf_rows_need_a_unit_and_a_numeric_settlement() -> None:
     payload = _ssf_payload()
     payload["stockLists"] = {}
-    assert _tw_official.TaifexDerivativesChipAdapter().normalized_rows_from_payload(payload, dataset="taifex_ssf_contracts") == ()
+    with pytest.raises(SourceEvidenceError, match="stockLists"):
+        _tw_official.TaifexDerivativesChipAdapter().normalized_rows_from_payload(payload, dataset="taifex_ssf_contracts")
     payload = _ssf_payload()
     payload["DailyMarketReportFut"] = [
         {**row, "SettlementPrice": "NULL"} for row in payload["DailyMarketReportFut"]
@@ -1896,6 +1897,10 @@ def test_taifex_ssf_empty_scoped_snapshot_emits_dated_tombstone_record() -> None
     assert rows[0]["tombstone"] is True
     assert rows[0]["snapshot_scope_mode"] == "scoped"
     assert rows[0]["snapshot_scope"] == ["2317"]
+    assert rows[0]["snapshot_observed_underlyings"] == []
+    assert rows[0]["snapshot_empty_underlyings"] == ["2317"]
+    assert rows[0]["snapshot_record_count"] == 1
+    assert rows[0]["snapshot_market_date"] == "2026-11-06"
     assert rows[0]["date"] == "2026-11-06"
     records = adapter.records_from_payload(
         trimmed,
@@ -1906,6 +1911,94 @@ def test_taifex_ssf_empty_scoped_snapshot_emits_dated_tombstone_record() -> None
     assert len(records) == 1
     assert records[0].metadata["date"] == "2026-11-06"
     assert records[0].metadata["normalized_row"]["tombstone"] is True
+
+
+def test_taifex_ssf_completeness_fields_and_tombstone_requires_market_date() -> None:
+    adapter = _tw_official.TaifexDerivativesChipAdapter()
+    payload = _ssf_payload()
+    # Mixed coverage: 2330 has contracts, 9999 is legitimately empty.
+    mixed = adapter.normalized_rows_from_payload(payload, dataset="taifex_ssf_contracts", contracts=["2330", "9999"])
+    assert mixed
+    assert all(r["snapshot_scope"] == ["2330", "9999"] for r in mixed)
+    # Observed underlyings are derived (scope - empty); the contract mapping is stored as the proof of coverage.
+    assert not any("snapshot_observed_underlyings" in r for r in mixed)
+    assert all(r["snapshot_contract_underlyings"] == {x["contract"]: "2330" for x in mixed} for r in mixed)
+    assert {r["underlying_code"] for r in mixed} == {"2330"}
+    assert all(r["snapshot_empty_underlyings"] == ["9999"] for r in mixed)
+    assert all(r["snapshot_record_count"] == len(mixed) for r in mixed)
+    assert all(r["snapshot_market_date"] == "2026-11-06" for r in mixed)
+
+    # Full-scope tombstone without market date fails closed instead of falling back to trade_date/available_time/ingest_time.
+    bad_market = {
+        **payload,
+        "SingleStockFuturesMargining": [],
+        "SingleStockFuturesETFMargining": [],
+        "DailyMarketReportFut": [
+            {**r, "Date": ""} for r in payload["DailyMarketReportFut"]
+        ],
+    }
+    with pytest.raises(SourceEvidenceError, match="no single-stock futures regular-session row|missing authoritative market date|missing/invalid Date"):
+        adapter.normalized_rows_from_payload(
+            bad_market, dataset="taifex_ssf_contracts", contracts=["2317"],
+            trade_date="2026-11-06", available_time="2026-11-06T17:00:00Z",
+        )
+
+
+def test_taifex_ssf_rejects_join_field_and_html_failures_and_isolates_tombstone_date() -> None:
+    """Codex2 R1 Finding 2: missing stockLists entry, missing SettlementPrice, error HTML, and TX after-hours date."""
+    adapter = _tw_official.TaifexDerivativesChipAdapter(dataset="taifex_ssf_contracts", max_records=5000)
+
+    def _build_21() -> dict:
+        codes = [str(2000 + i) for i in range(21)]
+        p: dict = {
+            "SingleStockFuturesMargining": [], "SingleStockFuturesETFMargining": [],
+            "DailyMarketReportFut": [], "FinalSettlementPriceSSF": [], "stockLists": {},
+        }
+        for i, code in enumerate(codes):
+            fam = "A" + chr(ord("A") + i)
+            p["stockLists"][fam] = {"unit": 2000, "underlying_code": code}
+            p["SingleStockFuturesMargining"].append({
+                "Contract": fam + "F", "UnderlyingSecurityCode": code, "Date": "20261224",
+            })
+            for m in range(1, 6):
+                p["DailyMarketReportFut"].append({
+                    "Date": "20261224", "Contract": fam + "F", "ContractMonth(Week)": f"20270{m}",
+                    "TradingSession": "一般", "SettlementPrice": "123",
+                })
+        return p
+
+    codes_21 = [str(2000 + i) for i in range(21)]
+    p_no_au = _build_21()
+    del p_no_au["stockLists"]["AU"]
+    with pytest.raises(SourceEvidenceError, match="stockLists"):
+        adapter.normalized_rows_from_payload(p_no_au, dataset="taifex_ssf_contracts", contracts=codes_21)
+    p_no_sp = _build_21()
+    for row in p_no_sp["DailyMarketReportFut"][-5:]:
+        row.pop("SettlementPrice")
+    with pytest.raises(SourceEvidenceError, match="SettlementPrice"):
+        adapter.normalized_rows_from_payload(p_no_sp, dataset="taifex_ssf_contracts", contracts=codes_21)
+    p_html = _build_21()
+    p_html["stockLists"] = "<html><body>Error</body></html>"
+    with pytest.raises(SourceEvidenceError, match="stockLists"):
+        adapter.normalized_rows_from_payload(p_html, dataset="taifex_ssf_contracts", contracts=codes_21)
+    p_tomb = {
+        "SingleStockFuturesMargining": [],
+        "SingleStockFuturesETFMargining": [],
+        "FinalSettlementPriceSSF": [],
+        "stockLists": {"AA": {"unit": 2000, "underlying_code": "2330"}},
+        "DailyMarketReportFut": [
+            {"Date": "20261223", "Contract": "AAF", "ContractMonth(Week)": "202701", "TradingSession": "一般", "SettlementPrice": "123"},
+            {"Date": "20261224", "Contract": "TX", "ContractMonth(Week)": "202701", "TradingSession": "盤後", "SettlementPrice": "23000"},
+        ],
+    }
+    tomb, = adapter.normalized_rows_from_payload(p_tomb, dataset="taifex_ssf_contracts", contracts=["2330"])
+    assert tomb["tombstone"] is True and tomb["date"] == tomb["snapshot_market_date"] == "2026-12-23"
+    assert tomb["snapshot_empty_underlyings"] == ["2330"]
+    assert tomb["snapshot_contract_underlyings"] == {}
+    p_miss_mkt = _build_21()
+    p_miss_mkt["DailyMarketReportFut"] = [r for r in p_miss_mkt["DailyMarketReportFut"] if r["Contract"] != "AUF"]
+    with pytest.raises(SourceEvidenceError, match="2020"):
+        adapter.normalized_rows_from_payload(p_miss_mkt, dataset="taifex_ssf_contracts", contracts=codes_21)
 
 
 def test_taifex_ssf_rejects_a_non_mapping_payload() -> None:
@@ -2612,11 +2705,11 @@ def test_recorded_chip_profiles_dispatch_existing_adapters_and_store_raw_values(
     from datetime import datetime as _dt
     from services.source_ingestion.connectors import taiwan_official as tw
 
-    # One second before MI_MARGN publishes the 12/28 session: a second clock read could cross the boundary.
+    # One second before MI_MARGN starts rebuilding for 12/28: a second clock read could cross the boundary.
     class PinnedClock(_dt):
         @classmethod
         def now(cls, tz=None):
-            return _dt.fromisoformat('2026-12-29T05:39:59+08:00').astimezone(tz)
+            return _dt.fromisoformat('2026-12-29T05:23:15+08:00').astimezone(tz)
 
     monkeypatch.setattr(tw, 'datetime', PinnedClock)
     evidence = json.loads((Path(__file__).parents[3] / 'docs/deployment/evidence/REGIME-DATA-TW-CHIP-SCHEDULE-20261114/evidence.json').read_text())
@@ -3253,3 +3346,563 @@ def test_the_stored_two_digit_text_is_returned_and_the_newest_list_is_the_only_f
     codes = read_industry_classifications(tmp_path, as_of_trading_day="2026-12-20")
     assert codes[first] == "02" and codes["2330"] == "24"
     assert all(len(v) == 2 and v.isdigit() for v in codes.values())
+
+
+def _synthetic_ssf_payload(underlyings: Sequence[str], months: Sequence[str], *, trade_date: str = "20261224", include_contracts: bool = True) -> dict:
+    # Deterministic two-letter contract codes (AAF, ABF, ...) unique across >= 600 symbols.
+    def _code(idx: int) -> str:
+        return f"{chr(65 + idx // 26)}{chr(65 + idx % 26)}F"
+
+    margins, market, units = [], [], {}
+    for idx, underlying in enumerate(underlyings):
+        code = _code(idx)
+        units[code[:2]] = {"underlying_code": underlying, "unit": 2000, "is_etf": False}
+        if not include_contracts:
+            continue
+        margins.append({
+            "Date": trade_date,
+            "Contract": code,
+            "ContractName": f"SYN-{underlying}",
+            "UnderlyingSecurityCode": underlying,
+            "GroupLevel": "級距1",
+            "ClearingMarginRate": "10.00%",
+            "MaintenanceMarginRate": "10.35%",
+            "InitialMarginRate": "13.50%",
+        })
+        for month in months:
+            market.append({
+                "Date": trade_date,
+                "Contract": code,
+                "ContractMonth(Week)": month,
+                "TradingSession": "一般",
+                "SettlementPrice": str(100 + idx),
+                "Volume": "10",
+                "OpenInterest": "5",
+            })
+    return {
+        "SingleStockFuturesMargining": margins,
+        "SingleStockFuturesETFMargining": [],
+        "DailyMarketReportFut": market if market else [{
+            "Date": trade_date,
+            "Contract": _code(0),
+            "ContractMonth(Week)": months[0],
+            "TradingSession": "一般",
+            "SettlementPrice": "100",
+            "Volume": "1",
+            "OpenInterest": "1",
+        }],
+        "FinalSettlementPriceSSF": [],
+        "stockLists": units,
+    }
+
+
+def test_taifex_ssf_defaults_to_full_cap_and_refuses_silent_truncation() -> None:
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    underlyings_21 = [f"{2300 + i}" for i in range(21)]
+    months_5 = ["202701", "202702", "202703", "202704", "202705"]
+    payload_105 = _synthetic_ssf_payload(underlyings_21, months_5)
+
+    default_adapter = _tw_official.TaifexDerivativesChipAdapter(
+        dataset="taifex_ssf_contracts",
+        contracts=tuple(underlyings_21),
+    )
+    assert default_adapter.max_records == _tw_official.TAIFEX_SSF_MAX_RECORDS == 5000
+    assert default_adapter.fetch_config()["max_records"] == 5000
+    assert default_adapter.fetch_config()["adapter_config"]["max_records"] == 5000
+    # Non-SSF default remains 100.
+    assert _tw_official.TaifexDerivativesChipAdapter(dataset="taifex_futures_chip").max_records == 100
+
+    # 21 * 5 = 105 qualifying rows succeed through provider-owned adapter with full 21-symbol scope.
+    fetch_cfg = {**default_adapter.fetch_config(), "request": {"dataset": "taifex_ssf_contracts", "contracts": underlyings_21, "payload": payload_105}}
+    records = execute_provider_owned_adapter(connector=default_adapter.connector(), fetch=fetch_cfg, trace_id="ssf-105")
+    assert len(records) == 105
+    assert {r.metadata["underlying_code"] for r in records} == set(underlyings_21)
+    assert records[0].metadata["normalized_row"]["snapshot_scope_mode"] == "scoped"
+    assert records[0].metadata["normalized_row"]["snapshot_scope"] == sorted(underlyings_21)
+
+    # Explicit max_records=100 on 105 rows must fail closed instead of silently truncating to 20 symbols.
+    with pytest.raises(SourceEvidenceError, match="refusing to truncate"):
+        _tw_official.taifex_ssf_normalized_rows(payload_105, underlying_codes=underlyings_21, max_records=100)
+    capped_adapter = _tw_official.TaifexDerivativesChipAdapter(
+        dataset="taifex_ssf_contracts",
+        contracts=tuple(underlyings_21),
+        max_records=100,
+    )
+    with pytest.raises(SourceEvidenceError, match="refusing to truncate"):
+        capped_adapter.records_from_payload(payload_105, dataset="taifex_ssf_contracts", contracts=underlyings_21)
+
+    # Control: 20 * 5 = 100 rows succeed with max_records=100.
+    underlyings_20 = [f"{2300 + i}" for i in range(20)]
+    payload_100 = _synthetic_ssf_payload(underlyings_20, months_5)
+    rows_100 = _tw_official.taifex_ssf_normalized_rows(payload_100, underlying_codes=underlyings_20, max_records=100)
+    assert len(rows_100) == 100
+    assert {r["underlying_code"] for r in rows_100} == set(underlyings_20)
+
+    # Legitimate no-contract tombstone across 2 underlyings preserves full scoped list.
+    tomb_payload = _synthetic_ssf_payload(["2330", "2317"], ["202701"], include_contracts=False)
+    tomb_rows = default_adapter.normalized_rows_from_payload(tomb_payload, dataset="taifex_ssf_contracts", contracts=["2330", "2317"])
+    assert len(tomb_rows) == 1
+    assert tomb_rows[0]["tombstone"] is True
+    assert tomb_rows[0]["underlying_code"] == ""
+    assert tomb_rows[0]["snapshot_scope_mode"] == "scoped"
+    assert tomb_rows[0]["snapshot_scope"] == ["2317", "2330"]
+
+
+def test_taifex_ssf_r2_missing_underlying_incomplete_contracts_and_error_bodies(monkeypatch) -> None:
+    """Codex2 R2 Finding 1: missing UnderlyingSecurityCode, partial multi-contract underlying, and HTML/JSON error objects."""
+    adapter = _tw_official.TaifexDerivativesChipAdapter(dataset="taifex_ssf_contracts", max_records=5000)
+    codes_21 = [f"{2000 + i}" for i in range(21)]
+    payload = _synthetic_ssf_payload(codes_21, ["202701", "202702", "202703", "202704", "202705"])
+    del payload["SingleStockFuturesMargining"][-1]["UnderlyingSecurityCode"]
+    with pytest.raises(SourceEvidenceError, match="UnderlyingSecurityCode"):
+        adapter.normalized_rows_from_payload(payload, dataset="taifex_ssf_contracts", contracts=codes_21)
+
+    two_ct = {
+        "SingleStockFuturesMargining": [
+            {"Contract": "CDF", "UnderlyingSecurityCode": "2330", "Date": "20261224"},
+            {"Contract": "QFF", "UnderlyingSecurityCode": "2330", "Date": "20261224"},
+        ],
+        "SingleStockFuturesETFMargining": [],
+        "FinalSettlementPriceSSF": [],
+        "DailyMarketReportFut": [
+            {"Date": "20261224", "Contract": "CDF", "ContractMonth(Week)": "202701", "TradingSession": "一般", "SettlementPrice": "1000"},
+        ],
+        "stockLists": {
+            "CD": {"unit": 2000, "underlying_code": "2330"},
+            "QF": {"unit": 100, "underlying_code": "2330"},
+        },
+    }
+    with pytest.raises(SourceEvidenceError, match="QFF"):
+        adapter.normalized_rows_from_payload(two_ct, dataset="taifex_ssf_contracts", contracts=["2330"])
+
+    # Real 5-endpoint reader rejects HTML error page or JSON error object on SingleStockFuturesMargining.
+    valid_tables = {
+        "SingleStockFuturesETFMargining": b"[]",
+        "FinalSettlementPriceSSF": b"[]",
+        "DailyMarketReportFut": (
+            '[{"Date":"20261224","Contract":"QFF","ContractMonth(Week)":"202701",'
+            '"Open":"1","High":"1","Low":"1","Last":"1","Volume":"1","SettlementPrice":"1","OpenInterest":"1","TradingSession":"一般"}]'
+        ).encode("utf-8"),
+        "stockLists": (_SSF_FIXTURES / "stockLists.html").read_bytes(),
+    }
+    for bad_margin in (b"<html><body>503 Service Unavailable</body></html>", b'{"error":"rate_limited"}'):
+        def _fake_fetch(request, *, caller, timeout_seconds, max_bytes, parse, _bad=bad_margin):
+            name = request.full_url.rsplit("/", 1)[-1]
+            return parse(_bad if name == "SingleStockFuturesMargining" else valid_tables[name])
+
+        monkeypatch.setattr(_tw_official, "_fetch_official", _fake_fetch)
+        with pytest.raises(_tw_official.OfficialBodyNotParseable):
+            adapter.fetch_payload("taifex_ssf_contracts")
+
+    # Valid empty JSON array and header-only CSV still parse cleanly for legitimate tombstones.
+    for empty_margin in (b"[]", b"Date,Contract,UnderlyingSecurityCode\n"):
+        def _fake_empty(request, *, caller, timeout_seconds, max_bytes, parse, _m=empty_margin):
+            name = request.full_url.rsplit("/", 1)[-1]
+            return parse(_m if name == "SingleStockFuturesMargining" else valid_tables[name])
+
+        monkeypatch.setattr(_tw_official, "_fetch_official", _fake_empty)
+        fetched = adapter.fetch_payload("taifex_ssf_contracts")
+        assert fetched["SingleStockFuturesMargining"] == ()
+        tomb, = adapter.normalized_rows_from_payload(fetched, dataset="taifex_ssf_contracts", contracts=["2330"])
+        assert tomb["tombstone"] is True and tomb["date"] == "2026-12-24"
+
+
+def test_taifex_ssf_r3_row_identity_missing_table_and_tombstone_guards() -> None:
+    """Codex2 R3 Finding 1: reject missing Contract on rows 0,5,10,15,20, deleted margin table, and Contract='?'."""
+    adapter = _tw_official.TaifexDerivativesChipAdapter(dataset="taifex_ssf_contracts", max_records=5000)
+    codes_21 = [f"{2000 + i}" for i in range(21)]
+    months_5 = ["202701", "202702", "202703", "202704", "202705"]
+
+    # Removing Contract from rows 0, 5, 10, 15, 20 leaves 100/105 rows; must fail closed instead of accepting 100.
+    p_dropped = _synthetic_ssf_payload(codes_21, months_5)
+    for idx in (0, 5, 10, 15, 20):
+        del p_dropped["DailyMarketReportFut"][idx]["Contract"]
+    with pytest.raises(SourceEvidenceError, match="DailyMarketReportFut row missing/invalid Contract"):
+        adapter.normalized_rows_from_payload(p_dropped, dataset="taifex_ssf_contracts", contracts=codes_21)
+
+    # Deleting SingleStockFuturesMargining (absent or None) must raise instead of synthesizing a tombstone.
+    p_no_margin = _synthetic_ssf_payload(["2330"], months_5)
+    del p_no_margin["SingleStockFuturesMargining"]
+    with pytest.raises(SourceEvidenceError, match="SingleStockFuturesMargining"):
+        adapter.normalized_rows_from_payload(p_no_margin, dataset="taifex_ssf_contracts", contracts=["2330"])
+    p_none_margin = _synthetic_ssf_payload(["2330"], months_5)
+    p_none_margin["SingleStockFuturesMargining"] = None
+    with pytest.raises(SourceEvidenceError, match="SingleStockFuturesMargining"):
+        adapter.normalized_rows_from_payload(p_none_margin, dataset="taifex_ssf_contracts", contracts=["2330"])
+
+    # Contract="?" in margin or market table must fail closed instead of synthesizing a tombstone.
+    p_bad_margin_code = _synthetic_ssf_payload(["2330"], months_5)
+    p_bad_margin_code["SingleStockFuturesMargining"][0]["Contract"] = "?"
+    with pytest.raises(SourceEvidenceError, match="missing/invalid Contract"):
+        adapter.normalized_rows_from_payload(p_bad_margin_code, dataset="taifex_ssf_contracts", contracts=["2330"])
+    p_bad_mkt_code = _synthetic_ssf_payload(["2330"], months_5)
+    p_bad_mkt_code["DailyMarketReportFut"][0]["Contract"] = "?"
+    with pytest.raises(SourceEvidenceError, match="missing/invalid Contract"):
+        adapter.normalized_rows_from_payload(p_bad_mkt_code, dataset="taifex_ssf_contracts", contracts=["2330"])
+
+    # Duplicate regular-session SSF row (code, month) fails closed.
+    p_dup = _synthetic_ssf_payload(["2330"], ["202701"])
+    p_dup["DailyMarketReportFut"].append(dict(p_dup["DailyMarketReportFut"][0]))
+    with pytest.raises(SourceEvidenceError, match="duplicate"):
+        adapter.normalized_rows_from_payload(p_dup, dataset="taifex_ssf_contracts", contracts=["2330"])
+
+    # Missing ETF margin table fails closed on tombstone / empty scope / ETF units.
+    p_no_etf_tomb = _synthetic_ssf_payload(["2330"], ["202701"])
+    p_no_etf_tomb["SingleStockFuturesMargining"] = []
+    del p_no_etf_tomb["SingleStockFuturesETFMargining"]
+    with pytest.raises(SourceEvidenceError, match="SingleStockFuturesETFMargining"):
+        adapter.normalized_rows_from_payload(p_no_etf_tomb, dataset="taifex_ssf_contracts", contracts=["2330"])
+
+    # Valid empty margin tables with non-SSF/spread/after-hours rows still emit a valid tombstone.
+    p_valid_tomb = _synthetic_ssf_payload(["2330"], ["202701"])
+    p_valid_tomb["SingleStockFuturesMargining"] = []
+    p_valid_tomb["SingleStockFuturesETFMargining"] = []
+    p_valid_tomb["DailyMarketReportFut"].extend([
+        {"Date": "20261224", "Contract": "TX", "ContractMonth(Week)": "202701", "TradingSession": "一般", "SettlementPrice": "23000"},
+        {"Date": "20261224", "Contract": "AAF", "ContractMonth(Week)": "202701/202702", "TradingSession": "一般", "SettlementPrice": "1"},
+        {"Date": "20261224", "Contract": "AAF", "ContractMonth(Week)": "202701", "TradingSession": "盤後", "SettlementPrice": "100"},
+    ])
+    tomb, = adapter.normalized_rows_from_payload(p_valid_tomb, dataset="taifex_ssf_contracts", contracts=["2330"])
+    assert tomb["tombstone"] is True and tomb["date"] == "2026-12-24"
+
+
+@pytest.mark.parametrize("table", ["SingleStockFuturesMargining", "SingleStockFuturesETFMargining"])
+@pytest.mark.parametrize("margin_date", ["20261223", "20261228"])
+def test_ssf_margin_date_must_match_the_market_date(table: str, margin_date: str) -> None:
+    from services.source_ingestion.connectors.taiwan_official import taifex_ssf_normalized_rows
+
+    payload = {
+        "SingleStockFuturesMargining": [{"Contract": "CAF", "UnderlyingSecurityCode": "1303", "Date": "20261224"}],
+        "SingleStockFuturesETFMargining": [{"Contract": "NYF", "UnderlyingSecurityCode": "0050", "Date": "20261224"}],
+        "DailyMarketReportFut": [{"Date": "20261224", "Contract": code, "ContractMonth(Week)": "202701",
+                                  "TradingSession": "一般", "SettlementPrice": "10"} for code in ("CAF", "NYF")],
+        "stockLists": {"CA": {"unit": 2000, "underlying_code": "1303"},
+                       "NY": {"unit": 10000, "underlying_code": "0050", "is_etf": True}},
+    }
+    assert len(taifex_ssf_normalized_rows(payload)) == 2
+    payload[table] = [{**payload[table][0], "Date": margin_date}]
+    with pytest.raises(SourceEvidenceError, match="margin table dates"):
+        taifex_ssf_normalized_rows(payload)
+
+
+def _two_contract_ssf_payload() -> dict:
+    return {
+        "SingleStockFuturesMargining": [{"Contract": "CAF", "UnderlyingSecurityCode": "1303", "Date": "20261224"}],
+        "SingleStockFuturesETFMargining": [{"Contract": "NYF", "UnderlyingSecurityCode": "0050", "Date": "20261224"}],
+        "DailyMarketReportFut": [{"Date": "20261224", "Contract": code, "ContractMonth(Week)": "202701",
+                                  "TradingSession": "一般", "SettlementPrice": "10"} for code in ("CAF", "NYF")],
+        "stockLists": {"CA": {"unit": 2000, "underlying_code": "1303"},
+                       "NY": {"unit": 10000, "underlying_code": "0050", "is_etf": True}},
+    }
+
+
+@pytest.mark.parametrize("table", ["SingleStockFuturesMargining", "SingleStockFuturesETFMargining",
+                                   "DailyMarketReportFut"])
+def test_ssf_every_date_alias_of_every_row_must_agree(table: str) -> None:
+    from services.source_ingestion.connectors.taiwan_official import taifex_ssf_normalized_rows
+
+    payload = _two_contract_ssf_payload()
+    payload[table][-1]["PublicationDate"] = "20261223"
+    with pytest.raises(SourceEvidenceError, match="conflicting raw date"):
+        taifex_ssf_normalized_rows(payload)
+
+
+@pytest.mark.parametrize("table", ["SingleStockFuturesMargining", "SingleStockFuturesETFMargining"])
+def test_ssf_margin_rows_of_one_contract_must_not_conflict(table: str) -> None:
+    from services.source_ingestion.connectors.taiwan_official import taifex_ssf_normalized_rows
+
+    payload = _two_contract_ssf_payload()
+    payload[table].insert(0, {**payload[table][0], "Date": "20261223"})
+    with pytest.raises(SourceEvidenceError, match="conflicting margin rows"):
+        taifex_ssf_normalized_rows(payload)
+
+
+def test_ssf_margin_chinese_column_names_work_end_to_end() -> None:
+    from services.source_ingestion.connectors.taiwan_official import taifex_ssf_normalized_rows
+
+    payload = _two_contract_ssf_payload()
+    for table in ("SingleStockFuturesMargining", "SingleStockFuturesETFMargining"):
+        row = payload[table][0]
+        payload[table] = f"契約代號,標的證券代號,日期\n{row['Contract']},{row['UnderlyingSecurityCode']},20261224\n"
+    rows = taifex_ssf_normalized_rows(payload)
+    assert [(r["contract"], r["date"], r["margin_date"]) for r in rows] == [
+        ("CAF", "2026-12-24", "2026-12-24"), ("NYF", "2026-12-24", "2026-12-24")]
+
+
+@pytest.mark.parametrize("dataset,venue", [("tw_margin_short_balance", "TWSE"), ("tw_margin_short_balance", "TPEx"),
+                                           ("tw_institutional_flow", "TPEx")])
+def test_malformed_official_rows_are_refused_not_dropped(dataset: str, venue: str) -> None:
+    adapter = _tw_official.TaiwanOfficialMarketDatasetAdapter()
+    good = {"股票代號": "2330", "Date": "20261224"}
+    for payload in ([good, None], {"data": [good, "x"]}, {"fields": ["股票代號", "Date"], "data": [["2330"]]},
+                    "股票代號,Date\n2330,20261224\n2317\n"):
+        with pytest.raises(SourceEvidenceError):
+            adapter.records_from_payload(dataset, venue, payload)
+    assert adapter.records_from_payload(dataset, venue, []) == ()
+
+
+@pytest.mark.parametrize("table,extra", [
+    ("SingleStockFuturesMargining", {"契約代號": "BBF"}),
+    ("SingleStockFuturesMargining", {"標的證券代號": "9999"}),
+    ("DailyMarketReportFut", {"契約代號": "BBF"}),
+    ("DailyMarketReportFut", {"結算價": "1"}),
+])
+def test_taifex_ssf_conflicting_column_aliases_are_refused(table: str, extra: dict) -> None:
+    payload = _synthetic_ssf_payload(["2300"], ["202701"])
+    payload[table] = [{**payload[table][0], **extra}]
+    adapter = _tw_official.TaifexDerivativesChipAdapter(dataset="taifex_ssf_contracts", max_records=5000)
+    with pytest.raises(SourceEvidenceError, match="conflicting"):
+        adapter.normalized_rows_from_payload(payload, dataset="taifex_ssf_contracts", contracts=["2300"])
+
+
+@pytest.mark.parametrize("underlyings,contracts,rows", [(76, True, 380), (2, False, 1)])
+def test_taifex_ssf_snapshot_is_stored_in_the_keyed_partition(tmp_path, monkeypatch, underlyings, contracts, rows) -> None:
+    """The whole snapshot, and a legitimately empty one, must fit and persist in the keyed-only store."""
+    from types import SimpleNamespace
+
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    monkeypatch.setenv("PANTHEON_KEYED_DATASETS_WRITE", "keyed_only")
+    scope = [str(2300 + i) for i in range(underlyings)]
+    payload = _synthetic_ssf_payload(scope, [f"20270{m}" for m in range(1, 6)], include_contracts=contracts)
+    if not contracts:
+        payload["stockLists"] = {"ZZ": {"underlying_code": "9999", "unit": 2000, "is_etf": False}}
+        payload["DailyMarketReportFut"][0]["Contract"] = "ZZF"
+    adapter = _tw_official.TaifexDerivativesChipAdapter(
+        connector_id="tw-taifex-futures-options-chip", dataset="taifex_ssf_contracts", contracts=tuple(scope))
+    records = execute_provider_owned_adapter(
+        connector=adapter.connector(),
+        fetch={**adapter.fetch_config(),
+               "request": {"dataset": "taifex_ssf_contracts", "contracts": scope, "payload": payload}},
+        trace_id="keyed", job_parameters={"dataset": "taifex_ssf_contracts", "contracts": scope, "run_date": "2026-12-24"},
+    )
+    writer = MarketDataStorageWriter(tmp_path)
+    manifest = writer.write_run(
+        result=SimpleNamespace(records=records, run=SimpleNamespace(ingest_run_id="run-1")),
+        connector=adapter.connector())
+    assert "keyed_rejections" not in manifest.to_dict() and writer.keyed_counters["rejected_no_key"] == 0
+    stored = keyed_dataset_store(tmp_path, "taifex_ssf_contracts").read_manifest("2026-12-24")
+    assert stored["row_count"] == rows and stored["bytes"] < 100_000, stored
+
+
+def test_r7_ssf_alias_conflict_ignores_column_case() -> None:
+    from services.source_ingestion.connectors import taiwan_official
+
+    with pytest.raises(SourceEvidenceError, match="conflicting Contract"):
+        taiwan_official._refuse_conflicting_aliases(
+            "DailyMarketReportFut", {"Contract": "AAF", "contract": "ZZF"}, taiwan_official._TAIFEX_SSF_COLUMN_ALIASES)
+
+
+def test_ssf_market_underlying_contradiction_is_refused_before_storage():
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    call = ssf_call(21, 5000)
+    for row in call["fetch"]["request"]["payload"]["DailyMarketReportFut"][50:55]:
+        row["UnderlyingSecurityCode"] = "9999"
+    with pytest.raises(SourceEvidenceError, match="contradicts"):
+        execute_provider_owned_adapter(**call)
+
+
+@pytest.mark.parametrize("form", ["rows", "json_text", "bytes"])
+@pytest.mark.parametrize("nested,accepted", [("20261223", True), ("20261222", False)])
+def test_ssf_every_table_form_checks_the_nested_raw_row(form, nested, accepted):
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    call = ssf_call(21, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    payload["SingleStockFuturesMargining"][0]["raw_row"] = {"Date": nested}
+    text = json.dumps(payload["SingleStockFuturesMargining"])
+    if form != "rows":
+        payload["SingleStockFuturesMargining"] = text if form == "json_text" else text.encode("utf-8")
+    if accepted:
+        assert len(execute_provider_owned_adapter(**call)) == 105
+    else:
+        with pytest.raises(SourceEvidenceError, match="raw_row"):
+            execute_provider_owned_adapter(**call)
+
+
+@pytest.mark.parametrize("old,new", [("Date", "TradingDate"), ("Contract", "contract")])
+def test_ssf_accepted_market_column_spellings_are_accepted_on_readback(old, new):
+    from services.source_ingestion.chip_publication_schedule import _ssf_raw_rows_error
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+    from services.source_ingestion.tests.test_provider_adapter_chip_session_and_bounds import ssf_call
+
+    call = ssf_call(1, 5000)
+    payload = call["fetch"]["request"]["payload"]
+    payload["DailyMarketReportFut"] = [
+        {new if key == old else key: value for key, value in row.items()} for row in payload["DailyMarketReportFut"]
+    ]
+    for record in execute_provider_owned_adapter(**call):
+        assert _ssf_raw_rows_error(record.metadata["normalized_row"], record.metadata, "2026-12-23") is None
+
+
+def _r10_fetch(connector_id: str, payload: list):
+    from services.source_ingestion.persona_source_reconciler import SourceProvisioningReconciler, chip_profile_provider
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    provider = chip_profile_provider(connector_id)
+    fetch = SourceProvisioningReconciler._fetch_for_requirement(
+        None, dict(provider.fetch_config()), connector_id=connector_id, requirement=None)
+    fetch["request"] = {**fetch["request"], "payload": payload}
+    return execute_provider_owned_adapter(
+        connector=provider.connector(), fetch=fetch, trace_id="r10", job_parameters={})
+
+
+_R10_OUTER = {"Code": "6488", "Date": "1151224"}
+
+
+@pytest.mark.parametrize("outer,inner", [
+    ({"Date": "1151223"}, {}), ({}, {"Date": "1151223"}), ({}, {"Code": "6489"}), ({}, {"symbol": "6489"}),
+    ({"Date": "1151223"}, {"Code": "6489"}), ({}, {"\u65e5\u671f": "1151223"}),
+])
+def test_r10_institutional_row_and_nested_raw_row_must_agree(outer, inner) -> None:
+    row = {**_R10_OUTER, **outer, "raw_row": {**_R10_OUTER, **inner}}
+    with pytest.raises(SourceEvidenceError, match="conflict|different dates"):
+        _r10_fetch("tw-official-tpex-institutional-flow", [row])
+
+
+@pytest.mark.parametrize("row", [
+    dict(_R10_OUTER), {**_R10_OUTER, "raw_row": {"Code": "6488", "Date": "20261224"}},
+    {"Code": "6488", "raw_row": dict(_R10_OUTER)},
+])
+def test_r10_institutional_agreeing_rows_are_stored_under_one_date(row) -> None:
+    records = _r10_fetch("tw-official-tpex-institutional-flow", [row])
+    assert [r.metadata["date"] for r in records] == ["2026-12-24"]
+
+
+_R10_TX = {"Date": "20261224", "Contract": "TX", "ContractMonth(Week)": "202701", "TradingSession": "\u4e00\u822c",
+           "Open": "1", "High": "1", "Low": "1", "Last": "1", "Volume": "1", "SettlementPrice": "1",
+           "OpenInterest": "1"}
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("connector_id", ["tw-taifex-tx-daily", "tw-taifex-institutional-positions"])
+def test_r10_single_session_taifex_response_cannot_mix_days(connector_id, mixed) -> None:
+    other = "20261223" if mixed else "20261224"
+    if connector_id == "tw-taifex-tx-daily":
+        rows = [_R10_TX, {**_R10_TX, "Date": other, "ContractMonth(Week)": "202702"}]
+    else:
+        fixture = Path(__file__).parent / "fixtures/taifex_openapi_forms/institutional_json_derived.json"
+        row = json.loads(fixture.read_text(encoding="utf-8-sig"))[0]
+        key = "\u65e5\u671f" if "\u65e5\u671f" in row else "Date"
+        rows = [{**row, key: "20261224"}, {**row, key: other}]
+    if mixed:
+        with pytest.raises(SourceEvidenceError, match="mixes session dates"):
+            _r10_fetch(connector_id, rows)
+    else:
+        assert {r.metadata["date"] for r in _r10_fetch(connector_id, rows)} == {"2026-12-24"}
+
+
+@pytest.mark.parametrize("extra", [
+    {"results": [{"Code": "2317", "Date": "1151223"}]},
+    {"items": [{"Code": "2317", "Date": "1151223"}]},
+    {"raw_row": {"Date": "20261223"}},
+])
+def test_response_envelope_never_drops_a_second_container(extra):
+    from services.source_ingestion.connectors import taiwan_official as to
+
+    data = [{"Code": "2330", "Date": "1151224"}]
+    assert len(to._rows_from_payload({"data": data, "results": []})) == 1
+    assert len(to._rows_from_payload({"data": [], "results": data})) == 1
+    with pytest.raises(to.SourceEvidenceError, match="ambiguous containers"):
+        to._rows_from_payload({"data": data, **extra})
+    with pytest.raises(to.SourceEvidenceError, match="ambiguous containers"):
+        to._tx_daily_source_rows({"DailyMarketReportFut": [], **extra})
+    with pytest.raises(to.SourceEvidenceError, match="ambiguous containers"):
+        to.taifex_ssf_normalized_rows({"DailyMarketReportFut": [], **extra})
+
+
+_R16_OTHER_ROWS = [{"Date": "20261223"}]
+
+
+@pytest.mark.parametrize("row", [
+    {"Date": "20261224", "data": _R16_OTHER_ROWS},
+    {"Date": "20261224", "results": _R16_OTHER_ROWS},
+    {"Date": "20261224", "raw_row": {"items": _R16_OTHER_ROWS}},
+    {"Date": "20261224", "raw_row": _R16_OTHER_ROWS},
+    {"Date": "20261224", "raw_row": {"Date": False}},
+    {"Date": False, "raw_row": {"Date": "20261224"}},
+])
+def test_r16_a_row_never_drops_nested_rows_or_a_stated_false_date(row: dict) -> None:
+    from services.source_ingestion.connectors import taiwan_official as official
+
+    with pytest.raises(SourceEvidenceError):
+        official._rows_from_payload([row])
+    with pytest.raises(SourceEvidenceError):
+        official._taifex_text_rows(json.dumps([row]))
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+@pytest.mark.parametrize("cid,dataset,row", [
+    ("tw-official-tpex-institutional-flow", "tw_institutional_flow", {"SecuritiesCompanyCode": "6488"}),
+    ("tw-taifex-put-call", "taifex_options_chip", {"PutVolume": "1", "CallVolume": "1"}),
+    ("tw-taifex-institutional-positions", "taifex_futures_chip", {"Contract": "TX"}),
+])
+def test_r16_header_date_is_judged_for_text_and_mapping_bodies(cid: str, dataset: str, row: dict, as_text: bool) -> None:
+    from services.source_ingestion.persona_source_reconciler import chip_profile_provider
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    provider = chip_profile_provider(cid)
+    body = {"Date": "1151223", "data": [{**row, "Date": "1151224"}]}
+    fetch = {**provider.fetch_config(), "request": {
+        "dataset": dataset, "payload": json.dumps(body) if as_text else body}}
+    with pytest.raises(SourceEvidenceError, match="contradicts|conflicting|different|mixed"):
+        execute_provider_owned_adapter(connector=provider.connector(), fetch=fetch, trace_id="r16", job_parameters={})
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+@pytest.mark.parametrize("dataset", [
+    "tw_margin_short_balance", "tw_institutional_flow", "tw_securities_lending", "tw_day_trading",
+])
+def test_r17_official_header_date_is_judged_for_text_and_mapping_bodies(dataset: str, as_text: bool) -> None:
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    provider = TaiwanOfficialMarketDatasetAdapter()
+    body = {"date": "20261224", "data": [{"Code": "2330", "Date": "20261223"}]}
+    fetch = {**provider.fetch_config(), "request": {
+        "dataset": dataset, "venues": ["TPEx"], "payload": json.dumps(body) if as_text else body}}
+    with pytest.raises(SourceEvidenceError, match="contradicts|conflicting"):
+        execute_provider_owned_adapter(connector=provider.connector(), fetch=fetch, trace_id="r17", job_parameters={})
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_r17_tdcc_header_date_is_judged_for_text_and_mapping_bodies(as_text: bool) -> None:
+    from services.source_ingestion.connectors.taiwan_official import TdccShareholdingDistributionAdapter
+
+    body = {"date": "20261223", "data": [{"資料日期": "20261224", "證券代號": "2330", "持股分級": "1"}]}
+    with pytest.raises(SourceEvidenceError, match="contradicts"):
+        TdccShareholdingDistributionAdapter().records_from_payload(json.dumps(body) if as_text else body)
+
+
+@pytest.mark.parametrize("header,accepted", [
+    ({}, True),
+    ({"as_of_date": "2026-12-24"}, True),
+    ({"as_of_date": "2026-12-23"}, False),
+    ({"price_date": "2026-12-23"}, False),
+    ({"event_time": "2026-12-23T00:00:00Z"}, False),
+])
+def test_r22_tdcc_undated_rows_answer_to_the_whole_header(header, accepted) -> None:
+    from services.source_ingestion.connectors import SourceEvidenceError
+    from services.source_ingestion.connectors.taiwan_official import TdccShareholdingDistributionAdapter
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+
+    payload = {"Date": "20261224", **header, "data": [{"證券代號": "2330", "持股分級": 1}]}
+
+    def run():
+        return execute_provider_owned_adapter(
+            connector=TdccShareholdingDistributionAdapter().connector(),
+            fetch={"adapter": "TdccShareholdingDistributionAdapter.records_from_payload",
+                   "request": {"payload": payload}},
+            trace_id="r22",
+        )
+
+    if accepted:
+        assert [r.metadata["date"] for r in run()] == ["2026-12-24"]
+    else:
+        with pytest.raises(SourceEvidenceError, match="conflict"):
+            run()
