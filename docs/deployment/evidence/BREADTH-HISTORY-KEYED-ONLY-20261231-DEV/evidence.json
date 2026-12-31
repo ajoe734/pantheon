@@ -58,6 +58,18 @@
       "delete_share": 0.5618683419830648,
       "deleted_partitions": 0
     },
+    "after": {
+      "command": "python -m pytest -q -rs services/source_ingestion/tests/test_datasets_keyed_write.py services/source_ingestion/tests/test_retention.py",
+      "exit": 0,
+      "result": "116 passed, 1 skipped, 1 warning in 775.99s. Includes both previously failing tests and the 20% refusal, override and small-share tests.",
+      "skip": "Opt-in 300 expired warrant workload requires RETENTION_SHAPED=1.",
+      "warning": "Starlette TestClient deprecation for httpx in the existing health test.",
+      "total_partitions": 3661,
+      "would_delete": {"tw_market_breadth_daily": 0, "tw_community_daily": 1},
+      "delete_share": 0.0002731494127287626,
+      "deleted_partitions": 0,
+      "same_fixture_recheck": "Re-ran _plan_keyed('2026-11-17', frozenset()) on the original pre-fix files. The sole candidate was tw_community_daily on 2012-01-02 (97 B). Both plans counted 336328 B of compressed parts."
+    },
     "design_checks": [
       "python -m pytest -q scripts/test_check_market_data_budget.py::DesignTableTests (7 passed)",
       "python scripts/check_market_data_budget.py --only tw_market_breadth_daily (2 passed, 252 B sample, 10000 B declared and design limits)",
