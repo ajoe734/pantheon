@@ -4,13 +4,14 @@
   "reviewer": "Codex",
   "phase": "RC4 WP4.3",
   "delivery_state": "in_review_candidate",
-  "base_sha": "a3f7bedd114c17b8930de976a4f147e1abeff475",
-  "code_commit_sha": "e77ab160e5fadc17fd2febefa31f402e3df54baa",
+  "base_sha": "0f32facd0d94f86f5f57798e4e12985802f43192",
+  "code_commit_sha": "09a630a3ebf3981e38bd4f2d606459e6a440a8f0",
   "round_3_fix_commit_sha": "04c522400e54394a4ce25bce2356bfada515aad0",
-  "previous_reviewed_head_sha": "2d2b82c52f2af74b1b6e72b2671e526115ed223e",
+  "round_4_fix_commit_sha": "4b50d3cbe2eee43a53cf818fe5334edd15a97595",
+  "previous_reviewed_head_sha": "cc1be403ffe1e8f89c41972389d112c00a6d9a5a",
   "blob_shas": {
-    ".orchestrator/supervisor.py": "985de923018cdeb69ebebbd34daed736f4bdcbf2",
-    ".orchestrator/test_supervisor_recovery_process_e2e.py": "1a0bc983b8356f46a6713c4ba91482b29f258b25"
+    ".orchestrator/supervisor.py": "bd1942b60e186636c0884f2228e93af2406f8893",
+    ".orchestrator/test_supervisor_recovery_process_e2e.py": "c393c4e22bf9d23f8763f47a2c183d2d16a10670"
   },
   "related_work_packages": [
     "RC4 WP4.3 promotion drain / worker recovery",
@@ -56,27 +57,34 @@
   },
   "root_cause": {
     "summary": "Inside _run_reserved_runtime_phase(config, 'process_queue', ...), start_worker_for_request called mark_worker_recovery_materialized immediately after _persist_runtime_phase_launch_receipt, before whole-state CAS commit. When another writer updated runtime state before the final CAS lock, the uncommitted process was terminated and scratch was discarded, but canonical TaskStore already recorded materialized with the discarded worker_run_id.",
-    "secondary_gap": "Crash/promotion reservation adoption (_recover_runtime_phase_reservation) and marker reconstruction did not propagate or materialize recovery receipts, and receipt identity checks were incomplete across runtime, queue, worker, and canonical TaskStore paths."
+    "secondary_gap": "Crash/promotion reservation adoption (_recover_runtime_phase_reservation), boot queue resets, and post-CAS todo materialization failure lacked full protection for live recovery leases/markers, legacy durable launch_receipt historical handoffs, and idempotent todo->in_progress backfill."
   },
   "changes": [
     "Deferred canonical mark_worker_recovery_materialized via _DEFERRED_RECOVERY_MATERIALIZATIONS ContextVar until reserved runtime phase whole-state CAS commit succeeds.",
     "Added shared identity/conflict helpers and enforced worker/queue/runtime/canonical identity checks across start_worker_for_request, _run_reserved_runtime_phase CAS, _apply_runtime_worker_recovery_materialized (with dry_run), _mark_worker_recovery_materialized_locked, mark_worker_recovery_materialized, reserve_worker_recovery_replacement, reserve_dispatch_plan, and reconcile_pending_worker_recoveries.",
     "Normalized agent/owner/reviewer/role/generation matching in _adopt_worker_recovery_receipt (accepting empty existing status and keeping the original 2-arg signature) with a fail-closed non-downgrade guard preserving bound worker_run_id, queue_event_id, and materialized status.",
-    "Added _recovery_queue_record_has_protected_lease so reconcile_pending_worker_recoveries never resets or rearms a replacement queue record that still has an unsettled worker, live PID/marker, or unexpired/malformed/owner-bound started lease.",
+    "Added _is_recovery_queue_record and guarded reconcile_runtime_on_boot before stale/reset paths using _recovery_queue_record_has_protected_lease so recovery queue records with live PIDs/markers or valid leases are never reset while normal lost-lease recovery remains intact.",
     "Enforced inner/outer receipt_id match via expected_receipt_id in _recovery_replacement_identity_matches and _runtime_recovery_receipt_conflicts_with_canonical (plus pre-queue runtime check in reserve_dispatch_plan).",
-    "Distinguished historical materialized recovery handoffs before writing launch intents (_persist_runtime_phase_launch_intent / start_worker_for_request) and during marker reconstruction in _recover_runtime_phase_reservation while keeping same-event replay fail-closed."
+    "Distinguished historical materialized recovery handoffs for both marker-reconstructed workers and durable launch_receipt workers in _recover_runtime_phase_reservation (using full handoff_task_map and clearing stale queue/intent recovery_receipt_id) while keeping same-event replay fail-closed.",
+    "Added _sync_started_todo_worker_status / _sync_started_todo_workers_status (lease-, PID-generation-, assignment-, and receipt-verified) invoked from reconcile_pending_worker_recoveries and process_queue so post-CAS todo materialization failures idempotently backfill in_progress without redispatch or duplicate worker_started events."
   ],
   "rework_after_reopen": {
     "reopened_pr": 9594,
     "round_1_reopened_head_sha": "36c20fa766445421ef3e4b7f0d499b70ebb609d1",
     "round_2_reopened_head_sha": "90141d501f76825b67ece61314f46a79d976926e",
     "round_3_reopened_head_sha": "2d2b82c52f2af74b1b6e72b2671e526115ed223e",
+    "round_4_reopened_head_sha": "cc1be403ffe1e8f89c41972389d112c00a6d9a5a",
     "reviewer": "Codex",
     "round_3_p1_fixes": {
-      "p1_1_adopt_normalization_and_non_downgrade": "_adopt_worker_recovery_receipt now normalizes agent/owner/reviewer/role/generation consistently, allows existing_status in {'', 'reassigned'}, preserves original 2-arg signature for existing test mocks, and enforces a fail-closed non-downgrade guard so bound worker_run_id, queue_event_id, and materialized status are never dropped or downgraded.",
-      "p1_2_protected_started_queue_lease": "Added _recovery_queue_record_has_protected_lease; reconcile_pending_worker_recoveries skips both alternate-lane rearm and _reset_queue_record_for_redispatch when any replacement queue record has an unsettled worker, live PID, live runner marker, or unexpired/malformed/owner-bound started lease.",
-      "p1_3_receipt_inner_outer_id_match": "Added expected_receipt_id to _recovery_replacement_identity_matches (passed at all 10 call sites) and _runtime_recovery_receipt_conflicts_with_canonical, rejecting missing/mismatched inner receipt_id, unknown status, or missing replacement on materialized/bound receipts; added pre-queue validation in reserve_dispatch_plan.",
-      "p1_4_marker_reconstruction_historical_handoff": "Updated _persist_runtime_phase_launch_intent to accept recovery_receipt_id and review_requeue_intent_id and strip recovery_receipt_id from snapshot metadata when cleared; start_worker_for_request checks _is_historical_materialized_recovery_handoff before writing launch_intent; _recover_runtime_phase_reservation distinguishes historical materialized handoffs on marker-reconstructed workers (reconstructed_from_marker) before active-receipt validation while keeping same-event replay fail-closed."
+      "p1_1_adopt_normalization_and_non_downgrade": "Normalized agent/owner/reviewer/role/generation matching and fail-closed non-downgrade guard in _adopt_worker_recovery_receipt.",
+      "p1_2_protected_started_queue_lease": "Added _recovery_queue_record_has_protected_lease guard in reconcile_pending_worker_recoveries.",
+      "p1_3_receipt_inner_outer_id_match": "Added expected_receipt_id matching across all 10 call sites and pre-queue runtime check in reserve_dispatch_plan.",
+      "p1_4_marker_reconstruction_historical_handoff": "Distinguished historical materialized recovery handoffs before launch_intent and on marker-reconstructed workers."
+    },
+    "round_4_p1_fixes": {
+      "p1_1_boot_reset_protects_recovery_lease_and_marker": "Added _is_recovery_queue_record and checked it with _recovery_queue_record_has_protected_lease in reconcile_runtime_on_boot before stale_dispatch_skip_message / _reset_queue_record_for_redispatch, preserving the normal lost-lease/dead-marker reset path.",
+      "p1_2_durable_launch_receipt_historical_handoff": "Removed reconstructed_from_marker gate in _recover_runtime_phase_reservation so both durable launch_receipt and marker-reconstructed workers check _is_historical_materialized_recovery_handoff (with full handoff_task_map, worker_metadata/queue_intent fallbacks, and queue/intent recovery_receipt_id cleanup), while preserving original owner bindings and rejecting same-event replay.",
+      "p1_3_todo_post_cas_in_progress_backfill": "Added _sync_started_todo_worker_status and _sync_started_todo_workers_status verifying active status, live PID/process generation, unexpired worker/queue lease, exact run_id/lease_owner, todo status, assignment/generation match, REASON_OWNED_READY owner role, and materialized receipt identity (when present); called from reconcile_pending_worker_recoveries and process_queue via existing deferred sync_dispatched_task_status."
     },
     "added_tests_round_3": [
       "test_adopt_recovery_receipt_preserves_materialized_binding_across_case_and_missing_status",
@@ -84,40 +92,46 @@
       "test_runtime_receipt_inner_outer_id_mismatch_blocks_launch_adoption_and_overwrite",
       "test_legacy_queued_review_handoff_spawn_crash_marker_adoption_restart_and_promotion"
     ],
-    "upstream_base_refresh": "Merged origin/dev a3f7bedd114c17b8930de976a4f147e1abeff475 (PRs #9593, #9595) cleanly with zero overlap in the 3 declared task artifacts."
+    "added_tests_round_4": [
+      "test_boot_reconciliation_protects_recovery_lease_and_marker_preserves_lost_lease",
+      "test_legacy_persisted_launch_receipt_review_handoff_adoption_restart_and_promotion",
+      "test_todo_post_cas_materialization_failure_backfills_in_progress_idempotently"
+    ],
+    "upstream_base_refresh": "Merged origin/dev 0f32facd0d94f86f5f57798e4e12985802f43192 cleanly as 09a630a3ebf3981e38bd4f2d606459e6a440a8f0 with zero overlap in the 3 declared task artifacts."
   },
   "verification": {
     "python_interpreter": "/tmp/pantheon-worker-worktrees/pantheon/sup-promotion-recovery-commit-20261231/.venv-pantheon/bin/python3",
     "pre_fix_reproduction": {
       "original_cas_conflict": "7 failed, 1 passed, 12 deselected in 6.22s",
       "round_2_p1_reproduction": "P1 #1 planned_handoff and legacy_queued_review_handoff failed; P1 #2 reconcile_and_process_queue and crash_adopt failed; P1 #3 both restart and promotion failed.",
-      "round_3_p1_reproduction": "11 failed, 4 passed, 11 deselected, 3 subtests passed in 8.56s (all 4 P1 subtest families failed pre-fix; planned_handoff and both same_event_replay_blocked controls passed)."
+      "round_3_p1_reproduction": "11 failed, 4 passed, 11 deselected, 3 subtests passed in 8.56s.",
+      "round_4_p1_reproduction": "P1 #1 boot_started_valid_lease_and_live_marker & boot_expired_lease_with_live_marker failed (AssertionError: True is not false on outcome.launched); P1 #2 legacy_durable_launch_receipt_review locked=False/True failed (AssertionError: False is not true on adopted); P1 #3 mark_materialized_raises_once & batch_sync_fails_round1_then_recovers_round2 failed (AssertionError: 'todo' != 'in_progress'). Control/negative subtests passed pre-fix."
     },
     "post_fix_commands": [
       {
         "command": "$PANTHEON_PY -m pytest -v .orchestrator/test_supervisor_recovery_process_e2e.py (with pgrep BEFORE/AFTER)",
         "exit_code": 0,
-        "summary": "15 passed, 35 subtests passed in 83.37s (0:01:23); BEFORE_PIDS= AFTER_PIDS="
+        "summary": "18 passed, 45 subtests passed in 93.82s (0:01:33); BEFORE_PIDS= AFTER_PIDS="
       },
       {
-        "command": "$PANTHEON_PY -m pytest -q .orchestrator/test_supervisor.py -k \"SupervisorRecoveryDispatchCostTests or DurableWorkerRecoveryTests or RuntimeAdmissionReentryTests or test_lost_reserved_phase or test_spawn_boundary or test_promotion_launch_guard\"",
+        "command": "$PANTHEON_PY -m pytest -q .orchestrator/test_supervisor.py -k \"SupervisorRecoveryDispatchCostTests or DurableWorkerRecoveryTests or RuntimeAdmissionReentryTests or test_lost_reserved_phase or test_spawn_boundary or test_promotion_launch_guard or test_boot_reconciliation\"",
         "exit_code": 0,
-        "summary": "84 passed, 440 deselected, 41 subtests passed in 43.86s"
+        "summary": "89 passed, 435 deselected, 41 subtests passed in 52.67s"
       },
       {
         "command": "$PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_worker_recovery.py",
         "exit_code": 0,
-        "summary": "19 passed, 112 subtests passed in 6.36s"
+        "summary": "19 passed, 112 subtests passed in 7.40s"
       },
       {
         "command": "$PANTHEON_PY -m pytest -q .orchestrator/test_recovery_contract_boundaries.py",
         "exit_code": 0,
-        "summary": "26 passed in 8.11s"
+        "summary": "26 passed in 7.62s"
       },
       {
         "command": "$PANTHEON_PY -m pytest -q scripts/test_promote_supervisor_runtime.py -k \"reservation or recovery or drain\"",
         "exit_code": 0,
-        "summary": "80 passed, 94 deselected in 10.04s"
+        "summary": "80 passed, 94 deselected in 9.20s"
       },
       {
         "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor_recovery_process_e2e.py",
@@ -133,6 +147,11 @@
         "command": "git diff --check",
         "exit_code": 0,
         "summary": "DIFF_CHECK_OK"
+      },
+      {
+        "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+        "exit_code": 0,
+        "summary": "production +1842/-100 (net +1742), test +3659/-1 (net +3658), docs/evidence +160/-0 (net +160)"
       }
     ]
   },
@@ -140,7 +159,7 @@
     {
       "id": "RESIDUAL-PROBLEM-REGISTER-9453",
       "disposition": "coordinator_followup",
-      "detail": "docs/operations/problem-register.md was intentionally left untouched because it is occupied by PR #9453. The RC4 WP4.3 incident (2026-12-31 UTC, b1f69b8c, TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2, evt-20261231T040418Z-e332ae18) and pre-existing receipt mismatch residual are recorded in this evidence manifest for coordinator attachment."
+      "detail": "docs/operations/problem-register.md was intentionally left untouched because it is occupied by PR #9453 (and updated on origin/dev by #9599). The RC4 WP4.3 incident (2026-12-31 UTC, b1f69b8c, TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2, evt-20261231T040418Z-e332ae18) and pre-existing receipt mismatch residual are recorded in this evidence manifest for coordinator attachment."
     },
     {
       "id": "RESIDUAL-HISTORICAL-LIVE-BINDING",
