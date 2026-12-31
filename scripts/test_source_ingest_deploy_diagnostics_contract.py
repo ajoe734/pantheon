@@ -1431,8 +1431,9 @@ assert preparation_urls == [
     "http://127.0.0.1:18097/api/source-ingest/persona-source-provisioning/reconcile",
     "http://127.0.0.1:18097/api/source-ingest/connectors",
     "http://127.0.0.1:18097/api/source-ingest/connectors/tw-taifex-futures-options-chip/schedule",
+    "http://127.0.0.1:18097/api/source-ingest/frontier",
     "http://127.0.0.1:18097/api/source-ingest/active-universe/schedule",
-], f"Expected all four preparation requests to target default host URL 18097, got: {preparation_urls}"
+], f"Expected all preparation requests to target default host URL 18097, got: {preparation_urls}"
 
 frontier_resp = client.get(
     "/api/source-ingest/frontier",
@@ -1579,6 +1580,9 @@ def test_prepare_bounded_source_refresh_dataset_re_resolves_cid_and_fails_closed
 
         def do_PUT(self) -> None:
             self._handle("PUT")
+
+        def do_GET(self) -> None:
+            self._handle("GET")
 
         def log_message(self, *args) -> None:
             pass

@@ -4049,6 +4049,13 @@ def _run_taifex_prepare(now: str, selected_at: str | None, expected: str) -> Non
 
         do_PUT = do_POST
 
+        def do_GET(self) -> None:
+            raw = b'{"frontier": []}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
         def log_message(self, *args) -> None:
             pass
 

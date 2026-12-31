@@ -2806,6 +2806,10 @@ def _prepare_finmind_dataset(
 
         do_PUT = do_POST
 
+        def do_GET(self) -> None:
+            assert self.path == "/api/source-ingest/frontier", self.path
+            self._reply({"frontier": []})
+
         def log_message(self, *args: Any) -> None:
             pass
 
