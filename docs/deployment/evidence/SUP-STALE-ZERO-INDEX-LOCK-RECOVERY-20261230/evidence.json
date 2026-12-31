@@ -40,9 +40,9 @@
     "New helper _recover_stale_zero_index_lock runs only from _refresh_reused_worker_worktree when classification == 'clean', allow_index_split_repair is True (REASON_REVIEW_READY), and the lock is a regular, non-symlink, single-link, euid-owned 0-byte file aged past min_age_seconds with base_relation in {'contains_base', 'diverged'}.",
     "Unexpired 0-byte locks fail closed with 'index_lock_no_parent_split: lock_not_stale' (preserving the existing index_lock_no_parent_split prefix).",
     "Before unlinking, _recover_stale_zero_index_lock enforces existing _review_index_authority (canonical review state, delivery binding, lease match / failed identical reviewer retry, and _review_competing_writer_refusal), _check_index_users (process scan plus persistent F_WRLCK kernel leases on worktree/gitdir/lock/index), _check_visible_index (env overrides, hidden flags, submodules), no unmerged entries, _index_matches_parent(HEAD), core.filemode=true clean porcelain status, and _check_index_operation.",
-    "Inside the final ExitStack, the final authorize(head) recheck runs immediately after acquiring persistent F_WRLCK leases and revalidating clean state on a private index snapshot (stale-lock-idx-* in $TMPDIR so child git never opens the leased real index), strictly before _scan_process_users, _check_index_operation, _index_identity, os.path.samestat, _is_stale_zero_index_lock, F_GETLEASE break check, a post-F_GETLEASE identity/samestat recheck, and _release_verified_stale_lock.",
+    "Inside the final ExitStack, the 4th authorize(head) recheck and final _scan_process_users(prefix='index_lock') run after acquiring persistent F_WRLCK leases and strictly BEFORE the final _check_stale_lock_clean_state(worktree_path, index=index, head=head, index_copy=private_index) call (so child git never opens the leased real index), followed by private_index identity, _check_index_operation, lock/index identity and os.path.samestat checks, _is_stale_zero_index_lock, F_GETLEASE break check, a post-F_GETLEASE identity/samestat recheck, and _release_verified_stale_lock.",
     "P1 fix (_release_verified_stale_lock): atomically renames lock into a private mkdtemp hold dir (stale-lock-* inside index.parent), re-verifies (dev, ino, size, mtime_ns, mode) with moved_id[4] >= lock_id[4] (accounting for Linux rename ctime update) and os.path.samestat(os.fstat(leases[0]), moved_stat), re-verifies index identity/lease, staleness, git ops, and F_GETLEASE, unlinks only the moved stale inode, verifies lock does not exist afterwards, and restores moved in finally via os.link(moved, lock, follow_symlinks=False) + os.unlink(moved) (or os.rename for directories) before rmdir(hold_dir) so live/closed/symlink replacements are preserved and an open writer's fstat(fd).st_nlink never drops to 0.",
-    "P2 fix: snapshots index bytes into a temporary private_index outside worktree_path/index.parent before the second ExitStack and calls check_clean_state(private_index) (passing optional index= to _check_visible_index, _check_submodules non-recursively, _index_matches_parent, ls-files -u, and core.filemode=true status --porcelain --ignore-submodules=none --untracked-files=all) immediately after _check_index_users so worktree edits, untracked files, or mode changes introduced on entry to the second scan fail closed with index_lock_worktree_changed while the stale lock stays intact.",
+    "P1/P2 clean-state & postcondition hardening: snapshots index bytes into a temporary private_index outside worktree_path/index.parent before the second ExitStack and calls shared helper _check_stale_lock_clean_state(..., index_copy=private_index) (passing optional index= to _check_visible_index, _check_submodules non-recursively, _index_matches_parent, ls-files -u, and core.filemode=true status --porcelain --ignore-submodules=none --untracked-files=all) after the second _check_index_users, 4th _review_index_authority, and final _scan_process_users so worktree edits, untracked files, or mode changes (even with core.filemode=false) introduced at any of those hooks fail closed with index_lock_worktree_changed while the stale lock and lease stay intact. After release, _refresh_reused_worker_worktree enforces an equally strict postcondition checking lock absence, index identity, clean status, branch symbolic-ref, and _check_stale_lock_clean_state(worktree_path, index=index, head=head).",
     "RC4 test fixture fix: RecoveryCurrentbaseDeliveryTests.test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities now runs the shell child with cwd='/' and waits for user-space 'ready' output before scanning /proc (Actions job 163819389576 root cause: O_CLOEXEC errpipe closes before Linux create_elf_tables populates /proc/<pid>/cmdline, leaving args == [b'']). _scan_process_users production guards and all 5 subtests/refusal assertions remain unchanged.",
     "Returns 'stale_zero_index_lock_removed' and keeps HEAD pinned to the exact review delivery without attempting a fast-forward merge or creating any archive directory.",
     "Non-empty locks, symlinks, hardlinks, active leases/workers/PIDs, unexpired lease_expires_at, foreign leases/events, live processes, non-dumpable git processes, in-progress git ops, scratch-only or dirty trees, mode-only changes, hidden index flags, dirty submodules, behind_base, owner dispatches, late inode replacements (including during final authorize), lease breaks, authority drift, and unlink errors all fail closed."
@@ -53,34 +53,28 @@
       "exit_code": 0
     },
     "focused_review_and_rc4": {
-      "command": "$PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"ReviewIndexLockTests or test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities\" --tb=short",
-      "result": "39 passed, 234 deselected, 104 subtests passed in 171.64s (0:02:51)",
+      "command": "timeout 300 $PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"ReviewIndexLockTests or test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities\" --tb=short",
+      "result": "41 passed, 234 deselected, 111 subtests passed in 150.71s (0:02:30)",
       "exit_code": 0
     },
-    "rc4_determinism_20x": {
-      "command": "for i in $(seq 1 20); do $PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities --tb=short || exit 1; done",
-      "result": "20/20 passed (RC4_20_OF_20_PASSED) in 44s",
-      "exit_code": 0
-    },
-    "seq_batch_1": {
-      "command": "xargs -r timeout 480 $PANTHEON_PY -m pytest -q --tb=short < $TMPDIR/seq-batch-1.txt",
-      "result": "117 passed, 380 subtests passed in 427.86s (0:07:07)",
-      "exit_code": 0
-    },
-    "seq_batch_2": {
-      "command": "xargs -r timeout 600 $PANTHEON_PY -m pytest -q --tb=short < $TMPDIR/seq-batch-2.txt",
-      "result": "117 passed, 355 subtests passed in 418.49s (0:06:58)",
-      "exit_code": 0
-    },
-    "total_test_worker_workspace": "273/273 passed, 839 subtests passed across 3 verified disjoint sequential slices (0 duplicates, 0 skipped), exit 0",
     "host_storage_and_worker_recovery": {
       "command": "timeout 120 $PANTHEON_PY -m pytest -q .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py --tb=short",
-      "result": "36 passed, 112 subtests passed in 7.79s",
+      "result": "36 passed, 112 subtests passed in 7.64s",
       "exit_code": 0
     },
     "supervisor_workspace": {
-      "command": "timeout 180 $PANTHEON_PY -m pytest -q .orchestrator/test_supervisor.py -k 'LostLeaseWorkspaceRecoveryTests or LostLeaseWorktreeRecoveryEligibilityTests or CrossRepositoryWorkerWorkspaceTests' --tb=short",
-      "result": "31 passed, 493 deselected, 27 subtests passed in 66.80s (0:01:06)",
+      "command": "timeout 180 $PANTHEON_PY -m pytest -q .orchestrator/test_supervisor.py -k \"LostLeaseWorkspaceRecoveryTests or LostLeaseWorktreeRecoveryEligibilityTests or CrossRepositoryWorkerWorkspaceTests\" --tb=short",
+      "result": "31 passed, 493 deselected, 27 subtests passed in 76.93s (0:01:16)",
+      "exit_code": 0
+    },
+    "runtime_mirror_guard": {
+      "command": "git diff --name-status origin/dev | python3 scripts/check_staged_generated_files.py --diff-name-status",
+      "result": "MIRROR_GUARD_OK",
+      "exit_code": 0
+    },
+    "diff_budget": {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "result": "Verified exit 0 after commit",
       "exit_code": 0
     },
     "interpreter": "Checkout-scoped .venv-pantheon provisioned via scripts/dev/provision_python_distribution.py using $PANTHEON_DEPENDENCY_PYTHON (Python 3.12.3, pytest 9.2.0)"

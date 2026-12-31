@@ -1559,6 +1559,32 @@ def _release_verified_stale_lock(
             hold_dir.rmdir()
 
 
+def _check_stale_lock_clean_state(
+    worktree_path: Path,
+    *,
+    index: Path,
+    head: str,
+    index_copy: Path | None = None,
+) -> None:
+    if (
+        Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()) != index.parent
+        or _index_git(worktree_path, "rev-parse", "HEAD").strip() != head
+    ):
+        raise RuntimeError("index_lock_candidate_changed")
+    _check_visible_index(worktree_path, index=index_copy)
+    if _index_git(worktree_path, "ls-files", "-u", index=index_copy):
+        raise RuntimeError("unmerged_index")
+    if not _index_matches_parent(worktree_path, head, index=index_copy):
+        raise RuntimeError("index_lock_index_not_head")
+    if _index_git(
+        worktree_path, "-c", "core.filemode=true", "status", "--porcelain",
+        "--ignore-submodules=none", "--untracked-files=all",
+        index=index_copy,
+    ):
+        raise RuntimeError("index_lock_worktree_changed")
+    _check_index_operation(index.parent)
+
+
 def _recover_stale_zero_index_lock(
     worktree_path: Path,
     *,
@@ -1578,29 +1604,10 @@ def _recover_stale_zero_index_lock(
         raise RuntimeError("index_lock_not_stale")
     lock = index.with_name("index.lock")
 
-    def check_clean_state(index_copy: Path | None = None) -> None:
-        if (
-            Path(_index_git(worktree_path, "rev-parse", "--absolute-git-dir").strip()) != index.parent
-            or _index_git(worktree_path, "rev-parse", "HEAD").strip() != head
-        ):
-            raise RuntimeError("index_lock_candidate_changed")
-        _check_visible_index(worktree_path, index=index_copy)
-        if _index_git(worktree_path, "ls-files", "-u", index=index_copy):
-            raise RuntimeError("unmerged_index")
-        if not _index_matches_parent(worktree_path, head, index=index_copy):
-            raise RuntimeError("index_lock_index_not_head")
-        if _index_git(
-            worktree_path, "-c", "core.filemode=true", "status", "--porcelain",
-            "--ignore-submodules=none", "--untracked-files=all",
-            index=index_copy,
-        ):
-            raise RuntimeError("index_lock_worktree_changed")
-        _check_index_operation(index.parent)
-
     authority = authorize(head)
     with ExitStack() as guards:
         _check_index_users(worktree_path, index, guards)
-    check_clean_state()
+    _check_stale_lock_clean_state(worktree_path, index=index, head=head)
     if _index_identity(index) != index_id or _index_identity(lock) != lock_id:
         raise RuntimeError("index_lock_identity_changed")
     if authorize(head) != authority:
@@ -1613,18 +1620,22 @@ def _recover_stale_zero_index_lock(
         durable_write_bytes(private_index, original, mode=stat.S_IMODE(index_id[-1]))
         private_index_id = _index_identity(private_index)
         with ExitStack() as guards:
-            check_clean_state()
+            _check_stale_lock_clean_state(worktree_path, index=index, head=head)
             if authorize(head) != authority:
                 raise RuntimeError("index_lock_authority_changed")
             leases = _check_index_users(worktree_path, index, guards)
-            # Revalidate full clean state across the second _check_index_users scan
-            # using private_index so child git never opens the leased `index` inode.
-            check_clean_state(private_index)
-            if _index_identity(private_index) != private_index_id:
-                raise RuntimeError("index_lock_identity_changed")
             if authorize(head) != authority:
                 raise RuntimeError("index_lock_authority_changed")
             _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
+            # Revalidate strict clean state on private_index across the second user scan,
+            # final authorize, and final process scan so tracked edits, untracked files,
+            # mode changes (even with core.filemode=false), HEAD/gitdir changes, hidden
+            # index flags, dirty submodules, or git ops fail closed before touching `lock`.
+            _check_stale_lock_clean_state(
+                worktree_path, index=index, head=head, index_copy=private_index,
+            )
+            if _index_identity(private_index) != private_index_id:
+                raise RuntimeError("index_lock_identity_changed")
             _check_index_operation(index.parent)
             if _index_identity(index) != index_id or _index_identity(lock) != lock_id:
                 raise RuntimeError("index_lock_identity_changed")
@@ -1965,12 +1976,24 @@ def _refresh_reused_worker_worktree(
                 index_id=index_id,
                 min_age_seconds=stale_lock_min_age_seconds,
             )
-            classification, _ = status()
             if (
                 os.path.lexists(lock)
-                or classification != "clean"
-                or _index_git(worktree_path, "rev-parse", "HEAD").strip() != head
+                or _index_identity(index) != index_id
+                or status()[0] != "clean"
+                or (
+                    branch
+                    and _index_git(worktree_path, "symbolic-ref", "--quiet", "HEAD").strip()
+                    != f"refs/heads/{branch}"
+                )
             ):
+                return False, "index_lock_postcondition_failed"
+            try:
+                _check_stale_lock_clean_state(
+                    worktree_path, index=index, head=head,
+                )
+            except (OSError, RuntimeError) as exc:
+                return False, f"index_lock_postcondition_failed: {exc}"
+            if os.path.lexists(lock) or _index_identity(index) != index_id:
                 return False, "index_lock_postcondition_failed"
             return True, lock_status
         if classification == "real":

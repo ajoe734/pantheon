@@ -2709,6 +2709,117 @@ class ReviewIndexLockTests(unittest.TestCase):
                     self.git("config", "core.filemode", "true")
                     untracked.unlink(missing_ok=True)
 
+    def test_stale_zero_index_lock_revalidates_clean_state_across_final_auth_and_scan(self):
+        real_auth = self.module._review_index_authority
+        real_scan = self.module._scan_process_users
+        untracked = self.workspace / "late_untracked_final.py"
+        orig_source = self.source.read_bytes()
+
+        for hook in ("fourth_auth", "final_process_scan"):
+            for mutation in ("mode_change_filemode_false", "edit_source", "untracked_file"):
+                with self.subTest(hook=hook, mutation=mutation):
+                    info = self._setup_clean_zero_lock()
+                    orig_lock_ino = info.st_ino
+                    aged = self._aged_time_ns(info, 600)
+                    prior_lease = dict(self.leases[self.task["id"]])
+                    state = {"auth_calls": 0, "fired": 0}
+                    if mutation == "mode_change_filemode_false":
+                        self.git("config", "core.filemode", "false")
+                        self.source.chmod(0o644)
+
+                    def apply_mutation():
+                        state["fired"] += 1
+                        if mutation == "mode_change_filemode_false":
+                            self.source.chmod(0o755)
+                        elif mutation == "edit_source":
+                            self.source.write_bytes(b"dirty edit at final hook\n")
+                        elif mutation == "untracked_file":
+                            untracked.write_bytes(b"# late untracked\n")
+
+                    def wrapped_auth(*args, **kwargs):
+                        state["auth_calls"] += 1
+                        if hook == "fourth_auth" and state["auth_calls"] == 4:
+                            apply_mutation()
+                        return real_auth(*args, **kwargs)
+
+                    def wrapped_scan(*args, **kwargs):
+                        if (
+                            hook == "final_process_scan"
+                            and kwargs.get("prefix") == "index_lock"
+                            and kwargs.get("lock_stat") is None
+                        ):
+                            apply_mutation()
+                        return real_scan(*args, **kwargs)
+
+                    try:
+                        with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                                mock.patch.object(self.module, "_review_index_authority", wrapped_auth), \
+                                mock.patch.object(self.module, "_scan_process_users", wrapped_scan):
+                            ok, error, request = self.prepare()
+                        self.assertEqual(state["fired"], 1)
+                        self.assertFalse(ok, error)
+                        self.assertIn("index_lock_worktree_changed", error)
+                        self.assertNotIn("index_lock_postcondition_failed", error)
+                        self.assertNotIn("workspace_path", request.metadata)
+                        self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                        self.assertTrue(self.lock.exists())
+                        self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                        self.assertEqual(self.lock.read_bytes(), b"")
+                        if mutation == "mode_change_filemode_false":
+                            self.assertEqual(stat.S_IMODE(self.source.lstat().st_mode), 0o755)
+                        elif mutation == "edit_source":
+                            self.assertEqual(self.source.read_bytes(), b"dirty edit at final hook\n")
+                        elif mutation == "untracked_file":
+                            self.assertEqual(untracked.read_bytes(), b"# late untracked\n")
+                    finally:
+                        self.source.write_bytes(orig_source)
+                        self.source.chmod(0o644)
+                        self.git("config", "core.filemode", "true")
+                        untracked.unlink(missing_ok=True)
+
+        with self.subTest(control="control_unchanged_filemode_false"):
+            info = self._setup_clean_zero_lock()
+            aged = self._aged_time_ns(info, 600)
+            self.git("config", "core.filemode", "false")
+            self.source.chmod(0o644)
+            try:
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                    ok, error, request = self.prepare()
+                self.assertTrue(ok, error)
+                self.assertFalse(self.lock.exists())
+                self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+                self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+            finally:
+                self.git("config", "core.filemode", "true")
+
+    def test_stale_zero_index_lock_strict_postcondition_refuses_post_release_mode_change(self):
+        info = self._setup_clean_zero_lock()
+        aged = self._aged_time_ns(info, 600)
+        prior_lease = dict(self.leases[self.task["id"]])
+        self.git("config", "core.filemode", "false")
+        self.source.chmod(0o644)
+        real_recover = self.module._recover_stale_zero_index_lock
+
+        def mutate_after_release(*args, **kwargs):
+            result = real_recover(*args, **kwargs)
+            self.assertEqual(result, "stale_zero_index_lock_removed")
+            self.source.chmod(0o755)
+            return result
+
+        try:
+            with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                    mock.patch.object(
+                        self.module, "_recover_stale_zero_index_lock", mutate_after_release
+                    ):
+                ok, error, request = self.prepare()
+            self.assertFalse(ok, error)
+            self.assertIn("index_lock_postcondition_failed: index_lock_worktree_changed", error)
+            self.assertNotIn("workspace_path", request.metadata)
+            self.assertEqual(self.leases[self.task["id"]], prior_lease)
+        finally:
+            self.source.chmod(0o644)
+            self.git("config", "core.filemode", "true")
+
 
 class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
     """Exercise archive revalidation through the real canonical handoff."""
