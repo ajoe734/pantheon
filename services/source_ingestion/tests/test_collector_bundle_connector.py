@@ -4699,17 +4699,27 @@ def test_mi_daily_index_bytes_match_995c15d752(tmp_path, monkeypatch):
     assert (tmp_path / "normalized" / _BREADTH / "date=2026-11-10/intake.jsonl").is_file()
 
 
-def _run_real_mi_bundle(tmp_path: Path, replacements: list[list[str]] = (), *, fixed_manifest: bool = False):
+def _run_real_mi_bundle(
+    tmp_path: Path,
+    replacements: list[list[str]] = (),
+    *,
+    aliases: dict[str, str] | None = None,
+    fixed_manifest: bool = False,
+):
     import sys
 
     repo = Path(__file__).resolve().parents[3]
     fixture_bytes = (repo / "deploy/collector/tests/fixtures/twse_mi_index_full_20261110.json").read_bytes()
     if replacements:
         payload = json.loads(fixture_bytes)
-        by_name = {row[0]: list(row) for row in replacements}
+        alias_map = aliases or {}
+        by_slot = {alias_map.get(row[0], row[0]): list(row) for row in replacements}
+        found = set()
         for idx, row in enumerate(payload["tables"][0]["data"]):
-            if row[0] in by_name:
-                payload["tables"][0]["data"][idx] = by_name[row[0]]
+            if row[0] in by_slot:
+                payload["tables"][0]["data"][idx] = by_slot[row[0]]
+                found.add(row[0])
+        assert found == set(by_slot), f"missing rows in fixture: {set(by_slot) - found}"
         fixture_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     sys.path.insert(0, str(repo / "deploy/collector"))
@@ -4773,13 +4783,20 @@ def test_mi_index_dash_change_bundle_ingests_stores_and_yields_catalogue_observa
         ["航運類指數", "208.87", "<p style ='color:green'>-</p>", "0.01", "--", ""],
     ]
 
-    for case, extra_rows in (
-        ("real_four", real_rows),
-        ("taiex_unchanged", [["發行量加權股價指數", "21,000.00", "", "--", "--", ""]]),
-        ("taiex_tiny_negative", [["發行量加權股價指數", "21,000.01", "<p style ='color:green'>-</p>", "0.01", "--", ""]]),
+    triple_dash_rows = [
+        ["未含金融電子股指數", "10,554.55", "<p style ='color:green'>-</p>", "0.07", "---", ""],
+        ["臺灣高股息指數", "6,288.84", "<p style ='color:green'>-</p>", "0.15", "---", ""],
+        ["運動休閒類指數", "99.44", "", "---", "---", ""],
+    ]
+
+    for case, extra_rows, aliases in (
+        ("real_four", real_rows, None),
+        ("real_triple_dash", triple_dash_rows, {"未含金融電子股指數": "未含金融電子指數"}),
+        ("taiex_unchanged", [["發行量加權股價指數", "21,000.00", "", "--", "--", ""]], None),
+        ("taiex_tiny_negative", [["發行量加權股價指數", "21,000.01", "<p style ='color:green'>-</p>", "0.01", "--", ""]], None),
     ):
         case_dir = tmp_path / case
-        _, files = _run_real_mi_bundle(case_dir / "collector", extra_rows)
+        _, files = _run_real_mi_bundle(case_dir / "collector", extra_rows, aliases=aliases)
         store = case_dir / "store"
         adapter = _mi_adapter(store, _MemTransport(files))
         pull, _ = _mi_intake(adapter, MarketDataStorageWriter(store))
@@ -4825,6 +4842,22 @@ def test_mi_index_dash_change_bundle_ingests_stores_and_yields_catalogue_observa
                 assert "change_percent" not in norm and "change_percent" not in rec["metadata"]
                 assert obs_map(name) == {"close": close_val, "change_points": pts_val}
             assert obs_map("食品類指數") == {"close": 1863.4, "change_points": -20.37, "change_percent": -1.08}
+        elif case == "real_triple_dash":
+            for name, close_val, pts_val in (
+                ("未含金融電子股指數", 10554.55, -0.07),
+                ("臺灣高股息指數", 6288.84, -0.15),
+            ):
+                rec = by_name[name]
+                norm = rec["metadata"]["normalized_row"]
+                assert norm["close"] == close_val and norm["change_points"] == pts_val
+                assert "change_percent" not in norm and "change_percent" not in rec["metadata"]
+                assert obs_map(name) == {"close": close_val, "change_points": pts_val}
+            rec = by_name["運動休閒類指數"]
+            norm = rec["metadata"]["normalized_row"]
+            assert norm["close"] == 99.44
+            assert "change_points" not in norm and "change_percent" not in norm
+            assert "change_points" not in rec["metadata"] and "change_percent" not in rec["metadata"]
+            assert obs_map("運動休閒類指數") == {"close": 99.44}
         elif case == "taiex_unchanged":
             norm = by_name["發行量加權股價指數"]["metadata"]["normalized_row"]
             assert norm["close"] == 21000.0

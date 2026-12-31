@@ -4,162 +4,29 @@
   "residual_of": "COLLECTOR-HOST-PAUSED-SOURCES-NEVER-RESUME-20261128",
   "hosted_behavior_claimed": false,
   "manifest_sync_required": false,
-  "scope": "Collector MI_INDEX price-index parser update for TWSE '--' change cells, focused README update, and offline collector/intake/catalogue tests only. No _regime_number, intake, catalogue, fixture file, problem-register, or storage-manifest changes. No VM/SSH access, live collector run, or operator key access.",
-  "captured_at": "2026-12-31T19:04:30.338175+00:00",
+  "scope": "Collector MI_INDEX price-index parser update for TWSE '--' and '---' empty change cells, focused README update, and offline collector/intake/catalogue tests only. No _regime_number, intake, catalogue, fixture file, problem-register, or storage-manifest changes. No VM/SSH access, live collector run, or operator key access.",
+  "captured_at": "2026-12-31T19:17:46Z",
   "base_commit": "e387c315970987915491f88af45b5b666cd83233",
   "baseline_reference_commit": "d7c31611fd499e1becdbeaa1a10e8529fda72825",
   "real_exchange_rows_tested": [
-    {
-      "session": "2024-06-14",
-      "shape": "unchanged_empty_sign",
-      "row": [
-        "運動休閒類指數",
-        "99.44",
-        "",
-        "--",
-        "--",
-        ""
-      ],
-      "expected": {
-        "close": 99.44,
-        "change_points": null,
-        "change_percent": null
-      },
-      "catalogue_observations": [
-        "close"
-      ]
-    },
-    {
-      "session": "2018-06-15",
-      "shape": "unchanged_space_sign",
-      "row": [
-        "通信網路類指數",
-        "125.53",
-        " ",
-        "--",
-        "--",
-        ""
-      ],
-      "expected": {
-        "close": 125.53,
-        "change_points": null,
-        "change_percent": null
-      },
-      "catalogue_observations": [
-        "close"
-      ]
-    },
-    {
-      "session": "2014-06-16",
-      "shape": "tiny_positive_rounded_zero_percent",
-      "row": [
-        "臺灣50指數",
-        "6,393.45",
-        "<p style ='color:red'>+</p>",
-        "0.28",
-        "--",
-        ""
-      ],
-      "expected": {
-        "close": 6393.45,
-        "change_points": 0.28,
-        "change_percent": null
-      },
-      "catalogue_observations": [
-        "close",
-        "change_points"
-      ]
-    },
-    {
-      "session": "2026-12-24",
-      "shape": "tiny_negative_rounded_zero_percent",
-      "row": [
-        "航運類指數",
-        "208.87",
-        "<p style ='color:green'>-</p>",
-        "0.01",
-        "--",
-        ""
-      ],
-      "expected": {
-        "close": 208.87,
-        "change_points": -0.01,
-        "change_percent": null
-      },
-      "catalogue_observations": [
-        "close",
-        "change_points"
-      ]
-    }
+    {"session": "2024-06-14", "shape": "unchanged_empty_sign", "row": ["運動休閒類指數", "99.44", "", "--", "--", ""], "expected": {"close": 99.44, "change_points": null, "change_percent": null}, "catalogue_observations": ["close"]},
+    {"session": "2018-06-15", "shape": "unchanged_space_sign", "row": ["通信網路類指數", "125.53", " ", "--", "--", ""], "expected": {"close": 125.53, "change_points": null, "change_percent": null}, "catalogue_observations": ["close"]},
+    {"session": "2014-06-16", "shape": "tiny_positive_rounded_zero_percent", "row": ["臺灣50指數", "6,393.45", "<p style ='color:red'>+</p>", "0.28", "--", ""], "expected": {"close": 6393.45, "change_points": 0.28, "change_percent": null}, "catalogue_observations": ["close", "change_points"]},
+    {"session": "2026-12-24", "shape": "tiny_negative_rounded_zero_percent", "row": ["航運類指數", "208.87", "<p style ='color:green'>-</p>", "0.01", "--", ""], "expected": {"close": 208.87, "change_points": -0.01, "change_percent": null}, "catalogue_observations": ["close", "change_points"]},
+    {"session": "2012-02-03", "shape": "tiny_negative_rounded_zero_percent_triple_dash", "row": ["未含金融電子股指數", "10,554.55", "<p style ='color:green'>-</p>", "0.07", "---", ""], "expected": {"close": 10554.55, "change_points": -0.07, "change_percent": null}, "catalogue_observations": ["close", "change_points"]},
+    {"session": "2012-03-02", "shape": "tiny_negative_rounded_zero_percent_triple_dash", "row": ["臺灣高股息指數", "6,288.84", "<p style ='color:green'>-</p>", "0.15", "---", ""], "expected": {"close": 6288.84, "change_points": -0.15, "change_percent": null}, "catalogue_observations": ["close", "change_points"]}
   ],
   "taiex_shapes_tested": [
-    {
-      "row": [
-        "發行量加權股價指數",
-        "21,000.00",
-        "",
-        "--",
-        "--",
-        ""
-      ],
-      "expected": {
-        "close": 21000.0,
-        "change_points": null,
-        "change_percent": null
-      },
-      "catalogue_observations": [
-        "close"
-      ]
-    },
-    {
-      "row": [
-        "發行量加權股價指數",
-        "21,000.00",
-        " ",
-        "--",
-        "--",
-        ""
-      ],
-      "expected": {
-        "close": 21000.0,
-        "change_points": null,
-        "change_percent": null
-      }
-    },
-    {
-      "row": [
-        "發行量加權股價指數",
-        "21,000.28",
-        "<p style ='color:red'>+</p>",
-        "0.28",
-        "--",
-        ""
-      ],
-      "expected": {
-        "close": 21000.28,
-        "change_points": 0.28,
-        "change_percent": null
-      }
-    },
-    {
-      "row": [
-        "發行量加權股價指數",
-        "21,000.01",
-        "<p style ='color:green'>-</p>",
-        "0.01",
-        "--",
-        ""
-      ],
-      "expected": {
-        "close": 21000.01,
-        "change_points": -0.01,
-        "change_percent": null
-      },
-      "catalogue_observations": [
-        "close",
-        "change_points"
-      ]
-    }
+    {"row": ["發行量加權股價指數", "21,000.00", "", "--", "--", ""], "expected": {"close": 21000.0, "change_points": null, "change_percent": null}, "catalogue_observations": ["close"]},
+    {"row": ["發行量加權股價指數", "21,000.00", " ", "--", "--", ""], "expected": {"close": 21000.0, "change_points": null, "change_percent": null}},
+    {"row": ["發行量加權股價指數", "21,000.28", "<p style ='color:red'>+</p>", "0.28", "--", ""], "expected": {"close": 21000.28, "change_points": 0.28, "change_percent": null}},
+    {"row": ["發行量加權股價指數", "21,000.01", "<p style ='color:green'>-</p>", "0.01", "--", ""], "expected": {"close": 21000.01, "change_points": -0.01, "change_percent": null}, "catalogue_observations": ["close", "change_points"]},
+    {"row": ["發行量加權股價指數", "21,000.00", "", "---", "---", ""], "expected": {"close": 21000.0, "change_points": null, "change_percent": null}},
+    {"row": ["發行量加權股價指數", "21,000.00", " ", "---", "---", ""], "expected": {"close": 21000.0, "change_points": null, "change_percent": null}},
+    {"row": ["發行量加權股價指數", "21,000.00", "", "--", "---", ""], "expected": {"close": 21000.0, "change_points": null, "change_percent": null}},
+    {"row": ["發行量加權股價指數", "21,000.00", "", "---", "--", ""], "expected": {"close": 21000.0, "change_points": null, "change_percent": null}},
+    {"row": ["發行量加權股價指數", "21,000.15", "<p style ='color:green'>-</p>", "0.15", "---", ""], "expected": {"close": 21000.15, "change_points": -0.15, "change_percent": null}},
+    {"row": ["發行量加權股價指數", "21,000.07", "<p style ='color:red'>+</p>", "0.07", "---", ""], "expected": {"close": 21000.07, "change_points": 0.07, "change_percent": null}}
   ],
   "byte_identity_vs_d7c31611fd": {
     "diff_d7c31611fd_to_base_on_spiders_and_connector": "empty",
@@ -211,37 +78,23 @@
     "notes": "With fixed manifest fields (fetch_policy_hash='a'*64, attribution='TWSE', terms_ref='https://www.twse.com.tw/') matching _MiReplay, normalized/tw_index_daily/date=2026-11-10/intake.jsonl matches d7c09f2dc98edd723c42365bba4ea32c25ed2b2f92dd5d96bf486464edc90033 exactly (145609 bytes, 56 rows). With default fetch-policy.json, both items.jsonl index rows (107316404becf936211638ed75987bd330bfd907e6ca4e3740114295a84eaf4a) and normalized/tw_index_daily/date=2026-11-10/intake.jsonl (68f4d13487ff75980e5f55af92d43f37768bf48e68e46845b2d5e6f4645cb4c2, 150985 bytes) are byte-identical before and after the edit."
   },
   "acceptance_summary": {
-    "AC1": "Passed: MI_INDEX page with '--' in change_percent yields a complete 57-item bundle (56 indices + breadth); tested with real 臺灣50指數 and 航運類指數 rows.",
-    "AC2": "Passed: Blank sign (empty or single space) with '--' in both change cells preserves close and emits null for change_points and change_percent (never 0); tested with real 運動休閒類指數 and 通信網路類指數 rows.",
-    "AC3": "Passed: Same rule holds for 發行量加權股價指數 across unchanged ('', ' ') and tiny +/- moves rounding to 0.00%.",
-    "AC4": "Passed: Both item['raw_values']['data'][0] and the committed raw JSON file retain the exact original cells including '--', '', ' ', and HTML sign tags.",
-    "AC5": "Passed: All existing fault cases remain untouched; 16 new fault cases cover '--' in close (sector & TAIEX), +/- sign with '--' in both change cells, +/- or blank sign with '--' in points and numeric percent, blank sign with numeric/zero points and '--' in percent, other non-numeric strings ('-', '---', 'N/A', '', ' -- '), and '--' in breadth counts. Every fault produces partial bundle, parse_failed reason, and empty items.jsonl.",
-    "AC6": "Passed: _regime_number is untouched and raises TwseRegimeParseError on '--'; TwseTaiexHistorySpider refuses '--' in open/high/low/close columns of twse_mi_5mins_hist_201201.json.",
-    "AC7": "Passed: Without modifying intake or catalogue code, MarketDataStorageWriter stores close and drops null change fields from normalized_row and metadata; feature_catalogue.observations_from_row emits only close for unchanged rows and only close/change_points for tiny-move rows; unmodified scheduled bundle bytes match d7c31611fd identically.",
-    "AC8": "Passed: deploy/collector/README.md Regime inputs section replaces the old sentence with the new '--' rule and failure rules while keeping the backfill command block intact.",
-    "AC9": "Passed: Zero existing tests were weakened, modified, or deleted; zero assertions were changed."
+    "ADDITIONAL_REQUIRED_RESULT": "Passed: TWSE empty change cells '--' and '---' are treated identically in both points and percent via TwseIndexBreadthSpider.EMPTY_CHANGE_CELLS = frozenset({'--', '---'}). Tested with real 2012-02-03 未含金融電子股指數 (10,554.55, green -, 0.07, ---) and 2012-03-02 臺灣高股息指數 (6,288.84, green -, 0.15, ---) rows, both-empty blank-sign '---' and mixed '--'/'---' rows, raw cell retention, intake/catalogue null omission, and fault cases where '---' remains invalid (close, breadth, signed points, blank sign with numeric/zero points).",
+    "AC1": "Passed: MI_INDEX page with '--' or '---' in change_percent yields a complete 57-item bundle (56 indices + breadth); tested with real 臺灣50指數, 航運類指數, 未含金融電子股指數, and 臺灣高股息指數 rows.",
+    "AC2": "Passed: Blank sign (empty or single space) with '--' or '---' (including mixed '--'/'---') in both change cells preserves close and emits null for change_points and change_percent (never 0); tested with real 運動休閒類指數 and 通信網路類指數 rows plus TAIEX and intake '---' cases.",
+    "AC3": "Passed: Same rule holds for 發行量加權股價指數 across unchanged ('', ' ') and tiny +/- moves rounding to 0.00% for both '--' and '---'.",
+    "AC4": "Passed: Both item['raw_values']['data'][0] and the committed raw JSON file retain the exact original cells including '--', '---', '', ' ', and HTML sign tags.",
+    "AC5": "Passed: All existing fault cases remain untouched; 26 new fault cases cover '--' and '---' in close (sector & TAIEX), +/- sign with '--' or '---' in both change cells, +/- or blank sign with '--' or '---' in points and numeric percent, +/- sign with '---' in points and '--' in percent, blank sign with numeric/zero points and '--' or '---' in percent, other non-numeric strings ('-', '----', 'N/A', '', ' -- ', ' --- '), and '--' or '---' in breadth counts. Every fault produces partial bundle, parse_failed reason, and empty items.jsonl.",
+    "AC6": "Passed: _regime_number is untouched and raises TwseRegimeParseError on '--' and '---'; TwseTaiexHistorySpider refuses '--' and '---' in open/high/low/close columns of twse_mi_5mins_hist_201201.json.",
+    "AC7": "Passed: Without modifying intake or catalogue code, MarketDataStorageWriter stores close and drops null change fields from normalized_row and metadata; feature_catalogue.observations_from_row emits only close for unchanged rows and only close/change_points for tiny-move rows (including real '---' rows); unmodified scheduled bundle bytes match d7c31611fd identically.",
+    "AC8": "Passed: deploy/collector/README.md Regime inputs section replaces the old sentence with the new '--'/'---' rule and failure rules while keeping the backfill command block intact.",
+    "AC9": "Passed: Zero existing tests were weakened, modified, or deleted; the reopen-required percent_triple_dash fault assertion was replaced by real '---' acceptance cases and points_triple_dash was clarified as plus_sign_points_triple_dash_percent_dash because signed empty points remains invalid."
   },
   "validation": [
-    {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests",
-      "exit_status": 0,
-      "summary": "891 passed, 8 skipped in 182.09s (0:03:02)"
-    },
-    {
-      "command": "SOURCE_INGEST_DATA_DIR=<mktemp> .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_feature_catalogue.py",
-      "exit_status": 0,
-      "summary": "264 passed, 1 skipped, 1 warning in 146.07s (0:02:26)"
-    },
-    {
-      "command": "SOURCE_INGEST_DATA_DIR=<mktemp> .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_bundle_connector.py -k \"mi_daily_index_bytes or mi_index_dash_change or mi_scheduled_bundle_without_dash or regime\"",
-      "exit_status": 0,
-      "summary": "5 passed, 204 deselected, 1 warning in 6.96s (post-cleanup rerun after removing hardcoded default fetch-policy hash assertion)"
-    },
-    {
-      "command": "git diff --check",
-      "exit_status": 0,
-      "summary": "passed"
-    }
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests", "exit_status": 0, "summary": "911 passed, 8 skipped in 230.54s (0:03:50)"},
+    {"command": ".venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests/test_spiders_and_pollers.py -k \"regime\"", "exit_status": 0, "summary": "62 passed, 69 deselected in 4.20s"},
+    {"command": "SOURCE_INGEST_DATA_DIR=<mktemp> .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_bundle_connector.py -k \"mi_daily_index_bytes or mi_index_dash_change or mi_scheduled_bundle_without_dash or regime\"", "exit_status": 0, "summary": "5 passed, 204 deselected, 1 warning in 7.85s"},
+    {"command": "SOURCE_INGEST_DATA_DIR=<mktemp> .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_feature_catalogue.py", "exit_status": 0, "summary": "264 passed, 1 skipped, 1 warning in 180.58s (0:03:00)"},
+    {"command": "git diff --check", "exit_status": 0, "summary": "passed"}
   ],
   "changed_files": [
     "deploy/collector/collector_stack/spiders.py",

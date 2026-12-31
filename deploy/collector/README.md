@@ -640,16 +640,16 @@ convention (06:30 UTC), not a claim about the upstream publication timestamp.
 Original field names, row strings (including commas and HTML change signs),
 and table title are retained both in `raw_values` and the raw JSON file.
 Signed change points apply TWSE's explicit +/- sign and percent keeps its
-source sign, except when TWSE prints `--` for an unchanged index (blank sign
-cell and `--` in both change cells) or for a small move whose percentage
-rounds to 0.00% (explicit `+`/`-` sign and points present, `--` in
-`change_percent`): the row keeps its `close`, sets the unprinted change
-field(s) to `null` (never `0`), and retains `--` in `raw_values` and the raw
-JSON file. A `--` in `close`, a sign with `--` in points, any other
-non-numeric text, a missing table, changed fields, mismatched date, or
-inconsistent row invalidates the **entire run**: the bundle is partial,
-contains zero rows, and records `parse_failed: <specific reason>`. No failed
-month is marked completed.
+source sign, except when TWSE prints `--` or `---` for an unchanged index
+(blank sign cell and `--` or `---` in both change cells) or for a small move
+whose percentage rounds to 0.00% (explicit `+`/`-` sign and points present,
+`--` or `---` in `change_percent`): the row keeps its `close`, sets the
+unprinted change field(s) to `null` (never `0`), and retains the original `--`
+or `---` cell in `raw_values` and the raw JSON file. A `--` or `---` in
+`close`, a sign with `--` or `---` in points, any other non-numeric text, a
+missing table, changed fields, mismatched date, or inconsistent row invalidates
+the **entire run**: the bundle is partial, contains zero rows, and records
+`parse_failed: <specific reason>`. No failed month is marked completed.
 
 For the initial 2012-01 to present TAIEX backfill, run from the collector install
 with the existing compose configuration (see the price-history section above):

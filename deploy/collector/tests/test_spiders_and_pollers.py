@@ -1059,24 +1059,32 @@ def test_regime_month_schema_failure_is_atomic(tmp_path, fixtures_dir, test_hash
     assert outcome.bundle.items_path.read_bytes() == b''
 
 
-# --- COLLECTOR-MI-INDEX-DASH-CHANGE-20261231: real TWSE '--' change rows ---
+# --- COLLECTOR-MI-INDEX-DASH-CHANGE-20261231: real TWSE '--'/'---' change rows ---
 _REAL_DASH_INDEX_ROWS = [
     ["運動休閒類指數", "99.44", "", "--", "--", ""],
     ["通信網路類指數", "125.53", " ", "--", "--", ""],
     ["臺灣50指數", "6,393.45", "<p style ='color:red'>+</p>", "0.28", "--", ""],
     ["航運類指數", "208.87", "<p style ='color:green'>-</p>", "0.01", "--", ""],
+    ["未含金融電子股指數", "10,554.55", "<p style ='color:green'>-</p>", "0.07", "---", ""],
+    ["臺灣高股息指數", "6,288.84", "<p style ='color:green'>-</p>", "0.15", "---", ""],
 ]
 
 
-def _replace_index_rows(payload: dict, replacements: list[list[str]]) -> dict:
-    by_name = {row[0]: list(row) for row in replacements}
+def _replace_index_rows(
+    payload: dict,
+    replacements: list[list[str]],
+    *,
+    aliases: dict[str, str] | None = None,
+) -> dict:
+    alias_map = aliases or {}
+    by_slot = {alias_map.get(row[0], row[0]): list(row) for row in replacements}
     data = payload["tables"][0]["data"]
     found = set()
     for idx, row in enumerate(data):
-        if row[0] in by_name:
-            data[idx] = by_name[row[0]]
+        if row[0] in by_slot:
+            data[idx] = by_slot[row[0]]
             found.add(row[0])
-    assert found == set(by_name), f"missing rows in fixture: {set(by_name) - found}"
+    assert found == set(by_slot), f"missing rows in fixture: {set(by_slot) - found}"
     return payload
 
 
@@ -1088,6 +1096,7 @@ def test_regime_index_real_dash_change_rows_emit_complete_bundle_and_keep_raw(
     payload = _replace_index_rows(
         json.loads((fixtures_dir / "twse_mi_index_full_20261110.json").read_bytes()),
         _REAL_DASH_INDEX_ROWS,
+        aliases={"未含金融電子股指數": "未含金融電子指數"},
     )
     url = TwseIndexBreadthSpider.build_date_url("2026-11-10")
     runner = CollectorRunner(
@@ -1120,6 +1129,8 @@ def test_regime_index_real_dash_change_rows_emit_complete_bundle_and_keep_raw(
         "通信網路類指數": (125.53, None, None),
         "臺灣50指數": (6393.45, 0.28, None),
         "航運類指數": (208.87, -0.01, None),
+        "未含金融電子股指數": (10554.55, -0.07, None),
+        "臺灣高股息指數": (6288.84, -0.15, None),
     }
     for row in _REAL_DASH_INDEX_ROWS:
         name = row[0]
@@ -1153,6 +1164,12 @@ def test_regime_index_real_dash_change_rows_emit_complete_bundle_and_keep_raw(
         ("21,000.00", " ", "--", "--", 21000.0, None),
         ("21,000.28", "<p style ='color:red'>+</p>", "0.28", "--", 21000.28, 0.28),
         ("21,000.01", "<p style ='color:green'>-</p>", "0.01", "--", 21000.01, -0.01),
+        ("21,000.00", "", "---", "---", 21000.0, None),
+        ("21,000.00", " ", "---", "---", 21000.0, None),
+        ("21,000.00", "", "--", "---", 21000.0, None),
+        ("21,000.00", "", "---", "--", 21000.0, None),
+        ("21,000.15", "<p style ='color:green'>-</p>", "0.15", "---", 21000.15, -0.15),
+        ("21,000.07", "<p style ='color:red'>+</p>", "0.07", "---", 21000.07, 0.07),
     ],
 )
 def test_regime_index_taiex_dash_change_shapes(
@@ -1200,57 +1217,85 @@ def test_regime_index_taiex_dash_change_shapes(
     [
         "close_dash_sector",
         "close_dash_taiex",
+        "close_triple_dash_sector",
+        "close_triple_dash_taiex",
         "plus_sign_both_dash",
         "minus_sign_both_dash",
+        "plus_sign_both_triple_dash",
+        "minus_sign_both_triple_dash",
         "plus_sign_points_dash_percent_num",
+        "plus_sign_points_triple_dash_percent_num",
         "blank_sign_points_dash_percent_num",
+        "blank_sign_points_triple_dash_percent_num",
         "blank_sign_points_num_percent_dash",
+        "blank_sign_points_num_percent_triple_dash",
         "blank_sign_points_zero_percent_dash",
+        "blank_sign_points_zero_percent_triple_dash",
         "percent_single_dash",
-        "percent_triple_dash",
+        "percent_quad_dash",
         "percent_na",
         "percent_empty",
         "percent_padded_dash",
+        "percent_padded_triple_dash",
         "points_na",
-        "points_triple_dash",
+        "plus_sign_points_triple_dash_percent_dash",
         "breadth_dash",
+        "breadth_triple_dash",
     ],
 )
 def test_regime_index_dash_change_fault_cases_fail_closed(tmp_path, fixtures_dir, test_hasher, fault):
     from collector_stack.spiders import TwseIndexBreadthSpider
 
     p = json.loads((fixtures_dir / "twse_mi_index_full_20261110.json").read_bytes())
-    target_name = "發行量加權股價指數" if fault == "close_dash_taiex" else "運動休閒類指數"
+    target_name = "發行量加權股價指數" if fault in {"close_dash_taiex", "close_triple_dash_taiex"} else "運動休閒類指數"
     if fault in {"close_dash_sector", "close_dash_taiex"}:
         _replace_index_rows(p, [[target_name, "--", "", "--", "--", ""]])
+    elif fault in {"close_triple_dash_sector", "close_triple_dash_taiex"}:
+        _replace_index_rows(p, [[target_name, "---", "", "---", "---", ""]])
     elif fault == "plus_sign_both_dash":
         _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:red'>+</p>", "--", "--", ""]])
     elif fault == "minus_sign_both_dash":
         _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:green'>-</p>", "--", "--", ""]])
+    elif fault == "plus_sign_both_triple_dash":
+        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:red'>+</p>", "---", "---", ""]])
+    elif fault == "minus_sign_both_triple_dash":
+        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:green'>-</p>", "---", "---", ""]])
     elif fault == "plus_sign_points_dash_percent_num":
         _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:red'>+</p>", "--", "0.50", ""]])
+    elif fault == "plus_sign_points_triple_dash_percent_num":
+        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:red'>+</p>", "---", "0.50", ""]])
     elif fault == "blank_sign_points_dash_percent_num":
         _replace_index_rows(p, [[target_name, "99.44", "", "--", "0.00", ""]])
+    elif fault == "blank_sign_points_triple_dash_percent_num":
+        _replace_index_rows(p, [[target_name, "99.44", "", "---", "0.00", ""]])
     elif fault == "blank_sign_points_num_percent_dash":
         _replace_index_rows(p, [[target_name, "99.44", "", "0.28", "--", ""]])
+    elif fault == "blank_sign_points_num_percent_triple_dash":
+        _replace_index_rows(p, [[target_name, "99.44", "", "0.28", "---", ""]])
     elif fault == "blank_sign_points_zero_percent_dash":
         _replace_index_rows(p, [[target_name, "99.44", "", "0.00", "--", ""]])
+    elif fault == "blank_sign_points_zero_percent_triple_dash":
+        _replace_index_rows(p, [[target_name, "99.44", "", "0.00", "---", ""]])
     elif fault == "percent_single_dash":
         _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:green'>-</p>", "0.01", "-", ""]])
-    elif fault == "percent_triple_dash":
-        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:green'>-</p>", "0.01", "---", ""]])
+    elif fault == "percent_quad_dash":
+        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:green'>-</p>", "0.01", "----", ""]])
     elif fault == "percent_na":
         _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:green'>-</p>", "0.01", "N/A", ""]])
     elif fault == "percent_empty":
         _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:green'>-</p>", "0.01", "", ""]])
     elif fault == "percent_padded_dash":
         _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:green'>-</p>", "0.01", " -- ", ""]])
+    elif fault == "percent_padded_triple_dash":
+        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:green'>-</p>", "0.01", " --- ", ""]])
     elif fault == "points_na":
         _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:red'>+</p>", "N/A", "--", ""]])
-    elif fault == "points_triple_dash":
+    elif fault == "plus_sign_points_triple_dash_percent_dash":
         _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:red'>+</p>", "---", "--", ""]])
     elif fault == "breadth_dash":
         p["tables"][7]["data"][-1][-1] = "--"
+    elif fault == "breadth_triple_dash":
+        p["tables"][7]["data"][-1][-1] = "---"
 
     url = TwseIndexBreadthSpider.build_date_url("2026-11-10")
     runner = CollectorRunner(
@@ -1269,15 +1314,16 @@ def test_regime_index_dash_change_fault_cases_fail_closed(tmp_path, fixtures_dir
     assert outcome.bundle.items_path.read_bytes() == b""
 
 
+@pytest.mark.parametrize("dash_token", ["--", "---"])
 @pytest.mark.parametrize("col", [1, 2, 3, 4])
-def test_regime_number_and_taiex_monthly_history_still_reject_dash(tmp_path, fixtures_dir, test_hasher, col):
+def test_regime_number_and_taiex_monthly_history_still_reject_dash(tmp_path, fixtures_dir, test_hasher, dash_token, col):
     from collector_stack.spiders import TwseRegimeParseError, TwseTaiexHistorySpider, _regime_number
 
-    with pytest.raises(TwseRegimeParseError, match="invalid numeric value '--'"):
-        _regime_number("--")
+    with pytest.raises(TwseRegimeParseError, match=f"invalid numeric value {dash_token!r}"):
+        _regime_number(dash_token)
 
     p = json.loads((fixtures_dir / "twse_mi_5mins_hist_201201.json").read_bytes())
-    p["data"][0][col] = "--"
+    p["data"][0][col] = dash_token
     url = TwseTaiexHistorySpider.build_date_url("2012-01")
     runner = CollectorRunner(
         load_collector_config(env={}),
@@ -1287,7 +1333,7 @@ def test_regime_number_and_taiex_monthly_history_still_reject_dash(tmp_path, fix
     )
     outcome = runner.run_source(
         TwseTaiexHistorySpider.source_id,
-        run_id=f"monthly-dash-col-{col}",
+        run_id=f"monthly-dash-{len(dash_token)}-col-{col}",
         collect_kwargs={"dates": ["2012-01"]},
     )
     assert outcome.status == "partial"
