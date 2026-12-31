@@ -2481,6 +2481,9 @@ class PersonaCycleController:
                     # count from the read the lesson step already made this cycle (no extra memory read)
                     observe["pending_lesson_candidates"] = pending_lesson_count(cycle.get("lesson_governance"))
                 cycle["meetings"] = self._meeting_step(persona, observe, packet, snapshots)
+            # Last reader of the pre-turn store copy: drop it (every packet, parsed) before the harness
+            # loop and the final append load the store again.
+            snapshots = prior = previous = last = None
             cycle["harness_loop"] = self._harness_loop().run(persona, packet)
             if run["status"] == "ok" and persona["lifecycle_state"] != "consultable":
                 wb = self._write_tool_experiences(persona, observe, packet)

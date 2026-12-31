@@ -2276,7 +2276,7 @@ services:
         required: false
   persona:
     profiles: ["core", "root"]
-    mem_limit: ${DEV_MEM_LIMIT_PERSONA:-512m}
+    mem_limit: ${DEV_MEM_LIMIT_PERSONA:-1g}
     build:
       context: .
       dockerfile: services/control-plane/persona/Dockerfile
