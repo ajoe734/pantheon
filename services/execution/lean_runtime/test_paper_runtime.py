@@ -2852,7 +2852,7 @@ class PaperRuntimeServiceTest(unittest.TestCase):
                                 unrelated.write_text("keep-me", encoding="utf-8")
 
                             with self.assertLogs(
-                                "services.execution.lean_runtime.paper_runtime",
+                                "services.foundation.reliable_delivery",
                                 level="WARNING",
                             ) as cm:
                                 outbox = LifecycleTelemetryOutbox(target)
@@ -2875,8 +2875,14 @@ class PaperRuntimeServiceTest(unittest.TestCase):
                                 )
                                 unrelated_kept += 1
                             snap = outbox.snapshot()
-                            self.assertEqual(snap["preserved_temp_count"], 1)
-                            self.assertEqual(snap["preserved_temp_paths"], [str(temp)])
+                            self.assertEqual(snap["status"], "ok")
+                            self.assertIsNone(snap["last_error"])
+                            self.assertNotIn("preserved_temp_count", snap)
+                            self.assertNotIn("preserved_temp_paths", snap)
+                            self.assertEqual(
+                                [p.name for p in root.iterdir() if p.name.endswith(".lock")],
+                                [],
+                            )
                             self.assertTrue(
                                 any(str(temp) in msg for msg in cm.output)
                             )
@@ -2934,8 +2940,8 @@ class PaperRuntimeServiceTest(unittest.TestCase):
             self.assertEqual(outbox.chains(), before_chains)
             snap = outbox.snapshot()
             self.assertEqual(snap["status"], "degraded")
-            self.assertEqual(snap["preserved_temp_count"], 1)
-            self.assertEqual(snap["preserved_temp_paths"], [str(fixed_temp)])
+            self.assertNotIn("preserved_temp_count", snap)
+            self.assertNotIn("preserved_temp_paths", snap)
             self.assertIn("FileExistsError", snap["last_error"])
 
             # PaperRuntimeService.drain_once() must fail closed, degrade, and emit nothing.
@@ -2957,7 +2963,8 @@ class PaperRuntimeServiceTest(unittest.TestCase):
                 )
             svc_snap = service.drain_once()
             self.assertEqual(svc_snap["status"], "degraded")
-            self.assertEqual(svc_snap["lifecycle_outbox"]["preserved_temp_count"], 1)
+            self.assertNotIn("preserved_temp_count", svc_snap["lifecycle_outbox"])
+            self.assertNotIn("preserved_temp_paths", svc_snap["lifecycle_outbox"])
             self.assertIn(
                 "FileExistsError",
                 svc_snap["lifecycle_outbox"]["persistence_error"],
@@ -2971,11 +2978,47 @@ class PaperRuntimeServiceTest(unittest.TestCase):
             fixed_temp.unlink()
             outbox.verify_writable()
             self.assertFalse(fixed_temp.exists())
-            self.assertEqual(outbox.snapshot()["status"], "ok")
-            self.assertEqual(outbox.snapshot()["preserved_temp_count"], 0)
-            self.assertEqual(outbox.snapshot()["preserved_temp_paths"], [])
+            recovered_snap = outbox.snapshot()
+            self.assertEqual(recovered_snap["status"], "ok")
+            self.assertIsNone(recovered_snap["last_error"])
+            self.assertNotIn("preserved_temp_count", recovered_snap)
+            self.assertNotIn("preserved_temp_paths", recovered_snap)
+
+        # Removing a preserved legacy .33333333.tmp leaves no stale snapshot fields after verify_writable.
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "legacy-clear.lifecycle-outbox.json"
+            target.write_bytes(bytes_a)
+            legacy_temp = target.with_name(f"{target.name}.33333333.tmp")
+            legacy_temp.write_bytes(bytes_b)
+            outbox = LifecycleTelemetryOutbox(target)
+            self.assertTrue(legacy_temp.exists())
+            legacy_temp.unlink()
+            outbox.verify_writable()
+            self.assertEqual(
+                [p.name for p in Path(d).iterdir() if p.name.endswith(".tmp")],
+                [],
+            )
+            snap = outbox.snapshot()
+            self.assertEqual(snap["status"], "ok")
+            self.assertIsNone(snap["last_error"])
+            self.assertNotIn("preserved_temp_count", snap)
+            self.assertNotIn("preserved_temp_paths", snap)
+
+        # Regular file at parent directory path degrades cleanly without reporting parent as a temp.
+        with tempfile.TemporaryDirectory() as d:
+            file_as_parent = Path(d) / "not-a-dir"
+            file_as_parent.write_text("regular-file", encoding="utf-8")
+            outbox = LifecycleTelemetryOutbox(file_as_parent / "outbox.json")
+            with self.assertRaises(LifecycleTelemetryOutboxError):
+                outbox.verify_writable()
+            snap = outbox.snapshot()
+            self.assertEqual(snap["status"], "degraded")
+            self.assertTrue(snap["last_error"])
+            self.assertNotIn("preserved_temp_count", snap)
+            self.assertNotIn("preserved_temp_paths", snap)
 
     def test_lifecycle_outbox_preserves_post_init_symlink_unreadable_and_unknown_schema_temps(self):
+        from contextlib import contextmanager
         from services.foundation.reliable_delivery import atomic_temp_path
 
         bytes_a, bytes_b, _ = self._build_valid_outbox_payload_pair()
@@ -2985,7 +3028,7 @@ class PaperRuntimeServiceTest(unittest.TestCase):
             target = Path(d) / "post-init.lifecycle-outbox.json"
             target.write_bytes(bytes_a)
             outbox = LifecycleTelemetryOutbox(target)
-            self.assertEqual(outbox.snapshot()["preserved_temp_count"], 0)
+            self.assertEqual(outbox.snapshot()["status"], "ok")
             fixed_temp = atomic_temp_path(target)
             fixed_temp.write_bytes(bytes_b)
             with self.assertRaises(LifecycleTelemetryOutboxError):
@@ -2993,7 +3036,9 @@ class PaperRuntimeServiceTest(unittest.TestCase):
             self.assertTrue(fixed_temp.exists())
             self.assertEqual(fixed_temp.read_bytes(), bytes_b)
             self.assertEqual(target.read_bytes(), bytes_a)
-            self.assertEqual(outbox.snapshot()["preserved_temp_count"], 1)
+            snap = outbox.snapshot()
+            self.assertEqual(snap["status"], "degraded")
+            self.assertIn("FileExistsError", snap["last_error"])
 
         # Dangling symlink and symlink to existing regular file
         for dangling in (True, False):
@@ -3009,11 +3054,13 @@ class PaperRuntimeServiceTest(unittest.TestCase):
                     os.symlink(victim, fixed_temp)
                     outbox = LifecycleTelemetryOutbox(target)
                     self.assertTrue(fixed_temp.is_symlink())
-                    self.assertEqual(outbox.snapshot()["preserved_temp_count"], 1)
                     with self.assertRaises(LifecycleTelemetryOutboxError):
                         outbox.verify_writable()
                     self.assertTrue(fixed_temp.is_symlink())
                     self.assertEqual(target.read_bytes(), bytes_a)
+                    snap = outbox.snapshot()
+                    self.assertEqual(snap["status"], "degraded")
+                    self.assertIn("FileExistsError", snap["last_error"])
                     if not dangling:
                         self.assertEqual(
                             victim.read_text(encoding="utf-8"),
@@ -3027,16 +3074,21 @@ class PaperRuntimeServiceTest(unittest.TestCase):
             fixed_temp = atomic_temp_path(target)
             fixed_temp.write_bytes(bytes_b)
             with patch(
+                "services.foundation.reliable_delivery.classify_json_object_file",
+                return_value="unreadable",
+            ), patch(
                 "services.execution.lean_runtime.paper_runtime.classify_json_object_file",
                 return_value="unreadable",
             ):
                 outbox = LifecycleTelemetryOutbox(target)
                 self.assertTrue(fixed_temp.exists())
-                self.assertEqual(outbox.snapshot()["preserved_temp_count"], 1)
                 with self.assertRaises(LifecycleTelemetryOutboxError):
                     outbox.verify_writable()
             self.assertTrue(fixed_temp.exists())
             self.assertEqual(fixed_temp.read_bytes(), bytes_b)
+            snap = outbox.snapshot()
+            self.assertEqual(snap["status"], "degraded")
+            self.assertIn("FileExistsError", snap["last_error"])
 
         # Valid JSON with unknown schema at fixed temp
         with tempfile.TemporaryDirectory() as d:
@@ -3047,14 +3099,66 @@ class PaperRuntimeServiceTest(unittest.TestCase):
             fixed_temp.write_bytes(unknown_bytes)
             outbox = LifecycleTelemetryOutbox(target)
             self.assertTrue(fixed_temp.exists())
-            self.assertEqual(outbox.snapshot()["preserved_temp_count"], 1)
             with self.assertRaises(LifecycleTelemetryOutboxError):
                 outbox.verify_writable()
             self.assertEqual(fixed_temp.read_bytes(), unknown_bytes)
             self.assertEqual(target.read_bytes(), bytes_a)
+            snap = outbox.snapshot()
+            self.assertEqual(snap["status"], "degraded")
+            self.assertIn("FileExistsError", snap["last_error"])
+
+        # Missing parent directory at startup must not create directory or lock files.
+        with tempfile.TemporaryDirectory() as d:
+            missing_dir = Path(d) / "missing-dir"
+            outbox = LifecycleTelemetryOutbox(missing_dir / "outbox.json")
+            self.assertFalse(missing_dir.exists())
+            self.assertEqual(outbox.snapshot()["status"], "ok")
+            self.assertEqual(
+                [p.name for p in Path(d).iterdir() if p.name.endswith(".lock")],
+                [],
+            )
+
+        # Guard unavailable (yields False or raises OSError) skips startup sweep safely.
+        @contextmanager
+        def _guard_false(_target, *, blocking=False):
+            yield False
+
+        for mode in ("yield_false", "raise_oserror"):
+            with self.subTest(guard_mode=mode):
+                with tempfile.TemporaryDirectory() as d:
+                    root = Path(d)
+                    target = root / "guard.lifecycle-outbox.json"
+                    corrupt = atomic_temp_path(target)
+                    corrupt.write_bytes(b"{corrupt")
+                    guard_patch = (
+                        patch(
+                            "services.execution.lean_runtime.paper_runtime.atomic_write_guard",
+                            _guard_false,
+                        )
+                        if mode == "yield_false"
+                        else patch(
+                            "services.execution.lean_runtime.paper_runtime.atomic_write_guard",
+                            side_effect=OSError("flock unsupported"),
+                        )
+                    )
+                    with guard_patch, self.assertLogs(
+                        "services.execution.lean_runtime.paper_runtime",
+                        level="WARNING",
+                    ) as cm:
+                        outbox = LifecycleTelemetryOutbox(target)
+                    self.assertTrue(corrupt.exists())
+                    self.assertEqual(corrupt.read_bytes(), b"{corrupt")
+                    self.assertEqual(outbox.snapshot()["status"], "ok")
+                    self.assertEqual(
+                        [p.name for p in root.iterdir() if p.name.endswith(".lock")],
+                        [],
+                    )
+                    self.assertTrue(
+                        any("skipped lifecycle outbox startup temp sweep" in msg for msg in cm.output)
+                    )
 
     def test_lifecycle_outbox_sweeps_corrupt_and_identical_temps_safely(self):
-        from services.foundation.reliable_delivery import atomic_temp_path
+        from services.foundation.reliable_delivery import atomic_temp_path, atomic_write_text as rd_atomic_write_text
 
         bytes_a, _, admit_env = self._build_valid_outbox_payload_pair()
         now_ns = time.time_ns()
@@ -3087,7 +3191,11 @@ class PaperRuntimeServiceTest(unittest.TestCase):
                             os.utime(temp, ns=(mtime_ns, mtime_ns))
                             outbox = LifecycleTelemetryOutbox(target)
                             self.assertFalse(temp.exists())
-                            self.assertEqual(outbox.snapshot()["preserved_temp_count"], 0)
+                            self.assertEqual(outbox.snapshot()["status"], "ok")
+                            self.assertEqual(
+                                [p.name for p in root.iterdir() if p.name.endswith(".lock")],
+                                [],
+                            )
                             outbox.verify_writable()
                             admit_env(outbox, "after-sweep", "2026-12-30T00:04:00Z")
                             self.assertEqual(
@@ -3095,6 +3203,34 @@ class PaperRuntimeServiceTest(unittest.TestCase):
                                 [],
                             )
                             self.assertEqual(len(outbox.pending()), 2)
+
+        # Post-init corrupt or byte-identical fixed temps are safely replaced on write.
+        for kind, content in (("corrupt", b"{bad"), ("identical", bytes_a)):
+            with self.subTest(post_init_replace=kind):
+                with tempfile.TemporaryDirectory() as d:
+                    root = Path(d)
+                    target = root / "post-safe.lifecycle-outbox.json"
+                    target.write_bytes(bytes_a)
+                    outbox = LifecycleTelemetryOutbox(target)
+                    fixed_temp = atomic_temp_path(target)
+                    fixed_temp.write_bytes(content)
+                    outbox.verify_writable()
+                    self.assertFalse(fixed_temp.exists())
+                    admit_env(outbox, f"post-{kind}", "2026-12-30T00:04:30Z")
+                    self.assertEqual(
+                        [p.name for p in root.iterdir() if p.name.endswith(".tmp")],
+                        [],
+                    )
+                    self.assertEqual(len(outbox.pending()), 2)
+
+        # Default atomic_write_text without preserve_existing_temp keeps prior overwrite behavior.
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "default-write.json"
+            fixed_temp = atomic_temp_path(target)
+            fixed_temp.write_text('{"other":true}', encoding="utf-8")
+            rd_atomic_write_text(target, '{"ok":true}')
+            self.assertFalse(fixed_temp.exists())
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"ok":true}')
 
         # Failed os.replace still cleans up the temp created by this write.
         with tempfile.TemporaryDirectory() as d:
@@ -3196,7 +3332,6 @@ class PaperRuntimeServiceTest(unittest.TestCase):
             self.assertFalse(temp.exists())
             reloaded = reloaded_box["ob"]
             self.assertEqual(reloaded.snapshot()["status"], "ok")
-            self.assertEqual(reloaded.snapshot()["preserved_temp_count"], 0)
             self.assertEqual(len(reloaded.pending()), 2)
 
     def test_lifecycle_outbox_exact_pending_readmission_is_idempotent(self):

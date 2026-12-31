@@ -1734,10 +1734,7 @@ def atomic_write_text(
         should_cleanup_temp = preserve_existing_temp is None
         try:
             if preserve_existing_temp is None:
-                with temporary.open("w", encoding=encoding) as handle:
-                    handle.write(text)
-                    handle.flush()
-                    os.fsync(handle.fileno())
+                handle = temporary.open("w", encoding=encoding)
             else:
                 try:
                     existing_stat: os.stat_result | None = os.lstat(temporary)
@@ -1756,8 +1753,7 @@ def atomic_write_text(
                             "preserved existing temp file",
                             str(temporary),
                         )
-                    current_stat = os.lstat(temporary)
-                    if not _stat_matches(current_stat, existing_stat):
+                    if not _stat_matches(os.lstat(temporary), existing_stat):
                         raise FileExistsError(
                             errno.EEXIST,
                             "preserved changed temp file",
@@ -1779,10 +1775,10 @@ def atomic_write_text(
                 except Exception:
                     os.close(fd)
                     raise
-                with handle:
-                    handle.write(text)
-                    handle.flush()
-                    os.fsync(handle.fileno())
+            with handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(temporary, target)
             if directory_fd is not None:
                 os.fsync(directory_fd)
