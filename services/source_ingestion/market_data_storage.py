@@ -1355,9 +1355,14 @@ def _iter_normalized_rows(path: Path) -> Any:
                 yield json.loads(line)
 
 
-def _row_entity_and_event_date(row: Mapping[str, Any]) -> tuple[str, str] | None:
+def _row_meta(row: Mapping[str, Any]) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
     meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
     nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
+    return meta, nrow
+
+
+def _row_entity(row: Mapping[str, Any]) -> str | None:
+    meta, nrow = _row_meta(row)
     entity = (
         meta.get("symbol_canonical")
         or nrow.get("symbol_canonical")
@@ -1366,10 +1371,59 @@ def _row_entity_and_event_date(row: Mapping[str, Any]) -> tuple[str, str] | None
         or meta.get("symbol")
         or nrow.get("symbol")
     )
+    return str(entity) if entity else None
+
+
+def _row_event_date(row: Mapping[str, Any]) -> str | None:
+    meta, nrow = _row_meta(row)
     event = nrow.get("event_time") or nrow.get("date") or meta.get("event_time") or meta.get("date") or meta.get("trade_date")
-    if not entity or not event or len(str(event)) < 10:
+    return str(event)[:10] if event and len(str(event)) >= 10 else None
+
+
+def _row_entity_and_event_date(row: Mapping[str, Any]) -> tuple[str, str] | None:
+    entity, event = _row_entity(row), _row_event_date(row)
+    return (entity, event) if entity and event else None
+
+
+def _committed_keyed_store(root: str | Path, dataset: str) -> Any:
+    """Keyed store to measure ``dataset`` from, or None when its reader takes the run files. Chosen as the readers
+    choose. Built directly: ``keyed_dataset_store`` repairs (writes) ``tw_broker_top``."""
+    from .candidate_pool_market_feed import _aux_uses_keyed
+    from .daily_bars_store import KEYED_DATASETS, KeyedDatasetStore
+
+    if dataset not in KEYED_DATASETS:
         return None
-    return str(entity), str(event)[:10]
+    store = KeyedDatasetStore(root, KEYED_DATASETS[dataset])
+    if dataset == "tw_broker_top":  # read_tw_broker_top_rows: keyed once it holds a partition, whatever the setting
+        return store if store.partitions() else None
+    if normalized_dataset_base(root, dataset) == store.base or _aux_uses_keyed(Path(root), dataset):
+        return store
+    return None
+
+
+def _iter_keyed_entity_dates(store: Any) -> Iterator[tuple[str, str] | None]:
+    """``(entity, date)`` of every row of the committed partitions, None for a row lacking either. A row naming no
+    symbol or series (a market aggregate) takes its first key part, e.g. the market, as the entity."""
+    from .daily_bars_store import validate_trade_date
+
+    for partition in store.partitions():
+        manifest = store.read_manifest(partition)
+        if manifest is None:  # deleted since it was listed
+            continue
+        for path in store.committed_part_paths(manifest):
+            for row in _iter_normalized_rows(path):
+                meta = row.get("metadata") or {}
+                if (meta.get("normalized_row") or {}).get("record_kind") == "fetch_coverage":
+                    continue  # says which range was fetched; its date is not an observed one
+                keyed = store.key_of(row)
+                if keyed is None:
+                    yield None
+                    continue
+                parsed = _row_entity_and_event_date(row)
+                entity = parsed[0] if parsed else _row_entity(row) or next((k for k in keyed[0] if k != keyed[1]), "")
+                # A month-keyed partition (macro ``period``) is not a date: take the row's own.
+                day = validate_trade_date(keyed[1]) or _row_event_date(row)
+                yield (entity, day) if entity and day else None
 
 
 def _depth_stats(dates: set[str]) -> dict[str, Any]:
@@ -1404,9 +1458,10 @@ def _bars_depth_entry(stats: Mapping[str, tuple[int, str, str]], dates: Sequence
 
 
 def measure_stored_history_depth(root: str | Path, *, daily_bar_dataset: str = _DAILY_BAR_DATASET) -> dict[str, Any]:
-    """Measure stored event-time history per normalized dataset and per symbol.
+    """Measure stored event-time history per normalized dataset and per symbol. Read-only.
 
-    Reads ``<root>/normalized/<dataset>/date=*/<run>.jsonl[.gz]``. Depth is counted in
+    Reads ``<root>/normalized/<dataset>/date=*/<run>.jsonl[.gz]``, or, for a declared dataset whose reader takes the
+    keyed store, the parts its committed ``<root>/keyed/<dataset>/_manifest`` names. Depth is counted in
     distinct event dates (re-ingested rows are not double counted). For symbol-keyed
     datasets, ``per_daily_bar_symbol`` lists every symbol that has stored daily bars,
     reporting zero depth where the dataset holds nothing for it; macro series are
@@ -1425,19 +1480,32 @@ def measure_stored_history_depth(root: str | Path, *, daily_bar_dataset: str = _
         _reader = DailyBarsReader(root)
         bars_stats = _reader.list_symbols()
         bars_dates = _reader.trade_dates()
+    from .daily_bars_store import KEYED_DATASETS
+
+    def add(name: str, parsed: tuple[str, str] | None) -> None:
+        row_counts[name] = row_counts.get(name, 0) + 1
+        if parsed is None:
+            skipped[name] = skipped.get(name, 0) + 1
+            return
+        per_dataset[name].setdefault(parsed[0], set()).add(parsed[1])
+
+    keyed_stores = {name: store for name in sorted(KEYED_DATASETS)
+                    if (store := _committed_keyed_store(root, name)) is not None}
+    for name, store in keyed_stores.items():
+        if store.partitions():
+            per_dataset[name] = {}
+            for parsed in _iter_keyed_entity_dates(store):
+                add(name, parsed)
     if base.is_dir():
         for dataset_dir in sorted(p for p in base.iterdir() if p.is_dir()):
             if bars_mode and dataset_dir.name == _slug(daily_bar_dataset):
                 continue  # read from daily_bars below
-            entities = per_dataset.setdefault(dataset_dir.name, {})
+            per_dataset.setdefault(dataset_dir.name, {})
+            if dataset_dir.name in keyed_stores:
+                continue  # its reader does not take these run files
             for path in sorted(dataset_dir.glob("date=*/*.jsonl*")):
                 for row in _iter_normalized_rows(path):
-                    row_counts[dataset_dir.name] = row_counts.get(dataset_dir.name, 0) + 1
-                    parsed = _row_entity_and_event_date(row)
-                    if parsed is None:
-                        skipped[dataset_dir.name] = skipped.get(dataset_dir.name, 0) + 1
-                        continue
-                    entities.setdefault(parsed[0], set()).add(parsed[1])
+                    add(dataset_dir.name, _row_entity_and_event_date(row))
     from .feature_catalogue import dataset_specs
 
     for spec in dataset_specs():  # governed datasets with nothing stored are reported as zero
@@ -1477,7 +1545,7 @@ if __name__ == "__main__":  # pragma: no cover - operator CLI
     import sys
 
     parser = argparse.ArgumentParser(description="Measure stored feature history depth for a market data store root.")
-    parser.add_argument("root", help="market_data_store root containing normalized/<dataset>/date=*/")
+    parser.add_argument("root", help="market_data_store root containing normalized/ and keyed/")
     args = parser.parse_args()
     json.dump(measure_stored_history_depth(args.root), sys.stdout, ensure_ascii=False, indent=2, sort_keys=True)
     sys.stdout.write("\n")
