@@ -622,11 +622,15 @@ class EngineeringResumeWorktreeTests(unittest.TestCase):
                          if "resume_refusal" in c.args[1]]
         self.refresh = [c.args[1]["refresh_status"] for c in log.call_args_list
                         if "refresh_status" in c.args[1]]
+        self.messages = [c.args[1].get("message", "") for c in log.call_args_list
+                         if "refresh_status" in c.args[1]]
         return len(launches)
 
     def _finish_worker(self):
         for record in self.runtime["queue"]["events"].values():
             record["status"] = "completed"
+            # As finalize_queue_event_record does: a finished delivery is released.
+            record["processed_at"] = record["lease_released_at"] = ai_status.iso_now()
         self.runtime_module.save_runtime_state(self.config, self.runtime)
 
     def _block_with_wip(self):
@@ -676,10 +680,10 @@ class EngineeringResumeWorktreeTests(unittest.TestCase):
         return (self.git._snapshot(), index,
                 (self.git.worktree / self.NEW_SCOPE).read_bytes())
 
-    def _assert_refused_twice(self, before, reason=None):
+    def _assert_refused_twice(self, before, reason=None, status="skipped_dirty_worktree"):
         for _ in range(2):
             self.assertEqual(self._dispatch(), 0)
-            self.assertIn("skipped_dirty_worktree", self.refresh)
+            self.assertIn(status, self.refresh)
             self.assertEqual(self.refusals, [reason] if reason else [])
         self.git._assert_wip_preserved(before[0])
         self.assertEqual(self._preserved()[1:], before[1:])
@@ -784,15 +788,19 @@ class EngineeringResumeWorktreeTests(unittest.TestCase):
             (lease, "source_root", str(self.git.root), "lease.source_root"),
             (lease, "base_ref", "origin/other", "lease.base_ref"),
             (lease, "last_queue_event_id", "evt-missing", "lease.last_queue_event_id"),
-            (record["intent"], "task_generation", 2, "queue.task_generation"),
-            (record["intent"], "target_agent", self.REVIEWER, "queue.intent"),
-            (self.runtime["worker_worktrees"]["leases"], "OTHER", other, "conflicting_lease"),
+            (record["intent"], "task_generation", 2, "writer_identity_conflict"),
+            (record["intent"], "target_agent", self.REVIEWER, "writer_identity_conflict"),
+            (self.runtime["worker_worktrees"]["leases"], "OTHER", other, None),
         ]
         for target, key, value, reason in cases:
             with self.subTest(key=key, reason=reason):
                 saved = deepcopy(self.runtime)
                 target[key] = value
-                self._assert_refused_twice(before, reason)
+                status = ("leased_workspace_rejected" if key in ("path", "OTHER")
+                          else "skipped_dirty_worktree")
+                self._assert_refused_twice(before, reason, status)
+                if key == "OTHER":
+                    self.assertTrue(self.messages[0].endswith(": conflicting_lease"), self.messages)
                 # Restore in place so the references above stay valid.
                 if key in saved["worker_worktrees"]["leases"].get(self.git.task_id, {}) and target is lease:
                     lease[key] = saved["worker_worktrees"]["leases"][self.git.task_id][key]
