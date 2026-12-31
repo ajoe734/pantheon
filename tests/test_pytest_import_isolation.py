@@ -279,3 +279,147 @@ def test_symlink_loop_preserves_path_resolve_semantics(tmp_path) -> None:
         assert _is_transient_local_module("m", module) is (
             expected is not None and conftest._is_relative_to(expected, SERVICES_DIR)
         )
+
+
+def _outcome(call):
+    try:
+        return ("value", call())
+    except Exception as exc:  # the exception is part of the answer
+        return ("raise", type(exc), str(exc))
+
+
+def _assert_scan_matches_full_resolve(filename, name: str = "m") -> tuple:
+    """Old (full resolve) and new (per-scan parents) agree on path and class."""
+    module = types.ModuleType(name)
+    module.__file__ = filename
+    parents: dict[str, str] = {}
+    old = _outcome(lambda: conftest._module_realpath(module))
+    old_class = _outcome(lambda: _is_transient_local_module(name, module))
+    # twice: with a cold and then a warm parent entry
+    for _ in range(2):
+        assert _outcome(lambda: conftest._scan_realpath(module, parents)) == old
+        assert _outcome(lambda: _is_transient_local_module(name, module, parents)) == old_class
+    return old_class
+
+
+@pytest.fixture
+def link_tree(tmp_path, monkeypatch) -> Path:
+    """Real directories and links under tmp_path pointing into the repo roots."""
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "plain" / "a.py").write_text("")
+    (tmp_path / "file_link.py").symlink_to(SERVICES_DIR / "svc" / "a.py")
+    (tmp_path / "relative_link.py").symlink_to("plain/a.py")
+    (tmp_path / "dir_link").symlink_to(SERVICES_DIR)
+    (tmp_path / "loop.py").symlink_to(tmp_path / "loop.py")
+    (tmp_path / "loop_dir").symlink_to(tmp_path / "loop_dir")
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "plain/a.py",
+        "file_link.py",
+        "relative_link.py",
+        "dir_link/svc/a.py",
+        "dir_link/../x.py",
+        "loop.py",
+        "loop_dir/a.py",
+        "loop_dir/../a.py",
+        "plain/missing.py",
+        "missing_dir/a.py",
+        "missing_dir/../file_link.py",
+        "missing_dir/../dir_link",
+        "plain/a.py/below_a_file.py",
+        "plain/./a.py",
+        "plain//a.py",
+        "plain/a.py/",
+        "plain/a.py/.",
+        "plain/..",
+        "plain/.",
+        "n" * 300 + ".py",
+        "plain/a\0.py",
+        "pla\0in/a.py",
+    ],
+)
+def test_scan_classifies_like_full_resolve(link_tree, relative) -> None:
+    for filename in (f"{link_tree}/{relative}", relative, f"/{link_tree}/{relative}"):
+        _assert_scan_matches_full_resolve(filename)
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [None, "", ".", "..", "/", "//", "a.py", "file_link.py", b"plain/a.py", Path("dir_link/svc/a.py")],
+)
+def test_scan_classifies_odd_file_values_like_full_resolve(link_tree, filename) -> None:
+    _assert_scan_matches_full_resolve(filename)
+
+
+def test_scan_link_cases_keep_their_expected_classes(link_tree) -> None:
+    transient, stable = ("value", True), ("value", False)
+    assert _assert_scan_matches_full_resolve(f"{link_tree}/file_link.py") == transient
+    assert _assert_scan_matches_full_resolve(f"{link_tree}/dir_link/svc/a.py") == transient
+    assert _assert_scan_matches_full_resolve("missing_dir/../file_link.py") == transient
+    assert _assert_scan_matches_full_resolve("plain/a.py") == stable
+    assert _assert_scan_matches_full_resolve(str(SERVICES_DIR / "svc" / "a.py"), "") == transient
+    # Python 3.12 raises on a symlink loop, 3.13 returns the path unresolved.
+    loop = f"{link_tree}/loop.py"
+    try:
+        resolved = conftest._module_file(_mod("m", loop))
+    except RuntimeError:
+        expected = ("raise", RuntimeError)
+    else:
+        expected = ("value", conftest._is_relative_to(resolved, SERVICES_DIR))
+    assert _assert_scan_matches_full_resolve(loop)[:2] == expected
+
+
+def test_one_scan_resolves_each_parent_once_and_keeps_nothing(tmp_path, monkeypatch) -> None:
+    names = [f"scan_probe_{index}" for index in range(3)]
+    resolved: list[str] = []
+    real_resolve = Path.resolve
+
+    def spy(self, *args, **kwargs):
+        if str(self).startswith(str(tmp_path)):
+            resolved.append(str(self))
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", spy)
+    try:
+        for name in names:
+            sys.modules[name] = _mod(name, tmp_path / name)
+            sys.modules[name].__file__ = str(tmp_path / f"{name}.py")
+        _clear_transient_local_modules()
+        assert resolved == [str(tmp_path)]
+        _clear_transient_local_modules()
+        assert resolved == [str(tmp_path)] * 2
+    finally:
+        for name in names:
+            sys.modules.pop(name, None)
+
+
+def test_next_scan_sees_retargeted_directory_and_mutated_file(tmp_path) -> None:
+    (tmp_path / "outside").mkdir()
+    link = tmp_path / "pkg"
+    link.symlink_to(tmp_path / "outside")
+    name = "scan_probe_retarget"
+    module = _mod(name, "")
+    module.__file__ = str(link / "a.py")
+    sys.modules[name] = module
+    try:
+        _clear_transient_local_modules()
+        assert sys.modules[name] is module
+        link.unlink()
+        link.symlink_to(SERVICES_DIR / "svc")
+        _clear_transient_local_modules()
+        assert name not in sys.modules
+
+        module.__file__ = str(tmp_path / "outside" / "a.py")
+        sys.modules[name] = module
+        _clear_transient_local_modules()
+        assert sys.modules[name] is module
+        module.__file__ = str(TESTS_DIR / "a.py")
+        _clear_transient_local_modules()
+        assert name not in sys.modules
+    finally:
+        sys.modules.pop(name, None)
