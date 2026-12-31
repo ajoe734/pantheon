@@ -9,8 +9,10 @@ still owns.
 from __future__ import annotations
 
 import fcntl
+import copy
 import os
 import sys
+import itertools
 import json
 import shutil
 import stat
@@ -18,15 +20,52 @@ import subprocess
 import tempfile
 import time
 import unittest
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import worker_workspace
+
+
+_UNSEEN_BY_STAMPS = ("MERGE_HEAD", "index.lock", "process")
+
+
+def _start_unseen_writer(test, worktree, change):
+    """Start what changes no checkout file: a git marker, a lock or a process."""
+    if change == "process":
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import sys; print(flush=True); sys.stdin.read()"],
+            cwd=worktree, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        test.addCleanup(holder.communicate)
+        holder.stdout.readline()
+        return
+    gitdir, head = (subprocess.run(
+        ["git", "-C", str(worktree), "rev-parse", *args],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip() for args in (["--absolute-git-dir"], ["HEAD"]))
+    (Path(gitdir) / change).write_text("" if change == "index.lock" else head + "\n")
+
+
+@contextmanager
+def _during_scan(hook, worktree, at=None, action=None):
+    """Count ``hook`` calls on the checkout; run ``action`` inside call ``at``."""
+    real, calls = getattr(worker_workspace, hook), []
+
+    def wrapped(*args, **kwargs):
+        if Path(args[0]).resolve() == worktree().resolve():
+            calls.append(1)
+            if len(calls) == at:
+                action()
+        return real(*args, **kwargs)
+
+    with mock.patch.object(worker_workspace, hook, wrapped):
+        yield calls
 
 
 class WorkerWorkspaceModuleTests(unittest.TestCase):
@@ -165,8 +204,300 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
             },
         }
 
+    def test_each_removal_needs_authority_and_no_live_writer(self) -> None:
+        for change in ("writer", "authority", "MERGE_HEAD", "index.lock"):
+            with self.subTest(change):
+                self.doCleanups()
+                self.setUp()
+                self._dirty_worktree()
+                (self.worktree / "z-draft").write_text("second\n", encoding="utf-8")
+                real = worker_workspace._remove_archived_source
+                removed: list = []
+
+                def remove(source, *args, change=change):
+                    result = real(source, *args)
+                    removed.append(source.name)
+                    if len(removed) == 1 and change == "writer":
+                        holder = subprocess.Popen(
+                            [sys.executable, "-c",
+                             "import sys; print(flush=True); sys.stdin.read()"],
+                            cwd=self.worktree, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        )
+                        self.addCleanup(holder.communicate)
+                        holder.stdout.readline()
+                    elif len(removed) == 1 and change in ("MERGE_HEAD", "index.lock"):
+                        gitdir = Path(self._git(self.worktree, "rev-parse", "--absolute-git-dir"))
+                        (gitdir / change).write_text(self.base_sha + "\n")
+                    return result
+
+                def authority(change=change):
+                    return "lease_changed" if change == "authority" and removed else None
+
+                with mock.patch.object(worker_workspace, "_remove_archived_source", remove):
+                    ok, status, _ = self._quarantine(
+                        lambda facts: True, authority_refusal=authority,
+                    )
+                self.assertFalse(ok, status)
+                self.assertEqual(removed, ["draft notes.txt"])
+                self.assertEqual((self.worktree / "z-draft").read_text(), "second\n")
+
+    def test_writer_appearing_inside_the_last_scan_removes_nothing(self) -> None:
+        for change in (*_UNSEEN_BY_STAMPS, None):
+            with self.subTest(change):
+                self.doCleanups()
+                self.setUp()
+                self._dirty_worktree()
+                real_check = worker_workspace._check_checkout_clean_state
+                real_scan = worker_workspace._scan_process_users
+                removing, planted = [], []
+
+                def check(path, *, include_leases=True, change=change):
+                    removing[:] = [not include_leases]
+                    try:
+                        return real_check(path, include_leases=include_leases)
+                    finally:
+                        removing.clear()
+
+                def scan(*args, change=change, **kwargs):
+                    if change and removing == [True] and not planted:
+                        planted.append(1)
+                        _start_unseen_writer(self, self.worktree, change)
+                    return real_scan(*args, **kwargs)
+
+                with mock.patch.object(worker_workspace, "_check_checkout_clean_state", check), \
+                        mock.patch.object(worker_workspace, "_scan_process_users", scan):
+                    ok, status, _ = self._quarantine(lambda facts: True)
+                draft = self.worktree / "draft notes.txt"
+                if change:
+                    self.assertTrue(planted)
+                    self.assertFalse(ok, status)
+                    self.assertTrue(draft.exists())
+                else:
+                    self.assertTrue(ok, status)
+                    self.assertFalse(draft.exists())
+
+    def test_archive_damaged_during_publication_keeps_the_checkout(self) -> None:
+        for name in ("files/draft notes.txt", "diff-staged.patch"):
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                self._dirty_worktree()
+                before = self._snapshot()
+
+                def publish(binding, name=name):
+                    (Path(binding["archive_path"]) / name).unlink()
+                    return True
+
+                ok, status, _ = self._quarantine(publish)
+                self.assertFalse(ok, status)
+                self.assertEqual(self._snapshot(), before)
+
+    def test_untracked_rewrite_after_restore_keeps_the_new_content(self) -> None:
+        self._dirty_worktree()
+        draft = self.worktree / "draft notes.txt"
+        real = worker_workspace._verify_archive_payloads
+        fired: list = []
+
+        def verify(*args):
+            result = real(*args)
+            # The source is restored once source.txt reads as committed again.
+            if not fired and (self.worktree / "source.txt").read_text() == "committed task source\n":
+                fired.append(1)
+                draft.write_text("newer\n")
+            return result
+
+        with mock.patch.object(worker_workspace, "_verify_archive_payloads", verify):
+            ok, status, _ = self._quarantine(lambda _binding: True)
+        self.assertTrue(fired)
+        self.assertFalse(ok, status)
+        self.assertEqual(draft.read_text(), "newer\n")
+        self.assertEqual(list(self.root.glob(".recovery-hold-*")), [])
+
+    def test_untracked_file_held_open_is_not_deleted(self) -> None:
+        self._dirty_worktree()
+        draft = self.worktree / "draft notes.txt"
+        real = worker_workspace._remove_archived_source
+
+        def remove(source, *args):
+            with source.open("r+b"):
+                return real(source, *args)
+
+        with mock.patch.object(worker_workspace, "_remove_archived_source", remove):
+            ok, status, _ = self._quarantine(lambda _binding: True)
+        self.assertFalse(ok, status)
+        self.assertEqual(draft.read_bytes(), b"untracked WIP\x00\n")
+
+    def test_ignored_content_created_during_publication_is_not_restored_over(self) -> None:
+        def as_directory():
+            (self.worktree / "source.txt").mkdir()
+            (self.worktree / "source.txt" / "kept.cache").write_text("only copy\n")
+            return self.worktree / "source.txt" / "kept.cache"
+
+        def as_file():
+            (self.worktree / "source.txt").write_text("only copy\n")
+            return self.worktree / "source.txt"
+
+        for name, create in (("ancestor", as_directory), ("same path", as_file)):
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                if create is as_file:
+                    exclude = self._git(self.worktree, "rev-parse", "--git-path", "info/exclude")
+                    (self.worktree / exclude).write_text("source.txt\n")
+                self._git(self.worktree, "rm", "-q", "source.txt")
+                created = []
+
+                def publish(_binding, create=create):
+                    created.append(create())
+                    return True
+
+                ok, status, _ = self._quarantine(publish)
+                self.assertFalse(ok, status)
+                self.assertEqual(status, "recovery_tracked_untracked_overlap")
+                self.assertEqual(created[0].read_text(), "only copy\n")
+
+    def test_source_replaced_after_the_hold_link_leaves_no_hold(self) -> None:
+        self._dirty_worktree()
+        draft = self.worktree / "draft notes.txt"
+        real = os.link
+
+        def link(source, held, **kwargs):
+            real(source, held, **kwargs)
+            if Path(held).parent.name.startswith(".recovery-hold-"):
+                replacement = self.root / "replacement"
+                replacement.write_text("newer\n")
+                replacement.replace(source)
+
+        with mock.patch.object(worker_workspace.os, "link", link):
+            ok, status, _ = self._quarantine(lambda _binding: True)
+        self.assertFalse(ok, status)
+        self.assertEqual(draft.read_text(), "newer\n")
+        self.assertEqual(list(self.root.glob(".recovery-hold-*")), [])
+
+    def test_unconfirmed_hold_is_kept_and_blocks_further_attempts(self) -> None:
+        self._dirty_worktree()
+        holding = self.root / (
+            worker_workspace._recovery_hold_prefix(self.worktree) + "earlier"
+        )
+        holding.mkdir()
+        (holding / "source").write_text("only copy\n")
+        ok, status, _ = self._quarantine(lambda _binding: True)
+        self.assertEqual((ok, status), (False, "recovery_hold_pending"))
+        self.assertEqual((holding / "source").read_text(), "only copy\n")
+        self.assertFalse(self.archive_root.exists())
+        # A hold whose content has another name loses nothing.
+        os.link(holding / "source", self.root / "reconciled")
+        ok, status, _ = self._quarantine(lambda _binding: True)
+        self.assertTrue(ok, status)
+        self.assertFalse(holding.exists())
+
+    def test_path_both_tracked_and_untracked_is_refused_untouched(self) -> None:
+        def unstaged_delete():
+            self._git(self.worktree, "rm", "-q", "--cached", "source.txt")
+            (self.worktree / "source.txt").write_text("only copy\n")
+
+        def ignored_replacement():
+            self._git(self.worktree, "rm", "-q", "--cached", "source.txt")
+            (self.worktree / "source.txt").unlink()
+            (self.worktree / "source.txt").mkdir()
+            (self.worktree / "source.txt" / "kept.cache").write_text("ignored\n")
+
+        for name, arrange in (("untracked", unstaged_delete), ("ignored below", ignored_replacement)):
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                arrange()
+                before = self._snapshot()
+                ok, status, _ = self._quarantine(lambda _binding: True)
+                self.assertFalse(ok)
+                self.assertEqual(status, "recovery_tracked_untracked_overlap")
+                self.assertEqual(self._snapshot(), before)
+
+    def test_change_during_per_file_comparison_keeps_every_copy(self) -> None:
+        def rewrite_read_file(_archive):
+            (self.worktree / "source.txt").write_text("newest\n")
+
+        def restage(_archive):
+            (self.worktree / "source.txt").write_text("newest staged\n")
+            self._git(self.worktree, "add", "source.txt")
+
+        def edit_clean_file(_archive):
+            (self.worktree / ".gitignore").write_text("*.cache\n*.log\n")
+
+        def drop_archived_file(archive):
+            (archive / "files" / "draft notes.txt").unlink()
+
+        for name, action in (
+            ("rewrite read file", rewrite_read_file), ("restage", restage),
+            ("edit clean file", edit_clean_file), ("drop archived file", drop_archived_file),
+        ):
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                self._dirty_worktree()
+                published: list[Path] = []
+                after: list = []
+                real = worker_workspace.read_regular_file_snapshot
+
+                def publish(binding):
+                    published.append(Path(binding["archive_path"]))
+                    return True
+
+                def read(path, *, source, action=action):
+                    result = real(path, source=source)
+                    if (published and not after and source == "recovery WIP"
+                            and path == self.worktree / "staged new.txt"):
+                        action(published[0])
+                        after.append(self._snapshot())
+                    return result
+
+                with mock.patch.object(worker_workspace, "read_regular_file_snapshot", read):
+                    ok, status, _ = self._quarantine(publish)
+                self.assertTrue(after)
+                self.assertFalse(ok, status)
+                self.assertEqual(self._snapshot(), after[0])
+
+    def test_draft_replaced_as_it_is_removed_is_never_lost(self) -> None:
+        for competing in (False, True):
+            with self.subTest(competing=competing):
+                self.doCleanups()
+                self.setUp()
+                self._dirty_worktree()
+                draft = self.worktree / "draft notes.txt"
+                real, moved = os.rename, []
+
+                def rename(source, target, *args, **kwargs):
+                    if Path(source) != draft or moved:
+                        return real(source, target, *args, **kwargs)
+                    moved.append(1)
+                    replacement = self.root / "replacement"
+                    replacement.write_bytes(b"new draft\n")
+                    replacement.replace(draft)
+                    real(source, target, *args, **kwargs)
+                    if competing:
+                        draft.write_bytes(b"competing draft\n")
+
+                with mock.patch.object(worker_workspace.os, "rename", rename):
+                    ok, status, binding = self._quarantine(lambda facts: True)
+                self.assertTrue(moved)
+                self.assertFalse(ok, status)
+                held = [p.read_bytes() for p in self.root.glob(".recovery-hold-*/*")]
+                if competing:
+                    self.assertEqual(draft.read_bytes(), b"competing draft\n")
+                    self.assertEqual(held, [b"new draft\n"])
+                    # The unarchived draft is never reclaimed by a later attempt.
+                    again = self._quarantine(lambda facts: True, existing_archive=binding)
+                    self.assertEqual(again[1], "recovery_hold_pending")
+                    self.assertEqual(
+                        [p.read_bytes() for p in self.root.glob(".recovery-hold-*/*")], held,
+                    )
+                else:
+                    self.assertEqual(draft.read_bytes(), b"new draft\n")
+                    self.assertEqual(held, [])
+
     def _quarantine(
-        self, publish_archive, *, max_file_bytes: int = 1024 * 1024, existing_archive=None
+        self, publish_archive, *, max_file_bytes: int = 1024 * 1024, existing_archive=None,
+        authority_refusal=None,
     ):
         return worker_workspace._quarantine_recovery_worktree(
             self.repo,
@@ -178,6 +509,7 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
             max_file_bytes=max_file_bytes,
             publish_archive=publish_archive,
             existing_archive=existing_archive,
+            authority_refusal=authority_refusal,
         )
 
     def _check_split_refresh(self, old_tree, *, scratch=False):
@@ -537,14 +869,14 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
     def test_retry_after_restore_before_untracked_cleanup_reuses_the_same_archive(self) -> None:
         self._dirty_worktree()
         publish = mock.Mock(return_value=True)
-        real_unlink = Path.unlink
+        real_rename = os.rename
 
-        def unlink_until_interruption(path, *args, **kwargs):
-            if path == self.worktree / "draft notes.txt":
+        def rename_until_interruption(source, target, *args, **kwargs):
+            if Path(source) == self.worktree / "draft notes.txt":
                 raise PermissionError("interrupted before untracked cleanup")
-            return real_unlink(path, *args, **kwargs)
+            return real_rename(source, target, *args, **kwargs)
 
-        with mock.patch.object(Path, "unlink", new=unlink_until_interruption):
+        with mock.patch.object(worker_workspace.os, "rename", rename_until_interruption):
             ok, status, binding = self._quarantine(publish)
         self.assertFalse(ok, status)
         publish.assert_called_once_with(binding)
@@ -867,6 +1199,36 @@ class ReviewIndexLockTests(unittest.TestCase):
         self.assertEqual((archive / "index.lock").read_bytes(), b"")
         self.assertEqual(json.loads((archive / "manifest.json").read_text())["source_head"], self.head)
 
+    def test_unlocked_review_refresh_checks_writers_after_the_card(self):
+        self.lock.unlink()
+        self.git("read-tree", "HEAD")
+        ahead = self.git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "dev advanced")
+        self.git("update-ref", "refs/remotes/origin/dev", ahead)
+        real, calls, holders = self.module._card_authority, [], []
+
+        def authority(*args):
+            result = real(*args)
+            calls.append(1)
+            if len(calls) == 2:
+                holders.append(subprocess.Popen(
+                    [sys.executable, "-c",
+                     "import sys; f = open(sys.argv[1], 'r+b'); print(flush=True); sys.stdin.read()",
+                     str(self.source)],
+                    cwd=self.workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                ))
+                self.addCleanup(holders[0].communicate)
+                holders[0].stdout.readline()
+            return result
+
+        lease = dict(self.leases[self.task["id"]])
+        with mock.patch.object(self.module, "_card_authority", authority):
+            ok, error, _ = self.prepare()
+        self.assertTrue(holders)
+        self.assertFalse(ok, error)
+        self.assertIn("live_process", error)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+        self.assertEqual(self.leases[self.task["id"]], lease)
+
     def test_archive_is_bounded_deduplicated_and_swept(self):
         archive = self.module._archive_review_index
 
@@ -965,6 +1327,141 @@ class ReviewIndexLockTests(unittest.TestCase):
             self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertFalse((self.root / "archive").exists())
 
+    def test_review_split_refuses_competing_writers_locked_and_unlocked(self):
+        # Locked parent split with a foreign card's started event pointing at this tree.
+        foreign_event = {
+            "status": "started",
+            "run_id": "run-9",
+            "lease_owner": "run-9",
+            "intent": {
+                "task_id": "OTHER",
+                "metadata": {"workspace_path": str(self.workspace)},
+            },
+        }
+        self.state["queue"]["events"]["evt-foreign"] = foreign_event
+        self.refused("index_lock_active_lease", locked=True)
+        self.state["queue"]["events"].pop("evt-foreign")
+
+        # Unlocked parent split must still check competing writers before rewriting index.
+        self.lock.unlink()
+        cases = (
+            (
+                "foreign started event overlapping path",
+                lambda: self.state["queue"]["events"].update({"evt-foreign": foreign_event}),
+                lambda: self.state["queue"]["events"].pop("evt-foreign", None),
+                "index_lock_active_lease",
+            ),
+            (
+                "same-task running worker",
+                lambda: self.state["workers"].update({
+                    "run-same": {"run_id": "run-same", "task_id": self.task["id"], "status": "running"},
+                }),
+                lambda: self.state["workers"].pop("run-same", None),
+                "index_lock_active_lease",
+            ),
+            (
+                "own lease active",
+                lambda: self.leases[self.task["id"]].update(active=True),
+                lambda: self.leases[self.task["id"]].pop("active", None),
+                "index_lock_conflicting_lease",
+            ),
+            (
+                "foreign lease overlapping path",
+                lambda: self.leases.update({"OTHER": {"task_id": "OTHER", "path": str(self.workspace)}}),
+                lambda: self.leases.pop("OTHER", None),
+                "index_lock_conflicting_lease",
+            ),
+        )
+        for name, apply_conflict, clear_conflict, expected in cases:
+            with self.subTest(name):
+                apply_conflict()
+                try:
+                    self.refused(expected, locked=False)
+                finally:
+                    clear_conflict()
+        # Quiescent positive control: unlocked split repairs cleanly.
+        ok, error, _ = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+
+    def test_unlocked_review_split_refuses_live_process(self):
+        self.lock.unlink()
+        with subprocess.Popen(["sleep", "30"], cwd=self.workspace) as holder:
+            try:
+                self.refused("index_lock_in_use", locked=False)
+            finally:
+                holder.kill()
+                holder.wait()
+        ok, error, _ = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_unlocked_review_clean_and_scratch_refuse_live_process(self):
+        self.lock.unlink()
+        self.git("read-tree", "HEAD")
+        # Clean tree with live holder cwd in workspace.
+        with subprocess.Popen(["sleep", "30"], cwd=self.workspace) as holder:
+            try:
+                self.refused("index_lock_in_use", locked=False)
+            finally:
+                holder.kill()
+                holder.wait()
+        # Scratch-only tree with live holder cwd in workspace must keep inflight.md untouched.
+        scratch = self.workspace / ".orchestrator" / "reviews" / "inflight.md"
+        scratch.parent.mkdir(parents=True, exist_ok=True)
+        scratch.write_text("in-flight review note\n", encoding="utf-8")
+        with subprocess.Popen(["sleep", "30"], cwd=self.workspace) as holder:
+            try:
+                self.refused("index_lock_in_use", locked=False)
+                self.assertTrue(scratch.exists())
+                self.assertEqual(scratch.read_text(encoding="utf-8"), "in-flight review note\n")
+            finally:
+                holder.kill()
+                holder.wait()
+        ok, error, _ = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertFalse(scratch.exists())
+
+    def test_review_split_refuses_foreign_expired_unreleased_pending_event(self):
+        foreign_event = {
+            "status": "pending",
+            "run_id": "other-run",
+            "lease_owner": "other-run",
+            "lease_acquired_at": "2020-01-01T00:00:00Z",
+            "lease_expires_at": "2020-01-01T00:05:00Z",
+            "intent": {
+                "task_id": "OTHER",
+                "reason": self.module.REASON_OWNED_IN_PROGRESS,
+                "target_agent": "codex",
+                "metadata": {"workspace_path": str(self.workspace)},
+            },
+        }
+        self.assertTrue(
+            self.module._unreleased_delivery(
+                self.config,
+                {**self.state, "queue": {"events": {**self.state["queue"]["events"], "evt-foreign": foreign_event}}},
+                self.task["id"],
+                self.workspace,
+            )
+        )
+        for locked in (True, False):
+            with self.subTest(locked=locked):
+                if locked and not self.lock.exists():
+                    self.lock.touch()
+                if not locked and self.lock.exists():
+                    self.lock.unlink()
+                self.state["queue"]["events"]["evt-foreign"] = dict(foreign_event)
+                try:
+                    self.refused("index_lock_active_lease", locked=locked)
+                finally:
+                    self.state["queue"]["events"].pop("evt-foreign", None)
+        # Positive control after removing the unreleased foreign event.
+        ok, error, _ = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+
     def test_process_outside_worktree_holding_lock_or_inside_checkout(self):
         for cwd, hold_lock in (
             (self.root, True),
@@ -1028,12 +1525,27 @@ class ReviewIndexLockTests(unittest.TestCase):
                 child.communicate(timeout=5)
 
     def test_nondumpable_bystander_does_not_prevent_review(self):
-        with self.nondumpable(), mock.patch.object(fcntl, "fcntl", wraps=fcntl.fcntl) as calls:
+        lock_stat = self.lock.lstat()
+        index_stat = self.index.lstat()
+        guide_stat = (self.workspace / "AI_COLLABORATION_GUIDE.md").lstat()
+        leased_inodes: list[tuple[int, int]] = []
+        real_fcntl = fcntl.fcntl
+
+        def track_fcntl(fd, command, *args):
+            result = real_fcntl(fd, command, *args)
+            if command == fcntl.F_SETLEASE and args == (fcntl.F_WRLCK,):
+                info = os.fstat(fd)
+                leased_inodes.append((info.st_dev, info.st_ino))
+            return result
+
+        with self.nondumpable(), mock.patch.object(fcntl, "fcntl", side_effect=track_fcntl):
             ok, error, _ = self.prepare()
             self.assertTrue(ok, error)
-            # Both inodes must be leased at both checks, even on a CI runner.
-            self.assertEqual(sum(c.args[1:] == (fcntl.F_SETLEASE, fcntl.F_WRLCK)
-                                 for c in calls.call_args_list), 4)
+            # Both lock and original index inodes must be leased at both checks,
+            # and checkout files (including AI_COLLABORATION_GUIDE.md) must be leased.
+            self.assertEqual(leased_inodes.count((lock_stat.st_dev, lock_stat.st_ino)), 2)
+            self.assertEqual(leased_inodes.count((index_stat.st_dev, index_stat.st_ino)), 2)
+            self.assertGreaterEqual(leased_inodes.count((guide_stat.st_dev, guide_stat.st_ino)), 1)
             self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
             self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
             self.assertFalse(self.lock.exists())
@@ -1203,6 +1715,312 @@ class ReviewIndexLockTests(unittest.TestCase):
                 self.source.write_bytes(b"candidate\n")
                 self.fixture._seed_status(self.config, self.task)
 
+    def _add_committed_submodule(self, target_root: Path, name: str = "sub") -> Path:
+        sub_origin = target_root / f"{name}-origin"
+        sub_origin.mkdir(exist_ok=True)
+        self.fixture._git(sub_origin, "init", "-q", "-b", "main")
+        self.fixture._git(sub_origin, "config", "user.name", "Test")
+        self.fixture._git(sub_origin, "config", "user.email", "test@example.com")
+        (sub_origin / "a.txt").write_text("sub base\n", encoding="utf-8")
+        self.fixture._git(sub_origin, "add", "a.txt")
+        self.fixture._git(sub_origin, "commit", "-qm", "sub init")
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_origin), name)
+        self.git("commit", "-qm", f"add submodule {name}")
+        return self.workspace / name
+
+    def test_unlocked_review_refuses_hidden_index_submodule_and_probe_error(self):
+        self.lock.unlink()
+        self.git("read-tree", "HEAD")
+        prior_event = self.leases[self.task["id"]]["last_queue_event_id"]
+
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(flag=flag):
+                self.git("update-index", flag, ".orchestrator/supervisor.py")
+                sup_file = self.workspace / ".orchestrator/supervisor.py"
+                orig_bytes = sup_file.read_bytes()
+                sup_file.write_bytes(orig_bytes + b"# hidden edit\n")
+                try:
+                    ok, error, request = self.prepare()
+                    self.assertFalse(ok, error)
+                    self.assertIn("index_hidden_entries", error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], prior_event)
+                    self.assertEqual(sup_file.read_bytes(), orig_bytes + b"# hidden edit\n")
+                finally:
+                    self.git("update-index", f"--no-{flag.lstrip('-')}", ".orchestrator/supervisor.py")
+                    sup_file.write_bytes(orig_bytes)
+
+        # Injected git ls-files probe failure must refuse instead of looking clean.
+        real_run = subprocess.run
+
+        def fail_ls_files(args, **kwargs):
+            if args[:2] == ["git", "ls-files"]:
+                return subprocess.CompletedProcess(args, 128, b"", b"injected ls-files error")
+            return real_run(args, **kwargs)
+
+        with self.subTest("git_probe_error"), mock.patch.object(subprocess, "run", fail_ls_files):
+            ok, error, request = self.prepare()
+            self.assertFalse(ok, error)
+            self.assertIn("index_git_ls-files_failed", error)
+            self.assertNotIn("workspace_path", request.metadata)
+            self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], prior_event)
+
+        # Dirty submodule must refuse unlocked review reuse.
+        sub_path = self._add_committed_submodule(self.root)
+        self.head = self.git("rev-parse", "HEAD")
+        self.task["delivery_binding"]["head_sha"] = self.head
+        self.task["delivery_binding"]["base_sha"] = self.git("rev-parse", "HEAD^")
+        self.fixture._seed_status(self.config, self.task)
+        self.state["queue"]["events"][self.event]["intent"]["metadata"]["task"] = self.task
+        (sub_path / "a.txt").write_text("dirty submodule\n", encoding="utf-8")
+        try:
+            with self.subTest("dirty_submodule"):
+                ok, error, request = self.prepare()
+                self.assertFalse(ok, error)
+                self.assertIn("submodule_changes", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], prior_event)
+                self.assertEqual((sub_path / "a.txt").read_text(encoding="utf-8"), "dirty submodule\n")
+        finally:
+            (sub_path / "a.txt").write_text("sub base\n", encoding="utf-8")
+
+        # Positive control: clean unlocked checkout succeeds.
+        ok, error, request = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+
+    def test_removed_review_checkout_refuses_rebuild_with_competing_writers(self):
+        self.lock.unlink()
+        self.git("read-tree", "HEAD")
+        self.fixture._git(self.repo, "worktree", "remove", str(self.workspace))
+        self.assertFalse(self.workspace.exists())
+        prior_lease = dict(self.leases[self.task["id"]])
+
+        cases = (
+            (
+                "same_task_running_worker_live_pid",
+                lambda: self.state["workers"].update({
+                    "run-live": {
+                        "run_id": "run-live",
+                        "task_id": self.task["id"],
+                        "status": "running",
+                        "pid": os.getpid(),
+                    }
+                }),
+                lambda: self.state["workers"].pop("run-live", None),
+            ),
+            (
+                "lease_active_true",
+                lambda: self.leases[self.task["id"]].update(active=True),
+                lambda: self.leases[self.task["id"]].pop("active", None),
+            ),
+            (
+                "lease_released_false",
+                lambda: self.leases[self.task["id"]].update(released=False),
+                lambda: self.leases[self.task["id"]].pop("released", None),
+            ),
+            (
+                "foreign_pending_unreleased_lease_owner",
+                lambda: self.state["queue"]["events"].update({
+                    "evt-foreign": {
+                        "status": "pending",
+                        "lease_owner": "other-run",
+                        "intent": {
+                            "task_id": "OTHER",
+                            "metadata": {"workspace_path": str(self.workspace)},
+                        },
+                    }
+                }),
+                lambda: self.state["queue"]["events"].pop("evt-foreign", None),
+            ),
+        )
+        for name, apply_conflict, clear_conflict in cases:
+            with self.subTest(name):
+                apply_conflict()
+                snapshot_lease = dict(self.leases[self.task["id"]])
+                try:
+                    ok, error, request = self.prepare()
+                    self.assertFalse(ok, error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    self.assertFalse(self.workspace.exists())
+                    self.assertEqual(self.leases[self.task["id"]], snapshot_lease)
+                finally:
+                    clear_conflict()
+
+        # Positive control: quiescent removed review checkout rebuilds and leases.
+        ok, error, request = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertTrue(self.workspace.exists())
+        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+        self.assertNotEqual(self.leases[self.task["id"]]["last_queue_event_id"], prior_lease["last_queue_event_id"])
+
+    def test_owned_finalize_and_recovery_replacement_refuse_live_process_and_git_op(self):
+        import test_supervisor as integration
+
+        # Subtest 1: live subprocess with cwd in tree blocks owned_finalize and dirty recovery replacement.
+        for mode in ("owned_finalize", "recovery_replacement"):
+            with self.subTest(mode=mode):
+                fix = integration.LostLeaseWorkspaceRecoveryTests()
+                fix.setUp()
+                self.addCleanup(fix.doCleanups)
+                with tempfile.TemporaryDirectory(prefix="live-holder-") as d:
+                    _repo, task, state, workspace = fix._started_workspace(Path(d))
+                    target_file = workspace / ".orchestrator/supervisor.py"
+                    orig_text = target_file.read_text(encoding="utf-8")
+                    if mode == "owned_finalize":
+                        task["status"] = "review_approved"
+                        fix._seed_status(fix.config, task)
+                    else:
+                        target_file.write_text("# dirty owner wip\n", encoding="utf-8")
+                        task, receipt_id, repl_event = fix._fence_and_reassign(state)
+                    lease_before = dict(state["worker_worktrees"]["leases"][task["id"]])
+                    with subprocess.Popen(["sleep", "30"], cwd=workspace) as holder:
+                        try:
+                            self.assertTrue(self.module._worktree_has_live_process(workspace))
+                            if mode == "owned_finalize":
+                                ok, error, _ = fix._prepare(
+                                    fix.config, state, task, agent_id="codex",
+                                    reason=self.module.REASON_OWNED_FINALIZE,
+                                    queue_event_id="evt-finalize",
+                                )
+                                self.assertFalse(ok, error)
+                                self.assertEqual(state["worker_worktrees"]["leases"][task["id"]], lease_before)
+                            else:
+                                req = fix._replacement_request(task, receipt_id, repl_event)
+                                ok, error = fix._prepare_replacement(state, req, repl_event)
+                                self.assertFalse(ok, error)
+                                self.assertEqual(target_file.read_text(encoding="utf-8"), "# dirty owner wip\n")
+                                self.assertEqual(state["worker_worktrees"]["leases"][task["id"]], lease_before)
+                        finally:
+                            holder.kill()
+                            holder.wait()
+
+                    # Positive control: succeeds once holder exits.
+                    if mode == "owned_finalize":
+                        ok, error, _ = fix._prepare(
+                            fix.config, state, task, agent_id="codex",
+                            reason=self.module.REASON_OWNED_FINALIZE,
+                            queue_event_id="evt-finalize-after",
+                        )
+                        self.assertTrue(ok, error)
+                        self.assertEqual(
+                            state["worker_worktrees"]["leases"][task["id"]]["last_queue_event_id"],
+                            "evt-finalize-after",
+                        )
+                    else:
+                        req = fix._replacement_request(task, receipt_id, repl_event)
+                        ok, error = fix._prepare_replacement(state, req, repl_event)
+                        self.assertTrue(ok, error)
+                        self.assertEqual(target_file.read_text(encoding="utf-8"), orig_text)
+                        self.assertIn("recovery_workspace", req.metadata)
+
+        # Subtest 2: unfinished git operation (MERGE_HEAD) also blocks owned_finalize and recovery replacement.
+        for mode in ("owned_finalize", "recovery_replacement"):
+            with self.subTest(mode=f"{mode}_merge_head"):
+                fix = integration.LostLeaseWorkspaceRecoveryTests()
+                fix.setUp()
+                self.addCleanup(fix.doCleanups)
+                with tempfile.TemporaryDirectory(prefix="merge-head-") as d:
+                    _repo, task, state, workspace = fix._started_workspace(Path(d))
+                    target_file = workspace / ".orchestrator/supervisor.py"
+                    head = fix._git(workspace, "rev-parse", "HEAD")
+                    gitdir = Path(fix._git(workspace, "rev-parse", "--absolute-git-dir"))
+                    merge_head = gitdir / "MERGE_HEAD"
+                    merge_head.write_text(head + "\n", encoding="utf-8")
+                    if mode == "owned_finalize":
+                        task["status"] = "review_approved"
+                        fix._seed_status(fix.config, task)
+                    else:
+                        target_file.write_text("# dirty wip during merge\n", encoding="utf-8")
+                        task, receipt_id, repl_event = fix._fence_and_reassign(state)
+                    lease_before = dict(state["worker_worktrees"]["leases"][task["id"]])
+                    if mode == "owned_finalize":
+                        ok, error, _ = fix._prepare(
+                            fix.config, state, task, agent_id="codex",
+                            reason=self.module.REASON_OWNED_FINALIZE,
+                            queue_event_id="evt-finalize-merge",
+                        )
+                        self.assertFalse(ok, error)
+                        self.assertEqual(state["worker_worktrees"]["leases"][task["id"]], lease_before)
+                    else:
+                        req = fix._replacement_request(task, receipt_id, repl_event)
+                        ok, error = fix._prepare_replacement(state, req, repl_event)
+                        self.assertFalse(ok, error)
+                        self.assertEqual(target_file.read_text(encoding="utf-8"), "# dirty wip during merge\n")
+                        self.assertEqual(state["worker_worktrees"]["leases"][task["id"]], lease_before)
+                    merge_head.unlink()
+
+    def test_locked_review_refuses_external_hardlink_writer(self):
+        guide = self.workspace / "AI_COLLABORATION_GUIDE.md"
+        hardlink = self.root / "external-guide-link.md"
+        os.link(guide, hardlink)
+        code = (
+            "import sys; "
+            "f = open(sys.argv[1], 'ab'); "
+            "print('ready', flush=True); "
+            "sys.stdin.read()"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-c", code, str(hardlink)],
+            cwd=str(self.root),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as holder:
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), "ready")
+                self.assertTrue(self.module._worktree_has_live_process(self.workspace))
+                self.refused("index_lock_in_use")
+                self.assertEqual(self.lock.read_bytes(), b"")
+                self.assertFalse((self.root / "archive").exists())
+                self.assertNotEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+            finally:
+                holder.communicate(timeout=5)
+        ok, error, _ = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+        self.assertFalse(self.lock.exists())
+
+    def test_review_prepare_rechecks_branch_and_dirt_after_materialization(self):
+        self.lock.unlink()
+        self.git("read-tree", "HEAD")
+        real_materialize = self.module.materialize_worker_context_files
+        prior_lease = dict(self.leases[self.task["id"]])
+
+        def switch_during_materialize(*args, **kwargs):
+            result = real_materialize(*args, **kwargs)
+            self.git("switch", "-qc", "task/UNRELATED")
+            return result
+
+        with mock.patch.object(
+            self.module, "materialize_worker_context_files", side_effect=switch_during_materialize
+        ):
+            ok, error, _ = self.prepare()
+        self.assertFalse(ok, error)
+        self.assertEqual(self.leases[self.task["id"]], prior_lease)
+        self.git("switch", "-q", self.task["delivery_binding"]["head_branch"])
+        self.git("branch", "-D", "task/UNRELATED")
+
+        extra = self.workspace / "unexpected_post_mat.py"
+
+        def dirty_during_materialize(*args, **kwargs):
+            result = real_materialize(*args, **kwargs)
+            extra.write_text("# injected dirt\n", encoding="utf-8")
+            return result
+
+        with mock.patch.object(
+            self.module, "materialize_worker_context_files", side_effect=dirty_during_materialize
+        ):
+            ok, error, _ = self.prepare()
+        self.assertFalse(ok, error)
+        self.assertEqual(self.leases[self.task["id"]], prior_lease)
+        extra.unlink()
+
+        ok, error, _ = self.prepare()
+        self.assertTrue(ok, error)
+        self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+
 
 class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
     """Exercise archive revalidation through the real canonical handoff."""
@@ -1254,6 +2072,67 @@ class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
             self.fixture._git(self.repo, "for-each-ref", "refs/pantheon/recovery/"),
             self.recovery_refs,
         )
+
+    def test_authority_revoked_during_publication_keeps_the_sources(self) -> None:
+        fixture = self.integration.LostLeaseWorkspaceRecoveryTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        directory = tempfile.TemporaryDirectory(prefix="recovery revoked ")
+        self.addCleanup(directory.cleanup)
+        _, _, state, workspace = fixture._started_workspace(Path(directory.name))
+        source = workspace / ".orchestrator/supervisor.py"
+        source.write_bytes(b"# uncommitted source\n")
+        (workspace / "draft.txt").write_bytes(b"untracked draft\n")
+        task, receipt_id, event_id = fixture._fence_and_reassign(state)
+        request = fixture._replacement_request(task, receipt_id, event_id)
+        real = self.integration.supervisor.persist_worker_recovery_workspace
+        published: list = []
+
+        def publish(*args, **kwargs):
+            published.append(real(*args, **kwargs))
+            rival = fixture._worker()
+            rival.update(run_id="run-rival", queue_event_id="evt-rival", status="running")
+            rival["workspace_path"] = str(workspace)
+            state["workers"]["run-rival"] = rival
+            return published[-1]
+
+        with mock.patch.object(
+            self.integration.supervisor, "persist_worker_recovery_workspace", publish,
+        ):
+            ok, error = fixture._prepare_replacement(state, request, event_id)
+        self.assertEqual(published, [True])
+        self.assertFalse(ok, error)
+        self.assertIn("recovery_authority_changed_after_publication", str(error))
+        self.assertEqual(source.read_bytes(), b"# uncommitted source\n")
+        self.assertEqual((workspace / "draft.txt").read_bytes(), b"untracked draft\n")
+
+    def test_branch_switched_after_restore_keeps_the_untracked_source(self) -> None:
+        fixture = self.integration.LostLeaseWorkspaceRecoveryTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        directory = tempfile.TemporaryDirectory(prefix="recovery switched ")
+        self.addCleanup(directory.cleanup)
+        _, _, state, workspace = fixture._started_workspace(Path(directory.name))
+        source = workspace / ".orchestrator/supervisor.py"
+        source.write_bytes(b"# uncommitted source\n")
+        (workspace / "draft.txt").write_bytes(b"untracked draft\n")
+        task, receipt_id, event_id = fixture._fence_and_reassign(state)
+        request = fixture._replacement_request(task, receipt_id, event_id)
+        real, switched = self.workspace_module._card_authority, []
+
+        def authority(*args):
+            result = real(*args)
+            if not switched and source.read_bytes() != b"# uncommitted source\n":
+                switched.append(1)
+                fixture._git(workspace, "switch", "-qc", "task/OTHER")
+            return result
+
+        with mock.patch.object(self.workspace_module, "_card_authority", authority):
+            ok, error = fixture._prepare_replacement(state, request, event_id)
+        self.assertTrue(switched)
+        self.assertFalse(ok, error)
+        self.assertIn("recovery_checkout_changed_before_removal", str(error))
+        self.assertEqual((workspace / "draft.txt").read_bytes(), b"untracked draft\n")
 
     def test_clean_retry_revalidates_existing_archive_without_republication(self) -> None:
         request = self._rebuilt_request()
@@ -1332,6 +2211,476 @@ class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
         self._assert_same_history()
 
 
+class CleanupFinalJudgmentTests(unittest.TestCase):
+    """Cleanup removes only what the state at removal still allows."""
+
+    def _cleanup_fixture(self, *, status: str = "done"):
+        import test_supervisor as integration
+
+        self.integration = integration
+        fixture = integration.LostLeaseWorkspaceRecoveryTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        directory = tempfile.TemporaryDirectory(prefix="cleanup judgment ")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        _, task, state, workspace = fixture._started_workspace(root)
+        fixture.config["worker_worktree_cleanup"] = {
+            "enabled": True,
+            "cleanup_inactive_leases": True,
+            "archive_dirty_worktrees": True,
+            "force_remove_archived_dirty": True,
+            "archive_root": str(root / "archive"),
+            "max_removals_per_tick": 25,
+            "orphan_unmerged_max_age_days": 14,
+        }
+        task["status"] = status
+        fixture._seed_status(fixture.config, task)
+        return fixture, task, state, workspace
+
+    @staticmethod
+    def _after(hook, call, action):
+        real, seen = getattr(worker_workspace, hook), []
+
+        def wrapped(*args, **kwargs):
+            result = real(*args, **kwargs)
+            seen.append(1)
+            if len(seen) == call:
+                action()
+            return result
+
+        return mock.patch.object(worker_workspace, hook, wrapped), seen
+
+    def _queued_event(self, task_id):
+        return {"status": "queued", "intent": {"task_id": task_id}}
+
+    def test_cleanup_judges_the_state_as_it_is_at_removal(self) -> None:
+        for dirty, hook, calls in (
+            (True, "_disposal_archive_matches", (1,)),
+            (False, "_check_checkout_clean_state", (2, 3)),
+        ):
+            for change in ("queued", "replaced"):
+                for call in calls:
+                    with self.subTest(dirty=dirty, change=change, call=call):
+                        fixture, task, state, workspace = self._cleanup_fixture()
+                        if dirty:
+                            (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+
+                        def apply(change=change):
+                            leases = state["worker_worktrees"]["leases"]
+                            if change == "queued":
+                                state["queue"]["events"]["evt-new"] = self._queued_event(task["id"])
+                            else:
+                                state["worker_worktrees"]["leases"] = {
+                                    task["id"]: dict(leases[task["id"]], branch="task/OTHER"),
+                                }
+
+                        patcher, seen = self._after(hook, call, apply)
+                        with patcher:
+                            worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state)
+                        self.assertGreaterEqual(len(seen), call)
+                        self.assertTrue(workspace.exists())
+                        self.assertIn(task["id"], state["worker_worktrees"]["leases"])
+
+    def test_delivery_arriving_during_the_last_checkout_look_keeps_the_tree(self) -> None:
+        for change in ("queued", "worker"):
+            with self.subTest(change):
+                fixture, task, state, workspace = self._cleanup_fixture()
+                (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+
+                def apply(change=change, state=state, task=task):
+                    if change == "queued":
+                        state["queue"]["events"]["evt-new"] = self._queued_event(task["id"])
+                    else:
+                        state["workers"]["run-new"] = {
+                            "run_id": "run-new", "task_id": task["id"], "status": "running",
+                        }
+
+                patcher, seen = self._after("_check_checkout_clean_state", 4, apply)
+                with patcher:
+                    worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state)
+                self.assertGreaterEqual(len(seen), 4)
+                self.assertTrue((workspace / "draft.txt").exists())
+                self.assertIn(task["id"], state["worker_worktrees"]["leases"])
+
+    def test_missing_lease_rebound_during_the_judgement_is_kept(self) -> None:
+        for rebound in (True, False):
+            with self.subTest(rebound=rebound):
+                # A finished card, so only the rebound lease can keep the row.
+                fixture, task, state, workspace = self._cleanup_fixture(status="done")
+                (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+                leases = state["worker_worktrees"]["leases"]
+                leases[task["id"]] = dict(
+                    leases[task["id"]], path=str(workspace.parent / "vanished"),
+                )
+                replacement = dict(leases[task["id"]], path=str(workspace), active=True)
+
+                def apply(rebound=rebound, leases=leases, task=task, replacement=replacement):
+                    if rebound:
+                        leases[task["id"]] = replacement
+
+                patcher, seen = self._after("_cleanup_worktree_protection", 1, apply)
+                with patcher:
+                    worker_workspace.cleanup_inactive_worker_worktrees(
+                        fixture.config, state,
+                    )
+                self.assertTrue(seen)
+                if rebound:
+                    self.assertEqual(leases.get(task["id"]), replacement)
+                    self.assertEqual(
+                        state["worker_worktree_cleanup"]["last_run"]["missing_leases"], 0,
+                    )
+                else:
+                    self.assertNotIn(task["id"], leases)
+
+    def test_cleanup_never_drops_a_lease_rebound_while_the_card_is_read(self) -> None:
+        for when, hook, call in (
+            ("card read", "load_status", 2), ("removal", "_remove_worker_worktree", 1),
+        ):
+            with self.subTest(when):
+                fixture, task, state, workspace = self._cleanup_fixture()
+                (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+                rebound = {"path": str(workspace.parent / "elsewhere"), "branch": "task/OTHER"}
+
+                def apply(state=state, task=task, rebound=rebound):
+                    state["worker_worktrees"]["leases"][task["id"]] = dict(rebound)
+
+                patcher, seen = self._after(hook, call, apply)
+                with patcher:
+                    worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state)
+                self.assertGreaterEqual(len(seen), call)
+                self.assertEqual(workspace.exists(), when == "card read")
+                self.assertEqual(state["worker_worktrees"]["leases"][task["id"]], rebound)
+
+    def test_dirty_tree_is_kept_when_the_final_card_is_live_or_unreadable(self) -> None:
+        for change in ("live", "unreadable"):
+            with self.subTest(change):
+                fixture, task, state, workspace = self._cleanup_fixture()
+                (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+                offline = mock.patch.object(
+                    worker_workspace, "load_status", side_effect=RuntimeError("offline"),
+                )
+
+                def apply(change=change):
+                    if change == "live":
+                        fixture._seed_status(fixture.config, dict(task, status="in_progress"))
+                    else:
+                        offline.start()
+                        self.addCleanup(offline.stop)
+
+                patcher, seen = self._after("_disposal_archive_matches", 1, apply)
+                with patcher:
+                    worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state)
+                self.assertTrue(seen)
+                self.assertEqual(state["worker_worktree_cleanup"]["last_run"]["removed"], 0)
+                self.assertTrue((workspace / "draft.txt").exists())
+                self.assertIn(task["id"], state["worker_worktrees"]["leases"])
+
+    def test_checkout_changed_while_the_final_card_is_read_is_kept(self) -> None:
+        for call, leased, change in itertools.product(
+            (2, 3), (True, False), ("rewritten", "added", "writer", "MERGE_HEAD", "index.lock"),
+        ):
+            with self.subTest(change, leased=leased, call=call):
+                if leased:
+                    fixture, _, state, workspace = self._cleanup_fixture()
+                    (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+                else:
+                    fixture, _, state, workspace = self._unleased(status="done")
+
+                def apply(change=change, fixture=fixture, workspace=workspace):
+                    if change == "writer":
+                        holder = subprocess.Popen(
+                            [sys.executable, "-c", "import sys; print(flush=True); sys.stdin.read()"],
+                            cwd=workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        )
+                        self.addCleanup(holder.communicate)
+                        holder.stdout.readline()
+                    elif change in ("MERGE_HEAD", "index.lock"):
+                        gitdir = Path(fixture._git(workspace, "rev-parse", "--absolute-git-dir").strip())
+                        (gitdir / change).write_text(
+                            fixture._git(workspace, "rev-parse", "HEAD").strip() + "\n",
+                        )
+                    else:
+                        name = "draft.txt" if change == "rewritten" else "late.txt"
+                        (workspace / name).write_text("newer draft\n", encoding="utf-8")
+
+                leases = copy.deepcopy(state["worker_worktrees"]["leases"])
+                patcher, seen = self._after("load_status", call, apply)
+                with patcher:
+                    worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state) \
+                        if leased else self._prune(fixture, state)
+                self.assertGreaterEqual(len(seen), call)
+                self.assertEqual(state["worker_worktree_cleanup"]["last_run"]["removed"], 0)
+                self.assertTrue((workspace / "draft.txt").exists())
+                self.assertEqual(state["worker_worktrees"]["leases"], leases)
+
+    def test_writer_appearing_inside_the_last_scan_keeps_the_checkout(self) -> None:
+        for leased, hook in itertools.product((True, False), ("_lease_every_file", "_checkout_stamp")):
+            last = None
+            # The first round is the control: it removes, and counts the scans.
+            for change in (None, *_UNSEEN_BY_STAMPS):
+                with self.subTest(change, leased=leased, hook=hook):
+                    if leased:
+                        fixture, _, state, workspace = self._cleanup_fixture()
+                        (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+                    else:
+                        fixture, _, state, workspace = self._unleased(status="done")
+                    leases = copy.deepcopy(state["worker_worktrees"]["leases"])
+                    with _during_scan(
+                        hook, lambda: workspace, at=change and last,
+                        action=lambda: _start_unseen_writer(self, workspace, change),
+                    ) as calls:
+                        worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state) \
+                            if leased else self._prune(fixture, state)
+                    removed = state["worker_worktree_cleanup"]["last_run"]["removed"]
+                    if change is None:
+                        last = len(calls)
+                        self.assertEqual(removed, 1)
+                        continue
+                    self.assertGreaterEqual(len(calls), last)
+                    self.assertEqual(removed, 0)
+                    self.assertTrue((workspace / "draft.txt").exists())
+                    self.assertEqual(state["worker_worktrees"]["leases"], leases)
+
+    def test_cleanup_refuses_null_delivery_without_raising(self) -> None:
+        fixture, _, state, workspace = self._cleanup_fixture()
+        state["queue"]["events"]["evt-lost-1"] = None
+        worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state)
+        self.assertTrue(workspace.exists())
+
+    def test_ignored_artifact_draft_of_a_live_card_is_kept(self) -> None:
+        name = "docs/evidence/approval-notes.md"
+        for entry, draft in itertools.product(
+            ("inactive lease", "merged, no lease", "unmerged, no lease"), (True, False),
+        ):
+            with self.subTest(entry, draft=draft):
+                if entry == "unmerged, no lease":
+                    fixture, task, state, workspace = self._unleased(
+                        status="in_progress", dirty=False,
+                    )
+                else:
+                    fixture, task, state, workspace = self._cleanup_fixture(status="in_progress")
+                    if entry == "merged, no lease":
+                        state["worker_worktrees"]["leases"].clear()
+                task["artifacts"] = [f"pantheon:{name}"]
+                fixture._seed_status(fixture.config, task)
+                common = Path(fixture._git(workspace, "rev-parse", "--git-common-dir").strip())
+                exclude = (workspace / common).resolve() / "info" / "exclude"
+                exclude.parent.mkdir(exist_ok=True)
+                exclude.write_text(f"{name}\n", encoding="utf-8")
+                if draft:
+                    (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+                    (workspace / name).write_text("only copy\n", encoding="utf-8")
+                if entry == "inactive lease":
+                    worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state)
+                    summary = state["worker_worktree_cleanup"]["last_run"]
+                else:
+                    summary = self._prune(fixture, state)
+                self.assertEqual(summary["removed"], 0 if draft else 1, summary)
+                self.assertEqual((workspace / name).exists(), draft)
+
+    def test_finished_card_ignored_draft_survives_both_cleanup_entries(self) -> None:
+        from scripts import ai_status
+        import task_archive
+
+        name = "docs/evidence/approval-notes.md"
+        for record, entry, content in itertools.product(
+            ("row", "projection", "projection, no archive"),
+            ("inactive lease", "lost lease"),
+            ("draft", "draft and visible", "none"),
+        ):
+            if record == "projection, no archive" and content == "none":
+                continue
+            with self.subTest(record=record, entry=entry, content=content):
+                if entry == "lost lease":
+                    fixture, task, state, workspace = self._unleased(
+                        status="done", dirty=False,
+                    )
+                else:
+                    fixture, task, state, workspace = self._cleanup_fixture()
+                task.update(
+                    artifacts=[f"pantheon:{name}"], terminal_outcome="superseded",
+                )
+                fixture._seed_status(fixture.config, task)
+                if record != "row":
+                    status_file = Path(fixture.config["paths"]["status_file"])
+                    directory = task_archive.archive_tasks_dir_for_status_root(status_file.parent)
+                    if record == "projection":
+                        directory.mkdir(parents=True, exist_ok=True)
+                        task_archive.archive_task_path_in_dir(task["id"], directory).write_text(
+                            json.dumps({"task_id": task["id"], "task": task}), encoding="utf-8",
+                        )
+                    compact = {"tasks": [], "terminal_facts": {
+                        task["id"]: ai_status._terminal_fact_for_task(task),
+                    }}
+                common = Path(fixture._git(workspace, "rev-parse", "--git-common-dir").strip())
+                exclude = (workspace / common).resolve() / "info" / "exclude"
+                exclude.parent.mkdir(exist_ok=True)
+                exclude.write_text(f"{name}\n", encoding="utf-8")
+                if content != "none":
+                    (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+                    (workspace / name).write_text("only copy\n", encoding="utf-8")
+                if content == "draft and visible":
+                    (workspace / "visible.txt").write_text("visible\n", encoding="utf-8")
+                patcher = (
+                    mock.patch.object(worker_workspace, "load_status", return_value=compact)
+                    if record != "row" else nullcontext()
+                )
+                with patcher:
+                    if entry == "inactive lease":
+                        worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state)
+                        summary = state["worker_worktree_cleanup"]["last_run"]
+                    else:
+                        summary = self._prune(fixture, state)
+                self.assertEqual(summary["removed"], 1 if content == "none" else 0, summary)
+                if content != "none":
+                    self.assertEqual((workspace / name).read_text(encoding="utf-8"), "only copy\n")
+
+    def _unleased(self, *, status: str, dirty: bool = True):
+        """An old, unmerged checkout of the card's branch with no lease."""
+        fixture, task, state, workspace = self._cleanup_fixture(status=status)
+        old = dict(os.environ, GIT_COMMITTER_DATE="2026-01-01T00:00:00")
+        (workspace / "old.txt").write_text("old\n", encoding="utf-8")
+        fixture._git(workspace, "add", "old.txt")
+        subprocess.run(["git", "commit", "-qm", "old work"], cwd=workspace, env=old, check=True)
+        if dirty:
+            (workspace / "draft.txt").write_text("draft\n", encoding="utf-8")
+        state["worker_worktrees"]["leases"].clear()
+        return fixture, task, state, workspace
+
+    def _prune(self, fixture, state):
+        worker_workspace.prune_orphan_worktrees(fixture.config, state)
+        return state["worker_worktree_cleanup"]["last_run"]
+
+    def test_unleased_wip_of_a_live_card_is_kept(self) -> None:
+        fixture, task, state, workspace = self._unleased(status="in_progress")
+        worker = fixture._worker()
+        worker.pop("pid")
+        state["workers"]["run-lost-1"] = worker
+        state["queue"]["events"]["evt-new"] = self._queued_event(task["id"])
+        summary = self._prune(fixture, state)
+        self.assertTrue((workspace / "draft.txt").exists())
+        self.assertEqual((summary["archived"], summary["removed"]), (0, 0))
+
+    def test_checkout_of_a_live_card_survives_a_branch_switch_after_restart(self) -> None:
+        draft = Path("docs/evidence/approval-notes.md")
+        for tree, dirty in itertools.product(
+            ("switched", "detached", "moved", "own-branch-no-draft"), (False, True),
+        ):
+            with self.subTest(tree=tree, dirty=dirty):
+                fixture, task, state, workspace = self._unleased(status="in_progress", dirty=dirty)
+                task["artifacts"] = [f"pantheon:{draft}"]
+                fixture._seed_status(fixture.config, task)
+                if tree == "own-branch-no-draft":
+                    # No conflict and the card is finished: still removed.
+                    fixture._seed_status(fixture.config, dict(task, status="done"))
+                else:
+                    (workspace / draft).parent.mkdir(parents=True, exist_ok=True)
+                    (workspace / draft).write_text("only copy\n", encoding="utf-8")
+                    exclude = Path(fixture._git(workspace, "rev-parse", "--git-path", "info/exclude"))
+                    with (workspace / exclude).open("a", encoding="utf-8") as handle:
+                        handle.write(f"{draft}\n")
+                    if tree == "detached":
+                        fixture._git(workspace, "switch", "-q", "--detach")
+                    else:
+                        fixture._git(workspace, "switch", "-qc", "task/OTHER-111")
+                if tree == "moved":
+                    moved = workspace.with_name("moved")
+                    fixture._git(workspace, "worktree", "move", str(workspace), str(moved))
+                    workspace = moved
+                summary = self._prune(fixture, state)
+                if tree == "own-branch-no-draft":
+                    self.assertEqual(summary["removed"], 1, summary)
+                    self.assertFalse(workspace.exists())
+                else:
+                    self.assertEqual((summary["archived"], summary["removed"]), (0, 0), summary)
+                    self.assertEqual((workspace / draft).read_text(encoding="utf-8"), "only copy\n")
+
+    def test_card_named_like_a_numbered_gitdir_does_not_hide_the_first(self) -> None:
+        draft = Path("docs/evidence/approval-notes.md")
+        for other, branch, kept in (
+            (None, "task/TASK-11", True),
+            ("done", "task/TASK-11", True),
+            ("in_progress", "task/TASK-11", True),
+            ("done", "task/OTHER-111", True),
+            ("done", "task/TASK-11", False),  # nothing to lose: still removed
+        ):
+            with self.subTest(other=other, branch=branch, kept=kept):
+                fixture, task, state, workspace = self._unleased(
+                    status="in_progress", dirty=False,
+                )
+                task["artifacts"] = [f"pantheon:{draft}"]
+                cards = [task]
+                if other:
+                    cards.append(dict(
+                        task, id="TASK-11", status=other, artifacts=["pantheon:other.py"],
+                    ))
+                status = {"tasks": cards, "blockers": [], "handoffs": []}
+                self.integration.supervisor.rewrite_task_state_store.append_state_commit(
+                    Path(fixture.config["task_state_store"]["event_log"]),
+                    status, source="test-seed",
+                )
+                self.integration.supervisor.write_json(
+                    Path(fixture.config["paths"]["status_file"]), status)
+                # The default path again: Git numbers the new private gitdir.
+                repo = Path(fixture._git(
+                    workspace, "rev-parse", "--path-format=absolute", "--git-common-dir")).parent
+                prior = workspace.with_name("prior")
+                fixture._git(repo, "worktree", "move", str(workspace), str(prior))
+                fixture._git(prior, "switch", "-q", "--detach")
+                fixture._git(repo, "worktree", "add", "-q", str(workspace), f"task/{task['id']}")
+                gitdir = Path(fixture._git(workspace, "rev-parse", "--absolute-git-dir"))
+                self.assertEqual(gitdir.name, "task-11")
+                if kept:
+                    (workspace / draft).parent.mkdir(parents=True, exist_ok=True)
+                    (workspace / draft).write_text("only copy\n", encoding="utf-8")
+                    exclude = Path(fixture._git(workspace, "rev-parse", "--git-path", "info/exclude"))
+                    with (workspace / exclude).open("a", encoding="utf-8") as handle:
+                        handle.write(f"{draft}\n")
+                fixture._git(workspace, "switch", "-qc", branch)
+                moved = workspace.with_name("moved")
+                fixture._git(repo, "worktree", "move", str(workspace), str(moved))
+                summary = self._prune(fixture, state)
+                if kept:
+                    self.assertEqual((moved / draft).read_text(encoding="utf-8"), "only copy\n")
+                else:
+                    self.assertFalse(moved.exists(), summary)
+
+
+        for change in ("unreadable", "card_appears", "leased"):
+            with self.subTest(change):
+                fixture, task, state, workspace = self._unleased(status="done")
+                if change == "card_appears":
+                    fixture._seed_status(fixture.config, dict(task, id="OTHER-1", status="done"))
+
+                def apply(change=change):
+                    if change == "card_appears":
+                        fixture._seed_status(fixture.config, dict(task, status="in_progress"))
+                    else:
+                        state["worker_worktrees"]["leases"][task["id"]] = {
+                            "path": str(workspace), "branch": f"task/{task['id']}",
+                            "wip_resume": {"digest": "d"},
+                        }
+
+                if change == "unreadable":
+                    with mock.patch.object(
+                        worker_workspace, "load_status", side_effect=RuntimeError("offline"),
+                    ):
+                        summary = self._prune(fixture, state)
+                else:
+                    patcher, seen = self._after("_disposal_archive_matches", 1, apply)
+                    with patcher:
+                        summary = self._prune(fixture, state)
+                    self.assertTrue(seen)
+                self.assertEqual(summary["removed"], 0, summary)
+                self.assertTrue((workspace / "draft.txt").exists())
+
+    def test_unleased_checkout_of_a_finished_card_is_still_removed(self) -> None:
+        fixture, _, state, workspace = self._unleased(status="done")
+        self.assertEqual(self._prune(fixture, state)["removed"], 1)
+        self.assertFalse(workspace.exists())
+
+
 class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
     """Current-base scoped recovery to versioned branch preserving old branch byte-identical."""
 
@@ -1374,6 +2723,9 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         self.declared_paths = ["scoped_service.py", "docs/evidence/evidence.json"]
         self.owner = "Antigravity2"
         self.task_generation = 1
+        # The real repository ignores materialized worker context.
+        with (self.repo / ".git" / "info" / "exclude").open("a", encoding="utf-8") as handle:
+            handle.write(".orchestrator/worker-runtime/\n")
         self.lease = {
             "task_id": self.task_id,
             "owner": self.owner,
@@ -1740,6 +3092,27 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         self.assertTrue(ok2, status2)
         self.assertEqual(status2, "already_recovered")
         self.assertEqual(prov1["base_sha"], prov2["base_sha"])
+        self.assertEqual(prov2["preserved_source_ref"], prov1["preserved_source_ref"])
+        self.assertEqual(prov2["recovered_at"], prov1["recovered_at"])
+        self._git(self.repo, "rev-parse", "--verify", prov2["preserved_source_ref"])
+
+    def test_recovery_rejects_an_unregistered_clone_of_the_worktree(self) -> None:
+        clone = self.root / "clone"
+        self._git(self.root, "clone", "-q", "--no-hardlinks", "-b", self.source_branch,
+                  str(self.repo), str(clone))
+        lease = dict(self.lease, path=str(clone), source_root=str(self.repo))
+        ok, status, _ = worker_workspace.recover_currentbase_worktree(
+            self.repo, clone,
+            task_id=self.task_id, base_sha=self.current_dev_sha,
+            declared_paths=self.declared_paths, source_branch=self.source_branch,
+            owner=self.owner, task_generation=self.task_generation,
+            lease=lease, publish_provenance=self.publish_provenance,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(status, "workspace_binding_rejected")
+        self.assertEqual(self.published_provenances, [])
+        self.assertEqual(self._git(clone, "symbolic-ref", "--short", "HEAD"), self.source_branch)
+        self.assertEqual(self._git(clone, "status", "--porcelain"), "")
 
     def test_recovery_rejects_foreign_source_worktree_fail_closed(self) -> None:
         foreign_branch = "task/OTHER-OWNER-SOURCE"
@@ -2029,6 +3402,7 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                 "activity_log": str(self.root / "ai-activity-log.jsonl"),
             },
             "worker_worktrees": {"path": str(self.root / "worktrees")},
+            "worker_worktree_cleanup": {"archive_root": str(self.root / "archive")},
             "coordination": {"repositories": {"pantheon": {"local_path": str(self.repo), "default_branch": "dev"}}},
         }
         (self.root / "ai-status.json").write_text("{}", encoding="utf-8")
@@ -2225,6 +3599,3267 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             config, task, "Claude2", state={"worker_worktrees": {"leases": {}}}
         )
         self.assertEqual(launches, [])
+
+    # -- exited same-owner writer (no reopen or scope amendment) -------------
+
+    def _exited_fixture(self):
+        config, task = self._resume_fixture()
+        self._resume_fixture_intent = task["review_requeue_intent"]
+        task = {k: v for k, v in task.items() if k != "review_requeue_intent"}
+
+        def event(status="failed", **extra):
+            return {"status": status, "intent": {
+                "task_id": self.task_id, "task_generation": 1, "target_agent": "Claude2",
+                "reason": worker_workspace.REASON_OWNED_IN_PROGRESS,
+            }, **extra}
+
+        state = {
+            "workers": {},
+            "queue": {"events": {
+                "evt-0": event(
+                    lease_owner="run-0", lease_released_at="2026-12-29T00:00:00Z",
+                    lease_expires_at="2026-12-29T00:00:00Z",
+                ),
+                "evt-1": event("queued"),
+            }},
+            "worker_worktrees": {"leases": {self.task_id: {
+                "task_id": self.task_id, "workspace_task_id": self.task_id,
+                "repository_id": "pantheon", "branch": self.source_branch,
+                "path": str(self.worktree), "source_root": str(self.repo),
+                "base_ref": "origin/dev", "last_target_agent": "Claude2",
+                "last_queue_event_id": "evt-0",
+            }}},
+        }
+        self._dirty_owned_wip()
+        self._git(self.worktree, "add", "scoped_service.py")
+        (self.worktree / "scoped_service.py").write_text("unstaged\n", encoding="utf-8")
+        (self.worktree / "docs" / "evidence" / "raw.bin").write_bytes(b"\xff\r\n\x00")
+        return config, task, state
+
+    def _worker(self, run="run-0", event="evt-0", **extra):
+        return {
+            "run_id": run, "queue_event_id": event, "task_id": self.task_id,
+            "logical_agent_id": "Claude2", "status": "failed", **extra,
+        }
+
+    def _full_snapshot(self):
+        return {**self._snapshot(), "index": self._git(self.worktree, "ls-files", "--stage")}
+
+    def _assert_exit_resume_refused(self, config, task, state, agent="Claude2"):
+        before = self._full_snapshot()
+        lease = dict(state["worker_worktrees"]["leases"][self.task_id])
+        archives = sorted(self.root.rglob("manifest.json"))
+        (ok, error), _ = self._prepare(config, task, agent, state=state)
+        self.assertFalse(ok, error)
+        self.assertEqual(self._full_snapshot(), before)
+        self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
+        self.assertEqual(sorted(self.root.rglob("manifest.json")), archives)
+
+    def test_exited_owner_wip_is_preserved_then_resumed_once_per_content(self) -> None:
+        config, task, state = self._exited_fixture()
+        before = self._full_snapshot()
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+        self.assertEqual(self._full_snapshot(), before)
+        lease = state["worker_worktrees"]["leases"][self.task_id]
+        self.assertEqual(lease["last_queue_event_id"], "evt-1")
+        archive = Path(lease["wip_resume"]["archive"])
+        self.assertEqual((archive / "files" / "scoped_service.py").read_text(), "unstaged\n")
+        self.assertIn("return 'wip'", (archive / "diff-staged.patch").read_text())
+        self.assertEqual(
+            (archive / "files" / "docs" / "evidence" / "raw.bin").read_bytes(), b"\xff\r\n\x00"
+        )
+        # Admitted but never launched: the same delivery is admitted again
+        # without piling up archives of identical bytes.
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+        self.assertEqual(len(list(self.root.rglob("manifest.json"))), 1)
+        # Once that delivery is running, it is the only writer.
+        state["queue"]["events"]["evt-1"]["status"] = "started"
+        (ok, _), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertFalse(ok)
+        self.assertEqual(self._full_snapshot(), before)
+
+    def test_lost_lease_keeps_declared_review_notes_and_cleans_undeclared(self) -> None:
+        name = f".orchestrator/reviews/{self.task_id}-owner-finalization.md"
+        for shape, declared in itertools.product(
+            ("untracked", "added then edited", "modified"), (name, ".orchestrator/reviews/", None),
+        ):
+            with self.subTest(shape=shape, declared=declared):
+                self.setUp()
+                self.addCleanup(self.doCleanups)
+                config, task, state = self._exited_fixture()
+                self._git(self.worktree, "reset", "-q", "--hard")
+                self._git(self.worktree, "clean", "-qfd")
+                note = self.worktree / name
+                note.parent.mkdir(parents=True, exist_ok=True)
+                if shape == "modified":
+                    note.write_text("committed\n", encoding="utf-8")
+                    self._git(self.worktree, "add", "-f", name)
+                    self._git(self.worktree, "commit", "-qm", "note")
+                note.write_text("only copy\n", encoding="utf-8")
+                if shape == "added then edited":
+                    self._git(self.worktree, "add", "-f", name)
+                    note.write_text("only copy, edited\n", encoding="utf-8")
+                expected = note.read_text(encoding="utf-8")
+                index = self._git(self.worktree, "ls-files", "--stage")
+                if declared:
+                    task["artifacts"] = [*task["artifacts"], f"pantheon:{declared}"]
+                state["queue"]["events"].pop("evt-1")
+                state["worker_worktrees"]["leases"].clear()
+                launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+                if declared:
+                    self.assertEqual(launches, [])
+                    self.assertEqual(record.get("status"), "pending")
+                    self.assertEqual(note.read_text(encoding="utf-8"), expected)
+                    self.assertEqual(self._git(self.worktree, "ls-files", "--stage"), index)
+                else:
+                    self.assertEqual(len(launches), 1, record)
+                    self.assertEqual(self._git(self.worktree, "status", "--porcelain"), "")
+
+    def test_dead_terminal_worker_record_proves_exit_for_a_queued_retry(self) -> None:
+        config, task, state = self._exited_fixture()
+        state["queue"]["events"]["evt-0"] = {
+            **state["queue"]["events"]["evt-0"], "status": "queued", "lease_released_at": None,
+        }
+        state["workers"]["run-0"] = self._worker(status="retry_queued", pid=None)
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+
+    def test_live_or_unproven_writer_keeps_dirty_refusal(self) -> None:
+        config, task, state = self._exited_fixture()
+        events = state["queue"]["events"]
+        finalized = dict(events["evt-0"])
+        # Same card, same branch, expired lease: expiry is not proof of exit.
+        events["evt-0"] = {**finalized, "status": "started", "lease_released_at": None}
+        self._assert_exit_resume_refused(config, task, state)
+        events["evt-0"] = {**finalized, "status": "queued", "lease_released_at": None}
+        self._assert_exit_resume_refused(config, task, state)
+        events["evt-0"] = finalized
+        for worker in (
+            {"status": "running"}, {"status": "stalled"}, {"status": "retry_backoff"},
+            {"status": "failed", "pid": os.getpid()},
+        ):
+            state["workers"] = {"run-0": {
+                "task_id": self.task_id, "queue_event_id": "evt-0", **worker,
+            }}
+            self._assert_exit_resume_refused(config, task, state)
+        state["workers"] = {}
+        holder = subprocess.Popen(["sleep", "30"], cwd=self.worktree)
+        try:
+            self._assert_exit_resume_refused(config, task, state)
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_exit_resume_refuses_other_owner_scope_branch_or_git_state(self) -> None:
+        config, task, state = self._exited_fixture()
+        lease = state["worker_worktrees"]["leases"][self.task_id]
+        self._assert_exit_resume_refused(config, task, state, agent="Codex")
+        for change in (
+            {"generation": 2}, {"waiting_for": "Human/Ops"}, {"artifacts": ["docs/evidence/"]},
+        ):
+            self._assert_exit_resume_refused(config, {**task, **change}, state)
+        for field, value in (("branch", "task/OTHER"), ("last_target_agent", "Codex")):
+            original, lease[field] = lease[field], value
+            self._assert_exit_resume_refused(config, task, state)
+            lease[field] = original
+        gitdir = Path(self._git(self.worktree, "rev-parse", "--absolute-git-dir"))
+        for marker in ("MERGE_HEAD", "index.lock"):
+            (gitdir / marker).write_text(self.source_head + "\n", encoding="utf-8")
+            self._assert_exit_resume_refused(config, task, state)
+            (gitdir / marker).unlink()
+        with mock.patch.object(worker_workspace, "_archive_dirty_worktree", return_value=None):
+            self._assert_exit_resume_refused(config, task, state)
+        self._git(self.worktree, "checkout", "-q", "-b", "wrong-branch")
+        self._assert_exit_resume_refused(config, task, state)
+
+    def test_process_queue_launches_exited_owner_once_through_block_guard(self) -> None:
+        config, task, state = self._exited_fixture()
+        before = self._full_snapshot()
+        launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [1], record)
+        self.assertEqual(self._full_snapshot(), before)
+
+    def test_exit_resume_refuses_contradicting_branch_or_delivery_lease(self) -> None:
+        config, task, state = self._exited_fixture()
+        lease = state["worker_worktrees"]["leases"][self.task_id]
+        lease["branch"] = self.source_branch + "-v2"
+        self._assert_exit_resume_refused(config, task, state)
+        lease["branch"] = self.source_branch
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+        # wip_resume names this event, but another run has since leased it.
+        state["queue"]["events"]["evt-1"].update(status="pending", lease_owner="run-9")
+        self._assert_exit_resume_refused(config, task, state)
+        # An exited record of some other run does not prove that run-9 exited.
+        state["workers"]["run-0"] = self._worker(event="evt-1")
+        self._assert_exit_resume_refused(config, task, state)
+
+    def _gitdir(self):
+        return Path(self._git(self.worktree, "rev-parse", "--absolute-git-dir"))
+
+    def test_process_using_private_gitdir_is_a_live_writer(self) -> None:
+        config, task, state = self._exited_fixture()
+        with (self._gitdir() / "index").open("r+b") as handle:
+            holder = subprocess.Popen(["sleep", "30"], cwd=self.root, pass_fds=(handle.fileno(),))
+        try:
+            self._assert_exit_resume_refused(config, task, state)
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_safety_refusal_never_falls_back_to_index_repair(self) -> None:
+        config, task, state = self._exited_fixture()
+        self._git(self.worktree, "reset", "-q", "--hard")
+        self._git(self.worktree, "clean", "-qfd")
+        # Only the index is behind: the ordinary refresh would repair this.
+        entry = self._git(self.worktree, "ls-tree", "HEAD^", "scoped_service.py").split()
+        self._git(self.worktree, "update-index", "--cacheinfo", f"{entry[0]},{entry[2]},scoped_service.py")
+        holder = subprocess.Popen(["sleep", "30"], cwd=self.worktree)
+        try:
+            self._assert_exit_resume_refused(config, task, state)
+            launches, _ = self._run_process_queue(config, task, "Claude2", state=state)
+            self.assertEqual(launches, [])
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_hidden_changes_and_index_override_are_refused(self) -> None:
+        config, task, state = self._exited_fixture()
+        for flag in ("assume-unchanged", "skip-worktree"):
+            self._git(self.worktree, "update-index", f"--{flag}", "unrelated.py")
+            (self.worktree / "unrelated.py").write_text("hidden\n", encoding="utf-8")
+            self._assert_exit_resume_refused(config, task, state)
+            self._git(self.worktree, "update-index", f"--no-{flag}", "unrelated.py")
+            self._git(self.worktree, "checkout", "-q", "--", "unrelated.py")
+        other = str(self.root / "other-index")
+        with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": other}):
+            self._git(self.worktree, "read-tree", "HEAD")
+            (ok, _), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertFalse(ok)
+        self.assertFalse(list(self.root.rglob("manifest.json")))
+
+    def _assert_change_after_archive_refused(self, mutate) -> None:
+        config, task, state = self._exited_fixture()
+        lease = dict(state["worker_worktrees"]["leases"][self.task_id])
+        real = worker_workspace._preserve_owner_wip
+
+        def preserve_then_mutate(*args):
+            preserved = real(*args)
+            mutate()
+            return preserved
+
+        with mock.patch.object(worker_workspace, "_preserve_owner_wip", preserve_then_mutate):
+            (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertFalse(ok)
+        self.assertIn("owner_wip_changed_before_refresh", error)
+        self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
+
+    def test_out_of_scope_change_after_archive_is_refused(self) -> None:
+        self._assert_change_after_archive_refused(
+            lambda: (self.worktree / "unrelated.py").write_text("late\n", encoding="utf-8")
+        )
+
+    def test_branch_switch_after_archive_is_refused(self) -> None:
+        self._assert_change_after_archive_refused(
+            lambda: self._git(self.worktree, "checkout", "-q", "-b", "wrong-branch")
+        )
+
+    def test_damaged_archive_is_rebuilt_or_refused(self) -> None:
+        config, task, state = self._exited_fixture()
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+        lease = state["worker_worktrees"]["leases"][self.task_id]
+        damaged = Path(lease["wip_resume"]["archive"])
+        (damaged / "diff-staged.patch").unlink()
+        with mock.patch.object(worker_workspace, "_archive_dirty_worktree", return_value=None):
+            self._assert_exit_resume_refused(config, task, state)
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+        rebuilt = Path(state["worker_worktrees"]["leases"][self.task_id]["wip_resume"]["archive"])
+        self.assertNotEqual(rebuilt, damaged)
+        self.assertIn("return 'wip'", (rebuilt / "diff-staged.patch").read_text())
+
+    def test_wip_over_archive_budget_is_refused_before_copying(self) -> None:
+        config, task, state = self._exited_fixture()
+        for limit in ("archive_max_file_bytes", "archive_max_total_bytes"):
+            cleanup = {**config["worker_worktree_cleanup"], limit: 4}
+            self._assert_exit_resume_refused(
+                {**config, "worker_worktree_cleanup": cleanup}, task, state
+            )
+
+    def _assert_no_launch_untouched(self, config, task, state) -> None:
+        """Real process_queue: nothing launched, lease, index and files intact."""
+        before = self._full_snapshot()
+        lease = dict(state["worker_worktrees"]["leases"][self.task_id])
+        launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [], record)
+        self.assertEqual(self._full_snapshot(), before)
+        self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
+
+    def _only_index_behind(self):
+        self._git(self.worktree, "reset", "-q", "--hard")
+        self._git(self.worktree, "clean", "-qfd")
+        entry = self._git(self.worktree, "ls-tree", "HEAD^", "scoped_service.py").split()
+        self._git(self.worktree, "update-index", "--cacheinfo", f"{entry[0]},{entry[2]},scoped_service.py")
+
+    def test_refused_resume_never_repairs_the_index(self) -> None:
+        config, task, state = self._exited_fixture()
+        self._only_index_behind()
+        self._assert_no_launch_untouched(config, {**task, "artifacts": ["docs/evidence/"]}, state)
+        lease = state["worker_worktrees"]["leases"][self.task_id]
+        lease["last_target_agent"] = "Codex"
+        self._assert_no_launch_untouched(config, task, state)
+        lease["last_target_agent"] = "Claude2"
+        with mock.patch.object(worker_workspace, "_archive_dirty_worktree", return_value=None):
+            self._assert_no_launch_untouched(config, task, state)
+
+    def test_clean_tree_with_live_writer_or_unfinished_merge_is_not_launched(self) -> None:
+        config, task, state = self._exited_fixture()
+        self._git(self.worktree, "reset", "-q", "--hard")
+        self._git(self.worktree, "clean", "-qfd")
+        holder = subprocess.Popen(["sleep", "30"], cwd=self.worktree)
+        try:
+            self._assert_no_launch_untouched(config, task, state)
+        finally:
+            holder.kill()
+            holder.wait()
+        (self._gitdir() / "MERGE_HEAD").write_text(self.source_head + "\n", encoding="utf-8")
+        self._assert_no_launch_untouched(config, task, state)
+
+    def test_requeued_record_is_not_proof_of_never_launched(self) -> None:
+        config, task, state = self._exited_fixture()
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+        record = state["queue"]["events"]["evt-1"]
+        record.update(status="started", run_id="run-9", lease_owner="run-9")
+        worker_workspace._supervisor_module()._reset_queue_record_for_redispatch(
+            record, reason="boot reconciliation"
+        )
+        self._assert_exit_resume_refused(config, task, state)
+
+    def test_exit_record_of_another_run_proves_nothing(self) -> None:
+        config, task, state = self._exited_fixture()
+        state["queue"]["events"]["evt-0"] = {
+            "status": "queued", "run_id": "run-9",
+            "intent": state["queue"]["events"]["evt-0"]["intent"],
+        }
+        state["workers"]["run-0"] = self._worker()
+        self._assert_exit_resume_refused(config, task, state)
+
+    def test_backslash_name_cannot_alias_an_artifact_path(self) -> None:
+        config, task, state = self._exited_fixture()
+        (self.worktree / "docs\\evidence\\new.json").write_text("stray\n", encoding="utf-8")
+        self._git(self.worktree, "add", "docs\\evidence\\new.json")
+        self._assert_exit_resume_refused(config, task, state)
+
+    def test_inconsistent_archive_manifest_is_rebuilt_from_the_checkout(self) -> None:
+        config, task, state = self._exited_fixture()
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+
+        def omit_raw(manifest):
+            for key in ("file_checksums", "file_modes"):
+                del manifest[key]["docs/evidence/raw.bin"]
+            manifest["deleted_files"].append("docs/evidence/raw.bin")
+            return manifest
+
+        for damage in (omit_raw, lambda m: [], lambda m: {**m, "file_checksums": None}):
+            lease = state["worker_worktrees"]["leases"][self.task_id]
+            archive = Path(lease["wip_resume"]["archive"])
+            path = archive / "manifest.json"
+            path.write_text(json.dumps(damage(json.loads(path.read_text()))), encoding="utf-8")
+            (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+            self.assertTrue(ok, error)
+            rebuilt = state["worker_worktrees"]["leases"][self.task_id]["wip_resume"]["archive"]
+            self.assertNotEqual(Path(rebuilt), archive)
+            self.assertTrue((Path(rebuilt) / "files" / "docs" / "evidence" / "raw.bin").is_file())
+
+    def test_old_content_and_patches_count_against_archive_limits(self) -> None:
+        config, task, state = self._exited_fixture()
+        large = self.worktree / "docs" / "evidence" / "large.txt"
+        large.write_text("x\n" * 32768, encoding="utf-8")
+        self._git(self.worktree, "add", "docs/evidence/large.txt")
+        self._git(self.worktree, "commit", "-q", "-m", "large", "--", "docs/evidence/large.txt")
+        large.unlink()
+        both = {"archive_max_file_bytes": 4096, "archive_max_total_bytes": 4096}
+        for limits in (both, {"archive_max_total_bytes": 4096}):
+            cleanup = {**config["worker_worktree_cleanup"], **limits}
+            self._assert_exit_resume_refused(
+                {**config, "worker_worktree_cleanup": cleanup}, task, state
+            )
+
+    def test_archive_failing_verification_is_not_left_behind(self) -> None:
+        config, task, state = self._exited_fixture()
+        with mock.patch.object(worker_workspace, "_owner_archive_matches", return_value=False):
+            self._assert_exit_resume_refused(config, task, state)
+            self._assert_exit_resume_refused(config, task, state)
+
+    def test_unreadable_holder_of_a_wip_file_is_not_an_exited_writer(self) -> None:
+        config, task, state = self._exited_fixture()
+        with (self.worktree / "scoped_service.py").open("r+b") as held:
+            with ReviewIndexLockTests.nondumpable(self, held.fileno()):
+                held.close()
+                self._assert_no_launch_untouched(config, task, state)
+
+    def test_unreadable_bystander_does_not_block_resume(self) -> None:
+        config, task, state = self._exited_fixture()
+        with ReviewIndexLockTests.nondumpable(self):
+            launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [1], record)
+
+    def test_clean_tree_with_live_old_worker_is_not_launched(self) -> None:
+        config, task, state = self._exited_fixture()
+        self._git(self.worktree, "reset", "-q", "--hard")
+        self._git(self.worktree, "clean", "-qfd")
+        holder = subprocess.Popen(["sleep", "30"], cwd=self.root)
+        try:
+            state["workers"]["run-0"] = self._worker(
+                pid=holder.pid, workspace_path=str(self.worktree),
+            )
+            self._assert_no_launch_untouched(config, task, state)
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_contradicting_worker_record_is_not_exit_evidence(self) -> None:
+        config, task, state = self._exited_fixture()
+        events = state["queue"]["events"]
+        finalized = dict(events["evt-0"])
+        unreleased = {**finalized, "status": "queued", "lease_released_at": None}
+        for record in (unreleased, finalized):
+            events["evt-0"] = record
+            for conflict in (
+                {"task_id": "OTHER"}, {"logical_agent_id": "Codex"}, {"run_id": "run-9"},
+                {"queue_event_id": "evt-9"},
+            ):
+                state["workers"] = {"run-0": self._worker(
+                    workspace_path=str(self.worktree), **conflict,
+                )}
+                self._assert_no_launch_untouched(config, task, state)
+
+    def test_every_unreleased_event_needs_its_own_exit_proof(self) -> None:
+        config, task, state = self._exited_fixture()
+        state["workers"]["run-0"] = self._worker()
+        for runs in ({"lease_owner": "run-0", "run_id": "run-9"}, {"lease_owner": "run-0"}):
+            state["queue"]["events"]["evt-1"] = {
+                "status": "pending", "intent": state["queue"]["events"]["evt-0"]["intent"], **runs,
+            }
+            self._assert_no_launch_untouched(config, task, state)
+
+    def test_archive_damaged_before_lease_is_not_launched(self) -> None:
+        config, task, state = self._exited_fixture()
+        real = worker_workspace._preserve_owner_wip
+
+        def preserve_then_damage(*args):
+            preserved = real(*args)
+            (Path(preserved["archive"]) / "diff-staged.patch").unlink()
+            return preserved
+
+        with mock.patch.object(worker_workspace, "_preserve_owner_wip", preserve_then_damage):
+            self._assert_no_launch_untouched(config, task, state)
+
+    def test_change_during_context_handling_is_not_launched(self) -> None:
+        config, task, state = self._exited_fixture()
+        lease = dict(state["worker_worktrees"]["leases"][self.task_id])
+
+        def materialize(*args):
+            (self.worktree / "unrelated.py").write_text("late\n", encoding="utf-8")
+            return []
+
+        with mock.patch.object(worker_workspace, "materialize_worker_context_files", materialize):
+            launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [], record)
+        self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
+
+    def test_fast_forward_that_would_restate_wip_is_skipped(self) -> None:
+        config, task, state = self._exited_fixture()
+        upstream = self.root / "upstream"
+        self._git(self.repo, "worktree", "add", "--detach", str(upstream), self.source_head)
+        (upstream / "scoped_service.py").write_text(
+            self._git(self.worktree, "show", ":scoped_service.py") + "\n", encoding="utf-8")
+        self._git(upstream, "commit", "-qam", "upstream takes the staged content")
+        base = self._git(upstream, "rev-parse", "HEAD")
+        self._git(self.repo, "worktree", "remove", "--force", str(upstream))
+        for ref in ("refs/heads/dev", "refs/remotes/origin/dev"):
+            self._git(self.repo, "update-ref", ref, base)
+        before = self._full_snapshot()
+        launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [1], record)
+        self.assertEqual(self._full_snapshot(), before)
+
+    def _advance_base(self, name, content="upstream\n"):
+        upstream = self.root / "upstream"
+        self._git(self.repo, "worktree", "add", "--detach", str(upstream), self.source_head)
+        path = upstream / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        self._git(upstream, "add", "-f", name)
+        self._git(upstream, "commit", "-qm", "upstream adds a path")
+        base = self._git(upstream, "rev-parse", "HEAD")
+        self._git(self.repo, "worktree", "remove", "--force", str(upstream))
+        for ref in ("refs/heads/dev", "refs/remotes/origin/dev"):
+            self._git(self.repo, "update-ref", ref, base)
+
+    def _ignored_file(self, name="docs/evidence/local.bin"):
+        exclude = Path(self._git(self.worktree, "rev-parse", "--git-path", "info/exclude"))
+        exclude = self.worktree / exclude
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text(name + "\n", encoding="utf-8")
+        path = self.worktree / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("local wip\n", encoding="utf-8")
+        return path
+
+    def test_ordinary_refresh_keeps_ignored_content_on_an_incoming_path(self) -> None:
+        for ignored, incoming in (
+            ("docs/evidence/local.bin", "docs/evidence/local.bin"),
+            ("docs/evidence/local.bin", "docs/evidence/local.bin/child"),
+            ("docs/evidence/cache/local.bin", "docs/evidence/cache"),
+            ("docs/evidence/local.bin", "upstream.txt"),
+        ):
+            with self.subTest(incoming=incoming):
+                self.doCleanups()
+                self.setUp()
+                config, task = self._resume_fixture()
+                local = self._ignored_file(ignored)
+                self._git(self.repo, "config", "merge.autoStash", "true")
+                self._advance_base(incoming)
+                head = self._git(self.worktree, "rev-parse", "HEAD")
+                launches, record = self._run_process_queue(
+                    config, task, "Claude2", state={"worker_worktrees": {"leases": {}}},
+                )
+                collides = incoming != "upstream.txt"
+                self.assertEqual(launches, [] if collides else [1], record)
+                self.assertEqual(local.read_text(), "local wip\n")
+                self.assertEqual(
+                    self._git(self.worktree, "rev-parse", "HEAD") == head, collides,
+                )
+
+    def test_branch_switched_after_the_judgement_is_not_fast_forwarded(self) -> None:
+        config, task, state = self._exited_fixture()
+        self._advance_base("upstream.txt")
+        real = worker_workspace._fast_forward_would_alter_wip
+
+        def switch(*args, **kwargs):
+            result = real(*args, **kwargs)
+            self._git(self.worktree, "switch", "-qc", "task/UNRELATED")
+            return result
+
+        head = self._git(self.worktree, "rev-parse", "HEAD")
+        with mock.patch.object(worker_workspace, "_fast_forward_would_alter_wip", switch):
+            (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertFalse(ok, error)
+        self.assertEqual(self._git(self.worktree, "rev-parse", "HEAD"), head)
+        self.assertFalse((self.worktree / "upstream.txt").exists())
+
+    def test_fast_forward_never_overwrites_ignored_content(self) -> None:
+        # Same path, a directory where the file is, and a file where its
+        # parent directory is.
+        for ignored, incoming in (
+            ("docs/evidence/local.bin", "docs/evidence/local.bin"),
+            ("docs/evidence/local.bin", "docs/evidence/local.bin/child"),
+            ("docs/evidence/cache/local.bin", "docs/evidence/cache"),
+        ):
+            with self.subTest(incoming=incoming):
+                self.setUp()
+                config, task, state = self._exited_fixture()
+                local = self._ignored_file(ignored)
+                self._advance_base(incoming)
+                before = self._full_snapshot()
+                launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+                self.assertEqual(launches, [1], record)
+                self.assertEqual(local.read_text(encoding="utf-8"), "local wip\n")
+                self.assertEqual(self._full_snapshot(), before)
+                self.assertEqual(self._git(self.worktree, "rev-parse", "HEAD"), self.source_head)
+
+    def test_unreadable_holder_of_an_unlisted_file_is_not_an_exited_writer(self) -> None:
+        config, task, state = self._exited_fixture()
+        local = self._ignored_file()
+        exclude = self.worktree / self._git(self.worktree, "rev-parse", "--git-path", "info/exclude")
+        with exclude.open("a", encoding="utf-8") as handle:
+            handle.write("docs/evidence/nested/\n")
+        nested = self.worktree / "docs" / "evidence" / "nested"
+        nested.mkdir()
+        self._git(nested, "init", "-q")
+        (nested / "inner.txt").write_text("nested\n", encoding="utf-8")
+        for path in (local, nested / "inner.txt"):
+            with self.subTest(path=path.name), path.open("r+b") as held:
+                with ReviewIndexLockTests.nondumpable(self, held.fileno()):
+                    held.close()
+                    self._assert_no_launch_untouched(config, task, state)
+
+    def test_conflicting_retry_and_approval_parents_prove_nothing(self) -> None:
+        config, task, state = self._exited_fixture()
+        state["queue"]["events"]["evt-0"] = {
+            "status": "queued", "intent": state["queue"]["events"]["evt-0"]["intent"],
+            "approval_parent_run_id": "run-new", "retry_parent_run_id": "run-old",
+        }
+        state["workers"]["run-old"] = self._worker("run-old", status="retry_queued")
+        self._assert_no_launch_untouched(config, task, state)
+
+    def test_worker_record_for_another_checkout_is_not_exit_evidence(self) -> None:
+        config, task, state = self._exited_fixture()
+        events = state["queue"]["events"]
+        events["evt-0"] = {**events["evt-0"], "status": "queued", "lease_released_at": None}
+        for field in (
+            "workspace_path", "workspace_branch", "workspace_repository_id",
+            "workspace_source_root",
+        ):
+            with self.subTest(field=field):
+                state["workers"] = {"run-0": self._worker(**{field: str(self.root / "other")})}
+                self._assert_no_launch_untouched(config, task, state)
+
+    def test_refused_admissions_do_not_pile_up_archives(self) -> None:
+        config, task, state = self._exited_fixture()
+        stray = self.worktree / "unrelated.py"
+        original = stray.read_text(encoding="utf-8")
+
+        def late_write(*args):
+            stray.write_text("late\n", encoding="utf-8")
+            return []
+
+        with mock.patch.object(worker_workspace, "materialize_worker_context_files", late_write):
+            for _ in range(2):
+                launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+                self.assertEqual(launches, [], record)
+                stray.write_text(original, encoding="utf-8")
+        self.assertEqual(len(list(self.root.rglob("manifest.json"))), 1)
+
+    def _assert_alias_writer_refused(self, script):
+        config, task, state = self._exited_fixture()
+        target = self.worktree / "scoped_service.py"
+        alias = self.root / "alias"
+        os.link(target, alias)
+        outside = self.root / "outside"
+        outside.write_text("unrelated\n", encoding="utf-8")
+        for path, related in ((outside, False), (alias, True)):
+            writer = subprocess.Popen(
+                [sys.executable, "-c", script, str(path)], cwd=self.root,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            )
+            try:
+                self.assertEqual(writer.stdout.readline(), b"ready\n")
+                if related:
+                    self._assert_no_launch_untouched(config, task, state)
+                    writer.communicate(b"go\n", timeout=30)
+                    self.assertEqual(target.read_bytes()[:1], b"Y")
+                else:
+                    # An unrelated process of the same kind does not block.
+                    alias.unlink()
+                    launches, record = self._run_process_queue(
+                        config, task, "Claude2", state=copy.deepcopy(state))
+                    self.assertEqual(launches, [1], record)
+                    os.link(target, alias)
+            finally:
+                writer.kill()
+                writer.communicate()
+
+    def test_hard_link_writer_outside_the_tree_is_a_live_writer(self) -> None:
+        self._assert_alias_writer_refused(
+            "import sys\n"
+            "f = open(sys.argv[1], 'r+b', buffering=0)\n"
+            "print('ready', flush=True)\n"
+            "sys.stdin.readline()\n"
+            "f.write(b'Y')\n"
+        )
+
+    def test_shared_mapping_without_a_descriptor_is_a_live_writer(self) -> None:
+        # CPython's mmap keeps its own descriptor, so call mmap(2) directly.
+        self._assert_alias_writer_refused(
+            "import ctypes, os, sys\n"
+            "libc = ctypes.CDLL(None)\n"
+            "libc.mmap.restype = ctypes.c_void_p\n"
+            "libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,"
+            " ctypes.c_int, ctypes.c_int, ctypes.c_long]\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+            "address = libc.mmap(None, 1, 3, 1, fd, 0)\n"
+            "os.close(fd)\n"
+            "print('ready', flush=True)\n"
+            "sys.stdin.readline()\n"
+            "ctypes.memmove(address, b'Y', 1)\n"
+        )
+
+    def _assert_every_entry_refuses(self, mutate):
+        for requeue in (False, True):
+            with self.subTest(requeue=requeue):
+                self.setUp()
+                config, task, state = self._exited_fixture()
+                if requeue:
+                    task["review_requeue_intent"] = self._resume_fixture_intent
+                mutate(state)
+                self._assert_no_launch_untouched(config, task, state)
+
+    def test_contradicting_or_unproven_prior_delivery_refuses_every_entry(self) -> None:
+        def event(state):
+            return state["queue"]["events"]["evt-0"]
+
+        def worker(state, **extra):
+            state["workers"]["run-0"] = self._worker(**extra)
+
+        def unproven(field):
+            def mutate(state):
+                state["queue"]["events"]["evt-0"] = {
+                    "status": "queued", "intent": event(state)["intent"],
+                    field: "2026-12-29T00:00:00Z",
+                }
+            return mutate
+
+        cases = {
+            "intent agent": lambda s: event(s)["intent"].update(target_agent="Codex"),
+            "worker agent": lambda s: worker(s, logical_agent_id="Codex"),
+            "snapshot agent": lambda s: worker(
+                s, request_snapshot={"metadata": {"logical_agent_id": "Codex"}}),
+            "other card": lambda s: event(s)["intent"].update(metadata={"task": {"id": "OTHER"}}),
+            "run conflict": lambda s: event(s).update(run_id="run-9"),
+            "requeued": unproven("requeued_at"),
+            "acquired": unproven("lease_acquired_at"),
+            "running elsewhere": lambda s: s["workers"].update({"run-7": {
+                "task_id": "OTHER", "status": "running",
+                "request_snapshot": {"metadata": {"workspace_path": str(self.worktree)}},
+            }}),
+            "snapshot string": lambda s: worker(s, request_snapshot="broken"),
+            "metadata list": lambda s: worker(s, request_snapshot={"metadata": ["broken"]}),
+            "intent metadata list": lambda s: event(s)["intent"].update(metadata=["broken"]),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                self._assert_every_entry_refuses(mutate)
+
+    def test_consistent_prior_delivery_is_admitted_by_both_entries(self) -> None:
+        for requeue in (False, True):
+            with self.subTest(requeue=requeue):
+                self.setUp()
+                config, task, state = self._exited_fixture()
+                if requeue:
+                    task["review_requeue_intent"] = self._resume_fixture_intent
+                state["workers"]["run-0"] = self._worker(
+                    agent_id="claude2-slot-2", logical_agent_id="Claude2",
+                    request_snapshot={"agent_id": "claude2-slot-2", "metadata": {
+                        "logical_agent_id": "Claude2", "workspace_path": str(self.worktree),
+                        "task": {"id": self.task_id},
+                    }},
+                )
+                launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+                self.assertEqual(launches, [1], record)
+
+    def test_hidden_submodule_changes_are_refused(self) -> None:
+        for nested in (False, True):
+            with self.subTest(nested=nested):
+                self.setUp()
+                config, task, state = self._exited_fixture()
+                lean = self.worktree / "lean"
+                lean.mkdir()
+                repos = [lean]
+                if nested:
+                    repos.append(lean / "inner")
+                    repos[-1].mkdir()
+                for repo in reversed(repos):
+                    self._git(repo, "init", "-q")
+                    (repo / "engine.py").write_text("base\n", encoding="utf-8")
+                    self._git(repo, "add", ".")
+                    self._git(repo, "-c", "user.name=Test", "-c", "user.email=t@example.com",
+                              "commit", "-qm", "base")
+                    self._git(repo, "config", "diff.ignoreSubmodules", "all")
+                # Commit only the gitlink, keeping the fixture's staged WIP staged.
+                head = self._git(lean, "rev-parse", "HEAD")
+                staged = self._git(self.worktree, "rev-parse", ":scoped_service.py")
+                self._git(self.worktree, "reset", "-q", "--", "scoped_service.py")
+                self._git(self.worktree, "update-index", "--add", "--cacheinfo", f"160000,{head},lean")
+                self._git(self.worktree, "commit", "-qm", "add gitlink")
+                self._git(self.worktree, "update-index", "--cacheinfo",
+                          f"100644,{staged},scoped_service.py")
+                self._git(self.worktree, "config", "diff.ignoreSubmodules", "all")
+                (repos[-1] / "engine.py").write_text("unauthorized\n", encoding="utf-8")
+                self._assert_no_launch_untouched(config, task, state)
+
+    def test_archive_damaged_by_this_admission_is_removed_but_older_ones_kept(self) -> None:
+        config, task, state = self._exited_fixture()
+        real = worker_workspace._preserve_owner_wip
+        damaged = []
+
+        def preserve_then_damage(*args):
+            preserved = real(*args)
+            damaged.append(Path(preserved["archive"]))
+            (damaged[-1] / "diff-staged.patch").unlink()
+            return preserved
+
+        with mock.patch.object(worker_workspace, "_preserve_owner_wip", preserve_then_damage):
+            for _ in range(2):
+                self._assert_no_launch_untouched(config, task, state)
+            self.assertEqual(list(self.root.rglob("manifest.json")), [])
+        # A reused archive is not this call's copy, so it stays for inspection.
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.assertTrue(ok, error)
+        with mock.patch.object(worker_workspace, "_preserve_owner_wip", preserve_then_damage):
+            self._assert_no_launch_untouched(config, task, state)
+        self.assertTrue((damaged[-1] / "manifest.json").exists())
+
+    # -- exited writer through planner -> reservation -> process_queue -------
+
+    def _planned_exit_resume(self, corrupt=None, *, requeue=False, lease_kept=True):
+        """One real plan/reserve/process round in a fresh checkout."""
+        import contextlib
+        self.doCleanups()
+        self.setUp()
+        sup, ts, config, task = self._real_flow_fixture()
+        config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+        _, _, state = self._exited_fixture()
+        del state["queue"]["events"]["evt-1"]
+        if not requeue:
+            del task["review_requeue_intent"]
+        self._write_status(config, task)
+        state = ts.with_healthy_delivery_health(config, state)
+        before, launches = self._full_snapshot(), []
+        with contextlib.ExitStack() as stack:
+            for patcher in self._flow_patches(sup, launches):
+                stack.enter_context(patcher)
+            plan = sup.build_dispatch_plan(
+                config, state, {"tasks": [task]}, [], live_total=0, activity_events=[]
+            )
+            self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
+            if corrupt:
+                corrupt(state)
+            lease = dict(state["worker_worktrees"]["leases"].get(self.task_id) or {})
+            sup.process_queue(config, state)
+        if not launches and lease_kept:
+            self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
+        return launches, before, state
+
+    def test_writer_in_another_checkout_of_the_card_blocks_dispatch(self) -> None:
+        def tree(suffix):
+            path = self.root / "worktrees" / f"card{suffix}"
+            path.parent.mkdir(exist_ok=True)
+            return path
+
+        def split(written, used, *, lease="cleared", writer=True):
+            def corrupt(state):
+                self._git(self.worktree, "stash", "push", "-u")
+                if written:
+                    self._git(self.worktree, "switch", "-qc", self.source_branch + written)
+                moved = tree(written or "-base")
+                self._git(self.repo, "worktree", "move", str(self.worktree), str(moved))
+                if used:
+                    self._git(
+                        self.repo, "worktree", "add", "-qb", self.source_branch + used,
+                        str(tree(used)), self.source_head,
+                    )
+                leases = state["worker_worktrees"]["leases"]
+                row = dict(leases[self.task_id], branch=self.source_branch + (used or ""))
+                if lease == "kept":
+                    row["path"] = str(tree(used))
+                    leases[self.task_id] = row
+                else:
+                    # A restart loses the records, not the registrations.
+                    state["workers"].clear()
+                    del state["queue"]["events"]["evt-0"]
+                    leases.clear()
+                if lease == "bound":
+                    for record in state["queue"]["events"].values():
+                        record["intent"]["metadata"]["workspace_path"] = str(tree(used))
+                if writer:
+                    self._hold_wip_writer(cwd=moved)
+            return corrupt
+
+        cases = (
+            ("-v2", "", {}),
+            ("", "-v2", {"lease": "kept"}),
+            ("-v3", "-v2", {"lease": "kept"}),
+            ("-v3", "-v2", {}),
+            ("", "-v2", {"lease": "bound"}),
+        )
+        for requeue, (written, used, extra) in itertools.product((False, True), cases):
+            with self.subTest(written=written, used=used, requeue=requeue, **extra):
+                launches, _, _ = self._planned_exit_resume(
+                    split(written, used, **extra), requeue=requeue, lease_kept=False,
+                )
+                self.assertEqual(launches, [])
+        for written, used, extra in cases:
+            with self.subTest("no writer", written=written, used=used, **extra):
+                launches, _, state = self._planned_exit_resume(
+                    split(written, used, writer=False, **extra), lease_kept=False,
+                )
+                self.assertEqual(launches, [1], state["queue"]["events"])
+
+    def test_writer_under_a_numbered_gitdir_of_the_card_blocks_dispatch(self) -> None:
+        def numbered(*, writer=True, branch=None):
+            def corrupt(state):
+                self._git(self.worktree, "stash", "push", "-u")
+                self._git(self.worktree, "switch", "-q", "--detach")
+                slug = worker_workspace._task_id_slug(self.task_id)
+                default = self.root / "worktrees" / "pantheon" / slug
+                self._git(self.repo, "worktree", "add", "-q", "--detach", str(default))
+                self._git(self.repo, "worktree", "move", str(default), str(
+                    default.with_name("prior")))
+                # The default path again: Git numbers the new private gitdir.
+                self._git(self.repo, "worktree", "add", "-q", str(default), self.source_branch)
+                gitdir = Path(self._git(default, "rev-parse", "--absolute-git-dir"))
+                self.assertEqual(gitdir.name, f"{slug}1")
+                if writer:
+                    self._hold_wip_writer(cwd=default)
+                self._git(default, "switch", "-qc", branch or "task/OTHER-111")
+                self._git(self.repo, "worktree", "move", str(default), str(
+                    default.with_name("moved")))
+                state["workers"].clear()
+                del state["queue"]["events"]["evt-0"]
+                state["worker_worktrees"]["leases"].clear()
+            return corrupt
+
+        for requeue in (False, True):
+            with self.subTest(requeue=requeue):
+                launches, _, _ = self._planned_exit_resume(
+                    numbered(), requeue=requeue, lease_kept=False,
+                )
+                self.assertEqual(launches, [])
+        with self.subTest("no writer"):
+            launches, _, state = self._planned_exit_resume(
+                numbered(writer=False), lease_kept=False,
+            )
+            self.assertEqual(launches, [1], state["queue"]["events"])
+        # The branch of a card called <slug>1 proves nothing about the writer.
+        for requeue, suffix in ((False, "1"), (True, "1-v2")):
+            with self.subTest("branch named like the gitdir", requeue=requeue):
+                launches, _, _ = self._planned_exit_resume(
+                    lambda state: numbered(branch=self.source_branch + suffix)(state),
+                    requeue=requeue, lease_kept=False,
+                )
+                self.assertEqual(launches, [])
+            with self.subTest("no writer on that branch", requeue=requeue):
+                launches, _, state = self._planned_exit_resume(
+                    lambda state: numbered(
+                        writer=False, branch=self.source_branch + suffix)(state),
+                    requeue=requeue, lease_kept=False,
+                )
+                self.assertEqual(launches, [1], state["queue"]["events"])
+
+    def _at_archive_compare(self, call, action):
+        real, calls = worker_workspace._owner_archive_matches, []
+
+        def compare(*args):
+            calls.append(1)
+            if len(calls) == call:
+                action()
+            return real(*args)
+
+        return mock.patch.object(worker_workspace, "_owner_archive_matches", compare)
+
+    def test_writer_appearing_inside_the_last_scan_is_not_leased(self) -> None:
+        real = worker_workspace.materialize_worker_context_files
+        for requeue, hook in itertools.product(
+            (False, True), ("_lease_every_file", "_checkout_stamp"),
+        ):
+            last = None
+            # The first round is the control: it launches, and counts the scans.
+            for change in (None, *_UNSEEN_BY_STAMPS):
+                written, leased, calls = [], {}, []
+
+                def materialize(config, request, path):
+                    result = real(config, request, path)
+                    written.append(1)
+                    return result
+
+                def capture(state):
+                    leased.update(state=state, lease=copy.deepcopy(
+                        state["worker_worktrees"]["leases"][self.task_id]
+                    ))
+
+                def counted(*args, _real=getattr(worker_workspace, hook), change=change, **kwargs):
+                    if written and Path(args[0]).resolve() == self.worktree.resolve():
+                        calls.append(1)
+                        if change and len(calls) == last:
+                            _start_unseen_writer(self, self.worktree, change)
+                    return _real(*args, **kwargs)
+
+                with self.subTest(change, requeue=requeue, hook=hook), mock.patch.object(
+                    worker_workspace, "materialize_worker_context_files", materialize
+                ), mock.patch.object(worker_workspace, hook, counted):
+                    launches, _, _ = self._planned_exit_resume(
+                        capture, requeue=requeue, lease_kept=False,
+                    )
+                    if change is None:
+                        last = len(calls)
+                        self.assertEqual(launches, [1])
+                        continue
+                    self.assertGreaterEqual(len(calls), last)
+                    self.assertEqual(launches, [])
+                    self.assertEqual(
+                        leased["state"]["worker_worktrees"]["leases"][self.task_id],
+                        leased["lease"],
+                    )
+
+    def test_authority_or_writer_changed_after_context_is_not_leased(self) -> None:
+        real = worker_workspace.materialize_worker_context_files
+        seen: dict = {}
+
+        def card(**fields):
+            def change():
+                status = json.loads(Path(seen["config"]["paths"]["status_file"]).read_text())
+                next(t for t in status["tasks"] if t["id"] == self.task_id).update(fields)
+                self._write_status(seen["config"], next(
+                    t for t in status["tasks"] if t["id"] == self.task_id
+                ))
+            return change
+
+        def writer():
+            seen["state"]["workers"]["run-0"] = self._worker(logical_agent_id="Codex")
+
+        def capture(state):
+            seen["state"] = state
+
+        for requeue in (False, True):
+            for name, change in {
+                "artifacts": card(artifacts=["docs/evidence/"]),
+                "owner": card(owner="Codex"),
+                "generation": card(generation=2),
+                "blocked": card(status="blocked"),
+                "prior writer": writer,
+            }.items():
+                def materialize(config, request, path, change=change):
+                    result = real(config, request, path)
+                    seen["config"] = config
+                    change()
+                    return result
+
+                with self.subTest(name, requeue=requeue), mock.patch.object(
+                    worker_workspace, "materialize_worker_context_files", materialize
+                ):
+                    launches, _, _ = self._planned_exit_resume(capture, requeue=requeue)
+                    self.assertEqual(launches, [])
+
+    def test_changed_or_unreadable_authority_moves_and_writes_nothing(self) -> None:
+        def advance_base(state):
+            seen["state"] = state
+            other = self.root / "advance"
+            self._git(self.repo, "worktree", "add", "-q", "--detach", str(other), self.source_head)
+            (other / "unrelated.py").write_text("# advanced\n", encoding="utf-8")
+            self._git(other, "commit", "-qam", "unrelated advance")
+            self._git(self.repo, "update-ref", "refs/remotes/origin/dev",
+                      self._git(other, "rev-parse", "HEAD"))
+
+        def writer():
+            seen["state"]["workers"]["run-9"] = self._worker(
+                "run-9", logical_agent_id="Codex", status="running",
+            )
+
+        def owner():
+            status = json.loads((self.root / "ai-status.json").read_text())
+            card = next(t for t in status["tasks"] if t["id"] == self.task_id)
+            card.update(owner="Codex")
+            self._write_status(seen["config"], card)
+
+        real_preserve = worker_workspace._preserve_owner_wip
+        real_fixture = self._real_flow_fixture
+
+        def fixture():
+            result = real_fixture()
+            seen["config"] = result[2]
+            return result
+
+        for change in (writer, owner):
+            seen: dict = {}
+
+            def preserve(*args, change=change):
+                result = real_preserve(*args)
+                change()
+                return result
+
+            with self.subTest(change.__name__), \
+                    mock.patch.object(self, "_real_flow_fixture", fixture), \
+                    mock.patch.object(worker_workspace, "_preserve_owner_wip", preserve):
+                launches, before, _ = self._planned_exit_resume(advance_base)
+                self.assertEqual(launches, [])
+                self.assertEqual(self._full_snapshot(), before)
+                self.assertFalse((self.worktree / ".orchestrator").exists())
+
+        real_authority, real_load = worker_workspace._card_authority, worker_workspace.load_status
+        calls: list = []
+
+        def authority(config, task_id):
+            calls.append(1)
+            if len(calls) != 1 and len(calls) != last:
+                return real_authority(config, task_id)
+            with mock.patch.object(worker_workspace, "load_status", side_effect=RuntimeError("offline")):
+                return real_authority(config, task_id)
+
+        for last in (1, 2):
+            calls.clear()
+            with self.subTest("unreadable", last=last), \
+                    mock.patch.object(worker_workspace, "_card_authority", authority):
+                launches, before, _ = self._planned_exit_resume()
+                self.assertEqual(launches, [])
+                self.assertEqual(self._full_snapshot(), before)
+        self.assertIs(worker_workspace.load_status, real_load)
+
+    def test_lease_or_archive_changed_during_the_last_card_read_is_not_leased(self) -> None:
+        real = worker_workspace._card_authority
+        calls: list = []
+        seen: dict = {}
+
+        def count(config, task_id):
+            calls.append(1)
+            return real(config, task_id)
+
+        with mock.patch.object(worker_workspace, "_card_authority", count):
+            launches, _, _ = self._planned_exit_resume()
+        self.assertEqual(launches, [1])
+        last = len(calls)
+
+        def rebind():
+            leases = seen["state"]["worker_worktrees"]["leases"]
+            leases[self.task_id] = dict(leases[self.task_id], last_target_agent="Codex")
+
+        def damage():
+            for path in self.root.rglob("files/scoped_service.py"):
+                path.write_text("damaged\n")
+
+        for change in (rebind, damage):
+            calls.clear()
+
+            def authority(config, task_id, change=change):
+                result = count(config, task_id)
+                if len(calls) == last:
+                    change()
+                return result
+
+            with self.subTest(change.__name__), \
+                    mock.patch.object(worker_workspace, "_card_authority", authority):
+                launches, _, state = self._planned_exit_resume(
+                    lambda state: seen.update(state=state), lease_kept=False,
+                )
+                self.assertEqual(len(calls), last)
+                self.assertEqual(launches, [])
+                lease = state["worker_worktrees"]["leases"][self.task_id]
+                self.assertNotIn("wip_resume", lease)
+                if change is rebind:
+                    self.assertEqual(lease["last_target_agent"], "Codex")
+
+    def test_checkout_changed_while_the_card_is_read_is_not_handed_over(self) -> None:
+        real = worker_workspace._card_authority
+        head: dict = {}
+
+        def out_of_scope():
+            (self.worktree / "unrelated.py").write_text("# concurrent\n", encoding="utf-8")
+
+        for name, change in (("out_of_scope", out_of_scope), ("writer", self._hold_wip_writer)):
+            for call, advance in ((2, False), (2, True), (3, True), (4, False), (4, True)):
+                calls: list = []
+
+                def authority(config, task_id, call=call, advance=advance, change=change):
+                    calls.append(1)
+                    if len(calls) == 1 and advance:
+                        self._advance_base("advance.txt")
+                    if len(calls) == call:
+                        head["at_change"] = self._git(self.worktree, "rev-parse", "HEAD")
+                        change()
+                    return real(config, task_id)
+
+                with self.subTest(name, call=call, advance=advance), \
+                        mock.patch.object(worker_workspace, "_card_authority", authority):
+                    launches, before, state = self._planned_exit_resume(lease_kept=False)
+                    self.assertGreaterEqual(len(calls), call)
+                    self.assertEqual(launches, [])
+                    self.assertNotIn("wip_resume", state["worker_worktrees"]["leases"][self.task_id])
+                    # Nothing moves after the change was made.
+                    self.assertEqual(
+                        self._git(self.worktree, "rev-parse", "HEAD"), head["at_change"],
+                    )
+                    if call == 2:
+                        briefs = self.root.rglob(".orchestrator/worker-runtime/task-context/*")
+                        self.assertEqual(list(briefs), [])
+
+    def test_null_prior_delivery_is_refused_without_raising(self) -> None:
+        launches, before, _ = self._planned_exit_resume(
+            lambda state: state["queue"]["events"].update({"evt-0": None})
+        )
+        self.assertEqual(launches, [])
+        self.assertEqual(self._full_snapshot(), before)
+
+    def test_checkout_changed_during_last_archive_compare_is_not_leased(self) -> None:
+        def hold_writer():
+            holder = subprocess.Popen(
+                [sys.executable, "-c",
+                 "import sys; f = open(sys.argv[1], 'r+b'); print(flush=True); sys.stdin.read()",
+                 "scoped_service.py"],
+                cwd=self.worktree, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            )
+            self.addCleanup(holder.communicate)
+            holder.stdout.readline()
+
+        def start_merge():
+            path = self._git(self.worktree, "rev-parse", "--git-path", "MERGE_HEAD")
+            (self.worktree / path).write_text(self.current_dev_sha + "\n", encoding="utf-8")
+
+        launches, before, _ = self._planned_exit_resume()
+        self.assertEqual(launches, [1])
+        self.assertEqual(self._full_snapshot(), before)
+        for name, action in {
+            "live writer": hold_writer,
+            "wrong branch": lambda: self._git(self.worktree, "switch", "-qc", "wrong"),
+            "merge": start_merge,
+        }.items():
+            with self.subTest(name), self._at_archive_compare(2, action):
+                launches, _, _ = self._planned_exit_resume()
+                self.assertEqual(launches, [])
+
+    def test_source_rewritten_during_compare_keeps_the_only_copy(self) -> None:
+        for call in (1, 2):
+            with self.subTest(call=call), self._at_archive_compare(
+                call, lambda: (self.worktree / "scoped_service.py").write_text("newer\n"),
+            ):
+                launches, _, _ = self._planned_exit_resume()
+                self.assertEqual(launches, [])
+                self.assertEqual(
+                    [p.read_text() for p in self.root.rglob("files/scoped_service.py")],
+                    ["unstaged\n"],
+                )
+
+    def test_source_rewritten_while_the_card_is_read_keeps_the_only_copy(self) -> None:
+        real, calls = worker_workspace._card_authority, []
+
+        def authority(config, task_id):
+            calls.append(1)
+            if len(calls) == 4:
+                (self.worktree / "scoped_service.py").write_text("newer\n")
+                status = json.loads(Path(config["paths"]["status_file"]).read_text())
+                card = next(t for t in status["tasks"] if t["id"] == task_id)
+                card["owner"] = "Codex"
+                self._write_status(config, card)
+            return real(config, task_id)
+
+        with mock.patch.object(worker_workspace, "_card_authority", authority):
+            launches, _, _ = self._planned_exit_resume()
+        self.assertGreaterEqual(len(calls), 4)
+        self.assertEqual(launches, [])
+        self.assertEqual(
+            [p.read_text() for p in self.root.rglob("files/scoped_service.py")], ["unstaged\n"],
+        )
+
+    def test_lease_or_worker_changed_during_the_last_compare_is_not_leased(self) -> None:
+        seen: dict = {}
+
+        def worker():
+            seen["state"]["workers"]["run-9"] = self._worker(
+                "run-9", logical_agent_id="Codex", status="running",
+            )
+
+        def lease():
+            seen["state"]["worker_worktrees"]["leases"][self.task_id]["last_target_agent"] = "Codex"
+
+        for change in (worker, lease):
+            with self.subTest(change.__name__), self._at_archive_compare(5, change):
+                launches, _, _ = self._planned_exit_resume(
+                    lambda state: seen.update(state=state), lease_kept=False,
+                )
+                self.assertEqual(launches, [])
+                lease_row = seen["state"]["worker_worktrees"]["leases"][self.task_id]
+                self.assertNotIn("wip_resume", lease_row)
+
+    def test_unreadable_names_never_escape_the_queue(self) -> None:
+        def stage_raw_name(state):
+            folder = self.worktree / "docs" / "evidence"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / os.fsdecode(b"name-\xff")).write_bytes(b"raw\n")
+            self._git(self.worktree, "add", "docs/evidence")
+
+        self._planned_exit_resume(stage_raw_name, lease_kept=False)
+        self.assertEqual(
+            (self.worktree / "docs/evidence" / os.fsdecode(b"name-\xff")).read_bytes(), b"raw\n",
+        )
+        for error in (RuntimeError("probe"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")):
+            with self.subTest(type(error).__name__), mock.patch.object(
+                worker_workspace, "_checkout_stamp", side_effect=error,
+            ):
+                launches, _, _ = self._planned_exit_resume(lease_kept=False)
+                self.assertEqual(launches, [])
+
+    def test_archive_damaged_after_it_was_verified_is_not_leased(self) -> None:
+        real_verify = worker_workspace._verify_archive_payloads
+
+        def drop_on(call):
+            calls: list[int] = []
+
+            def verify(archive_dir, manifest):
+                result = real_verify(archive_dir, manifest)
+                calls.append(1)
+                if len(calls) == call:
+                    (archive_dir / "diff-staged.patch").unlink()
+                return result
+
+            return mock.patch.object(worker_workspace, "_verify_archive_payloads", verify)
+
+        for call in (1, 2):
+            with self.subTest(call=call), drop_on(call):
+                launches, before, _ = self._planned_exit_resume()
+                self.assertEqual(launches, [])
+                self.assertEqual(self._full_snapshot(), before)
+
+    def test_prior_delivery_owner_and_generation_must_agree(self) -> None:
+        def embed(**fields):
+            return {"task": {"id": self.task_id, **fields}}
+
+        def intent(**fields):
+            return lambda state: state["queue"]["events"]["evt-0"]["intent"].update(fields)
+
+        def snapshot(**fields):
+            return lambda state: state["workers"].update({"run-0": self._worker(
+                request_snapshot={"metadata": embed(**fields)},
+            )})
+
+        for requeue in (False, True):
+            for name, corrupt in {
+                "intent owner": intent(metadata=embed(owner="Codex")),
+                "intent generation": intent(metadata=embed(generation=2)),
+                "newer delivery": intent(task_generation=2),
+                "worker owner": snapshot(owner="Codex"),
+                "worker generation": snapshot(generation=2),
+            }.items():
+                with self.subTest(name, requeue=requeue):
+                    launches, before, _ = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, [])
+                    self.assertEqual(self._full_snapshot(), before)
+            with self.subTest("agreeing", requeue=requeue):
+                launches, _, _ = self._planned_exit_resume(
+                    intent(metadata=embed(owner="Claude2", generation=1)), requeue=requeue,
+                )
+                self.assertEqual(launches, [1])
+
+    def test_malformed_records_refuse_or_are_ignored_without_raising(self) -> None:
+        def event(**record):
+            return lambda state: state["queue"]["events"].update({"evt-bad": record})
+
+        def leased(**fields):
+            return lambda state: state["queue"]["events"]["evt-0"]["intent"].update(fields)
+
+        def lease(state):
+            state["worker_worktrees"]["leases"][self.task_id]["wip_resume"] = ["broken"]
+
+        for name, corrupt, expected in (
+            ("unrelated completed", event(status="completed", intent=["broken"]), [1]),
+            ("unrelated reason", event(status="started", intent={
+                "task_id": "OTHER", "reason": ["broken"]}), [1]),
+            ("unknown task in flight", event(status="started", intent=["broken"]), []),
+            ("own malformed", event(status="completed", intent={
+                "task_id": self.task_id, "reason": ["broken"]}), []),
+            ("wip_resume", lease, []),
+            ("leased reason", leased(reason=["broken"]), []),
+            ("leased agent", leased(target_agent=["broken"]), []),
+        ):
+            with self.subTest(name):
+                launches, _, _ = self._planned_exit_resume(corrupt)
+                self.assertEqual(launches, expected)
+
+    def test_change_during_archive_compare_leaves_checkout_unadvanced(self) -> None:
+        def upstream():
+            self._advance_base("unrelated.py")
+
+        def switch():
+            self._git(self.worktree, "switch", "-qc", "wrong")
+
+        def hard_link_writer():
+            alias = self.root / "alias.py"
+            os.link(self.worktree / "unrelated.py", alias)
+            holder = subprocess.Popen(
+                [sys.executable, "-c",
+                 "import sys; f = open(sys.argv[1], 'r+b'); print(flush=True); sys.stdin.read()",
+                 str(alias)],
+                cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            )
+            self.addCleanup(holder.communicate)
+            holder.stdout.readline()
+
+        for name, action, expected in (
+            ("quiet", lambda: None, [1]),
+            ("wrong branch", switch, []),
+            ("hard link writer", hard_link_writer, []),
+        ):
+            def during(action=action):
+                upstream()
+                action()
+                during.seen = self._full_snapshot()
+
+            # The base moves only during the compare, so a fast-forward is possible.
+            with self.subTest(name), self._at_archive_compare(1, during):
+                launches, _, _ = self._planned_exit_resume()
+                self.assertEqual(launches, expected)
+                if not expected:
+                    self.assertEqual(self._full_snapshot(), during.seen)
+                    self.assertEqual(
+                        (self.worktree / "unrelated.py").read_text(), "# initial dev code\n",
+                    )
+
+    def test_in_flight_delivery_of_unknown_task_refuses(self) -> None:
+        def other(status, intent, **record):
+            return lambda state: state["queue"]["events"].update({"evt-2": {
+                "status": status, "intent": intent,
+                "run_id": "run-2", "lease_owner": "run-2", **record,
+            }})
+
+        mine = {"task_id": self.task_id}
+        # Sorted after this card's delivery, so process_queue has not closed it yet.
+        live = {"created_at": "2099-01-01T00:00:00Z"}
+        for name, corrupt, expected in (
+            ("empty intent", other("started", {}), []),
+            ("metadata task", other("started", {"metadata": mine}), []),
+            ("metadata embedded task", other("started", {"metadata": {"task": {"id": self.task_id}}}), []),
+            ("waiting", other("waiting_approval", {}), []),
+            ("unknown status", other("running", live), []),
+            ("queued unreleased", other("queued", live), []),
+            ("conflicting names", other("started", {"task_id": "OTHER", "metadata": mine}), []),
+            ("ended", other("completed", {}), [1]),
+            ("released", other("queued", {}, lease_released_at="2026-12-29T00:00:00Z"), [1]),
+            ("other task", other("started", {"task_id": "OTHER"}), [1]),
+        ):
+            with self.subTest(name):
+                launches, before, _ = self._planned_exit_resume(corrupt)
+                self.assertEqual(launches, expected)
+                if not expected:
+                    self.assertEqual(self._full_snapshot(), before)
+
+    def test_malformed_run_identity_or_release_time_is_not_exit_proof(self) -> None:
+        def leased(**fields):
+            return lambda state: state["queue"]["events"]["evt-0"].update(fields)
+
+        earlier = {
+            "lease_acquired_at": "2026-12-29T00:00:01Z",
+            "lease_released_at": "2026-12-29T00:00:00Z",
+        }
+        for name, corrupt, expected in (
+            ("unreadable release", leased(lease_released_at="unknown"), []),
+            ("release list", leased(lease_released_at=["2026-12-29T00:00:00Z"]), []),
+            ("release without zone", leased(lease_released_at="2026-12-29T00:00:00"), []),
+            ("release before acquisition", leased(**earlier), []),
+            ("unreadable acquisition", leased(lease_acquired_at="unknown"), []),
+            ("owner list", leased(lease_owner=["run-0"]), []),
+            ("empty owner list", leased(lease_owner=[]), []),
+            ("run number", leased(run_id=7), []),
+            ("parent list", leased(retry_parent_run_id=["run-0"]), []),
+            ("ordered times", leased(lease_acquired_at="2026-12-28T00:00:00Z"), [1]),
+        ):
+            with self.subTest(name):
+                launches, before, _ = self._planned_exit_resume(corrupt)
+                self.assertEqual(launches, expected)
+                if not expected:
+                    self.assertEqual(self._full_snapshot(), before)
+
+    def test_unjudgeable_worker_pid_refuses_without_raising(self) -> None:
+        for pid in ("invalid", -1, 2**80, [], True):
+            with self.subTest(pid=pid):
+                launches, before, _ = self._planned_exit_resume(
+                    lambda state: state["workers"].update({"run-0": self._worker(pid=pid)}),
+                )
+                self.assertEqual(launches, [])
+                self.assertEqual(self._full_snapshot(), before)
+
+    def _assert_planned_resumes(self, cases) -> None:
+        for name, corrupt, expected in cases:
+            with self.subTest(name):
+                launches, before, state = self._planned_exit_resume(corrupt)
+                self.assertEqual(launches, expected)
+                if not expected:
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertEqual(list(self.root.rglob("manifest.json")), [])
+
+    def test_every_worker_layer_names_task_and_checkout(self) -> None:
+        def live(**layers):
+            return lambda state: state["workers"].update({"run-9": {
+                "run_id": "run-9", "task_id": "OTHER", "status": "running",
+                "pid": os.getpid(), **layers,
+            }})
+
+        def previous(**layers):
+            return lambda state: state["workers"].update({"run-0": self._worker(**layers)})
+
+        away = "/nonexistent/elsewhere"
+
+        def mine(state):
+            path = state["worker_worktrees"]["leases"][self.task_id]["path"]
+            live(metadata={"workspace_path": path})(state)
+
+        task = {"id": self.task_id}
+        self._assert_planned_resumes((
+            ("live metadata path", mine, []),
+            ("live snapshot task", live(request_snapshot={"task_id": self.task_id}), []),
+            ("live metadata task", live(metadata={"task": task}), []),
+            ("live snapshot metadata task",
+             live(request_snapshot={"metadata": {"task_id": self.task_id}}), []),
+            ("previous metadata path", previous(metadata={"workspace_path": away}), []),
+            ("previous metadata task", previous(metadata={"task_id": "OTHER"}), []),
+            ("previous snapshot task", previous(request_snapshot={"task_id": "OTHER"}), []),
+            ("unrelated live worker", live(metadata={"workspace_path": away}), [1]),
+            ("previous slot", previous(
+                agent_id="claude2_1", metadata={"task": task},
+            ), [1]),
+        ))
+
+    def test_new_and_previous_delivery_identity_must_agree(self) -> None:
+        def new(change):
+            def corrupt(state):
+                events = state["queue"]["events"]
+                intent = events[next(key for key in events if key != "evt-0")]["intent"]
+                change(intent)
+            return corrupt
+
+        def previous(**fields):
+            return lambda state: state["queue"]["events"]["evt-0"]["intent"].update(fields)
+
+        self._assert_planned_resumes((
+            ("new logical agent", new(
+                lambda i: i["metadata"].update(logical_agent_id="codex")), []),
+            ("new task", new(lambda i: i["metadata"]["task"].update(id="OTHER")), []),
+            ("new owner", new(lambda i: i["metadata"]["task"].update(owner="Codex")), []),
+            ("new generation", new(lambda i: i["metadata"]["task"].update(generation=2)), []),
+            ("new display name", new(lambda i: i.update(target_display_name="Codex")), []),
+            ("previous display name", previous(target_display_name="Codex"), []),
+            ("previous logical agent",
+             previous(metadata={"logical_agent_id": "codex"}), []),
+            ("agreeing", new(
+                lambda i: i["metadata"].update(logical_agent_id="claude2")), [1]),
+        ))
+
+    def test_lease_without_run_name_needs_exit_proof(self) -> None:
+        def later(task_id=None, worker=None, **record):
+            intent = {
+                "task_generation": 1, "target_agent": "Claude2",
+                "reason": worker_workspace.REASON_OWNED_IN_PROGRESS,
+                "created_at": "2099-01-01T00:00:00Z",
+                **({"task_id": task_id} if task_id else {}),
+            }
+
+            def corrupt(state):
+                state["queue"]["events"]["evt-2"] = {
+                    "status": "queued", "intent": intent, **record,
+                }
+                if worker:
+                    state["workers"]["run-2"] = self._worker("run-2", "evt-2", status=worker)
+
+            return corrupt
+
+        acquired = {"lease_acquired_at": "2026-12-29T00:00:00Z"}
+        expires = {"lease_expires_at": "2099-01-01T00:00:00Z"}
+        retry = {**acquired, "retry_parent_run_id": "run-2"}
+        cases = []
+        for task_id in (self.task_id, None):
+            cases += [
+                (f"acquired and expiring {task_id}", later(task_id, **acquired, **expires), []),
+                (f"expiring {task_id}", later(task_id, **expires), []),
+                (f"unreadable release {task_id}", later(task_id, lease_released_at="?"), []),
+                (f"released {task_id}", later(
+                    task_id, **acquired, lease_released_at="2026-12-29T00:00:01Z"), [1]),
+            ]
+        cases += [
+            ("parent without record", later(self.task_id, **retry), []),
+            ("parent still running", later(self.task_id, worker="running", **retry), []),
+            ("retry with exited parent",
+             later(self.task_id, worker="retry_queued", **retry), [1]),
+        ]
+        self._assert_planned_resumes(cases)
+
+    def test_leased_checkout_is_verified_before_any_other_tree(self) -> None:
+        def lease(state):
+            return state["worker_worktrees"]["leases"][self.task_id]
+
+        def stash(state):
+            self._git(self.worktree, "stash", "push", "-u")
+
+        def shared(state):
+            self._git(self.worktree, "switch", "--detach")
+            self._git(self.repo, "switch", self.source_branch)
+            (self.repo / "scoped_service.py").write_text("shared\n", encoding="utf-8")
+            lease(state)["path"] = str(self.repo)
+
+        def other_tree(prepare_original):
+            def corrupt(state):
+                other = self.root / "worktrees" / "other-v2"
+                stash(state)
+                self._git(
+                    self.repo, "worktree", "add", "-b", self.source_branch + "-v2",
+                    str(other), self.source_branch,
+                )
+                prepare_original(state)
+                for key, record in state["queue"]["events"].items():
+                    if key != "evt-0":
+                        record["intent"]["metadata"]["workspace_path"] = str(other)
+            return corrupt
+
+        def wrong_branch(state):
+            self._git(self.worktree, "switch", "-c", "task/OTHER")
+
+        def merge_head(state):
+            head = self._git(self.worktree, "rev-parse", "HEAD")
+            (self._gitdir() / "MERGE_HEAD").write_text(head + "\n", encoding="utf-8")
+
+        def hidden(state):
+            self._git(self.worktree, "update-index", "--assume-unchanged", "scoped_service.py")
+            (self.worktree / "scoped_service.py").write_text("hidden\n", encoding="utf-8")
+
+        def renumbered(then):
+            def corrupt(state):
+                branch = self.source_branch + "-v2"
+                self._git(self.worktree, "switch", "-c", branch)
+                first = self.root / "worktrees" / "moved-v2"
+                first.parent.mkdir(exist_ok=True)
+                self._git(self.repo, "worktree", "move", str(self.worktree), str(first))
+                lease(state).update(branch=branch, path=str(first))
+                then(first)
+            return corrupt
+
+        def moved_again(first):
+            self._git(
+                self.repo, "worktree", "move", str(first), str(first.with_name("again")),
+            )
+
+        def removed(*, pid=None, drop=None, **fields):
+            def corrupt(state):
+                self._git(self.worktree, "reset", "-q")
+                shutil.rmtree(self.worktree)
+                if pid:
+                    state["workers"]["run-0"] = self._worker(pid=pid)
+                if drop:
+                    del lease(state)[drop]
+                lease(state).update(fields)
+            return corrupt
+
+        def held(change):
+            def corrupt(state):
+                change(lease(state))
+                self._hold_wip_writer()
+            return corrupt
+
+        def clean(change):
+            def corrupt(state):
+                stash(state)
+                change(state)
+            return corrupt
+
+        def queued(state):
+            state["queue"]["events"]["evt-9"] = {
+                "status": "queued", "lease_owner": "run-9",
+                "lease_acquired_at": "2026-12-29T00:00:00Z",
+                "intent": {"task_id": "OTHER", "workspace_path": str(self.worktree)},
+            }
+
+        def overlap(state):
+            state["worker_worktrees"]["leases"]["OTHER"] = {"path": str(self.worktree)}
+
+        cases = (
+            ("control", None, [1]),
+            ("lease names the shared checkout", shared, []),
+            ("clean replacement", other_tree(lambda state: None), [1]),
+            ("original held", other_tree(lambda state: self._hold_wip_writer()), []),
+            ("original on wrong branch", other_tree(wrong_branch), []),
+            ("original mid merge", other_tree(merge_head), []),
+            ("original hides a change", other_tree(hidden), []),
+            ("original moved twice", renumbered(moved_again), []),
+            ("vanished", removed(), [1]),
+            ("vanished, recorded writer alive", removed(pid=os.getpid()), []),
+            ("vanished, lease without path", removed(drop="path"), []),
+            ("vanished, other repository", removed(repository_id="other"), []),
+            ("lease without path", held(lambda row: row.pop("path")), []),
+            ("other repository", held(lambda row: row.update(repository_id="other")), []),
+            ("clean, unreleased delivery of another task", clean(queued), []),
+            ("clean, overlapping lease", clean(overlap), []),
+        )
+        for requeue in (False, True):
+            for name, corrupt, expected in cases:
+                with self.subTest(name, requeue=requeue):
+                    launches, _, state = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, expected)
+                    if not expected:
+                        self.assertEqual(list(self.root.rglob("manifest.json")), [])
+                        briefs = self.root.rglob(".orchestrator/worker-runtime/task-context/*")
+                        self.assertEqual(list(briefs), [])
+
+    def _hold_wip_writer(self, path="scoped_service.py", cwd=None) -> None:
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys; f = open(sys.argv[1], 'r+b'); print(flush=True); sys.stdin.read()",
+             str(path)],
+            cwd=cwd or self.worktree, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        self.addCleanup(holder.communicate)
+        holder.stdout.readline()
+
+    def test_vanished_checkout_keeps_what_only_its_private_gitdir_holds(self) -> None:
+        kept = {}
+
+        def vanished(change=lambda gitdir: None, *, clean=False):
+            def corrupt(state):
+                if clean:
+                    self._git(self.worktree, "reset", "-q")
+                gitdir = self._gitdir()
+                # Another task's vanished checkout, holding staged work.
+                other = self.root / "other-task"
+                self._git(self.repo, "worktree", "add", "-qb", "task/OTHER", str(other))
+                (other / "scoped_service.py").write_text("other staged\n", encoding="utf-8")
+                self._git(other, "add", "scoped_service.py")
+                shutil.rmtree(other)
+                shutil.rmtree(self.worktree)
+                change(gitdir)
+                kept.update(gitdir=gitdir, index=(gitdir / "index").read_bytes())
+            return corrupt
+
+        def locked(gitdir):
+            (gitdir / "index.lock").write_bytes(b"held")
+
+        def merging(gitdir):
+            (gitdir / "MERGE_HEAD").write_text(self.current_dev_sha + "\n", encoding="utf-8")
+
+        def held(gitdir):
+            self._hold_wip_writer(gitdir / "index", cwd=self.root)
+
+        for requeue in (False, True):
+            for name, corrupt, expected in (
+                ("clean", vanished(clean=True), [1]),
+                ("staged", vanished(), []),
+                ("index lock", vanished(locked, clean=True), []),
+                ("unfinished merge", vanished(merging, clean=True), []),
+                ("index held", vanished(held, clean=True), []),
+            ):
+                with self.subTest(name, requeue=requeue):
+                    launches, _, _ = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, expected)
+                    self.assertIn(
+                        "other-task", self._git(self.repo, "worktree", "list", "--porcelain")
+                    )
+                    if not expected:
+                        self.assertEqual((kept["gitdir"] / "index").read_bytes(), kept["index"])
+                        self.assertFalse(self.worktree.exists())
+
+    def test_moved_or_rebranched_original_is_never_replaced(self) -> None:
+        def moved(*switch):
+            def corrupt(state):
+                self._git(self.worktree, "switch", "-q", *switch)
+                away = self.root / "elsewhere" / "moved"
+                away.parent.mkdir()
+                self._git(self.repo, "worktree", "move", str(self.worktree), str(away))
+                self._hold_wip_writer(cwd=away)
+            return corrupt
+
+        def leased(branch, *, switch=None):
+            def corrupt(state):
+                self._git(self.worktree, "stash", "push", "-qu")
+                if switch:
+                    self._git(self.worktree, "switch", "-qc", switch)
+                state["worker_worktrees"]["leases"][self.task_id]["branch"] = branch
+            return corrupt
+
+        def continued(state):
+            self._git(self.worktree, "stash", "push", "-qu")
+            self._git(self.worktree, "switch", "-qc", self.source_branch + "-v2")
+            self._git(self.worktree, "commit", "-q", "--allow-empty", "-m", "continued")
+
+        for requeue in (False, True):
+            with self.subTest("version with its own commits", requeue=requeue):
+                launches, _, _ = self._planned_exit_resume(continued, requeue=requeue)
+                self.assertEqual(launches, [1])
+            for name, corrupt in (
+                ("moved on a new version", moved("-c", self.source_branch + "-v2")),
+                ("detached and moved", moved("--detach")),
+                ("unrelated lease branch", leased("task/UNRELATED")),
+                ("unsynced version", leased(self.source_branch, switch=self.source_branch + "-v2")),
+            ):
+                with self.subTest(name, requeue=requeue):
+                    launches, _, _ = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, [])
+
+    def test_vanished_checkout_off_its_leased_branch_is_kept(self) -> None:
+        kept = {}
+
+        def vanished(*switch):
+            def corrupt(state):
+                gitdir = self._gitdir()
+                self._git(self.worktree, "stash", "push", "-qu")
+                self._git(self.worktree, "switch", "-q", *switch)
+                (self.worktree / "scoped_service.py").write_text("only here\n", encoding="utf-8")
+                self._git(self.worktree, "commit", "-qam", "private")
+                kept.update(gitdir=gitdir, head=(gitdir / "HEAD").read_bytes())
+                shutil.rmtree(self.worktree)
+            return corrupt
+
+        for requeue in (False, True):
+            for name, corrupt in (
+                ("detached", vanished("--detach")),
+                ("other task", vanished("-c", "task/OTHER")),
+                ("unsynced version", vanished("-c", self.source_branch + "-v2")),
+            ):
+                with self.subTest(name, requeue=requeue):
+                    launches, _, _ = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, [])
+                    self.assertEqual((kept["gitdir"] / "HEAD").read_bytes(), kept["head"])
+
+    def test_similarly_named_registration_of_another_task_is_kept(self) -> None:
+        kept = {}
+
+        def neighbour(state):
+            other = self.worktree.with_name(self.worktree.name + "2")
+            self._git(self.repo, "worktree", "add", "-qb", "task/OTHER", str(other))
+            kept["gitdir"] = Path(self._git(other, "rev-parse", "--absolute-git-dir"))
+            shutil.rmtree(other)
+
+        for requeue in (False, True):
+            with self.subTest(requeue=requeue):
+                launches, _, _ = self._planned_exit_resume(neighbour, requeue=requeue)
+                self.assertEqual(launches, [1])
+                self.assertTrue((kept["gitdir"] / "HEAD").is_file())
+
+    def test_lease_never_moves_back_to_an_earlier_version(self) -> None:
+        def behind(recorded):
+            def corrupt(state):
+                self._git(self.worktree, "stash", "push", "-qu")
+                self._git(self.repo, "branch", self.source_branch + recorded, "HEAD")
+                self._git(self.worktree, "commit", "-q", "--allow-empty", "-m", "newer")
+                state["worker_worktrees"]["leases"][self.task_id]["branch"] = (
+                    self.source_branch + recorded
+                )
+            return corrupt
+
+        for requeue in (False, True):
+            for recorded in ("-v2", "-v1"):
+                with self.subTest(recorded, requeue=requeue):
+                    launches, _, _ = self._planned_exit_resume(behind(recorded), requeue=requeue)
+                    self.assertEqual(launches, [])
+
+    def test_unnamed_delivery_of_the_checkout_must_be_released(self) -> None:
+        def unnamed(status, *, clean=False, **extra):
+            def corrupt(state):
+                if clean:
+                    self._git(self.worktree, "stash", "push", "-qu")
+                state["queue"]["events"]["evt-9"] = {
+                    "status": status, "lease_owner": "run-9",
+                    "lease_acquired_at": "2026-12-29T00:00:00Z",
+                    "lease_expires_at": "2026-12-29T01:00:00Z",
+                    "intent": {"metadata": {"workspace_path": str(self.worktree)}},
+                    **extra,
+                }
+            return corrupt
+
+        for requeue in (False, True):
+            for name, corrupt, expected in (
+                ("queued, clean", unnamed("queued", clean=True), []),
+                ("completed, dirty", unnamed("completed"), []),
+                ("failed, dirty", unnamed("failed"), []),
+                ("released", unnamed("failed", lease_released_at="2026-12-29T01:00:00Z"), [1]),
+            ):
+                with self.subTest(name, requeue=requeue):
+                    launches, _, _ = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, expected)
+
+    def test_directory_artifact_covers_children_with_or_without_slash(self) -> None:
+        def declared(entry):
+            def corrupt(state):
+                status = self.root / "ai-status.json"
+                data = json.loads(status.read_text(encoding="utf-8"))
+                data["tasks"][0]["artifacts"] = ["scoped_service.py", entry]
+                status.write_text(json.dumps(data), encoding="utf-8")
+            return corrupt
+
+        for entry, expected in (
+            ("docs/evidence", [1]), ("pantheon:docs/evidence", [1]),
+            ("docs/evidence/", [1]), ("docs/evid", []),
+        ):
+            with self.subTest(entry):
+                launches, _, _ = self._planned_exit_resume(declared(entry))
+                self.assertEqual(launches, expected)
+
+    def test_process_exiting_during_the_scan_is_not_a_user(self) -> None:
+        pid = os.fork()
+        if pid == 0:
+            os._exit(0)
+        self.addCleanup(os.waitpid, pid, 0)
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+        real = os.readlink
+
+        def before_exit(path, *args, **kwargs):
+            # cwd was read while it ran; its descriptors are refused afterwards.
+            if str(path) == f"/proc/{pid}/cwd":
+                return "/"
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(worker_workspace.os, "readlink", before_exit):
+            worker_workspace._scan_process_users(("/nonexistent",), prefix="checkout")
+            with mock.patch.object(worker_workspace, "_process_is_exiting", return_value=False):
+                with self.assertRaisesRegex(RuntimeError, "checkout_process_view_unknown"):
+                    worker_workspace._scan_process_users(("/nonexistent",), prefix="checkout")
+        self.assertFalse(worker_workspace._process_is_exiting(Path("/proc/self")))
+
+    def test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities(self) -> None:
+        ptrace = 1 << 19
+        checkout = str(self.root / "leased")
+        read_link, read_caps = os.readlink, worker_workspace._capability_set
+        read_dir = Path.iterdir
+        for label, argv, theirs, ours, hidden in (
+            ("extra capability", ["sh"], 0x400, 0, True),
+            ("no extra capability", ["sh"], 0x400, 0x400, False),
+            ("reader may trace", ["sh"], 0x400, ptrace, False),
+            ("git", ["git"], 0x400, 0, False),
+            ("names the checkout", ["sh", f"-C{checkout}"], 0x400, 0, False),
+        ):
+            with self.subTest(label):
+                # A shell blocked on stdin keeps whatever extra argv it is given.
+                child = subprocess.Popen(
+                    [argv[0], "-c", "read line", *argv[1:]],
+                    executable="/bin/sh", stdin=subprocess.PIPE,
+                )
+                self.addCleanup(child.communicate)
+                self.addCleanup(child.kill)
+                denied = f"/proc/{child.pid}/cwd"
+
+                def readlink(path, *args, **kwargs):
+                    if str(path) == denied:
+                        raise PermissionError(13, "Permission denied", denied)
+                    return read_link(path, *args, **kwargs)
+
+                def capabilities(process, name):
+                    if process.name == str(child.pid):
+                        return theirs
+                    return ours if process.name == "self" else read_caps(process, name)
+
+                def iterdir(path):
+                    # The mocked reader rights would otherwise apply to the host's
+                    # own processes, and one of those may be refused first.
+                    if str(path) == "/proc":
+                        return iter([path / str(child.pid)])
+                    return read_dir(path)
+
+                with mock.patch.object(worker_workspace.os, "readlink", readlink), \
+                        mock.patch.object(worker_workspace, "_capability_set", capabilities), \
+                        mock.patch.object(Path, "iterdir", iterdir):
+                    scan = lambda: worker_workspace._scan_process_users(
+                        (checkout,), prefix="checkout")
+                    if hidden:
+                        self.assertTrue(scan())
+                    else:
+                        with self.assertRaisesRegex(
+                            RuntimeError, "checkout_(process_view_unknown|in_use)",
+                        ) as refused:
+                            scan()
+                        if label.startswith(("no", "reader")):
+                            self.assertIn("CapPrm 400", str(refused.exception))
+                child.kill()
+                child.communicate()
+
+    def _leased_paths(self, state):
+        return state["worker_worktrees"]["leases"][self.task_id]["path"]
+
+    def test_present_original_lease_is_checked_before_any_other_tree(self) -> None:
+        def switch(branch, *, sync=False, writer=False):
+            def corrupt(state):
+                self._git(self.worktree, "switch", "-qc", branch.format(self.source_branch))
+                if sync:
+                    state["worker_worktrees"]["leases"][self.task_id]["branch"] = (
+                        branch.format(self.source_branch)
+                    )
+                if writer:
+                    self._hold_wip_writer()
+            return corrupt
+
+        for requeue in (False, True):
+            for name, corrupt, expected in (
+                ("original", None, [1]),
+                ("writer", lambda state: self._hold_wip_writer(), []),
+                ("wrong branch", switch("other-branch"), []),
+                ("wrong branch and writer", switch("other-branch", writer=True), []),
+                ("versioned branch", switch("{}-v2", sync=True), [1]),
+                ("versioned branch and writer",
+                 switch("{}-v2", sync=True, writer=True), []),
+            ):
+                with self.subTest(name, requeue=requeue):
+                    launches, before, state = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, expected)
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertEqual(
+                        Path(self._leased_paths(state)).resolve(), self.worktree.resolve()
+                    )
+                    self.assertFalse((self.root / "worktrees").exists())
+                    if expected and not requeue:
+                        self.assertEqual(len(list(self.root.rglob("manifest.json"))), 1)
+
+    def test_context_destination_alias_is_refused_before_any_write(self) -> None:
+        def alias(kind):
+            def corrupt(state):
+                brief = self.worktree / worker_workspace._supervisor_module(
+                )._generated_worker_task_brief_path(self.task_id)
+                target = self.worktree / "scoped_service.py"
+                if kind == "parent symlink":
+                    brief.parent.parent.mkdir(parents=True)
+                    brief.parent.symlink_to(self.worktree / "docs" / "evidence")
+                    return
+                brief.parent.mkdir(parents=True)
+                if kind == "hard link":
+                    os.link(target, brief)
+                else:
+                    brief.symlink_to(target)
+            return corrupt
+
+        for requeue in (False, True):
+            for kind in ("hard link", "symlink", "parent symlink"):
+                with self.subTest(kind, requeue=requeue):
+                    launches, before, _ = self._planned_exit_resume(alias(kind), requeue=requeue)
+                    self.assertEqual(launches, [])
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertEqual(
+                        sorted(p.name for p in (self.worktree / "docs" / "evidence").iterdir()),
+                        ["evidence.json", "new.json", "raw.bin"],
+                    )
+                    self.assertEqual(list(self.root.rglob("manifest.json")), [])
+
+    def test_events_and_workers_of_the_checkout_are_judged_together(self) -> None:
+        def other_card(path=None):
+            def corrupt(state):
+                state["queue"]["events"]["evt-9"] = {
+                    "status": "started", "run_id": "run-9", "lease_owner": "run-9",
+                    "intent": {"task_id": "OTHER", "metadata": {
+                        "workspace_path": path or self._leased_paths(state),
+                    }},
+                }
+                state["workers"]["run-9"] = {
+                    "run_id": "run-9", "task_id": "OTHER", "status": "running",
+                    "pid": os.getpid(),
+                }
+            return corrupt
+
+        def unknown_status(state):
+            state["queue"]["events"]["evt-9"] = {
+                "status": "running", "intent": {
+                    "task_id": self.task_id, "created_at": "2099-01-01T00:00:00Z",
+                },
+            }
+
+        self._assert_planned_resumes((
+            ("other card on this checkout", other_card(), []),
+            ("same task unknown status", unknown_status, []),
+            ("other card elsewhere", other_card("/nonexistent/elsewhere"), [1]),
+        ))
+
+    def test_clean_checkout_with_a_possible_writer_is_not_launched(self) -> None:
+        def cleaned(extra=None):
+            def corrupt(state):
+                (self.worktree / "docs" / "evidence" / "new.json").unlink()
+                (self.worktree / "docs" / "evidence" / "raw.bin").unlink()
+                (self.worktree / "scoped_service.py").write_text(
+                    self._git(self.worktree, "show", "HEAD:scoped_service.py") + "\n",
+                    encoding="utf-8",
+                )
+                self._git(self.worktree, "add", "scoped_service.py")
+                self.assertEqual(self._git(self.worktree, "status", "--porcelain"), "")
+                if extra:
+                    extra(state)
+            return corrupt
+
+        def worker(state):
+            state["workers"]["run-9"] = {
+                "run_id": "run-9", "task_id": "OTHER", "status": "running",
+                "metadata": {"workspace_path": self._leased_paths(state)},
+            }
+
+        def event(state):
+            state["queue"]["events"]["evt-9"] = {
+                "status": "started", "intent": {
+                    "task_id": "OTHER", "created_at": "2099-01-01T00:00:00Z",
+                    "metadata": {"workspace_path": self._leased_paths(state)},
+                },
+            }
+
+        for name, extra, expected in (
+            ("quiet", None, [1]), ("worker path only", worker, []), ("event only", event, []),
+        ):
+            with self.subTest(name):
+                launches, _, _ = self._planned_exit_resume(cleaned(extra))
+                self.assertEqual(launches, expected)
+
+    def test_bound_path_cannot_abandon_uncommitted_leased_work(self) -> None:
+        config, task, state = self._exited_fixture()
+        other = self.root / "other tree"
+        self._git(self.repo, "worktree", "add", "-q", "-b", f"{self.source_branch}-v2", str(other))
+        before = self._full_snapshot()
+        lease = dict(state["worker_worktrees"]["leases"][self.task_id])
+        self.worktree, original = other, self.worktree
+        (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+        self.worktree = original
+        self.assertFalse(ok, error)
+        self.assertIn("uncommitted work", error)
+        self.assertEqual(self._full_snapshot(), before)
+        self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
+
+    def test_request_workspace_task_id_contradiction_with_held_writer(self) -> None:
+        import copy
+
+        def new_event(state):
+            events = state["queue"]["events"]
+            return events[next(key for key in events if key != "evt-0")]
+
+        def held_contradiction(mutate):
+            def corrupt(state):
+                self._hold_wip_writer()
+                mutate(new_event(state))
+            return corrupt
+
+        seen_leases = {}
+
+        def capture(corrupt):
+            def wrapped(state):
+                corrupt(state)
+                seen_leases["before"] = copy.deepcopy(state["worker_worktrees"]["leases"])
+            return wrapped
+
+        cases = (
+            ("intent metadata workspace_task_id",
+             lambda ev: ev["intent"]["metadata"].update(workspace_task_id="OTHER")),
+            ("intent workspace_task_id",
+             lambda ev: ev["intent"].update(workspace_task_id="OTHER")),
+            ("record task_id",
+             lambda ev: ev.update(task_id="OTHER")),
+            ("record workspace_task_id",
+             lambda ev: ev.update(workspace_task_id="OTHER")),
+        )
+        for requeue in (False, True):
+            for name, mutate in cases:
+                with self.subTest(name, requeue=requeue):
+                    launches, before, state = self._planned_exit_resume(
+                        capture(held_contradiction(mutate)), requeue=requeue,
+                    )
+                    self.assertEqual(launches, [])
+                    self.assertEqual(state["worker_worktrees"]["leases"], seen_leases["before"])
+                    self.assertNotIn("OTHER", state["worker_worktrees"]["leases"])
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertFalse((self.root / "worktrees").exists())
+                    self.assertEqual(list(self.root.rglob("manifest.json")), [])
+                    self.assertEqual(
+                        list(self.root.rglob(".orchestrator/worker-runtime/task-context/*")), [],
+                    )
+
+    def test_cross_layer_identity_and_lease_occupancy_refuse(self) -> None:
+        import copy
+
+        seen_leases = {}
+
+        def capture(corrupt=None):
+            def wrapped(state):
+                if corrupt:
+                    corrupt(state)
+                seen_leases["before"] = copy.deepcopy(state["worker_worktrees"]["leases"])
+            return wrapped
+
+        def live_worker(**fields):
+            def corrupt(state):
+                state["workers"]["run-9"] = {
+                    "run_id": "run-9", "task_id": "OTHER", "status": "running",
+                    "pid": os.getpid(), **fields,
+                }
+            return corrupt
+
+        def started_event(intent, **outer):
+            def corrupt(state):
+                state["queue"]["events"]["evt-9"] = {
+                    "status": "started", "run_id": "run-9", "lease_owner": "run-9",
+                    "intent": intent, **outer,
+                }
+            return corrupt
+
+        def prior_event(**fields):
+            return lambda state: state["queue"]["events"]["evt-0"].update(fields)
+
+        def prior_event_no_worker(**fields):
+            def corrupt(state):
+                state["queue"]["events"]["evt-0"].update(
+                    status="completed",
+                    lease_acquired_at="2026-12-28T00:00:00Z",
+                    lease_released_at="2026-12-29T00:00:00Z",
+                    **fields,
+                )
+                state["workers"].pop("run-0", None)
+            return corrupt
+
+        def prior_intent_meta(**fields):
+            return lambda state: state["queue"]["events"]["evt-0"]["intent"].setdefault(
+                "metadata", {},
+            ).update(fields)
+
+        def prior_worker(**fields):
+            return lambda state: state["workers"].update({"run-0": self._worker(**fields)})
+
+        def own_lease(**fields):
+            return lambda state: state["worker_worktrees"]["leases"][self.task_id].update(fields)
+
+        def foreign_lease(**fields):
+            def corrupt(state):
+                state["worker_worktrees"]["leases"]["OTHER"] = {
+                    "task_id": "OTHER",
+                    "workspace_task_id": self.task_id,
+                    "path": "/nonexistent/different-path",
+                    **fields,
+                }
+            return corrupt
+
+        refusal_cases = (
+            ("worker workspace_task_id", live_worker(workspace_task_id=self.task_id)),
+            ("worker metadata workspace_task_id",
+             live_worker(metadata={"workspace_task_id": self.task_id})),
+            ("worker snapshot workspace_task_id",
+             live_worker(request_snapshot={"workspace_task_id": self.task_id})),
+            ("worker snapshot metadata workspace_task_id",
+             live_worker(request_snapshot={"metadata": {"workspace_task_id": self.task_id}})),
+            ("event intent workspace_task_id",
+             started_event({"task_id": "OTHER", "workspace_task_id": self.task_id})),
+            ("event intent metadata workspace_task_id",
+             started_event({"task_id": "OTHER", "metadata": {"workspace_task_id": self.task_id}})),
+            ("event outer workspace_task_id",
+             started_event({"task_id": "OTHER"}, workspace_task_id=self.task_id)),
+            ("prior evt outer task_id", prior_event(task_id="OTHER")),
+            ("prior evt outer workspace_task_id", prior_event(workspace_task_id="OTHER")),
+            ("prior evt released outer task_id", prior_event_no_worker(task_id="OTHER")),
+            ("prior evt released outer workspace_task_id",
+             prior_event_no_worker(workspace_task_id="OTHER")),
+            ("prior evt intent metadata workspace_task_id",
+             prior_intent_meta(workspace_task_id="OTHER")),
+            ("prior worker workspace_task_id", prior_worker(workspace_task_id="OTHER")),
+            ("prior worker metadata workspace_task_id",
+             prior_worker(metadata={"workspace_task_id": "OTHER"})),
+            ("prior worker snapshot workspace_task_id",
+             prior_worker(request_snapshot={"workspace_task_id": "OTHER"})),
+            ("own lease active", own_lease(active=True)),
+            ("own lease released false", own_lease(released=False)),
+            ("own lease status running", own_lease(status="running")),
+            ("foreign active lease by workspace_task_id", foreign_lease(active=True)),
+            ("foreign lease by workspace_task_id", foreign_lease()),
+        )
+        for requeue in (False, True):
+            with self.subTest("legitimate control", requeue=requeue):
+                launches, before, _ = self._planned_exit_resume(requeue=requeue)
+                self.assertEqual(launches, [1])
+                self.assertEqual(self._full_snapshot(), before)
+                self.assertTrue((self.worktree / "docs" / "evidence" / "new.json").exists())
+                self.assertEqual(
+                    (self.worktree / "scoped_service.py").read_text(encoding="utf-8"),
+                    "unstaged\n",
+                )
+            for name, corrupt in refusal_cases:
+                with self.subTest(name, requeue=requeue):
+                    launches, before, state = self._planned_exit_resume(
+                        capture(corrupt), requeue=requeue,
+                    )
+                    self.assertEqual(launches, [])
+                    self.assertEqual(state["worker_worktrees"]["leases"], seen_leases["before"])
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertEqual(list(self.root.rglob("manifest.json")), [])
+                    self.assertEqual(
+                        list(self.root.rglob(".orchestrator/worker-runtime/task-context/*")), [],
+                    )
+
+    def test_different_path_lease_requires_version_and_commit_inheritance(self) -> None:
+        import copy
+
+        def tree_snapshot(path: Path) -> dict:
+            return {
+                "head": self._git(path, "rev-parse", "HEAD"),
+                "branch": self._git(path, "branch", "--show-current"),
+                "status": self._git(path, "status", "--porcelain", "--untracked-files=all"),
+                "index": self._git(path, "ls-files", "--stage"),
+                "staged": self._git(path, "diff", "--cached", "--binary"),
+                "unstaged": self._git(path, "diff", "--binary"),
+                "files": {
+                    str(item.relative_to(path)): item.read_bytes()
+                    for item in sorted(path.rglob("*"))
+                    if item.name != ".git"
+                    and ".git" not in item.relative_to(path).parts
+                    and item.is_file()
+                },
+            }
+
+        def setup(mode: str):
+            holder: dict = {}
+
+            def corrupt(state):
+                # Commit current WIP on -v2 and sync the lease to -v2.
+                old_branch = self.source_branch
+                v2_branch = f"{old_branch}-v2"
+                self._git(self.worktree, "switch", "-qc", v2_branch)
+                self._git(self.worktree, "add", "-A")
+                self._git(self.worktree, "commit", "-qm", "v2 committed wip")
+                state["worker_worktrees"]["leases"][self.task_id]["branch"] = v2_branch
+                other = self.root / "worktrees" / "candidate"
+                other.parent.mkdir(parents=True, exist_ok=True)
+                if mode == "behind_old":
+                    self._git(self.repo, "worktree", "add", "-q", str(other), old_branch)
+                elif mode == "diverged_old":
+                    self._git(self.repo, "worktree", "add", "-q", str(other), old_branch)
+                    (other / "scoped_service.py").write_text("diverged old\n", encoding="utf-8")
+                    self._git(other, "commit", "-qam", "diverged old")
+                elif mode == "diverged_v3":
+                    self._git(
+                        self.repo, "worktree", "add", "-q", "-b", f"{old_branch}-v3",
+                        str(other), old_branch,
+                    )
+                    (other / "scoped_service.py").write_text("diverged v3\n", encoding="utf-8")
+                    self._git(other, "commit", "-qam", "diverged v3")
+                elif mode == "v3_at_v2":
+                    self._git(
+                        self.repo, "worktree", "add", "-q", "-b", f"{old_branch}-v3",
+                        str(other), v2_branch,
+                    )
+                elif mode == "v3_ahead_of_v2":
+                    self._git(
+                        self.repo, "worktree", "add", "-q", "-b", f"{old_branch}-v3",
+                        str(other), v2_branch,
+                    )
+                    (other / "scoped_service.py").write_text("v3 forward\n", encoding="utf-8")
+                    self._git(other, "commit", "-qam", "v3 forward")
+                else:
+                    raise AssertionError(mode)
+                for key, record in state["queue"]["events"].items():
+                    if key != "evt-0":
+                        record["intent"]["metadata"]["workspace_path"] = str(other)
+                holder["other"] = other
+                holder["original_before"] = tree_snapshot(self.worktree)
+                holder["other_before"] = tree_snapshot(other)
+                holder["leases_before"] = copy.deepcopy(state["worker_worktrees"]["leases"])
+
+            return corrupt, holder
+
+        cases = (
+            ("behind_old", []),
+            ("diverged_old", []),
+            ("diverged_v3", []),
+            ("v3_at_v2", [1]),
+            ("v3_ahead_of_v2", [1]),
+        )
+        for requeue in (False, True):
+            for mode, expected in cases:
+                with self.subTest(mode, requeue=requeue):
+                    corrupt, holder = setup(mode)
+                    launches, _, state = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, expected)
+                    if not expected:
+                        self.assertEqual(state["worker_worktrees"]["leases"], holder["leases_before"])
+                        self.assertEqual(tree_snapshot(self.worktree), holder["original_before"])
+                        self.assertEqual(tree_snapshot(holder["other"]), holder["other_before"])
+                        self.assertEqual(
+                            list(self.root.rglob(".orchestrator/worker-runtime/task-context/*")),
+                            [],
+                        )
+                    else:
+                        lease = state["worker_worktrees"]["leases"][self.task_id]
+                        self.assertEqual(lease["branch"], f"{self.source_branch}-v3")
+                        self.assertEqual(Path(lease["path"]).resolve(), holder["other"].resolve())
+                        self.assertEqual(tree_snapshot(self.worktree), holder["original_before"])
+
+    def test_vanished_checkout_rebuild_preserves_recorded_v2_or_refuses(self) -> None:
+        import copy
+
+        def setup(mode: str):
+            holder: dict = {}
+
+            def corrupt(state):
+                old_branch = self.source_branch
+                v2_branch = f"{old_branch}-v2"
+                renamed_branch = f"{old_branch}-v2-local-backup"
+                remote_ref = f"refs/remotes/origin/{v2_branch}"
+                self._git(self.worktree, "switch", "-qc", v2_branch)
+                self._git(self.worktree, "add", "-A")
+                self._git(self.worktree, "commit", "-qm", "v2 committed wip")
+                v2_head = self._git(self.worktree, "rev-parse", "HEAD")
+                state["worker_worktrees"]["leases"][self.task_id]["branch"] = v2_branch
+                if mode in {"remote_trusted", "local_intact"}:
+                    self._git(self.repo, "update-ref", remote_ref, v2_head)
+                elif mode == "remote_symref":
+                    self._git(self.repo, "symbolic-ref", remote_ref, "refs/remotes/origin/dev")
+                elif mode == "remote_orphan":
+                    # Create an unrelated root commit with no common ancestor with base_sha.
+                    env = dict(
+                        os.environ,
+                        GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                        GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
+                    )
+                    empty_tree = subprocess.run(
+                        ["git", "hash-object", "-t", "tree", "--stdin"],
+                        cwd=self.repo, input=b"", capture_output=True, check=True,
+                    ).stdout.decode().strip()
+                    orphan = subprocess.run(
+                        ["git", "commit-tree", empty_tree, "-m", "orphan"],
+                        cwd=self.repo, env=env, capture_output=True, text=True, check=True,
+                    ).stdout.strip()
+                    self._git(self.repo, "update-ref", remote_ref, orphan)
+                elif mode != "missing_both":
+                    raise AssertionError(mode)
+                # Remove clean worktree; rename local -v2 away unless testing local_intact.
+                self._git(self.repo, "worktree", "remove", str(self.worktree))
+                if mode != "local_intact":
+                    self._git(self.repo, "branch", "-m", v2_branch, renamed_branch)
+                holder["v2_branch"] = v2_branch
+                holder["v2_head"] = v2_head
+                holder["remote_ref"] = remote_ref
+                holder["leases_before"] = copy.deepcopy(state["worker_worktrees"]["leases"])
+
+            return corrupt, holder
+
+        cases = (
+            ("local_intact", True),
+            ("remote_trusted", True),
+            ("missing_both", False),
+            ("remote_symref", False),
+            ("remote_orphan", False),
+        )
+        for requeue in (False, True):
+            for mode, should_launch in cases:
+                with self.subTest(mode, requeue=requeue):
+                    corrupt, holder = setup(mode)
+                    launches, _, state = self._planned_exit_resume(corrupt, requeue=requeue)
+                    if should_launch:
+                        self.assertEqual(launches, [1])
+                        lease = state["worker_worktrees"]["leases"][self.task_id]
+                        self.assertEqual(lease["branch"], holder["v2_branch"])
+                        rebuilt = Path(lease["path"])
+                        self.assertEqual(
+                            self._git(rebuilt, "branch", "--show-current"), holder["v2_branch"],
+                        )
+                        self.assertEqual(
+                            self._git(rebuilt, "rev-list", "--count", f"HEAD..{holder['remote_ref']}"),
+                            "0",
+                        )
+                        self.assertEqual(
+                            self._git(rebuilt, "rev-list", "--count", f"HEAD..{holder['v2_head']}"),
+                            "0",
+                        )
+                    else:
+                        self.assertEqual(launches, [])
+                        self.assertEqual(state["worker_worktrees"]["leases"], holder["leases_before"])
+                        self.assertEqual(
+                            state["worker_worktrees"]["leases"][self.task_id]["branch"],
+                            holder["v2_branch"],
+                        )
+                        self.assertFalse((self.root / "worktrees").exists())
+
+    def test_rename_from_out_of_scope_to_scratch_is_refused_everywhere(self) -> None:
+        import copy
+
+        def tree_snapshot(path: Path) -> dict:
+            return {
+                "head": self._git(path, "rev-parse", "HEAD"),
+                "branch": self._git(path, "branch", "--show-current"),
+                "status": self._git(path, "status", "--porcelain=v1", "-z", "--untracked-files=all"),
+                "index": self._git(path, "ls-files", "--stage"),
+                "staged": self._git(path, "diff", "--cached", "--binary"),
+                "unstaged": self._git(path, "diff", "--binary"),
+            }
+
+        # Direct unit checks on _classify_worktree_dirt (text and NUL-delimited).
+        self.assertEqual(
+            worker_workspace._classify_worktree_dirt("R  unrelated.py -> .orchestrator/reviews/old.py"),
+            ("real", []),
+        )
+        self.assertEqual(
+            worker_workspace._classify_worktree_dirt(
+                "R  .orchestrator/reviews/old.py\0unrelated.py\0"
+            ),
+            ("real", []),
+        )
+        self.assertEqual(
+            worker_workspace._classify_worktree_dirt(
+                "R  .orchestrator/reviews/b.md\0.orchestrator/reviews/a.md\0"
+            ),
+            ("scratch_only", [".orchestrator/reviews/a.md", ".orchestrator/reviews/b.md"]),
+        )
+        self.assertEqual(
+            worker_workspace._classify_worktree_dirt(
+                "C  .orchestrator/reviews/copy.md\0unrelated.py\0"
+            ),
+            ("real", []),
+        )
+
+        # Two-tree handoff refusal: git mv unrelated.py into .orchestrator/reviews/old.py
+        # must behave identically to git mv unrelated.py into docs/old.py.
+        for requeue in (False, True):
+            for dest in (".orchestrator/reviews/old.py", "docs/old.py"):
+                with self.subTest("different_path_rename", dest=dest, requeue=requeue):
+                    holder: dict = {}
+
+                    def corrupt(state, target=dest):
+                        self._git(self.worktree, "add", "-A")
+                        self._git(self.worktree, "commit", "-qm", "commit wip before mv")
+                        other = self.root / "worktrees" / "candidate"
+                        other.parent.mkdir(parents=True, exist_ok=True)
+                        self._git(
+                            self.repo, "worktree", "add", "-q", "-b",
+                            f"{self.source_branch}-v2", str(other), "HEAD",
+                        )
+                        (self.worktree / target).parent.mkdir(parents=True, exist_ok=True)
+                        self._git(self.worktree, "mv", "unrelated.py", target)
+                        for key, record in state["queue"]["events"].items():
+                            if key != "evt-0":
+                                record["intent"]["metadata"]["workspace_path"] = str(other)
+                        holder["other"] = other
+                        holder["orig_before"] = tree_snapshot(self.worktree)
+                        holder["other_before"] = tree_snapshot(other)
+                        holder["leases_before"] = copy.deepcopy(state["worker_worktrees"]["leases"])
+
+                    launches, _, state = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, [])
+                    self.assertEqual(state["worker_worktrees"]["leases"], holder["leases_before"])
+                    self.assertEqual(tree_snapshot(self.worktree), holder["orig_before"])
+                    self.assertEqual(tree_snapshot(holder["other"]), holder["other_before"])
+                    self.assertEqual(list(self.root.rglob("manifest.json")), [])
+                    self.assertEqual(
+                        list(self.root.rglob(".orchestrator/worker-runtime/task-context/*")), [],
+                    )
+
+        # Same-tree _refresh_reused_worker_worktree must refuse out-of-scope -> scratch rename,
+        # while still cleaning a normal scratch-to-scratch rename.
+        self.doCleanups()
+        self.setUp()
+        self._git(self.worktree, "reset", "-q", "--hard")
+        self._git(self.worktree, "clean", "-qfd")
+        (self.worktree / ".orchestrator" / "reviews").mkdir(parents=True, exist_ok=True)
+        self._git(self.worktree, "mv", "unrelated.py", ".orchestrator/reviews/old.py")
+        before_mv = tree_snapshot(self.worktree)
+        ok, status = worker_workspace._refresh_reused_worker_worktree(self.worktree, self.source_head)
+        self.assertFalse(ok)
+        self.assertEqual(status, "skipped_dirty_worktree")
+        self.assertEqual(tree_snapshot(self.worktree), before_mv)
+
+        # Normal scratch-to-scratch rename is cleaned cleanly on reuse.
+        self._git(self.worktree, "reset", "-q", "--hard")
+        self._git(self.worktree, "clean", "-qfd")
+        scratch_dir = self.worktree / ".orchestrator" / "reviews"
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        (scratch_dir / "a.md").write_text("scratch\n", encoding="utf-8")
+        self._git(self.worktree, "add", ".orchestrator/reviews/a.md")
+        self._git(self.worktree, "commit", "-qm", "track scratch")
+        scratch_head = self._git(self.worktree, "rev-parse", "HEAD")
+        self._git(self.worktree, "mv", ".orchestrator/reviews/a.md", ".orchestrator/reviews/b.md")
+        ok, status = worker_workspace._refresh_reused_worker_worktree(self.worktree, scratch_head)
+        self.assertTrue(ok, status)
+        self.assertIn("scratch_restored", status)
+        self.assertEqual(self._git(self.worktree, "status", "--porcelain"), "")
+        self.assertTrue((scratch_dir / "a.md").exists())
+        self.assertFalse((scratch_dir / "b.md").exists())
+
+    def test_transient_prelaunch_retry_backoff_launches_once_and_rejects_cleared_or_unknown(self) -> None:
+        import contextlib
+        import copy
+
+        def run_retry_cycle(*, requeue: bool, first_mode: str, tamper=None):
+            self.doCleanups()
+            self.setUp()
+            sup, ts, config, task = self._real_flow_fixture()
+            config["paths"]["evidence_dir"] = str(self.root / "evidence")
+            config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+            _, _, state = self._exited_fixture()
+            del state["queue"]["events"]["evt-1"]
+            if not requeue:
+                del task["review_requeue_intent"]
+            self._write_status(config, task)
+            state = ts.with_healthy_delivery_health(config, state)
+            before, launches, calls = self._full_snapshot(), [], []
+
+            def start_stub(*args, **kwargs):
+                calls.append(1)
+                if len(calls) == 1:
+                    if first_mode == "transient":
+                        return False, "temporarily unavailable", {}
+                    if first_mode == "auth_retry_after":
+                        return False, "auth rate limit", {
+                            "metadata": {"auth_probe": {
+                                "source": "live", "ready": False,
+                                "status": "auth_retry_after",
+                                "retry_at": "2020-01-01T00:00:00Z",
+                                "error": "rate limited",
+                            }},
+                        }
+                    if first_mode == "started_then_cleared":
+                        # Simulate a real launch that actually started and was later cleared.
+                        return True, "run-1", {}
+                launches.append(1)
+                return True, f"run-ok-{len(launches)}", {}
+
+            with contextlib.ExitStack() as stack:
+                for patcher in self._flow_patches(sup, launches):
+                    stack.enter_context(patcher)
+                stack.enter_context(
+                    mock.patch.object(sup, "start_worker_for_request", side_effect=start_stub)
+                )
+                plan = sup.build_dispatch_plan(
+                    config, state, {"tasks": [task]}, [], live_total=0, activity_events=[]
+                )
+                self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
+                new_id = next(key for key in state["queue"]["events"] if key != "evt-0")
+                sup.process_queue(config, state)
+                rec = state["queue"]["events"][new_id]
+                if first_mode == "transient":
+                    self.assertEqual(rec["status"], "retry_backoff")
+                    self.assertTrue(rec.get("processed_at"))
+                    self.assertFalse(rec.get("run_id"))
+                    self.assertFalse(rec.get("lease_acquired_at"))
+                    rec["next_retry_at"] = "2020-01-01T00:00:00Z"
+                elif first_mode == "auth_retry_after":
+                    self.assertEqual(rec["status"], "pending")
+                    state.pop("delivery_health", None)
+                    state = ts.with_healthy_delivery_health(config, state)
+                elif first_mode == "started_then_cleared":
+                    # Clear run/lease fields while leaving processed_at.
+                    for field in ("run_id", "lease_owner", "lease_acquired_at", "lease_expires_at"):
+                        rec.pop(field, None)
+                    rec["status"] = "pending"
+                if tamper:
+                    tamper(state, new_id, sup)
+                lease_before = copy.deepcopy(state["worker_worktrees"]["leases"][self.task_id])
+                sup.process_queue(config, state)
+                if launches:
+                    # A third pass must not launch a second time.
+                    sup.process_queue(config, state)
+                return launches, before, state, new_id, lease_before
+
+        for requeue in (False, True):
+            with self.subTest("transient positive", requeue=requeue):
+                launches, before, state, new_id, _ = run_retry_cycle(
+                    requeue=requeue, first_mode="transient",
+                )
+                self.assertEqual(launches, [1], state["queue"]["events"][new_id])
+                self.assertEqual(self._full_snapshot(), before)
+                self.assertEqual(
+                    len(list(self.root.rglob("manifest.json"))),
+                    0 if requeue else 1,
+                )
+
+            with self.subTest("auth_retry_after control", requeue=requeue):
+                launches, before, state, new_id, _ = run_retry_cycle(
+                    requeue=requeue, first_mode="auth_retry_after",
+                )
+                self.assertEqual(launches, [1], state["queue"]["events"][new_id])
+                self.assertEqual(self._full_snapshot(), before)
+
+            negatives = (
+                (
+                    "started then cleared leaving processed_at",
+                    "started_then_cleared",
+                    None,
+                ),
+                (
+                    "requeued_at set via reset helper",
+                    "transient",
+                    lambda st, eid, sup: sup._reset_queue_record_for_redispatch(
+                        st["queue"]["events"][eid], reason="boot",
+                    ),
+                ),
+                (
+                    "worker row exists for retried event",
+                    "transient",
+                    lambda st, eid, _sup: st["workers"].update({
+                        "run-ghost": self._worker(run="run-ghost", event=eid, status="failed"),
+                    }),
+                ),
+                (
+                    "missing prelaunch_admission",
+                    "transient",
+                    lambda st, _eid, _sup: st["worker_worktrees"]["leases"][self.task_id].pop(
+                        "prelaunch_admission", None,
+                    ),
+                ),
+                (
+                    "mismatched prelaunch_admission event_id",
+                    "transient",
+                    lambda st, _eid, _sup: st["worker_worktrees"]["leases"][self.task_id][
+                        "prelaunch_admission"
+                    ].update(event_id="evt-other"),
+                ),
+                (
+                    "tampered prior evt-0 loses exit proof",
+                    "transient",
+                    lambda st, _eid, _sup: st["queue"]["events"]["evt-0"].update(
+                        status="started", lease_released_at=None,
+                    ),
+                ),
+                (
+                    "tampered prior evt-0 on auth_retry_after",
+                    "auth_retry_after",
+                    lambda st, _eid, _sup: st["queue"]["events"]["evt-0"].update(
+                        status="started", lease_released_at=None,
+                    ),
+                ),
+                (
+                    "forged retry_backoff with mismatched retry_count",
+                    "transient",
+                    lambda st, eid, _sup: st["queue"]["events"][eid].update(retry_count=2),
+                ),
+                (
+                    "live pid on retried event",
+                    "transient",
+                    lambda st, eid, _sup: st["queue"]["events"][eid].update(pid=os.getpid()),
+                ),
+            )
+            for name, mode, tamper in negatives:
+                with self.subTest(name, requeue=requeue):
+                    launches, before, state, new_id, lease_before = run_retry_cycle(
+                        requeue=requeue, first_mode=mode, tamper=tamper,
+                    )
+                    self.assertEqual(launches, [], state["queue"]["events"][new_id])
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertEqual(
+                        state["worker_worktrees"]["leases"][self.task_id], lease_before,
+                    )
+                    if name == "tampered prior evt-0 on auth_retry_after":
+                        self.assertIn(
+                            "skipped_dirty_worktree",
+                            str(state["queue"]["events"][new_id].get("last_wait_reason") or ""),
+                        )
+
+    def test_consecutive_prelaunch_failures_and_pending_waits_launch_once(self) -> None:
+        import contextlib
+
+        def run_sequence(*, requeue: bool, sequence: tuple[str, ...]):
+            self.doCleanups()
+            self.setUp()
+            sup, ts, config, task = self._real_flow_fixture()
+            config["paths"]["evidence_dir"] = str(self.root / "evidence")
+            config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+            _, _, state = self._exited_fixture()
+            del state["queue"]["events"]["evt-1"]
+            if not requeue:
+                del task["review_requeue_intent"]
+            self._write_status(config, task)
+            state = ts.with_healthy_delivery_health(config, state)
+            before, launches, step_idx = self._full_snapshot(), [], [0]
+
+            def start_stub(*args, **kwargs):
+                idx = step_idx[0]
+                step_idx[0] += 1
+                if idx < len(sequence):
+                    mode = sequence[idx]
+                    if mode == "transient":
+                        return False, "temporarily unavailable", {}
+                    if mode == "auth_retry_after":
+                        return False, "auth rate limit", {
+                            "metadata": {"auth_probe": {
+                                "source": "live", "ready": False,
+                                "status": "auth_retry_after",
+                                "retry_at": "2020-01-01T00:00:00Z",
+                                "error": "rate limited",
+                            }},
+                        }
+                    if mode == "real_start":
+                        return True, "run-started", {}
+                launches.append(1)
+                return True, f"run-ok-{len(launches)}", {}
+
+            with contextlib.ExitStack() as stack:
+                for patcher in self._flow_patches(sup, launches):
+                    stack.enter_context(patcher)
+                stack.enter_context(
+                    mock.patch.object(sup, "start_worker_for_request", side_effect=start_stub)
+                )
+                plan = sup.build_dispatch_plan(
+                    config, state, {"tasks": [task]}, [], live_total=0, activity_events=[]
+                )
+                self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
+                new_id = next(key for key in state["queue"]["events"] if key != "evt-0")
+                for mode in sequence:
+                    sup.process_queue(config, state)
+                    rec = state["queue"]["events"][new_id]
+                    if mode == "transient":
+                        self.assertEqual(rec["status"], "retry_backoff")
+                        rec["next_retry_at"] = "2020-01-01T00:00:00Z"
+                    elif mode == "auth_retry_after":
+                        self.assertEqual(rec["status"], "pending")
+                        state.pop("delivery_health", None)
+                        state = ts.with_healthy_delivery_health(config, state)
+                    elif mode == "pending_wait_before_prepare":
+                        # Not reached via start_stub; handled outside if requested.
+                        pass
+                    elif mode == "real_start":
+                        for field in ("run_id", "lease_owner", "lease_acquired_at", "lease_expires_at"):
+                            rec.pop(field, None)
+                        rec["status"] = "pending"
+                sup.process_queue(config, state)
+                if launches:
+                    # A subsequent pass must not launch a second time.
+                    sup.process_queue(config, state)
+                return launches, before, state, new_id
+
+        for requeue in (False, True):
+            with self.subTest("transient then auth_retry_after", requeue=requeue):
+                launches, before, state, new_id = run_sequence(
+                    requeue=requeue, sequence=("transient", "auth_retry_after"),
+                )
+                self.assertEqual(launches, [1], state["queue"]["events"][new_id])
+                self.assertEqual(self._full_snapshot(), before)
+                self.assertEqual(len(list(self.root.rglob("manifest.json"))), 0 if requeue else 1)
+
+            with self.subTest("transient then transient", requeue=requeue):
+                launches, before, state, new_id = run_sequence(
+                    requeue=requeue, sequence=("transient", "transient"),
+                )
+                self.assertEqual(launches, [1], state["queue"]["events"][new_id])
+                self.assertEqual(self._full_snapshot(), before)
+                self.assertEqual(len(list(self.root.rglob("manifest.json"))), 0 if requeue else 1)
+
+            with self.subTest("transient then health_refresh_required pending", requeue=requeue):
+                self.doCleanups()
+                self.setUp()
+                sup, ts, config, task = self._real_flow_fixture()
+                config["paths"]["evidence_dir"] = str(self.root / "evidence")
+                config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+                _, _, state = self._exited_fixture()
+                del state["queue"]["events"]["evt-1"]
+                if not requeue:
+                    del task["review_requeue_intent"]
+                self._write_status(config, task)
+                state = ts.with_healthy_delivery_health(config, state)
+                before, launches, calls = self._full_snapshot(), [], [0]
+
+                def start_stub(*args, **kwargs):
+                    calls[0] += 1
+                    if calls[0] == 1:
+                        return False, "temporarily unavailable", {}
+                    launches.append(1)
+                    return True, "run-ok-1", {}
+
+                with contextlib.ExitStack() as stack:
+                    for patcher in self._flow_patches(sup, launches):
+                        stack.enter_context(patcher)
+                    stack.enter_context(
+                        mock.patch.object(sup, "start_worker_for_request", side_effect=start_stub)
+                    )
+                    plan = sup.build_dispatch_plan(
+                        config, state, {"tasks": [task]}, [], live_total=0, activity_events=[]
+                    )
+                    self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
+                    new_id = next(key for key in state["queue"]["events"] if key != "evt-0")
+                    sup.process_queue(config, state)
+                    rec = state["queue"]["events"][new_id]
+                    self.assertEqual(rec["status"], "retry_backoff")
+                    rec["next_retry_at"] = "2020-01-01T00:00:00Z"
+                    # Simulate _set_pending_wait_reason before prepare updates prelaunch_admission.
+                    sup._set_pending_wait_reason(rec, "health_refresh_required")
+                    sup.process_queue(config, state)
+                    sup.process_queue(config, state)
+                self.assertEqual(launches, [1], state["queue"]["events"][new_id])
+                self.assertEqual(self._full_snapshot(), before)
+
+            with self.subTest("transient then real_start cleared is refused", requeue=requeue):
+                launches, before, state, new_id = run_sequence(
+                    requeue=requeue, sequence=("transient", "real_start"),
+                )
+                self.assertEqual(launches, [], state["queue"]["events"][new_id])
+                self.assertEqual(self._full_snapshot(), before)
+
+    def test_cleanup_protects_resumable_holders_and_vanished_versioned_lease(self) -> None:
+        import contextlib
+        import copy
+        import shutil
+
+        def move_to_managed_worktree(config, state):
+            target = worker_workspace.worker_task_worktree_path(config, self.task_id)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self._git(self.repo, "worktree", "move", str(self.worktree), str(target))
+            self.worktree = target
+            state["worker_worktrees"]["leases"][self.task_id]["path"] = str(target)
+            return target
+
+        def seed_real_task_store(sup, config, task):
+            store_dir = tempfile.TemporaryDirectory(prefix="pantheon-task-store-")
+            self.addCleanup(store_dir.cleanup)
+            event_log = Path(store_dir.name) / "tasks.jsonl"
+            config["task_state_store"] = {
+                "mode": "authoritative",
+                "event_log": str(event_log),
+            }
+            status = {"tasks": [task], "blockers": [], "handoffs": []}
+            sup.rewrite_task_state_store.append_state_commit(
+                event_log, status, source="test-seed",
+            )
+            self._write_status(config, task)
+
+        for requeue in (False, True):
+            for mode in ("retry_backoff", "pending_auth"):
+                with self.subTest("cleanup during prelaunch retry", requeue=requeue, mode=mode):
+                    self.doCleanups()
+                    self.setUp()
+                    sup, ts, config, task = self._real_flow_fixture()
+                    config["paths"]["evidence_dir"] = str(self.root / "evidence")
+                    config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+                    config["worker_worktree_cleanup"] = {
+                        "enabled": True,
+                        "cleanup_inactive_leases": True,
+                        "archive_dirty_worktrees": True,
+                        "force_remove_archived_dirty": True,
+                        "archive_root": str(self.root / "disposal-archive"),
+                    }
+                    _, _, state = self._exited_fixture()
+                    del state["queue"]["events"]["evt-1"]
+                    if not requeue:
+                        del task["review_requeue_intent"]
+                    seed_real_task_store(sup, config, task)
+                    target = move_to_managed_worktree(config, state)
+                    state = ts.with_healthy_delivery_health(config, state)
+                    before, launches, calls = self._full_snapshot(), [], [0]
+
+                    def start_stub(*args, **kwargs):
+                        calls[0] += 1
+                        if calls[0] == 1:
+                            if mode == "retry_backoff":
+                                return False, "temporarily unavailable", {}
+                            return False, "auth rate limit", {
+                                "metadata": {"auth_probe": {
+                                    "source": "live", "ready": False,
+                                    "status": "auth_retry_after",
+                                    "retry_at": "2020-01-01T00:00:00Z",
+                                    "error": "rate limited",
+                                }},
+                            }
+                        launches.append(1)
+                        return True, "run-ok", {}
+
+                    with contextlib.ExitStack() as stack:
+                        for patcher in self._flow_patches(sup, launches):
+                            stack.enter_context(patcher)
+                        stack.enter_context(
+                            mock.patch.object(sup, "start_worker_for_request", side_effect=start_stub)
+                        )
+                        plan = sup.build_dispatch_plan(
+                            config, state, {"tasks": [task]}, [], live_total=0, activity_events=[]
+                        )
+                        self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
+                        new_id = next(key for key in state["queue"]["events"] if key != "evt-0")
+                        sup.process_queue(config, state)
+                        rec = state["queue"]["events"][new_id]
+                        worker_workspace.cleanup_inactive_worker_worktrees(config, state)
+                        last_run = state["worker_worktree_cleanup"]["last_run"]
+                        self.assertEqual(last_run["removed"], 0, last_run)
+                        self.assertEqual(last_run["archived"], 0, last_run)
+                        self.assertTrue(target.exists())
+                        self.assertTrue((target / "docs/evidence/raw.bin").exists())
+                        self.assertIn(self.task_id, state["worker_worktrees"]["leases"])
+                        self.assertEqual(self._full_snapshot(), before)
+                        if mode == "retry_backoff":
+                            rec["next_retry_at"] = "2020-01-01T00:00:00Z"
+                        else:
+                            state.pop("delivery_health", None)
+                            state = ts.with_healthy_delivery_health(config, state)
+                        sup.process_queue(config, state)
+                    self.assertEqual(launches, [1], state["queue"]["events"][new_id])
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertTrue((target / "docs/evidence/raw.bin").exists())
+                    archive_manifests = [
+                        json.loads(p.read_text(encoding="utf-8"))
+                        for p in (self.root / "disposal-archive").glob("*/manifest.json")
+                    ] if (self.root / "disposal-archive").exists() else []
+                    self.assertEqual(
+                        [m["reason"] for m in archive_manifests],
+                        [] if requeue else ["owner_wip_resume_preserve"],
+                    )
+
+        # Subprocess with cwd outside worktree holding scoped_service.py r+b via stdin.
+        with self.subTest("cleanup refuses external stdin file holder"):
+            self.doCleanups()
+            self.setUp()
+            sup, ts, config, task = self._real_flow_fixture()
+            config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+            config["worker_worktree_cleanup"] = {
+                "enabled": True,
+                "cleanup_inactive_leases": True,
+                "archive_dirty_worktrees": True,
+                "force_remove_archived_dirty": True,
+                "archive_root": str(self.root / "disposal-archive"),
+            }
+            _, _, state = self._exited_fixture()
+            del state["queue"]["events"]["evt-1"]
+            del task["review_requeue_intent"]
+            seed_real_task_store(sup, config, task)
+            target = move_to_managed_worktree(config, state)
+            holder = subprocess.Popen(
+                [sys.executable, "-c",
+                 "import sys; p = sys.stdin.readline().strip(); "
+                 "f = open(p, 'r+b'); print('ready', flush=True); sys.stdin.read()"],
+                cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            )
+            try:
+                holder.stdin.write(str(target / "scoped_service.py") + "\n")
+                holder.stdin.flush()
+                self.assertEqual(holder.stdout.readline().strip(), "ready")
+                self.assertTrue(worker_workspace._worktree_has_live_process(target))
+                worker_workspace.cleanup_inactive_worker_worktrees(config, state)
+                last_run = state["worker_worktree_cleanup"]["last_run"]
+                self.assertGreaterEqual(last_run["active"], 1, last_run)
+                self.assertEqual(last_run["archived"], 0, last_run)
+                self.assertEqual(last_run["removed"], 0, last_run)
+                self.assertTrue(target.exists())
+                self.assertIn(self.task_id, state["worker_worktrees"]["leases"])
+            finally:
+                holder.communicate(timeout=5)
+
+        # Failed worker carrying only live child_pid protects checkout during cleanup.
+        with self.subTest("cleanup refuses failed worker with live child_pid"):
+            self.doCleanups()
+            self.setUp()
+            sup, ts, config, task = self._real_flow_fixture()
+            config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+            config["worker_worktree_cleanup"] = {
+                "enabled": True,
+                "cleanup_inactive_leases": True,
+                "archive_dirty_worktrees": True,
+                "force_remove_archived_dirty": True,
+                "archive_root": str(self.root / "disposal-archive"),
+            }
+            _, _, state = self._exited_fixture()
+            del state["queue"]["events"]["evt-1"]
+            del task["review_requeue_intent"]
+            seed_real_task_store(sup, config, task)
+            target = move_to_managed_worktree(config, state)
+            state["workers"]["run-0"] = self._worker(
+                status="failed", pid=None, child_pid=os.getpid(),
+                workspace_path=str(target),
+            )
+            worker_workspace.cleanup_inactive_worker_worktrees(config, state)
+            last_run = state["worker_worktree_cleanup"]["last_run"]
+            self.assertGreaterEqual(last_run["active"], 1, last_run)
+            self.assertEqual(last_run["removed"], 0, last_run)
+            self.assertTrue(target.exists())
+            self.assertIn(self.task_id, state["worker_worktrees"]["leases"])
+
+        # Vanished leased -v2 checkout keeps its lease across cleanup and rebuilds -v2.
+        with self.subTest("cleanup preserves vanished v2 lease"):
+            self.doCleanups()
+            self.setUp()
+            sup, ts, config, task = self._real_flow_fixture()
+            config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+            config["worker_worktree_cleanup"] = {
+                "enabled": True,
+                "cleanup_inactive_leases": True,
+                "archive_dirty_worktrees": True,
+                "force_remove_archived_dirty": True,
+                "archive_root": str(self.root / "disposal-archive"),
+            }
+            _, _, state = self._exited_fixture()
+            del state["queue"]["events"]["evt-1"]
+            del task["review_requeue_intent"]
+            seed_real_task_store(sup, config, task)
+            target = move_to_managed_worktree(config, state)
+            v2_branch = f"{self.source_branch}-v2"
+            self._git(target, "add", "-A")
+            self._git(target, "commit", "-qm", "base commit")
+            self._git(target, "checkout", "-q", "-b", v2_branch)
+            (target / "scoped_service.py").write_text("v2 commit\n", encoding="utf-8")
+            self._git(target, "add", "scoped_service.py")
+            self._git(target, "commit", "-qm", "v2 progress")
+            v2_head = self._git(target, "rev-parse", "HEAD")
+            state["worker_worktrees"]["leases"][self.task_id]["branch"] = v2_branch
+            self._git(self.repo, "worktree", "remove", str(target))
+            self.assertFalse(target.exists())
+            lease_before = copy.deepcopy(state["worker_worktrees"]["leases"][self.task_id])
+            worker_workspace.cleanup_inactive_worker_worktrees(config, state)
+            self.assertEqual(state["worker_worktrees"]["leases"].get(self.task_id), lease_before)
+            state = ts.with_healthy_delivery_health(config, state)
+            launches = []
+            with contextlib.ExitStack() as stack:
+                for patcher in self._flow_patches(sup, launches):
+                    stack.enter_context(patcher)
+                plan = sup.build_dispatch_plan(
+                    config, state, {"tasks": [task]}, [], live_total=0, activity_events=[]
+                )
+                self.assertTrue(sup.reserve_dispatch_plan(config, state, plan, activity_events=[]))
+                sup.process_queue(config, state)
+            self.assertEqual(launches, [1])
+            rebuilt = Path(state["worker_worktrees"]["leases"][self.task_id]["path"])
+            self.assertEqual(self._git(rebuilt, "branch", "--show-current"), v2_branch)
+            self.assertEqual(self._git(rebuilt, "rev-list", "--count", f"HEAD..{v2_head}"), "0")
+
+        # Positive control: terminal (done) task with no live holder or pending event IS cleaned.
+        with self.subTest("terminal done task still cleaned"):
+            self.doCleanups()
+            self.setUp()
+            sup, ts, config, task = self._real_flow_fixture()
+            config["worker_worktrees"] = {"root": str(self.root / "worktrees")}
+            config["worker_worktree_cleanup"] = {
+                "enabled": True,
+                "cleanup_inactive_leases": True,
+                "archive_dirty_worktrees": True,
+                "force_remove_archived_dirty": True,
+                "archive_root": str(self.root / "disposal-archive"),
+            }
+            _, _, state = self._exited_fixture()
+            del state["queue"]["events"]["evt-1"]
+            del task["review_requeue_intent"]
+            task["status"] = "done"
+            seed_real_task_store(sup, config, task)
+            target = move_to_managed_worktree(config, state)
+            shutil.rmtree(self.root / "disposal-archive", ignore_errors=True)
+            changed = worker_workspace.cleanup_inactive_worker_worktrees(config, state)
+            self.assertTrue(changed)
+            self.assertFalse(target.exists())
+            self.assertNotIn(self.task_id, state["worker_worktrees"]["leases"])
+
+    def test_in_scope_rename_resumes_and_restores_with_default_git_config(self) -> None:
+        import copy
+
+        for requeue in (False, True):
+            for modify_after_mv in (False, True):
+                with self.subTest("in_scope_mv", requeue=requeue, modify_after_mv=modify_after_mv):
+                    holder: dict = {}
+
+                    def corrupt(_state, mod=modify_after_mv):
+                        self._git(self.worktree, "mv", "docs/evidence/evidence.json", "docs/evidence/moved.json")
+                        if mod:
+                            (self.worktree / "docs/evidence/moved.json").write_text("edited after mv\n", encoding="utf-8")
+                        holder["snap"] = self._full_snapshot()
+
+                    launches, _, state = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, [1])
+                    self.assertEqual(self._full_snapshot(), holder["snap"])
+                    if not requeue:
+                        manifests = list(self.root.rglob("manifest.json"))
+                        self.assertEqual(len(manifests), 1)
+                        archive_dir = manifests[0].parent
+                        manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+                        self.assertIn("docs/evidence/moved.json", manifest["file_checksums"])
+                        self.assertIn("docs/evidence/evidence.json", manifest["deleted_files"])
+                        # Restore staged & unstaged patches onto a clean HEAD checkout.
+                        restore_dir = self.root / f"restore-{requeue}-{modify_after_mv}"
+                        self._git(self.repo, "worktree", "add", "-q", "--detach", str(restore_dir), self.source_head)
+                        staged_patch = archive_dir / "diff-staged.patch"
+                        if staged_patch.read_bytes():
+                            self._git(restore_dir, "apply", "--cached", "--whitespace=nowarn", str(staged_patch))
+                        self.assertEqual(
+                            self._git(restore_dir, "ls-files", "--stage", "-z"),
+                            self._git(self.worktree, "ls-files", "--stage", "-z"),
+                        )
+                        if modify_after_mv:
+                            self._git(restore_dir, "checkout-index", "-af")
+                            work_patch = archive_dir / "diff.patch"
+                            if work_patch.read_bytes():
+                                self._git(restore_dir, "apply", "--whitespace=nowarn", str(work_patch))
+                            self.assertEqual(
+                                (restore_dir / "docs/evidence/moved.json").read_bytes(),
+                                (self.worktree / "docs/evidence/moved.json").read_bytes(),
+                            )
+
+        # Out-of-scope source or destination renames must be refused untouched.
+        for requeue in (False, True):
+            for name, src, dst in (
+                ("out_of_scope_source", "unrelated.py", "docs/evidence/moved.py"),
+                ("out_of_scope_dest", "docs/evidence/evidence.json", "unrelated_moved.json"),
+            ):
+                with self.subTest(name, requeue=requeue):
+                    holder = {}
+
+                    def corrupt(state, s=src, d=dst):
+                        self._git(self.worktree, "mv", s, d)
+                        holder["snap"] = self._full_snapshot()
+                        holder["leases"] = copy.deepcopy(state["worker_worktrees"]["leases"])
+
+                    launches, _, state = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, [])
+                    self.assertEqual(self._full_snapshot(), holder["snap"])
+                    self.assertEqual(state["worker_worktrees"]["leases"], holder["leases"])
+                    self.assertEqual(list(self.root.rglob("manifest.json")), [])
+                    self.assertEqual(
+                        list(self.root.rglob(".orchestrator/worker-runtime/task-context/*")), [],
+                    )
+
+    def test_worker_intent_lease_metadata_and_nested_live_worker_refuse(self) -> None:
+        import copy
+
+        seen: dict = {}
+
+        def capture(corrupt):
+            def wrapped(state):
+                corrupt(state)
+                seen["leases"] = copy.deepcopy(state["worker_worktrees"]["leases"])
+            return wrapped
+
+        negatives = (
+            (
+                "worker intent task_id conflict",
+                lambda st: st["workers"].update({
+                    "run-0": self._worker(intent={"task_id": "OTHER", "target_agent": "Codex"}),
+                }),
+            ),
+            (
+                "lease metadata workspace_task_id conflict",
+                lambda st: st["worker_worktrees"]["leases"][self.task_id].update(
+                    metadata={"workspace_task_id": "OTHER"},
+                ),
+            ),
+            (
+                "running worker nested queue_event_id live pid",
+                lambda st: st["workers"].update({
+                    "run-nested": {
+                        "run_id": "run-nested",
+                        "status": "running",
+                        "pid": os.getpid(),
+                        "request_snapshot": {"metadata": {"queue_event_id": "evt-0"}},
+                    },
+                }),
+            ),
+            (
+                "running worker nested queue_event_id live child_pid",
+                lambda st: st["workers"].update({
+                    "run-nested": {
+                        "run_id": "run-nested",
+                        "status": "running",
+                        "child_pid": os.getpid(),
+                        "request_snapshot": {"metadata": {"queue_event_id": "evt-0"}},
+                    },
+                }),
+            ),
+        )
+        for requeue in (False, True):
+            for name, corrupt in negatives:
+                with self.subTest(name, requeue=requeue):
+                    launches, before, state = self._planned_exit_resume(
+                        capture(corrupt), requeue=requeue,
+                    )
+                    self.assertEqual(launches, [])
+                    self.assertEqual(state["worker_worktrees"]["leases"], seen["leases"])
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertEqual(list(self.root.rglob("manifest.json")), [])
+                    self.assertEqual(
+                        list(self.root.rglob(".orchestrator/worker-runtime/task-context/*")), [],
+                    )
+
+            # Legitimate control with matching worker.intent and lease.metadata launches once.
+            with self.subTest("matching worker intent and lease metadata", requeue=requeue):
+                def matching(st):
+                    st["workers"]["run-0"] = self._worker(
+                        intent={"task_id": self.task_id, "target_agent": "Claude2"},
+                    )
+                    st["worker_worktrees"]["leases"][self.task_id]["metadata"] = {
+                        "workspace_task_id": self.task_id,
+                    }
+
+                launches, before, _ = self._planned_exit_resume(matching, requeue=requeue)
+                self.assertEqual(launches, [1])
+                self.assertEqual(self._full_snapshot(), before)
+
+    def test_prior_event_live_pid_without_worker_row_refuses_resume(self) -> None:
+        import copy
+
+        seen_leases = {}
+
+        def capture(corrupt):
+            def wrapped(state):
+                corrupt(state)
+                seen_leases["before"] = copy.deepcopy(state["worker_worktrees"]["leases"])
+            return wrapped
+
+        cases = (
+            ("prior event outer pid", lambda st: st["queue"]["events"]["evt-0"].update(pid=os.getpid())),
+            ("prior event child_pid", lambda st: st["queue"]["events"]["evt-0"].update(child_pid=os.getpid())),
+            ("prior worker pid", lambda st: st["workers"].update({"run-0": self._worker(pid=os.getpid())})),
+            ("own lease pid", lambda st: st["worker_worktrees"]["leases"][self.task_id].update(pid=os.getpid())),
+        )
+        for requeue in (False, True):
+            for name, corrupt in cases:
+                with self.subTest(name, requeue=requeue):
+                    launches, before, state = self._planned_exit_resume(
+                        capture(corrupt), requeue=requeue,
+                    )
+                    self.assertEqual(launches, [])
+                    self.assertEqual(state["worker_worktrees"]["leases"], seen_leases["before"])
+                    self.assertEqual(self._full_snapshot(), before)
+                    self.assertEqual(list(self.root.rglob("manifest.json")), [])
+                    self.assertEqual(
+                        list(self.root.rglob(".orchestrator/worker-runtime/task-context/*")), [],
+                    )
 
     # -- real planner -> reservation -> process_queue reopen regression ------
 
@@ -2481,6 +7116,1220 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
             before["status"].splitlines(),
         )
         self.assertEqual(launches, [1])
+
+    def test_textconv_cannot_hollow_out_archived_patches(self) -> None:
+        config, task, state = self._exited_fixture()
+        attributes = Path(self._git(self.worktree, "rev-parse", "--git-path", "info/attributes"))
+        attributes = self.worktree / attributes
+        attributes.parent.mkdir(parents=True, exist_ok=True)
+        attributes.write_text("scoped_service.py diff=preview\n", encoding="utf-8")
+        self._git(self.worktree, "config", "diff.preview.textconv", "head -n 1")
+        self._git(self.worktree, "config", "diff.noprefix", "true")
+        self._git(self.worktree, "config", "diff.context", "0")
+        # An archive written by the textconv-affected commands is not reused.
+        hollow = (("diff.patch", ("diff", "--binary")),
+                  ("diff-staged.patch", ("diff", "--cached", "--binary")))
+        with mock.patch.object(worker_workspace, "_PATCH_COMMANDS", hollow):
+            old = worker_workspace._archive_dirty_worktree(
+                self.worktree, self.root / "archive",
+                reason="owner_wip_resume_preserve", max_file_bytes=0,
+            )
+        self.assertEqual((old / "diff-staged.patch").read_bytes(), b"")
+        self.assertFalse(worker_workspace._owner_archive_matches(config, old, self.worktree))
+        launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [1], record)
+        archive = Path(state["worker_worktrees"]["leases"][self.task_id]["wip_resume"]["archive"])
+        self.assertNotEqual(archive, old)
+        restored = self.root / "restored"
+        self._git(self.repo, "worktree", "add", "--detach", str(restored),
+                  self._git(self.worktree, "rev-parse", "HEAD"))
+        self._git(restored, "apply", "--index", str(archive / "diff-staged.patch"))
+        self.assertEqual(
+            self._git(restored, "ls-files", "--stage"),
+            self._git(self.worktree, "ls-files", "--stage"),
+        )
+
+    def test_unrestorable_staged_patch_is_not_launched(self) -> None:
+        config, task, state = self._exited_fixture()
+        lossy = (("diff.patch", ("diff", "--binary")),
+                 ("diff-staged.patch", ("diff", "--cached", "--stat")))
+        with mock.patch.object(worker_workspace, "_PATCH_COMMANDS", lossy):
+            self._assert_no_launch_untouched(config, task, state)
+
+    def test_contradicting_delivery_identity_is_not_exit_evidence(self) -> None:
+        config, task, state = self._exited_fixture()
+        events, lease = state["queue"]["events"], state["worker_worktrees"]["leases"][self.task_id]
+        finalized = events["evt-0"]
+        matching = self._worker(
+            task_generation=1, workspace_mode="isolated_worktree", workspace_base_ref="origin/dev",
+            status_root=str(self.root), workspace_path=str(self.worktree),
+        )
+        other = str(self.root / "other")
+        conflicts = [("worker", key, value) for key, value in (
+            ("task_generation", 2), ("workspace_base_ref", "origin/other"),
+            ("workspace_mode", "shared"), ("status_root", other),
+            ("request_snapshot", {"metadata": {"workspace_path": other}}),
+        )] + [("intent", "event_id", "evt-other"), ("lease", "status_root", other)]
+        for released in (True, False):
+            record = finalized if released else {
+                **finalized, "status": "queued", "lease_released_at": None,
+            }
+            for where, key, value in conflicts:
+                with self.subTest(released=released, where=where, key=key):
+                    events["evt-0"] = {**record, "intent": dict(record["intent"])}
+                    state["workers"] = {"run-0": dict(matching)}
+                    target = {"worker": state["workers"]["run-0"], "lease": lease,
+                              "intent": events["evt-0"]["intent"]}[where]
+                    target[key] = value
+                    self._assert_no_launch_untouched(config, task, state)
+                    lease.pop("status_root", None)
+        events["evt-0"] = finalized
+        state["workers"] = {"run-0": matching}
+        lease["status_root"] = str(self.root)
+        launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [1], record)
+
+    def test_review_requeue_resume_refuses_conflicts_and_competing_writers(self) -> None:
+        config, task, state = self._exited_fixture()
+        task["review_requeue_intent"] = self._resume_fixture()[1]["review_requeue_intent"]
+        events, leases = state["queue"]["events"], state["worker_worktrees"]["leases"]
+        lease, intent = leases[self.task_id], events["evt-0"]["intent"]
+        cases = {
+            "other card holds the path": lambda: leases.update(OTHER={"path": str(self.worktree)}),
+            "lease of another task": lambda: lease.update(task_id="OTHER"),
+            "lease of another status root": lambda: lease.update(status_root=str(self.root / "x")),
+            "earlier delivery still started": lambda: events.update(
+                {"evt-0": {"status": "started", "intent": intent}}),
+            "worker of another generation": lambda: state["workers"].update(
+                {"run-0": self._worker(task_generation=2)}),
+        }
+        originals = dict(lease), dict(events["evt-0"])
+        for name, corrupt in cases.items():
+            with self.subTest(name):
+                corrupt()
+                launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+                self.assertEqual(launches, [], record)
+                leases.pop("OTHER", None)
+                lease.clear(), lease.update(originals[0])
+                events["evt-0"], state["workers"] = dict(originals[1]), {}
+                events.pop("evt-q", None)
+        task["artifacts"] = [f"pantheon:{item}" for item in task["artifacts"]]
+        launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+        self.assertEqual(launches, [1], record)
+
+    def test_cleanup_refuses_hidden_index_submodule_and_probe_error(self) -> None:
+        import test_supervisor as integration
+
+        fix = integration.LostLeaseWorkspaceRecoveryTests()
+        fix.setUp()
+        self.addCleanup(fix.doCleanups)
+        with tempfile.TemporaryDirectory(prefix="cleanup-hidden-") as d:
+            root = Path(d)
+            _repo, task, state, workspace = fix._started_workspace(root)
+            fix.config["worker_worktree_cleanup"] = {
+                "enabled": True,
+                "cleanup_inactive_leases": True,
+                "archive_dirty_worktrees": True,
+                "force_remove_archived_dirty": True,
+                "archive_root": str(root / "disposal-archive"),
+            }
+            sup_file = workspace / ".orchestrator/supervisor.py"
+            orig_bytes = sup_file.read_bytes()
+            for flag in ("--assume-unchanged", "--skip-worktree"):
+                with self.subTest(flag=flag):
+                    fix._git(workspace, "update-index", flag, ".orchestrator/supervisor.py")
+                    sup_file.write_bytes(orig_bytes + b"# hidden cleanup wip\n")
+                    try:
+                        worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                        last_run = state["worker_worktree_cleanup"]["last_run"]
+                        self.assertEqual(last_run["removed"], 0, last_run)
+                        self.assertEqual(last_run["archived"], 0, last_run)
+                        self.assertTrue(workspace.exists())
+                        self.assertIn(task["id"], state["worker_worktrees"]["leases"])
+                        self.assertEqual(sup_file.read_bytes(), orig_bytes + b"# hidden cleanup wip\n")
+                    finally:
+                        fix._git(workspace, "update-index", f"--no-{flag.lstrip('-')}", ".orchestrator/supervisor.py")
+                        sup_file.write_bytes(orig_bytes)
+
+            # Git probe failure during cleanup must preserve tree and lease.
+            real_run = subprocess.run
+
+            def fail_ls_files(args, **kwargs):
+                if args[:2] == ["git", "ls-files"]:
+                    return subprocess.CompletedProcess(args, 128, b"", b"injected ls-files error")
+                return real_run(args, **kwargs)
+
+            with self.subTest("git_probe_error"), mock.patch.object(subprocess, "run", fail_ls_files):
+                worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                last_run = state["worker_worktree_cleanup"]["last_run"]
+                self.assertEqual(last_run["removed"], 0, last_run)
+                self.assertTrue(workspace.exists())
+                self.assertIn(task["id"], state["worker_worktrees"]["leases"])
+
+            # Dirty submodule must preserve tree and lease during cleanup.
+            sub_origin = root / "sub-origin"
+            sub_origin.mkdir()
+            fix._git(sub_origin, "init", "-q", "-b", "main")
+            fix._git(sub_origin, "config", "user.name", "Test")
+            fix._git(sub_origin, "config", "user.email", "test@example.com")
+            (sub_origin / "s.txt").write_text("base\n", encoding="utf-8")
+            fix._git(sub_origin, "add", "s.txt")
+            fix._git(sub_origin, "commit", "-qm", "init")
+            fix._git(workspace, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_origin), "sub")
+            fix._git(workspace, "commit", "-qm", "add sub")
+            (workspace / "sub" / "s.txt").write_text("dirty sub wip\n", encoding="utf-8")
+            with self.subTest("dirty_submodule"):
+                worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                last_run = state["worker_worktree_cleanup"]["last_run"]
+                self.assertEqual(last_run["removed"], 0, last_run)
+                self.assertEqual(last_run["archived"], 0, last_run)
+                self.assertTrue(workspace.exists())
+                self.assertIn(task["id"], state["worker_worktrees"]["leases"])
+                self.assertEqual((workspace / "sub" / "s.txt").read_text(encoding="utf-8"), "dirty sub wip\n")
+
+            # Positive control: clean up once task is marked done in real TaskStore.
+            (workspace / "sub" / "s.txt").write_text("base\n", encoding="utf-8")
+            sup_file.write_bytes(orig_bytes + b"# normal wip\n")
+            done_task = dict(task, status="done")
+            fix._seed_status(fix.config, done_task)
+            changed = worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+            self.assertTrue(changed)
+            last_run = state["worker_worktree_cleanup"]["last_run"]
+            self.assertEqual(last_run["archived"], 1, last_run)
+            self.assertEqual(last_run["removed"], 1, last_run)
+            self.assertFalse(workspace.exists())
+            self.assertNotIn(task["id"], state["worker_worktrees"]["leases"])
+
+    def test_cleanup_protects_wip_on_status_error_and_branch_drift(self) -> None:
+        import test_supervisor as integration
+
+        # Subtest 1: transient load_status RuntimeError protects normal uncommitted WIP.
+        with self.subTest("load_status_runtime_error"):
+            fix = integration.LostLeaseWorkspaceRecoveryTests()
+            fix.setUp()
+            self.addCleanup(fix.doCleanups)
+            with tempfile.TemporaryDirectory(prefix="cleanup-status-err-") as d:
+                root = Path(d)
+                _repo, task, state, workspace = fix._started_workspace(root)
+                fix.config["worker_worktree_cleanup"] = {
+                    "enabled": True,
+                    "cleanup_inactive_leases": True,
+                    "archive_dirty_worktrees": True,
+                    "force_remove_archived_dirty": True,
+                    "archive_root": str(root / "disposal-archive"),
+                }
+                wip_file = workspace / ".orchestrator/supervisor.py"
+                wip_file.write_text("# uncommitted progress\n", encoding="utf-8")
+                with mock.patch.object(worker_workspace, "load_status", side_effect=RuntimeError("store offline")):
+                    worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                last_run = state["worker_worktree_cleanup"]["last_run"]
+                self.assertEqual(last_run["removed"], 0, last_run)
+                self.assertEqual(last_run["archived"], 0, last_run)
+                self.assertTrue(workspace.exists())
+                self.assertIn(task["id"], state["worker_worktrees"]["leases"])
+                self.assertEqual(wip_file.read_text(encoding="utf-8"), "# uncommitted progress\n")
+
+                # Positive control: once task is done in real TaskStore, cleanup reclaims it.
+                fix._seed_status(fix.config, dict(task, status="done"))
+                changed = worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                self.assertTrue(changed)
+                self.assertFalse(workspace.exists())
+                self.assertNotIn(task["id"], state["worker_worktrees"]["leases"])
+
+        # Subtest 2: actual branch drifted to -v2 with commit while lease.branch still records base branch.
+        with self.subTest("branch_drift_to_v2"):
+            fix = integration.LostLeaseWorkspaceRecoveryTests()
+            fix.setUp()
+            self.addCleanup(fix.doCleanups)
+            with tempfile.TemporaryDirectory(prefix="cleanup-branch-drift-") as d:
+                root = Path(d)
+                _repo, task, state, workspace = fix._started_workspace(root)
+                fix.config["worker_worktree_cleanup"] = {
+                    "enabled": True,
+                    "cleanup_inactive_leases": True,
+                    "archive_dirty_worktrees": True,
+                    "force_remove_archived_dirty": True,
+                    "archive_root": str(root / "disposal-archive"),
+                }
+                v2_branch = f"task/{task['id']}-v2"
+                fix._git(workspace, "checkout", "-q", "-b", v2_branch)
+                (workspace / "v2.txt").write_text("v2 commit\n", encoding="utf-8")
+                fix._git(workspace, "add", "v2.txt")
+                fix._git(workspace, "commit", "-qm", "v2 progress")
+                v2_head = fix._git(workspace, "rev-parse", "HEAD")
+                self.assertEqual(state["worker_worktrees"]["leases"][task["id"]]["branch"], f"task/{task['id']}")
+
+                worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                last_run = state["worker_worktree_cleanup"]["last_run"]
+                self.assertEqual(last_run["removed"], 0, last_run)
+                self.assertTrue(workspace.exists())
+                self.assertIn(task["id"], state["worker_worktrees"]["leases"])
+
+                # Next dispatch adopts v2 branch and preserves v2 commit.
+                ok, error, req = fix._prepare(
+                    fix.config, state, task, agent_id="codex",
+                    reason=worker_workspace.REASON_OWNED_IN_PROGRESS,
+                    queue_event_id="evt-resume-v2",
+                )
+                self.assertTrue(ok, error)
+                self.assertEqual(req.metadata["workspace_branch"], v2_branch)
+                self.assertEqual(fix._git(workspace, "rev-parse", "HEAD"), v2_head)
+
+                # Positive control: once task is done in real TaskStore, cleanup reclaims it.
+                fix._seed_status(fix.config, dict(task, status="done"))
+                changed = worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                self.assertTrue(changed)
+                self.assertFalse(workspace.exists())
+                self.assertNotIn(task["id"], state["worker_worktrees"]["leases"])
+
+    def test_lease_layers_occupancy_attribution_and_bidirectional_links(self) -> None:
+        import typing
+
+        # Minor item: Sequence must be imported for get_type_hints.
+        hints = typing.get_type_hints(worker_workspace._classify_worktree_entries)
+        self.assertIn("entries", hints)
+
+        def mutate_lease(**updates):
+            return lambda state: state["worker_worktrees"]["leases"][self.task_id].update(updates)
+
+        def busy_active_run(state):
+            state["worker_worktrees"]["leases"][self.task_id]["active_run_id"] = "busy"
+            state["workers"]["busy"] = {
+                "run_id": "busy",
+                "status": "running",
+                "child_pid": os.getpid(),
+            }
+
+        def reverse_linked_foreign_event(state):
+            state["workers"]["run-0"] = self._worker(status="completed")
+            state["queue"]["events"]["evt-foreign-rev"] = {
+                "status": "started",
+                "run_id": "run-0",
+                "child_pid": os.getpid(),
+                "intent": {"task_id": "OTHER"},
+            }
+
+        cases = {
+            "snapshot_metadata_occupied_all": mutate_lease(
+                request_snapshot={"metadata": {"active": True, "released": False, "status": "running"}}
+            ),
+            "snapshot_metadata_active": mutate_lease(
+                request_snapshot={"metadata": {"active": True}}
+            ),
+            "snapshot_metadata_unreleased": mutate_lease(
+                request_snapshot={"metadata": {"released": False}}
+            ),
+            "snapshot_metadata_running": mutate_lease(
+                request_snapshot={"metadata": {"status": "running"}}
+            ),
+            "lease_task_owner_mismatch": mutate_lease(
+                task={"id": self.task_id, "owner": "Codex"}
+            ),
+            "lease_workspace_branch_mismatch": mutate_lease(
+                workspace_branch="task/OTHER"
+            ),
+            "lease_workspace_path_mismatch": lambda state: state["worker_worktrees"]["leases"][
+                self.task_id
+            ].update(workspace_path=str(self.root / "other")),
+            "lease_target_agent_mismatch": mutate_lease(
+                target_agent="Codex"
+            ),
+            "lease_active_run_id_busy_worker_child_pid": busy_active_run,
+            "reverse_link_foreign_event_same_run_id_live_child_pid": reverse_linked_foreign_event,
+        }
+        for requeue in (False, True):
+            for name, corrupt in cases.items():
+                with self.subTest(name=name, requeue=requeue):
+                    launches, before, _ = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, [], (name, requeue))
+                    self.assertEqual(self._full_snapshot(), before)
+            with self.subTest(name="positive_control", requeue=requeue):
+                launches, _, _ = self._planned_exit_resume(requeue=requeue)
+                self.assertEqual(launches, [1], requeue)
+
+    def test_cleanup_done_protects_hidden_index_ops_conflicts_and_late_mutation(self) -> None:
+        import test_supervisor as integration
+
+        def make_done_fixture(tmp_dir: Path):
+            fix = integration.LostLeaseWorkspaceRecoveryTests()
+            fix.setUp()
+            self.addCleanup(fix.doCleanups)
+            _repo, task, state, workspace = fix._started_workspace(tmp_dir)
+            fix.config["worker_worktree_cleanup"] = {
+                "enabled": True,
+                "cleanup_inactive_leases": True,
+                "archive_dirty_worktrees": True,
+                "force_remove_archived_dirty": True,
+                "archive_root": str(tmp_dir / "disposal-archive"),
+            }
+            done_task = dict(task, status="done")
+            fix._seed_status(fix.config, done_task)
+            return fix, done_task, state, workspace
+
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(hidden_flag=flag), tempfile.TemporaryDirectory(prefix="cleanup-done-hide-") as d:
+                fix, task, state, workspace = make_done_fixture(Path(d))
+                sup_file = workspace / ".orchestrator/supervisor.py"
+                orig = sup_file.read_bytes()
+                fix._git(workspace, "update-index", flag, ".orchestrator/supervisor.py")
+                sup_file.write_bytes(orig + b"# hidden done edit\n")
+                (workspace / "visible.txt").write_text("visible\n", encoding="utf-8")
+                worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                last_run = state["worker_worktree_cleanup"]["last_run"]
+                self.assertEqual(last_run["removed"], 0, last_run)
+                self.assertEqual(last_run["archived"], 0, last_run)
+                self.assertTrue(workspace.exists())
+                self.assertIn(task["id"], state["worker_worktrees"]["leases"])
+                self.assertEqual(sup_file.read_bytes(), orig + b"# hidden done edit\n")
+
+        with self.subTest("nonempty_index_lock"), tempfile.TemporaryDirectory(prefix="cleanup-done-lock-") as d:
+            fix, task, state, workspace = make_done_fixture(Path(d))
+            (workspace / "visible.txt").write_text("visible\n", encoding="utf-8")
+            gitdir = Path(fix._git(workspace, "rev-parse", "--absolute-git-dir"))
+            (gitdir / "index.lock").write_bytes(b"live-lock")
+            worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+            last_run = state["worker_worktree_cleanup"]["last_run"]
+            self.assertEqual(last_run["removed"], 0, last_run)
+            self.assertEqual(last_run["archived"], 0, last_run)
+            self.assertTrue(workspace.exists())
+
+        with self.subTest("merge_head"), tempfile.TemporaryDirectory(prefix="cleanup-done-merge-") as d:
+            fix, task, state, workspace = make_done_fixture(Path(d))
+            (workspace / "visible.txt").write_text("visible\n", encoding="utf-8")
+            gitdir = Path(fix._git(workspace, "rev-parse", "--absolute-git-dir"))
+            head = fix._git(workspace, "rev-parse", "HEAD")
+            (gitdir / "MERGE_HEAD").write_text(head + "\n", encoding="utf-8")
+            worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+            last_run = state["worker_worktree_cleanup"]["last_run"]
+            self.assertEqual(last_run["removed"], 0, last_run)
+            self.assertEqual(last_run["archived"], 0, last_run)
+            self.assertTrue(workspace.exists())
+
+        with self.subTest("unmerged_index"), tempfile.TemporaryDirectory(prefix="cleanup-done-unmerged-") as d:
+            fix, task, state, workspace = make_done_fixture(Path(d))
+            (workspace / "visible.txt").write_text("visible\n", encoding="utf-8")
+            blob = subprocess.run(
+                ["git", "-C", str(workspace), "hash-object", "-w", "--stdin"],
+                input="conflicted\n", text=True, capture_output=True, check=True,
+            ).stdout.strip()
+            subprocess.run(
+                ["git", "-C", str(workspace), "update-index", "--index-info"],
+                input=f"100644 {blob} 2\tconflict.txt\n100644 {blob} 3\tconflict.txt\n",
+                text=True, capture_output=True, check=True,
+            )
+            worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+            last_run = state["worker_worktree_cleanup"]["last_run"]
+            self.assertEqual(last_run["removed"], 0, last_run)
+            self.assertEqual(last_run["archived"], 0, last_run)
+            self.assertTrue(workspace.exists())
+
+        with self.subTest("late_edit_after_archive"), tempfile.TemporaryDirectory(prefix="cleanup-done-late-") as d:
+            fix, task, state, workspace = make_done_fixture(Path(d))
+            (workspace / "visible.txt").write_text("before\n", encoding="utf-8")
+            real_archive = worker_workspace._archive_dirty_worktree
+
+            def archive_then_edit(*args, **kwargs):
+                res = real_archive(*args, **kwargs)
+                (workspace / "visible.txt").write_text("after\n", encoding="utf-8")
+                return res
+
+            with mock.patch.object(worker_workspace, "_archive_dirty_worktree", side_effect=archive_then_edit):
+                worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+            last_run = state["worker_worktree_cleanup"]["last_run"]
+            self.assertEqual(last_run["removed"], 0, last_run)
+            self.assertTrue(workspace.exists())
+            self.assertEqual((workspace / "visible.txt").read_text(encoding="utf-8"), "after\n")
+
+        with self.subTest("open_writer_after_archive"), tempfile.TemporaryDirectory(prefix="cleanup-done-writer-") as d:
+            fix, task, state, workspace = make_done_fixture(Path(d))
+            target = workspace / "visible.txt"
+            target.write_text("before\n", encoding="utf-8")
+            real_archive = worker_workspace._archive_dirty_worktree
+            holder_box: list[subprocess.Popen] = []
+
+            def archive_then_open(*args, **kwargs):
+                res = real_archive(*args, **kwargs)
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", "import sys; f=open(sys.argv[1],'r+b'); print('r',flush=True); sys.stdin.read()", str(target)],
+                    cwd=str(Path(d)), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                )
+                holder_box.append(proc)
+                self.assertEqual(proc.stdout.readline().strip(), "r")
+                return res
+
+            try:
+                with mock.patch.object(worker_workspace, "_archive_dirty_worktree", side_effect=archive_then_open):
+                    worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                last_run = state["worker_worktree_cleanup"]["last_run"]
+                self.assertEqual(last_run["removed"], 0, last_run)
+                self.assertTrue(workspace.exists())
+            finally:
+                for proc in holder_box:
+                    proc.communicate(timeout=5)
+
+        with self.subTest("ordinary_done_cleanup_control"), tempfile.TemporaryDirectory(prefix="cleanup-done-ok-") as d:
+            fix, task, state, workspace = make_done_fixture(Path(d))
+            (workspace / "visible.txt").write_text("done wip\n", encoding="utf-8")
+            changed = worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+            self.assertTrue(changed)
+            last_run = state["worker_worktree_cleanup"]["last_run"]
+            self.assertEqual(last_run["archived"], 1, last_run)
+            self.assertEqual(last_run["removed"], 1, last_run)
+            self.assertFalse(workspace.exists())
+            self.assertNotIn(task["id"], state["worker_worktrees"]["leases"])
+
+    def test_unproven_owner_absent_or_malformed_leases_never_repairs_split(self) -> None:
+        with self.subTest("lease_absent"):
+            config, task, state = self._exited_fixture()
+            self._only_index_behind()
+            state["worker_worktrees"]["leases"].pop(self.task_id)
+            before = self._full_snapshot()
+            launches, record = self._run_process_queue(
+                config, {**task, "artifacts": ["docs/evidence/"]}, "Claude2", state=state,
+            )
+            self.assertEqual(launches, [], record)
+            self.assertEqual(self._full_snapshot(), before)
+            self.assertFalse(list(self.root.rglob("manifest.json")))
+
+        with self.subTest("leases_is_list"):
+            config, task, state = self._exited_fixture()
+            self._only_index_behind()
+            state["worker_worktrees"]["leases"] = []
+            before = self._full_snapshot()
+            launches, record = self._run_process_queue(
+                config, {**task, "artifacts": ["docs/evidence/"]}, "Claude2", state=state,
+            )
+            self.assertEqual(launches, [], record)
+            self.assertEqual(self._full_snapshot(), before)
+            self.assertIsInstance(state["worker_worktrees"]["leases"], list)
+            self.assertFalse(list(self.root.rglob("manifest.json")))
+
+        with self.subTest("valid_lease_control"):
+            config, task, state = self._exited_fixture()
+            self._only_index_behind()
+            self._assert_no_launch_untouched(config, {**task, "artifacts": ["docs/evidence/"]}, state)
+
+    def test_pre_write_guard_rechecks_binding_head_and_new_dirt_after_materialization(self) -> None:
+        def make_clean():
+            def corrupt(state):
+                (self.worktree / "docs" / "evidence" / "new.json").unlink()
+                (self.worktree / "docs" / "evidence" / "raw.bin").unlink()
+                (self.worktree / "scoped_service.py").write_text(
+                    self._git(self.worktree, "show", "HEAD:scoped_service.py") + "\n",
+                    encoding="utf-8",
+                )
+                self._git(self.worktree, "add", "scoped_service.py")
+            return corrupt
+
+        real_mat = worker_workspace.materialize_worker_context_files
+
+        def with_mat(action):
+            def wrapped(*args, **kwargs):
+                res = real_mat(*args, **kwargs)
+                action()
+                return res
+            return wrapped
+
+        def commit_head():
+            (self.worktree / "late.txt").write_text("late\n", encoding="utf-8")
+            self._git(self.worktree, "add", "late.txt")
+            self._git(self.worktree, "commit", "-qm", "late commit")
+
+        for name, action in (
+            ("switch_branch", lambda: self._git(self.worktree, "switch", "-qc", "task/UNRELATED")),
+            ("edit_unrelated", lambda: (self.worktree / "unrelated.py").write_text("late dirt\n", encoding="utf-8")),
+            ("advance_head", commit_head),
+        ):
+            with self.subTest(name=name), mock.patch.object(
+                worker_workspace, "materialize_worker_context_files", side_effect=with_mat(action)
+            ):
+                launches, _, _ = self._planned_exit_resume(make_clean())
+                self.assertEqual(launches, [], name)
+
+        with self.subTest("positive_control"):
+            launches, _, _ = self._planned_exit_resume(make_clean())
+            self.assertEqual(launches, [1])
+
+    def test_linked_lease_occupancy_cross_layer_run_evidence_and_future_release_refuse(self) -> None:
+        def sibling_linked_lease(state):
+            state["worker_worktrees"]["leases"]["OTHER"] = {
+                "task_id": "OTHER",
+                "path": str(self.root / "sibling-other"),
+                "last_queue_event_id": "evt-0",
+                "active": True,
+                "child_pid": os.getpid(),
+            }
+
+        def pending_intent_meta_busy(state):
+            state["queue"]["events"]["evt-busy"] = {
+                "status": "pending",
+                "intent": {
+                    "task_id": self.task_id,
+                    "task_generation": 1,
+                    "target_agent": "Claude2",
+                    "reason": worker_workspace.REASON_OWNED_IN_PROGRESS,
+                    "metadata": {
+                        "lease_owner": "busy",
+                        "lease_expires_at": "2099-01-01T00:00:00Z",
+                    },
+                },
+            }
+
+        def prior_snapshot_meta(fields):
+            def corrupt(state):
+                state["queue"]["events"]["evt-0"]["request_snapshot"] = {
+                    "metadata": dict(fields)
+                }
+            return corrupt
+
+        def future_release(state):
+            state["queue"]["events"]["evt-0"]["lease_released_at"] = "2099-12-29T00:00:00Z"
+
+        cases = {
+            "sibling_lease_linked_to_evt0_active_child_pid": sibling_linked_lease,
+            "pending_intent_metadata_lease_owner_unexpired": pending_intent_meta_busy,
+            "prior_snapshot_metadata_conflicting_run_id": prior_snapshot_meta({"run_id": "other"}),
+            "prior_snapshot_metadata_conflicting_lease_owner": prior_snapshot_meta({"lease_owner": "other"}),
+            "prior_snapshot_metadata_released_false": prior_snapshot_meta({"released": False}),
+            "prior_snapshot_metadata_status_running": prior_snapshot_meta({"status": "running"}),
+            "future_lease_released_at": future_release,
+        }
+        for requeue in (False, True):
+            for name, corrupt in cases.items():
+                with self.subTest(name=name, requeue=requeue):
+                    launches, before, _ = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, [], (name, requeue))
+                    self.assertEqual(self._full_snapshot(), before)
+            with self.subTest(name="positive_control", requeue=requeue):
+                launches, _, _ = self._planned_exit_resume(requeue=requeue)
+                self.assertEqual(launches, [1], requeue)
+
+    def test_change_to_an_already_read_file_is_never_leased(self) -> None:
+        earlier = lambda: self.worktree / "docs" / "evidence" / "new.json"
+        held: list = []
+
+        def hold_writer():
+            handle = earlier().open("r+b")
+            held.append(handle)
+            self.addCleanup(handle.close)
+
+        def lock():
+            gitdir = Path(self._git(self.worktree, "rev-parse", "--absolute-git-dir"))
+            (gitdir / "index.lock").write_bytes(b"x")
+
+        for name, action in {
+            "edit": lambda: earlier().write_text("late\n"),
+            "out of scope": lambda: (self.worktree / "unrelated.txt").write_text("late\n"),
+            "writer": hold_writer,
+            "index lock": lock,
+        }.items():
+            real, real_snapshot = worker_workspace._bounded_file_digest, worker_workspace._owner_wip_snapshot
+            snapshots, fired = [], []
+
+            def snapshot(*args):
+                snapshots.append(1)
+                return real_snapshot(*args)
+
+            def digest(path, limit, action=action):
+                if len(snapshots) == 3 and path == self.worktree / "scoped_service.py" and not fired:
+                    fired.append(1)
+                    action()
+                return real(path, limit)
+
+            with self.subTest(name), \
+                    mock.patch.object(worker_workspace, "_owner_wip_snapshot", snapshot), \
+                    mock.patch.object(worker_workspace, "_bounded_file_digest", digest):
+                launches, _, _ = self._planned_exit_resume()
+                self.assertTrue(fired)
+                self.assertEqual(launches, [])
+
+    def test_duplicate_wake_does_not_hold_the_lease(self) -> None:
+        def wake(run="run-0", worker=None):
+            def corrupt(state):
+                events = state["queue"]["events"]
+                events["evt-dupe"] = {
+                    "status": "completed", "skip_reason": "task_already_active",
+                    "active_run_id": run, "processed_at": "2026-12-29T00:00:00Z",
+                    "intent": dict(events["evt-0"]["intent"]),
+                }
+                if worker:
+                    state["workers"]["run-0"] = self._worker(**worker)
+            return corrupt
+
+        for name, corrupt, expected in (
+            ("holder record removed", wake(), [1]),
+            ("holder retained", wake(worker={"status": "completed"}), [1]),
+            ("holder alive", wake(worker={"status": "running"}), []),
+            ("holder unknown", wake(run="run-unknown"), []),
+        ):
+            with self.subTest(name):
+                launches, _, _ = self._planned_exit_resume(corrupt)
+                self.assertEqual(launches, expected)
+
+    def test_duplicate_wakes_cannot_vouch_for_each_other(self) -> None:
+        def wakes(*names, worker=None):
+            def corrupt(state):
+                events = state["queue"]["events"]
+                for name in names:
+                    events[name] = {
+                        "status": "completed", "skip_reason": "task_already_active",
+                        "active_run_id": "run-unknown", "processed_at": "2026-12-29T00:00:00Z",
+                        "intent": dict(events["evt-0"]["intent"]),
+                    }
+                if worker:
+                    state["workers"]["run-unknown"] = self._worker(
+                        run="run-unknown", status="completed", **worker,
+                    )
+            return corrupt
+
+        for name, corrupt in {
+            "two skips": wakes("evt-a", "evt-b"),
+            "holder of another task": wakes("evt-a", worker={"task_id": "TASK-OTHER", "event": "evt-x"}),
+        }.items():
+            for requeue in (False, True):
+                with self.subTest(name, requeue=requeue):
+                    launches, _, _ = self._planned_exit_resume(corrupt, requeue=requeue)
+                    self.assertEqual(launches, [])
+
+    def test_lease_changed_during_handover_is_not_overwritten(self) -> None:
+        changes = {
+            "branch": {"branch": "task/OTHER"},
+            "agent": {"last_target_agent": "Codex"},
+            "owner": {"owner": "Codex"},
+            "delivery": {"last_queue_event_id": "evt-other"},
+        }
+        real = worker_workspace.materialize_worker_context_files
+        for name, change in changes.items():
+            for requeue in (False, True):
+                changed: list = []
+
+                def materialize(*args, change=change, changed=changed):
+                    result = real(*args)
+                    if holder:
+                        lease = holder[0]["worker_worktrees"]["leases"][self.task_id]
+                        lease.update(change)
+                        changed.append(dict(lease))
+                    return result
+
+                holder: list = []
+                with self.subTest(name, requeue=requeue), mock.patch.object(
+                    worker_workspace, "materialize_worker_context_files", materialize,
+                ):
+                    # Armed only for process_queue, after the reservation.
+                    launches, _, state = self._planned_exit_resume(
+                        holder.append, requeue=requeue, lease_kept=False,
+                    )
+                    self.assertTrue(changed)
+                    self.assertEqual(launches, [])
+                    self.assertEqual(
+                        state["worker_worktrees"]["leases"][self.task_id], changed[-1],
+                    )
+
+    def test_activity_appearing_during_any_checkout_look_is_not_leased(self) -> None:
+        real = worker_workspace._check_checkout_clean_state
+
+        def worker(state):
+            state["workers"]["run-9"] = self._worker("run-9", status="running")
+
+        def delivery(state):
+            state["queue"]["events"]["evt-9"] = {
+                "status": "started", "intent": {"task_id": self.task_id},
+            }
+
+        def other_lease(state):
+            leases = state["worker_worktrees"]["leases"]
+            leases["OTHER"] = {"task_id": "OTHER", "path": leases[self.task_id]["path"]}
+
+        for change in (worker, delivery, other_lease):
+            call, reached = 0, True
+            while reached:
+                call += 1
+                holder: list = []
+                calls: list = []
+                changed: list = []
+
+                def check(path, change=change, call=call, holder=holder,
+                          calls=calls, changed=changed, **kwargs):
+                    if holder:
+                        calls.append(1)
+                        if len(calls) == call:
+                            change(holder[0])
+                            changed.append(dict(
+                                holder[0]["worker_worktrees"]["leases"][self.task_id],
+                            ))
+                    return real(path, **kwargs)
+
+                with mock.patch.object(worker_workspace, "_check_checkout_clean_state", check):
+                    launches, _, state = self._planned_exit_resume(holder.append, lease_kept=False)
+                reached = bool(changed)
+                with self.subTest(change.__name__, call=call):
+                    if reached:
+                        self.assertEqual(launches, [])
+                        self.assertEqual(
+                            state["worker_worktrees"]["leases"][self.task_id], changed[0],
+                        )
+                        self.assertIn("evt-0", state["queue"]["events"])
+                    else:
+                        self.assertGreater(call, 2)
+
+    def test_contradicting_run_identity_and_null_records_refuse(self) -> None:
+        def lease(**fields):
+            return lambda state: state["worker_worktrees"]["leases"][self.task_id].update(fields)
+
+        def retried(**worker):
+            def corrupt(state):
+                state["queue"]["events"]["evt-0"].update(status="queued", lease_released_at=None)
+                state["workers"]["run-0"] = self._worker(status="retry_queued", pid=None, **worker)
+            return corrupt
+
+        for name, corrupt in {
+            "lease active run": lease(active_run_id="still-running"),
+            "lease unreleased owner": lease(lease_owner="other", lease_acquired_at="2026-12-29T00:00:00Z"),
+            "lease future release": lease(lease_released_at="2099-01-01T00:00:00Z"),
+            "worker snapshot run": retried(request_snapshot={"metadata": {"run_id": "other"}}),
+            "worker active run": retried(active_run_id="other"),
+        }.items():
+            with self.subTest(name):
+                before_after: list = []
+
+                def apply(state, corrupt=corrupt):
+                    corrupt(state)
+                    before_after.append(self._full_snapshot())
+
+                launches, _, _ = self._planned_exit_resume(apply)
+                self.assertEqual(launches, [])
+                self.assertEqual(self._full_snapshot(), before_after[0])
+        for runtime in (None, {"leases": None}):
+            with self.subTest(null=runtime):
+                self.doCleanups()
+                self.setUp()
+                config, task, state = self._exited_fixture()
+                state["worker_worktrees"] = runtime
+                before = self._full_snapshot()
+                (ok, error), _ = self._prepare(config, task, "Claude2", state=state)
+                self.assertFalse(ok, error)
+                self.assertEqual(state["worker_worktrees"], runtime)
+                self.assertEqual(self._full_snapshot(), before)
+                self.assertEqual(
+                    worker_workspace._conflicting_lease_refusal(state, task_id=self.task_id), "lease",
+                )
+                self.assertFalse(worker_workspace.cleanup_inactive_worker_worktrees(config, state))
+
+    def test_unreadable_or_foreign_identity_never_redispatches(self) -> None:
+        def wake(**worker):
+            def corrupt(state):
+                events = state["queue"]["events"]
+                events["evt-dupe"] = {
+                    "status": "completed", "skip_reason": "task_already_active",
+                    "active_run_id": "run-2", "processed_at": "2026-12-29T00:00:00Z",
+                    "intent": dict(events["evt-0"]["intent"]),
+                }
+                state["workers"]["run-2"] = self._worker(
+                    **{"run": "run-2", "event": "evt-2", "status": "completed", **worker},
+                )
+            return corrupt
+
+        def retried(**fields):
+            def corrupt(state):
+                state["queue"]["events"]["evt-0"].update(status="queued", lease_released_at=None)
+                state["workers"]["run-0"] = self._worker(status="retry_queued", pid=None, **fields)
+            return corrupt
+
+        def lease(state):
+            state["worker_worktrees"]["leases"][self.task_id].update(
+                active_run_id="run-a", lease_owner="run-b",
+                lease_released_at="2026-12-29T00:00:00Z",
+            )
+
+        def event_owner(state):
+            state["queue"]["events"]["evt-0"]["intent"]["owner"] = "Codex"
+
+        def worker_owner(state):
+            state["workers"]["run-0"] = self._worker(owner="Codex")
+
+        for name, corrupt, expected in (
+            ("duplicate holder", wake(), [1]),
+            ("holder record names another run", wake(run="run-3", event="evt-3"), []),
+            ("holder record of another owner", wake(owner="Codex"), []),
+            ("unreadable run name", retried(request_snapshot={"metadata": {"run_id": 123}}), []),
+            ("lease names two runs", lease, []),
+            ("delivery names another owner", event_owner, []),
+            ("worker names another owner", worker_owner, []),
+        ):
+            with self.subTest(name):
+                after: list = []
+
+                def apply(state, corrupt=corrupt):
+                    corrupt(state)
+                    after.append(self._full_snapshot())
+
+                launches, _, _ = self._planned_exit_resume(apply)
+                self.assertEqual(launches, expected)
+                self.assertEqual(self._full_snapshot(), after[0])
+
+    def test_done_cleanup_keeps_tree_on_late_change_wrong_branch_or_lost_link(self) -> None:
+        import test_supervisor as ts_mod
+
+        def done_fixture(directory):
+            fix = ts_mod.LostLeaseWorkspaceRecoveryTests()
+            fix.setUp()
+            self.addCleanup(fix.doCleanups)
+            _repo, task, state, workspace = fix._started_workspace(directory)
+            fix.config["worker_worktree_cleanup"] = {
+                "enabled": True, "cleanup_inactive_leases": True,
+                "archive_dirty_worktrees": True, "force_remove_archived_dirty": True,
+                "archive_root": str(directory / "disposal-archive"),
+            }
+            fix._seed_status(fix.config, dict(task, status="done"))
+            (workspace / "a.txt").write_text("a\n")
+            (workspace / "b.txt").write_text("b\n")
+            return fix, state, workspace
+
+        def run(name, mutate=None, during_compare=None, after_archive=None):
+            with self.subTest(name), tempfile.TemporaryDirectory(prefix="cleanup-r20-") as d:
+                fix, state, workspace = done_fixture(Path(d))
+                if mutate:
+                    mutate(fix, state, workspace)
+                real_digest = worker_workspace._bounded_file_digest
+                real_compare = worker_workspace._disposal_archive_matches
+                real_archive = worker_workspace._archive_dirty_worktree
+                comparing: list = []
+
+                def digest(path, limit):
+                    if comparing and during_compare and path == workspace / "b.txt":
+                        during_compare(fix, workspace)
+                    return real_digest(path, limit)
+
+                def compare(*args, **kwargs):
+                    comparing.append(1)
+                    return real_compare(*args, **kwargs)
+
+                def archive(*args, **kwargs):
+                    result = real_archive(*args, **kwargs)
+                    if after_archive:
+                        after_archive(args[0])
+                    return result
+
+                with mock.patch.object(worker_workspace, "_bounded_file_digest", digest), \
+                        mock.patch.object(worker_workspace, "_disposal_archive_matches", compare), \
+                        mock.patch.object(worker_workspace, "_archive_dirty_worktree", archive):
+                    worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                removed = state["worker_worktree_cleanup"]["last_run"]["removed"]
+                control = not (mutate or during_compare or after_archive)
+                self.assertEqual(removed, 1 if control else 0)
+                self.assertEqual(workspace.exists(), not control)
+
+        def hold(fix, workspace):
+            handle = (workspace / "a.txt").open("r+b")
+            self.addCleanup(handle.close)
+
+        def lock(fix, workspace):
+            gitdir = Path(fix._git(workspace, "rev-parse", "--absolute-git-dir"))
+            (gitdir / "index.lock").write_bytes(b"x")
+
+        run("control")
+        run("edit earlier file", during_compare=lambda _f, w: (w / "a.txt").write_text("late\n"))
+        run("writer on earlier file", during_compare=hold)
+        run("index lock", during_compare=lock)
+        run("other branch", mutate=lambda f, s, w: f._git(w, "switch", "-qc", "task/OTHER"))
+        run("lease names another branch", mutate=lambda f, s, w: next(
+            iter(s["worker_worktrees"]["leases"].values())).update(branch="task/OTHER"))
+
+        git = self._git
+        run("switched after archive",
+            after_archive=lambda a: git(a, "switch", "-qc", "task/OTHER"))
+        run("detached after archive",
+            after_archive=lambda a: git(a, "switch", "-q", "--detach"))
+
+        for name, force in (("forced", True), ("clean", False)):
+            with self.subTest("late branch switch", tree=name), \
+                    tempfile.TemporaryDirectory(prefix="cleanup-r22-") as d:
+                fix, state, workspace = done_fixture(Path(d))
+                if not force:
+                    (workspace / "a.txt").unlink()
+                    (workspace / "b.txt").unlink()
+                real_check = worker_workspace._check_checkout_clean_state
+                checks: list[int] = []
+
+                def check(path, check_workspace=workspace, **kwargs):
+                    real_check(path, **kwargs)
+                    checks.append(1)
+                    if len(checks) == 2:
+                        fix._git(check_workspace, "switch", "-qc", "task/OTHER")
+
+                with mock.patch.object(worker_workspace, "_check_checkout_clean_state", check):
+                    worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                self.assertEqual(state["worker_worktree_cleanup"]["last_run"]["removed"], 0)
+                self.assertTrue(workspace.exists())
+
+        # After the last slow check of either removal path: a new writer,
+        # lease or git operation must still keep the tree.
+        def add_worker(fix, state, workspace):
+            state.setdefault("workers", {})["run-late"] = {
+                "run_id": "run-late", "status": "running", "workspace_path": str(workspace),
+                "task_id": "TASK-OTHER",
+            }
+
+        def add_lease(fix, state, workspace):
+            state["worker_worktrees"]["leases"]["TASK-OTHER"] = {
+                "task_id": "TASK-OTHER", "path": str(workspace), "status": "active",
+            }
+
+        late = {
+            "running worker": add_worker,
+            "other lease": add_lease,
+            "index lock": lambda f, s, w: lock(f, w),
+            "open writer": lambda f, s, w: hold(f, w),
+        }
+        for force, hooked in ((True, "_disposal_archive_matches"), (False, "_check_checkout_clean_state")):
+            for name, action in late.items():
+                with self.subTest("late", change=name, forced=force), \
+                        tempfile.TemporaryDirectory(prefix="cleanup-r23-") as d:
+                    fix, state, workspace = done_fixture(Path(d))
+                    if not force:
+                        (workspace / "a.txt").unlink()
+                        (workspace / "b.txt").unlink()
+                    target = workspace / "a.txt"
+                    if name == "open writer" and not force:
+                        target = next(p for p in workspace.iterdir() if p.is_file() and p.name != ".git")
+                    real = getattr(worker_workspace, hooked)
+                    calls: list[int] = []
+
+                    def hook(*args, **kwargs):
+                        result = real(*args, **kwargs)
+                        calls.append(1)
+                        if len(calls) == (1 if force else 2):
+                            if name == "open writer":
+                                handle = target.open("r+b")
+                                self.addCleanup(handle.close)
+                            else:
+                                action(fix, state, workspace)
+                        return result
+
+                    with mock.patch.object(worker_workspace, hooked, hook):
+                        worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+                    self.assertTrue(calls)
+                    self.assertEqual(state["worker_worktree_cleanup"]["last_run"]["removed"], 0)
+                    self.assertTrue(workspace.exists())
+
+        with self.subTest("staged patch lost after verification"), \
+                tempfile.TemporaryDirectory(prefix="cleanup-r22-") as d:
+            fix, state, workspace = done_fixture(Path(d))
+            fix._git(workspace, "add", "a.txt")
+            (workspace / "a.txt").write_text("unstaged\n")
+            real_verify = worker_workspace._verify_archive_payloads
+
+            def verify(archive_dir, manifest):
+                result = real_verify(archive_dir, manifest)
+                (archive_dir / "diff-staged.patch").unlink(missing_ok=True)
+                return result
+
+            with mock.patch.object(worker_workspace, "_verify_archive_payloads", verify):
+                worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+            self.assertEqual(state["worker_worktree_cleanup"]["last_run"]["removed"], 0)
+            self.assertEqual(fix._git(workspace, "show", ":a.txt"), "a")
+
+        def with_link(fix, state, workspace):
+            os.symlink("a.txt", workspace / "link")
+
+        with self.subTest("archived link lost"), tempfile.TemporaryDirectory(prefix="cleanup-r20-") as d:
+            fix, state, workspace = done_fixture(Path(d))
+            with_link(fix, state, workspace)
+            real_archive = worker_workspace._archive_dirty_worktree
+
+            def drop_link(*args, **kwargs):
+                result = real_archive(*args, **kwargs)
+                (result / "files" / "link").unlink()
+                return result
+
+            with mock.patch.object(worker_workspace, "_archive_dirty_worktree", drop_link):
+                worker_workspace.cleanup_inactive_worker_worktrees(fix.config, state)
+            self.assertEqual(state["worker_worktree_cleanup"]["last_run"]["removed"], 0)
+            self.assertTrue((workspace / "link").is_symlink())
+
+    def test_currentbase_keeps_ignored_file_and_rechecks_on_retry(self) -> None:
+        def recover(existing=None):
+            return worker_workspace.recover_currentbase_worktree(
+                self.repo, self.worktree, task_id=self.task_id, base_sha=self.current_dev_sha,
+                declared_paths=self.declared_paths, source_branch=self.source_branch,
+                owner=self.owner, task_generation=self.task_generation, lease=self.lease,
+                publish_provenance=self.publish_provenance, existing_provenance=existing,
+            )
+
+        added = self._git(
+            self.repo, "diff", "--name-only", "--diff-filter=A",
+            f"{self.source_branch}...{self.current_dev_sha}",
+        ).splitlines()
+        self.assertTrue(added)
+        local = self.worktree / added[0]
+        exclude = Path(self._git(self.worktree, "rev-parse", "--git-path", "info/exclude"))
+        exclude = exclude if exclude.is_absolute() else self.worktree / exclude
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        original = exclude.read_bytes() if exclude.exists() else b""
+        exclude.write_bytes(original + f"\n{added[0]}\n".encode())
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_text("local draft\n")
+        ok, status, _ = recover()
+        self.assertFalse(ok, status)
+        self.assertEqual(local.read_text(), "local draft\n")
+        local.unlink()
+        exclude.write_bytes(original)
+
+        ok, status, prov = recover()
+        self.assertTrue(ok, status)
+        self.assertEqual(recover(prov)[:2], (True, "already_recovered"))
+        with (self.worktree / "scoped_service.py").open("r+b"):
+            self.assertFalse(recover(prov)[0])
+        (self.worktree / "outside.txt").write_text("late\n")
+        self.assertFalse(recover(prov)[0])
+
+    def test_currentbase_lease_must_bind_this_idle_checkout(self) -> None:
+        def recover(lease, existing=None, **overrides):
+            return worker_workspace.recover_currentbase_worktree(
+                self.repo, self.worktree, **{
+                    "task_id": self.task_id, "base_sha": self.current_dev_sha,
+                    "declared_paths": self.declared_paths, "source_branch": self.source_branch,
+                    "owner": self.owner, "task_generation": self.task_generation,
+                    "lease": lease, "publish_provenance": self.publish_provenance,
+                    "existing_provenance": existing, **overrides,
+                },
+            )
+
+        bad = {
+            "branch": {"branch": "task/OTHER"},
+            "path": {"path": str(self.root / "elsewhere")},
+            "owner conflicts": {"owner": "Codex", "agent": self.owner},
+            "active": {"active": True, "lease_owner": "run-9"},
+            "nested owner": {"metadata": {"owner": "Codex"}},
+        }
+        for name, fields in bad.items():
+            with self.subTest("initial", case=name):
+                self.assertFalse(recover({**self.lease, **fields})[0])
+        with self.subTest("changed during publication"):
+            lease = dict(self.lease)
+            ok, status, _ = recover(
+                lease, publish_provenance=lambda _p: lease.update(branch="task/OTHER") or True,
+            )
+            self.assertFalse(ok, status)
+        with self.subTest("another task's branch"):
+            self._git(self.worktree, "switch", "-qc", "task/OTHER")
+            self.assertFalse(recover(self.lease, source_branch="task/OTHER")[0])
+            self._git(self.worktree, "switch", "-q", self.source_branch)
+        self.assertFalse(self._git(self.repo, "for-each-ref", "refs/heads/*-v2"))
+
+        good = {**self.lease, "branch": self.source_branch, "path": str(self.worktree)}
+        ok, status, prov = recover(good)
+        self.assertTrue(ok, status)
+        self.assertEqual(recover(good, prov)[:2], (True, "already_recovered"))
+        for name, fields in bad.items():
+            with self.subTest("retry", case=name):
+                self.assertFalse(recover({**good, **fields}, prov)[0])
+
+    def test_recover_currentbase_refuses_open_writer_git_op_hidden_edit_and_callback_dirt(self) -> None:
+        target = self.worktree / "scoped_service.py"
+
+        with self.subTest("open_writer"):
+            published = []
+            with subprocess.Popen(
+                [sys.executable, "-c", "import sys; f=open(sys.argv[1],'r+b'); print('r',flush=True); sys.stdin.read()", str(target)],
+                cwd=str(self.root), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            ) as holder:
+                try:
+                    self.assertEqual(holder.stdout.readline().strip(), "r")
+                    ok, status, _ = worker_workspace.recover_currentbase_worktree(
+                        self.repo, self.worktree, task_id=self.task_id, base_sha=self.current_dev_sha,
+                        declared_paths=self.declared_paths, source_branch=self.source_branch,
+                        owner=self.owner, task_generation=self.task_generation, lease=self.lease,
+                        publish_provenance=lambda prov: (published.append(prov) or True),
+                    )
+                finally:
+                    holder.communicate(timeout=5)
+            self.assertFalse(ok)
+            self.assertEqual(published, [])
+            self.assertEqual(self._git(self.worktree, "symbolic-ref", "--short", "HEAD"), self.source_branch)
+
+        with self.subTest("merge_head"):
+            published = []
+            merge_head = self._gitdir() / "MERGE_HEAD"
+            merge_head.write_text(self.current_dev_sha + "\n", encoding="utf-8")
+            try:
+                ok, status, _ = worker_workspace.recover_currentbase_worktree(
+                    self.repo, self.worktree, task_id=self.task_id, base_sha=self.current_dev_sha,
+                    declared_paths=self.declared_paths, source_branch=self.source_branch,
+                    owner=self.owner, task_generation=self.task_generation, lease=self.lease,
+                    publish_provenance=lambda prov: (published.append(prov) or True),
+                )
+            finally:
+                merge_head.unlink()
+            self.assertFalse(ok)
+            self.assertEqual(published, [])
+            self.assertEqual(self._git(self.worktree, "symbolic-ref", "--short", "HEAD"), self.source_branch)
+
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(hidden=flag):
+                published = []
+                orig = target.read_bytes()
+                self._git(self.worktree, "update-index", f"--{flag}", "scoped_service.py")
+                target.write_bytes(orig + b"# hidden\n")
+                try:
+                    ok, status, _ = worker_workspace.recover_currentbase_worktree(
+                        self.repo, self.worktree, task_id=self.task_id, base_sha=self.current_dev_sha,
+                        declared_paths=self.declared_paths, source_branch=self.source_branch,
+                        owner=self.owner, task_generation=self.task_generation, lease=self.lease,
+                        publish_provenance=lambda prov: (published.append(prov) or True),
+                    )
+                finally:
+                    self._git(self.worktree, "update-index", f"--no-{flag}", "scoped_service.py")
+                    target.write_bytes(orig)
+                self.assertFalse(ok)
+                self.assertEqual(published, [])
+                self.assertEqual(self._git(self.worktree, "symbolic-ref", "--short", "HEAD"), self.source_branch)
+
+        with self.subTest("callback_adds_outside_txt"):
+            outside = self.worktree / "outside.txt"
+            ok, status, _ = worker_workspace.recover_currentbase_worktree(
+                self.repo, self.worktree, task_id=self.task_id, base_sha=self.current_dev_sha,
+                declared_paths=self.declared_paths, source_branch=self.source_branch,
+                owner=self.owner, task_generation=self.task_generation, lease=self.lease,
+                publish_provenance=lambda _prov: (outside.write_text("late\n", encoding="utf-8") and False) or True,
+            )
+            self.assertFalse(ok)
+            self.assertEqual(self._git(self.worktree, "symbolic-ref", "--short", "HEAD"), self.source_branch)
+            self.assertFalse(self._git(self.repo, "for-each-ref", f"refs/heads/{self.source_branch}-v2"))
+            outside.unlink()
+
+        with self.subTest("positive_control"):
+            ok, status, _ = worker_workspace.recover_currentbase_worktree(
+                self.repo, self.worktree, task_id=self.task_id, base_sha=self.current_dev_sha,
+                declared_paths=self.declared_paths, source_branch=self.source_branch,
+                owner=self.owner, task_generation=self.task_generation, lease=self.lease,
+                publish_provenance=self.publish_provenance,
+            )
+            self.assertTrue(ok, status)
+            self.assertEqual(self._git(self.worktree, "symbolic-ref", "--short", "HEAD"), f"{self.source_branch}-v2")
+
+class MergedTaskBranchTests(unittest.TestCase):
+    def test_checked_out_branches_are_listed_by_plain_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+
+            def git(*args: str, cwd: Path = repo) -> None:
+                subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, check=True)
+
+            git("init", "-q", "-b", "dev")
+            git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                "commit", "-qm", "base", "--allow-empty")
+            git("branch", "task/PLAIN")
+            git("worktree", "add", "-qb", "task/LINKED", str(Path(tmp) / "linked"))
+            git("worktree", "add", "-qb", "task/AHEAD", str(Path(tmp) / "ahead"))
+            git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                "commit", "-qm", "ahead", "--allow-empty", cwd=Path(tmp) / "ahead")
+            git("switch", "-qc", "task/CURRENT")
+            self.assertEqual(
+                worker_workspace._merged_task_branches(repo, "dev"),
+                {"task/PLAIN", "task/LINKED", "task/CURRENT"},
+            )
 
 
 class OwnerWipResumeAutostashTests(unittest.TestCase):

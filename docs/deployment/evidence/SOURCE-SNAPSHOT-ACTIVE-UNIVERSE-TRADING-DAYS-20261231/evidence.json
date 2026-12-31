@@ -1,0 +1,99 @@
+{
+  "task_id": "SOURCE-SNAPSHOT-ACTIVE-UNIVERSE-TRADING-DAYS-20261231",
+  "kind": "functional_only_no_hosted_access",
+  "summary": "Replace weekday-based membership expiry counting in SnapshotUniverse with governed local TWSE trading-day counting and deduplicate archive_universe transitions by member_key.",
+  "origin_references": {
+    "archived_pr": "#7462",
+    "hosted_acceptance_task": "MARKET-DATA-ONE-WRITE-HOSTED-ACCEPTANCE-20261117",
+    "hosted_acceptance_item": "AC5 (2026-12-31 04:52 UTC residual)",
+    "original_receipt": "598e694588c1",
+    "repro_base_commit": "846e94fed7",
+    "repro_receipt": "27f6596f8f47"
+  },
+  "root_cause": {
+    "expiry_counting": "services/source_ingestion/snapshot_universe.py:74-82,529 counted weekdays_between(last_requested_date, today) instead of governed Taiwan trading days, treating the 2026-12-25 TWSE holiday (行憲紀念日) as a trading day and prematurely evicting dynamic members on Taipei 2026-12-28 (only 9 trading days closed).",
+    "alias_transition_dedup": "services/source_ingestion/snapshot_universe.py:538 deduplicated archive_universe transitions with exact string symbols (seen = {t.symbol for t in transitions}), emitting two transitions when an expired member had been requested via an alias such as 3008.TW while stored as 3008.TWSE. Fixed to deduplicate by member_key(...)."
+  },
+  "calendar_primitive_decision": {
+    "candidates_checked": [
+      "services.source_ingestion.intraday_backfill.governed_trading_days (imports services.execution.lean_runtime.instrument_candidates.is_trading_day, which drags in services.execution, services.capital, services.governance, and services.runtime_manager)",
+      "services.execution.lean_runtime.instrument_candidates.is_trading_day (cross-layer import on services.execution.*)",
+      "services.source_ingestion.connectors.taiwan_official.governed_taiwan_calendar_evidence (same-layer canonical local TWSE calendar already loaded by services.source_ingestion, zero cross-layer imports, zero network calls)"
+    ],
+    "chosen": "services.source_ingestion.connectors.taiwan_official.governed_taiwan_calendar_evidence via _is_governed_trading_day and trading_days_between in services/source_ingestion/snapshot_universe.py",
+    "new_calendar_created": false,
+    "cross_layer_execution_import": false,
+    "parity_check": "0 mismatches against services.execution.lean_runtime.instrument_candidates.is_trading_day across 2025-12-01..2028-01-31 (and verified 2026-01-01..2027-12-31 with socket.create_connection blocked)"
+  },
+  "changes": {
+    "services/source_ingestion/snapshot_universe.py": [
+      "Import Sequence and governed_taiwan_calendar_evidence from .connectors.taiwan_official.",
+      "Replace weekdays_between with _is_governed_trading_day and trading_days_between using the local governed TWSE calendar (excluding weekends, holidays mapping entries, and weekdays absent from trading_days when present).",
+      "In SnapshotUniverse.sweep, use trading_days_between with a sweep-local elapsed_by_date dict (no persistent or global cache) and retain > self.window, MEMBERSHIP_TRADING_DAYS=10, and Taipei UTC+8 dates.",
+      "Deduplicate archive_universe transitions by member_key(t.symbol) / member_key(sym) so alias requests emit exactly one transition."
+    ],
+    "services/source_ingestion/tests/test_snapshot_universe.py": [
+      "Add test_governed_holiday_not_counted_as_trading_day_across_restart_and_sweep.",
+      "Add test_normal_week_tenth_and_eleventh_trading_day_boundaries_and_alias_single_transition.",
+      "Add test_trading_days_between_uses_governed_calendar_and_handles_boundaries."
+    ]
+  },
+  "reproduction_before_fix": {
+    "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_snapshot_universe.py -k \"governed_holiday or alias_single_transition\"",
+    "exit_code": 1,
+    "summary": "2 failed, 13 deselected, 1 warning in 6.60s",
+    "failures": [
+      "test_governed_holiday_not_counted_as_trading_day_across_restart_and_sweep: assert (1 == 0) at init_res['withdrawn'] == 0 (3008.TWSE prematurely evicted on Taipei 2026-12-28 00:03:03+08:00 despite 2026-12-25 holiday)",
+      "test_normal_week_tenth_and_eleventh_trading_day_boundaries_and_alias_single_transition: assert (1 == 1 and 2 == 1) at res['transitions'] == 1 (duplicate archive_universe transition for alias 3008.TW vs stored 3008.TWSE)"
+    ]
+  },
+  "acceptance_proof": {
+    "1_holiday_restart_sweep_and_boundaries": [
+      "test_governed_holiday_not_counted_as_trading_day_across_restart_and_sweep: last request Taipei 2026-12-11, 2026-12-25 holiday excluded, restart initialize() and sweep() at Taipei 2026-12-28 00:03:03+08:00 (UTC 2026-12-27) both withdraw 0 and keep 3008.TWSE; sweep() at Taipei 2026-12-29 00:03:03+08:00 (11th trading day, > 10) withdraws 1 with metadata.last_requested_date=2026-12-11.",
+      "test_normal_week_tenth_and_eleventh_trading_day_boundaries_and_alias_single_transition: holiday-free 2026-11-16 -> 2026-11-30 (10th trading day) retains member; 2026-12-01 (11th trading day) withdraws member.",
+      "test_trading_days_between_uses_governed_calendar_and_handles_boundaries: verifies same/reversed dates, 12/24 (9), 12/25 (9), 12/28 (10), 12/29 (11), holiday-free 11/16..11/30 (10) and 11/16..12/01 (11), 2026-10-23 typhoon + 10/26 holiday (1), and 2026-12-31..2027-01-04 year boundary (1)."
+    ],
+    "2_single_transition_reseed_statics_and_failsafe": [
+      "test_governed_holiday_not_counted_as_trading_day_across_restart_and_sweep and test_normal_week_tenth_and_eleventh_trading_day_boundaries_and_alias_single_transition verify exactly 1 archive_universe transition (even with 3008.TW alias vs 3008.TWSE), repeated sweep()/initialize() record 0 additional transitions (transitions_total stays 1), and post-compaction re-request rebuilds the exact same snapshot_id.",
+      "Existing tests preserved unchanged: test_governed_and_env_symbols_are_always_members and test_missing_or_unreadable_state_never_drops_snapshots_and_reports_reason."
+    ],
+    "3_scope_runtime_budget_and_import_path": [
+      "Diff restricted strictly to services/source_ingestion/snapshot_universe.py, services/source_ingestion/tests/test_snapshot_universe.py, and this evidence manifest.",
+      "MEMBERSHIP_TRADING_DAYS=10, > self.window, Taipei UTC+8 date, _SWEEP_INTERVAL_SECONDS=3600, MAX_TRANSITIONS_KEPT=500, STATE_SCHEMA_VERSION, daily partitions, and schedule remain unchanged.",
+      "Offline import-path check from $TMPDIR with no PYTHONPATH and socket.create_connection blocked confirmed services.source_ingestion.snapshot_universe imports without services.execution.*, services.source_ingestion.main exposes app, and parity against instrument_candidates.is_trading_day across 2026-01-01..2027-12-31 has 0 mismatches."
+    ]
+  },
+  "validation": {
+    "pytest_command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_snapshot_universe.py services/source_ingestion/tests/test_snapshot_sweep_off_request_path.py services/source_ingestion/tests/test_hourly_sweep_process_stall.py services/source_ingestion/tests/test_ready_covers_snapshot_lookup.py services/source_ingestion/tests/test_snapshot_min_closes_window.py",
+    "pytest_result": "36 passed, 1 warning in 173.44s (0:02:53)",
+    "pytest_exit_code": 0,
+    "final_bytes_snapshot_universe_run": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_snapshot_universe.py",
+      "result": "15 passed, 1 warning in 32.35s",
+      "exit_code": 0
+    },
+    "offline_import_and_parity": {
+      "command": "(cd \"$TMPDIR\" && \"$PWD/.venv-pantheon/bin/python3\" -c '<socket blocked; import snapshot_universe; assert no services.execution; import main.app; compare 2026-01-01..2027-12-31 against instrument_candidates.is_trading_day>')",
+      "exit_code": 0,
+      "output": "OK: import_path, offline, no_cross_layer, parity_2026_2027=0_mismatches"
+    }
+  },
+  "runtime_budget": {
+    "manifest_sync_required": false,
+    "new_or_changed_recurring_jobs": false,
+    "new_or_changed_emitters": false,
+    "new_or_changed_persistent_writers": false,
+    "new_data_sources_or_config": false,
+    "unchanged_limits": {
+      "MEMBERSHIP_TRADING_DAYS": 10,
+      "_SWEEP_INTERVAL_SECONDS": 3600,
+      "MAX_TRANSITIONS_KEPT": 500,
+      "STATE_SCHEMA_VERSION": "source_ingest_snapshot_universe.v1"
+    }
+  },
+  "residuals": [
+    "No VM, SSH, deploy, external data query, live write, or active-list adjustment was performed; this task is source-only.",
+    "Hosted deployment and MARKET-DATA-ONE-WRITE-HOSTED-ACCEPTANCE-20261117 AC5 live verification remain with the market owner.",
+    "Unrelated existing helper services/source_ingestion/candidate_pool_market_feed.py:1038 (_weekdays_between) was not modified because it is outside this task's scoped files and purpose."
+  ]
+}

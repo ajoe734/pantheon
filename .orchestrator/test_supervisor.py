@@ -11662,14 +11662,14 @@ class LostLeaseWorkspaceRecoveryTests(unittest.TestCase):
             draft.write_bytes(b"untracked WIP\n")
             task, receipt_id, event_id = self._fence_and_reassign(state)
             request = self._replacement_request(task, receipt_id, event_id)
-            real_unlink = Path.unlink
+            real_rename = os.rename
 
-            def interrupt_cleanup(path, *args, **kwargs):
-                if path == draft:
+            def interrupt_cleanup(source, target, *args, **kwargs):
+                if Path(source) == draft:
                     raise PermissionError("interrupted after canonical publication and tracked restore")
-                return real_unlink(path, *args, **kwargs)
+                return real_rename(source, target, *args, **kwargs)
 
-            with mock.patch.object(Path, "unlink", new=interrupt_cleanup):
+            with mock.patch.object(worker_workspace.os, "rename", interrupt_cleanup):
                 ok, error = self._prepare_replacement(state, request, event_id)
             self.assertFalse(ok, error)
             canonical = supervisor.load_status(self.config)
@@ -20737,7 +20737,7 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
             task_state_dir.mkdir(parents=True)
             task_state_event_log = task_state_dir / "task-state-events.jsonl"
 
-            for d in (central, cmd_root, worktree):
+            for d in (central, cmd_root):
                 d.mkdir(parents=True, exist_ok=True)
                 subprocess.run(["git", "init", "-q", "-b", "dev"], cwd=d, check=True)
                 subprocess.run(["git", "config", "user.name", "Tooling Admin"], cwd=d, check=True)
@@ -20748,6 +20748,12 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
                 subprocess.run(["git", "add", "."], cwd=d, check=True)
                 subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=d, check=True)
                 subprocess.run(["git", "update-ref", "refs/remotes/origin/dev", "HEAD"], cwd=d, check=True)
+
+            # The leased checkout must be registered to the delivery repository.
+            subprocess.run(
+                ["git", "worktree", "add", "-q", "-b", "task/TASK-QUEUE-001", str(worktree)],
+                cwd=central, check=True,
+            )
 
             cmd_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=cmd_root, text=True).strip()
 
@@ -20837,9 +20843,6 @@ class RealProcessReviewHandoffRecoveryFlowTests(unittest.TestCase):
             )
             fake_worker.write_text(fake_worker_source)
             fake_worker.chmod(0o755)
-
-            subprocess.run(["git", "branch", "task/TASK-QUEUE-001"], cwd=worktree, check=True)
-            subprocess.run(["git", "checkout", "task/TASK-QUEUE-001"], cwd=worktree, check=True)
 
             initial_task = {
                 "id": "TASK-QUEUE-001",
