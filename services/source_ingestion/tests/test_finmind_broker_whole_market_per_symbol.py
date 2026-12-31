@@ -1150,3 +1150,81 @@ def test_r25_whole_day_route_counts_only_requests_that_left(tmp_path, sent, coun
     receipt = fbb.run_whole_market_session(market_data_root=tmp_path, trade_date=DAY, fetcher=Refusing(),
         expected_symbols={"1101"}, storage_objects_enabled=True, now=lambda: NOW)
     assert receipt["requests_made"] == counted, receipt
+
+
+# --- TW-BROKER-PER-SYMBOL-REJECTED-AS-EMPTY-20261231: a refused answer is not an empty publication ---
+
+def _row(symbol, **changes):
+    return {"stock_id": symbol, "date": DAY, "securities_trader": "甲", "buy": 1000, "sell": 0, **changes}
+
+
+def _two_sided(symbol):
+    return [_row(symbol), _row(symbol, securities_trader="乙", buy=0, sell=1000)]
+
+
+class ShapedFetcher(Fetcher):
+    """Answers the symbols in ``shapes`` with the given body; the others get a valid two-sided report."""
+
+    def __init__(self, shapes):
+        super().__init__()
+        self.shapes = shapes
+
+    def fetch_broker_report(self, symbol, day):
+        payload, meta = super().fetch_broker_report(symbol, day)
+        if symbol in self.shapes:
+            payload = self.shapes[symbol](symbol)
+        return payload, meta
+
+
+REFUSED_SHAPES = {
+    "no_container": ("unreadable", lambda s: {"status": 200}),
+    "extra_field": ("unreadable", lambda s: {"status": 200, "extra": 1, "data": _two_sided(s)}),
+    "error_field": ("unreadable", lambda s: {"status": 200, "error": "x", "data": []}),
+    "error_status": ("unreadable", lambda s: {"status": 500, "data": []}),
+    "two_containers": ("unreadable", lambda s: {"data": _two_sided(s), "results": _two_sided(s)}),
+    "wrong_date": ("identity_rejected", lambda s: {"data": [_row(s, date="2026-11-27")]}),
+    "wrong_symbol": ("identity_rejected", lambda s: {"data": _two_sided("9999")}),
+    "no_symbol": ("identity_rejected", lambda s: {"data": [{k: v for k, v in _row(s).items() if k != "stock_id"}]}),
+    "empty_for_other_date": ("identity_rejected", lambda s: {"date": "2026-11-27", "data": []}),
+    "partly_invalid": ("identity_rejected", lambda s: {"data": [*_two_sided(s), _row(s, date="2026-11-27")]}),
+    "no_broker_name": ("unranked", lambda s: {"data": [_row(s, securities_trader="")]}),
+    "no_net_side": ("unranked", lambda s: {"data": [_row(s, sell=1000)]}),
+}
+
+
+def _cursor(root):
+    return json.loads(fbb._cursor_path(root, DAY).read_text())
+
+
+@pytest.mark.parametrize("case", REFUSED_SHAPES)
+def test_refused_answer_stays_pending_without_an_empty_observation(tmp_path, case):
+    kind, shape = REFUSED_SHAPES[case]
+    symbols = {"1101", "1102", "2330"}
+    result = run(tmp_path, ShapedFetcher({"1101": shape}), symbols)
+    assert result["response_outcomes"] == {
+        "stored": 2, "empty": 0, "unreadable": 0, "identity_rejected": 0, "unranked": 0, kind: 1}
+    assert result["status"] == "partial" and result["stopped_reason"] == "window_exhausted"
+    assert result["symbols_done"] == 2 and result["symbols_pending"] == 1
+    assert result["last_empty_at"] is None
+    cursor = _cursor(tmp_path)
+    assert cursor["attempted_symbols"] == ["1102", "2330"] and not cursor["complete"]
+    assert not cursor.get("last_empty_unix_by_symbol")
+    # A restart asks only for the refused symbol; the stored peers are neither refetched nor duplicated.
+    again = Fetcher()
+    result = run(tmp_path, again, symbols)
+    assert again.calls == [("1101", DAY)] and result["status"] == "complete"
+    assert result["rows_by_side"] == {"buy": 3, "sell": 3} and result["partition_row_count"] == 6
+    assert result["response_outcomes"]["stored"] == 1
+
+
+def test_refused_retry_keeps_the_earlier_legitimate_empty_observation(tmp_path):
+    symbols = {"1101", "2330"}
+    first = run(tmp_path, Fetcher(empty={"1101"}), symbols)
+    assert first["response_outcomes"]["empty"] == 1 and first["last_empty_at"] == NOW.isoformat()
+    observed = _cursor(tmp_path)["last_empty_unix_by_symbol"]
+    clock = Clock()
+    clock.elapsed = 3600
+    result = run(tmp_path, ShapedFetcher({"1101": REFUSED_SHAPES["extra_field"][1]}), symbols, clock)
+    assert result["response_outcomes"]["unreadable"] == 1 and result["response_outcomes"]["empty"] == 0
+    assert result["last_empty_at"] == NOW.isoformat()
+    assert _cursor(tmp_path)["last_empty_unix_by_symbol"] == observed

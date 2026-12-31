@@ -1466,6 +1466,9 @@ def run_whole_market_session(
     skipped: list[str] = []
     receipt.update(transient_failures=0, transient_skipped=0,
                    transient_stop_bound=WHOLE_MARKET_MAX_CONSECUTIVE_TRANSIENT)
+    # This window's answered requests, one fixed kind each; no payload or symbol is kept.
+    outcomes = dict.fromkeys(("stored", "empty", "unreadable", "identity_rejected", "unranked"), 0)
+    receipt["response_outcomes"] = outcomes
 
     def symbol_queue() -> Iterable[tuple[str, bool]]:
         for item in order:
@@ -1516,23 +1519,32 @@ def run_whole_market_session(
             data_rows = broker_payload_rows(payload)  # None: unreadable, so the symbol stays pending
             # Judged before the envelope is dropped; a conflicting one leaves the symbol pending.
             conflicting = broker_envelope_conflicts(payload, symbol=symbol, trade_date=trade_date)
+            empty = data_rows == () and not conflicting
             rows = ()
-            if data_rows and not conflicting and all(
+            if data_rows is None:
+                outcome = "unreadable"
+            elif conflicting or not all(
                 validate_broker_row_identity(r, expected_symbol=symbol, expected_trade_date=trade_date) is not None
                 for r in data_rows
             ):
+                outcome = "identity_rejected"
+            elif empty:
+                outcome = "empty"
+            else:
                 rows = report.top_rows_from_payload(
                     data_rows, symbol=symbol, trade_date=trade_date, available_time=stamp.isoformat()
                 )
+                outcome = "stored" if rows else "unranked"  # unranked: no broker name or no net side
+            outcomes[outcome] += 1
             batch.extend(report.compact_keyed_records(rows, run_id=run_id))
-            if (data_rows == () and not conflicting) or rows:
+            if empty or rows:
                 attempted.add(symbol)
             if not is_retry:
                 cursor["after_symbol"] = symbol
             if rows:
                 cursor["first_observed_at"] = cursor.get("first_observed_at") or stamp.isoformat()
                 cursor.setdefault("first_observed_unix_by_symbol", {}).setdefault(symbol, int(stamp.timestamp()))
-            else:
+            elif empty:  # a refused answer proves nothing about publication; earlier observations stay
                 cursor["last_empty_at"] = stamp.isoformat()
                 cursor.setdefault("last_empty_unix_by_symbol", {})[symbol] = int(stamp.timestamp())
             batch_symbols += 1
