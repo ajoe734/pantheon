@@ -112,13 +112,32 @@
   },
   {
    "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
-   "result": "run on the delivery commit; CI repeats it on the PR head"
+   "result": "at 7b0998464f: production +0/-0, test +0/-0, docs/evidence +202/-4",
+   "exit": 0
   }
  ],
  "residual_findings": [
   {
    "id": "RESIDUAL-FLOW-RETENTION-MODE-STALE",
    "summary": "The keyed/tw_institutional_flow scoped budget still says docker-compose.yml sets dry_run, but it sets enforce. It is outside the four obligations and was left unchanged."
+  },
+  {
+   "id": "RESIDUAL-PROCESS-SCAN-EMPTY-CMDLINE-RACE",
+   "summary": "The denied-cwd subtest can fail intermittently in CI for the inferred reason in ci_return. The fix belongs in .orchestrator/rewrite (test or scanner) and was left unchanged."
   }
- ]
+ ],
+ "ci_return": {
+  "pr": 9628,
+  "head_sha": "7b0998464f83025616f944ab9cff46d486175958",
+  "run_id": 53004965417,
+  "job_id": 164120845271,
+  "failure": "Test sweep (shard 2): one subtest, test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities [extra capability] in .orchestrator/rewrite/test_worker_workspace.py, raised checkout_process_view_unknown; that file reported 1 failed, 266 passed and the shard 323 passed, 1 failed.",
+  "assessment": "Not caused by this change, which touches only the manifest and this file. Inferred cause: /proc/<pid>/cmdline of a just-started child can read empty, and _scan_process_users treats an empty argv[0] name as unprovable. A local probe read an empty cmdline right after Popen in 391 of 3000 spawns. The CI log does not show the child's cmdline.",
+  "action": "No code or test change (outside this task's artifacts). New head pushed so CI runs again.",
+  "local_recheck": [
+   "pytest -k denied_cwd_is_hidden .orchestrator/rewrite/test_worker_workspace.py: 1 passed, 5 subtests passed",
+   "the four storage test files listed under verification: 169 passed, 3 skipped",
+   "scripts/check_storage_manifest.py: exit 0"
+  ]
+ }
 }
