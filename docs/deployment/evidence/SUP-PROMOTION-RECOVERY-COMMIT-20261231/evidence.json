@@ -1,17 +1,19 @@
 {
   "task_id": "SUP-PROMOTION-RECOVERY-COMMIT-20261231",
   "owner": "Antigravity",
-  "reviewer": "Codex",
+  "reviewer": "Claude2",
   "phase": "RC4 WP4.3",
   "delivery_state": "in_review_candidate",
-  "base_sha": "c95f667a986e521dd3a2f01dcd86b2c8afa2e886",
+  "base_sha": "9b54035a14ed2bf08cc21a24f921c839ec0ff613",
   "code_commit_sha": "fafac7e614634a8747892642eb1ba3ca8eeeca59",
   "round_3_fix_commit_sha": "04c522400e54394a4ce25bce2356bfada515aad0",
   "round_4_fix_commit_sha": "4b50d3cbe2eee43a53cf818fe5334edd15a97595",
-  "previous_reviewed_head_sha": "fe269c91ae014607ae3c253eec2accd4e99435be",
+  "previous_reviewed_head_sha": "b855e4046d4a64ce6917eaffad5be27e689b2272",
   "blob_shas": {
     ".orchestrator/supervisor.py": "5014a76fe7e9085cb0eb7cf7e3b9e4d8d6ccddf2",
-    ".orchestrator/test_supervisor_recovery_process_e2e.py": "1fb767bf763aa9bd45c0ce1c403b068b89068c93"
+    ".orchestrator/test_supervisor_recovery_process_e2e.py": "1fb767bf763aa9bd45c0ce1c403b068b89068c93",
+    "scripts/test_ai_status.py": "d8c87941d0103974b914f1abcc76b01140fe62a9",
+    ".orchestrator/rewrite/test_worker_workspace.py": "3af3d6067669a0b5f9427af1dba0aee959341dd2"
   },
   "related_work_packages": [
     "RC4 WP4.3 promotion drain / worker recovery",
@@ -175,6 +177,24 @@
         "existing_contract": "runtime_state.py V2 cache schema contract plus legitimate direct launch and preserved-reservation adoption binding the single live worker and recovery receipt.",
         "defensive_in_memory_cases": "supervisor.py defensive malformed worker_worktrees guards exercised via supervisor.load_runtime_state mock injection and caller-side snap_bad without assuming formal storage accepts invalid data or modifying production code."
       }
+    },
+    "round_11_dev_sync_and_lease_test_consistency": {
+      "ci_run_id": 52936145308,
+      "previous_reviewed_head_sha": "b855e4046d4a64ce6917eaffad5be27e689b2272",
+      "synced_origin_dev_sha": "9b54035a14ed2bf08cc21a24f921c839ec0ff613",
+      "dev_sync_merge_commit_sha": "7f132cd38c1f2da3baf77b1e9d4f218f70bf3860",
+      "includes_merged_prs": [
+        "PR #9602 (SUP-STALE-ZERO-INDEX-LOCK-RECOVERY-20261230)",
+        "PR #9603 (SUP-ENGINEERING-RESUME-CONTRACT-20261230)"
+      ],
+      "supervisor_py_modified": false,
+      "supervisor_py_blob_sha": "5014a76fe7e9085cb0eb7cf7e3b9e4d8d6ccddf2",
+      "runtime_state_py_modified_by_this_pr": false,
+      "root_cause": ".orchestrator/supervisor.py:process_queue intentionally calls _direct_launch_runtime_conflict_reason(..., pre_workspace=True) -> _direct_launch_workspace_lease_check_and_extract(..., pre_workspace=True) whenever _RUNTIME_PHASE_RESERVATION is unset and paths.state_file is set, comparing caller in-memory worker_worktrees.leases against committed on-disk load_runtime_state(config). Both scripts/test_ai_status.py (6 subtests in Smoke acceptance) and .orchestrator/rewrite/test_worker_workspace.py (133 subtests in Test sweep shard 2) mutated or built leases in memory without persisting to paths.state_file before direct process_queue calls.",
+      "fixes": {
+        "scripts/test_ai_status.py": "Persisted runtime state via self.runtime_module.save_runtime_state(self.config, self.runtime) after process_queue in EngineeringResumeWorktreeTests._dispatch() (line 622) and on entering and exiting mock.patch.dict in _check_ownership_conflict() (lines 867, 882).",
+        ".orchestrator/rewrite/test_worker_workspace.py": "Added RecoveryCurrentbaseDeliveryTests._save_runtime_state helper (V2 save_runtime_state without catching RuntimeStateSchemaError or mocking load_runtime_state), persisted after reserve_dispatch_plan and before every direct process_queue call in _real_flow_fixture tests, and added explicit per-subtest sync_after_corrupt=False (for orphan-worker / non-object-intent defensive subtests that do not mutate leases) and sync_after_corrupt='leases_only' (only for lease_active_run_id_busy_worker_child_pid, keeping disk V2-schema-valid while syncing mutated worker_worktrees.leases)."
+      }
     }
   },
   "verification": {
@@ -189,7 +209,11 @@
       "round_7_p1_reproduction": "16 failed, 2 passed, 22 deselected, 3 subtests passed in 11.90s (BEFORE_PIDS= AFTER_PIDS=, PYTEST_RC=1): all 4 crash-after-receipt modes (AssertionError: None != workspace_lease record), both intent_only locked=False/True subtests (AssertionError: 'workspace_lease' not found in launch_intent), prior_lease_present_update_preserves_unrelated_writer (KeyError: 'workspace_lease'), all 6 same-key/path/branch conflict subtests + intent_only conflict + prior_lease_deleted_after_crash (AssertionError: True is not false on _recover_runtime_phase_reservation), and contradictory_workspace_lease_and_corrupted_committed_worktrees (KeyError: 'workspace_lease'). Control and legacy non-fabrication subtests passed.",
       "round_8_p1_reproduction": "16 failed, 2 passed, 24 deselected, 2 subtests passed in 10.35s (PYTEST_RC=1): all 6 P1-1 subtests (valid_receipt_only_restart, valid_receipt_only_locked_promotion, invalid_receipt_only_retained_blocks_redispatch locked=False/True worker_none/task_id_mismatch) and all 10 P1-2 subtests (restart & locked_promotion across worker_snapshot_meta_generation_mismatch, launch_intent_generation_mismatch, launch_intent_recovery_receipt_mismatch, explicit_none_worker_receipt_with_foreign_started_queue, cleared_all_reservation_receipts_with_foreign_started_queue) failed pre-fix; only the 2 legacy_no_launch_token_cleared control subtests passed.",
       "round_9_p1_reproduction": "13 failed, 3 passed, 26 deselected, 5 subtests passed in 9.67s (PRE_FIX_RC=1, BEFORE_PIDS=[] AFTER_PIDS=[]): all 11 P1 negative subtests failed pre-fix (P1-1 empty_intent_metadata_receipt, removed_intent_and_metadata_receipt, removed_all_queue_and_intent_receipts; P1-2 restart/locked_promotion mutated_run_id_stale_process_generation, mutated_worker_agent_id, concurrent_active_same_task_receipt_other_event; P1-3 worker_snapshot_meta_generation_mismatch, worker_agent_id_mismatch). conflicting_intent_metadata_receipt passed pre-fix due to setdefault keeping rcpt-OTHER. 2 failures were positive_terminal_completed_worker_without_process_fields asserting worker retained in rt_after['workers'] despite runtime_state.py:338-340 pruning settled completed workers (test adjusted to check queue status/run_id and canonical receipt).",
-      "round_10_pr_9605_combo": "Isolated $TMPDIR combination copy (PR #9594 fe269c91ae01 + PR #9605 28b8ab64e418, local .venv-pantheon provisioned inside $COMBO_DIR): 2 failed, 2 passed, 22 deselected, 10 subtests passed in 5.21s (PREFIX_COMBO_RC=1). Both malformed_committed_worker_worktrees_rejected_before_spawn (.orchestrator/test_supervisor_recovery_process_e2e.py:5309) and contradictory_workspace_lease_and_corrupted_committed_worktrees (:6999) raised runtime_state.RuntimeStateSchemaError: runtime cache worker_worktrees.leases must be an object at .orchestrator/runtime_state.py:254 via runtime_state.py:713 -> 692."
+      "round_10_pr_9605_combo": "Isolated $TMPDIR combination copy (PR #9594 fe269c91ae01 + PR #9605 28b8ab64e418, local .venv-pantheon provisioned inside $COMBO_DIR): 2 failed, 2 passed, 22 deselected, 10 subtests passed in 5.21s (PREFIX_COMBO_RC=1). Both malformed_committed_worker_worktrees_rejected_before_spawn (.orchestrator/test_supervisor_recovery_process_e2e.py:5309) and contradictory_workspace_lease_and_corrupted_committed_worktrees (:6999) raised runtime_state.RuntimeStateSchemaError: runtime cache worker_worktrees.leases must be an object at .orchestrator/runtime_state.py:254 via runtime_state.py:713 -> 692.",
+      "round_11_lease_test_sync": {
+        "scripts/test_ai_status.py -k EngineeringResumeWorktreeTests": "6 failed, 9 passed, 595 deselected, 4 subtests passed in 62.01s (0:01:02); PRE_FIX_AI_STATUS_RC=1",
+        ".orchestrator/rewrite/test_worker_workspace.py targeted subset": "22 failed, 2 passed, 264 deselected, 15 subtests passed in 14.90s; PRE_FIX_TWW_RC=1"
+      }
     },
     "post_fix_commands": [
       {
@@ -299,6 +323,73 @@
         "exit_code": 0,
         "summary": "production +5825/-1688 (net +4137), test +7330/-1 (net +7329), docs/evidence +238/-0 (net +238) prior to Round 10 evidence.json update"
       }
+    ],
+    "round_11_post_fix_commands": [
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q --tb=short scripts/test_ai_status.py -k EngineeringResumeWorktreeTests",
+        "exit_code": 0,
+        "summary": "9 passed, 595 deselected, 10 subtests passed in 78.85s (0:01:18); POST_FIX_AI_STATUS_RC=0"
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py (parallel batch; task-244)",
+        "exit_code": 1,
+        "summary": "4 failed, 600 passed, 571 subtests passed in 259.64s (0:04:19); 1 failure was parallel /proc git contention and 3 were stray host /tmp/.git tripping task_archive.py:949 (re-verified individually below)."
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py -k test_completed_without_release_refuses_until_finalized (isolated; task-389)",
+        "exit_code": 0,
+        "summary": "1 passed, 603 deselected in 14.18s; TEST_20_RC=0"
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py (3 task_archive.py tests in clean ephemeral /var/tmp TMPDIR)",
+        "exit_code": 0,
+        "summary": "3 passed, 601 deselected in 3.95s; THREE_ARCHIVE_TESTS_RC=0"
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"test_branch_switched_after_restore_keeps_the_untracked_source or test_malformed_records_refuse_or_are_ignored_without_raising or test_every_worker_layer_names_task_and_checkout or test_events_and_workers_of_the_checkout_are_judged_together or test_clean_checkout_with_a_possible_writer_is_not_launched or test_cross_layer_identity_and_lease_occupancy_refuse or test_worker_intent_lease_metadata_and_nested_live_worker_refuse or test_lease_layers_occupancy_attribution_and_bidirectional_links\"",
+        "exit_code": 0,
+        "summary": "8 passed, 258 deselected, 96 subtests passed in 61.43s (0:01:01)"
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py (full isolated run; task-859)",
+        "exit_code": 0,
+        "summary": "266 passed, 785 subtests passed in 1069.56s (0:17:49)"
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_runtime_state.py .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_recovery_contract_boundaries.py",
+        "exit_code": 0,
+        "summary": "94 passed, 172 subtests passed in 12.73s; RT_RECOVERY_RC=0"
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_promote_supervisor_runtime.py -k \"reservation or recovery or drain\"",
+        "exit_code": 0,
+        "summary": "80 passed, 94 deselected in 7.63s; PROMOTE_RC=0"
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_stale_zero_index_lock_recovery.py",
+        "exit_code": 0,
+        "summary": "7 passed, 158 subtests passed in 71.04s (0:01:11); STALE_LOCK_RC=0"
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py -k \"SupervisorRecoveryDispatchCostTests or DurableWorkerRecoveryTests or RuntimeAdmissionReentryTests or test_lost_reserved_phase or test_spawn_boundary or test_promotion_launch_guard or test_boot_reconciliation or test_reserved_phase_can_publish_launch_intent or test_p1_differential_malformed_launch_receipt_metadata_does_not_starve_independent_task_b\"",
+        "exit_code": 0,
+        "summary": "90 passed, 434 deselected, 41 subtests passed in 56.72s; SUPERVISOR_RC=0"
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -v .orchestrator/test_supervisor_recovery_process_e2e.py (plus pgrep -fa '[s]leep 300')",
+        "exit_code": 0,
+        "summary": "29 passed, 123 subtests passed in 161.18s (0:02:41); E2E_RC=0; LEAKED_SLEEP_300=[]"
+      },
+      {
+        "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor_recovery_process_e2e.py scripts/test_ai_status.py .orchestrator/rewrite/test_worker_workspace.py && python3 scripts/check_test_wall_clock.py check && git diff --check",
+        "exit_code": 0,
+        "summary": "test wall-clock check: ok"
+      },
+      {
+        "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+        "exit_code": 0,
+        "summary": "production +5825/-1688 (net +4137), test +7430/-16 (net +7414), docs/evidence +343/-0 (net +343) prior to Round 11 evidence.json update"
+      }
     ]
   },
   "residual_findings": [
@@ -321,23 +412,34 @@
       "id": "RESIDUAL-RUNTIME-STATE-NON-DICT-WORKTREES",
       "disposition": "coordinator_followup",
       "detail": ".orchestrator/runtime_state.py:normalize_v2_runtime_cache (outside this task's 3 declared artifacts) silently discards a non-dict top-level worker_worktrees value and resets it to {'leases': {}} during load_runtime_state / runtime_state_update instead of rejecting it as malformed. Direct-launch checks still reject malformed committed leases containers/entries and malformed caller worker_worktrees before spawn."
+    },
+    {
+      "id": "RESIDUAL-CI-BUILD-INPUT-INVENTORY",
+      "disposition": "coordinator_followup",
+      "detail": "CI run 52936145308 Smoke acceptance also failed scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request with 46 'unaudited reader or changed reader scope' entries across 9 out-of-scope files (deploy/collector/collector_stack/bundle.py, deploy/collector/collector_stack/runner.py, scripts/measure_github_api_usage.py, scripts/reconcile_paper_outbox_temp.py, services/paper_fleet_reconciler/paper_fleet_reconciler.py, services/reconciliation-drift/store.py, services/source_ingestion/connectors/collector_bundle.py, services/source_ingestion/pipeline.py, services/source_ingestion/retention.py), requesting refresh of docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json. Zero overlap with this task's 5 declared artifacts."
+    },
+    {
+      "id": "RESIDUAL-SANDBOX-TMP-DOT-GIT",
+      "disposition": "coordinator_followup",
+      "detail": "Pre-existing empty stray /tmp/.git directory (drwxr-xr-x, Dec 26 01:23) on the host trips .orchestrator/task_archive.py:949 (parent .git probe) for non-git STATUS_ROOT tests under /tmp; all 3 affected scripts/test_ai_status.py tests (test_artifact_contract_review_approval_preserved_across_ordinary_note, test_reconcile_merged_done_closes_human_ops_owned_artifact_acceptance_and_emits_archive_receipt, test_assign_stores_brief_and_lifecycle_transitions_preserve_it) pass in a clean ephemeral /var/tmp temp dir (3 passed, 601 deselected in 3.95s, exit 0). Host /tmp/.git was left untouched."
     }
   ],
   "independent_review": {
-    "status": "pending_codex_review",
-    "reviewer": "Codex"
+    "status": "pending_claude2_review",
+    "reviewer": "Claude2"
   },
   "round_5_fix_commit_sha": "baec0afc40f4e114fde428db4368fdbe0e765ed5",
   "round_6_fix_commit_sha": "093aa20cc6a6bc62ff697fb38e64a7f565b4b707",
   "round_7_fix_commit_sha": "b5cdd8f6b30423e05efc1c9fb3e058494b7c83d2",
   "round_8_fix_commit_sha": "927a6674cc5a021d5e7ba3947840e06b9aede6bb",
   "round_9_fix_commit_sha": "d256f2c53fb0075cf7059eda9679f1638a60129d",
-  "previous_base_sha": "383dc342a2ad7a8c5c97fb21ac96dae60b440e2b",
-  "dev_sync_merge_commit_sha": "5db5b92165e5c2fc69a392ac7d0b6b4326420ba0",
+  "previous_base_sha": "c95f667a986e521dd3a2f01dcd86b2c8afa2e886",
+  "dev_sync_merge_commit_sha": "7f132cd38c1f2da3baf77b1e9d4f218f70bf3860",
   "round_9_approved_head_sha": "fe269c91ae014607ae3c253eec2accd4e99435be",
   "round_9_approved_review_id": "PRR_kwDOR5tTNs8AAAABh7nlqA",
   "round_10_test_fixture_fix_commit_sha": "fafac7e614634a8747892642eb1ba3ca8eeeca59",
   "production_code_unchanged_since_fe269c91ae01": true,
   "direct_merge_of_unmerged_pr_9605": false,
-  "synced_pr_9605_via_origin_dev_after_merge": true
+  "synced_pr_9605_via_origin_dev_after_merge": true,
+  "round_11_lease_test_fix_commit_sha": "300a4542dea1c3b844246f3a6ece4e7f80d994b4"
 }
