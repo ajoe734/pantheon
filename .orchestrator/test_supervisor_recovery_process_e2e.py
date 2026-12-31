@@ -5305,52 +5305,111 @@ class SupervisorRecoveryCommitProcessE2ETests(unittest.TestCase):
                     side_effect=fake_batch,
                 ),
             ):
-                # Committed malformed leases container (survives normalize_v2_runtime_cache).
-                with runtime_state.runtime_state_update(self.config) as rt:
-                    rt["worker_worktrees"] = {"leases": "corrupted"}
-                with self.assertRaises(supervisor.DirectLaunchRuntimeConflict):
-                    supervisor.start_worker_for_request(
-                        self.config,
-                        copy.deepcopy(snap),
-                        req,
-                        dispatch_event=q_event,
-                        queue_event_id="evt-restore-1",
-                        attempt_count=1,
-                        event_id_for_log="evt-restore-1",
-                    )
-                self.assertEqual(len(case_processes), 0)
+                disk_before = runtime_state.load_runtime_state(self.config)
+                canonical_before = supervisor.load_status(self.config)
+                # Inject malformed committed worker_worktrees in memory so
+                # supervisor defensive checks run without assuming formal
+                # runtime_state storage accepts schema-invalid leases.
+                malformed_committed_payloads = (
+                    ("leases_str", {"leases": "corrupted"}),
+                    ("task_lease_str", {"leases": {"TASK-1": "corrupted"}}),
+                    ("other_lease_str", {"leases": {"TASK-OTHER": "corrupted"}}),
+                    ("worktrees_str", "corrupted"),
+                )
+                for malformed_name, malformed_worktrees in malformed_committed_payloads:
+                    with self.subTest(malformed_committed=malformed_name):
 
-                # Committed malformed per-task lease entry.
-                with runtime_state.runtime_state_update(self.config) as rt:
-                    rt["worker_worktrees"] = {"leases": {"TASK-1": "corrupted"}}
-                with self.assertRaises(supervisor.DirectLaunchRuntimeConflict):
-                    supervisor.start_worker_for_request(
-                        self.config,
-                        copy.deepcopy(snap),
-                        req,
-                        dispatch_event=q_event,
-                        queue_event_id="evt-restore-1",
-                        attempt_count=1,
-                        event_id_for_log="evt-restore-1",
-                    )
-                self.assertEqual(len(case_processes), 0)
+                        def _load_malformed(
+                            _cfg, _bad=malformed_worktrees
+                        ):
+                            injected = copy.deepcopy(disk_before)
+                            injected["worker_worktrees"] = copy.deepcopy(_bad)
+                            return injected
+
+                        with mock.patch.object(
+                            supervisor,
+                            "load_runtime_state",
+                            side_effect=_load_malformed,
+                        ):
+                            with self.assertRaises(
+                                supervisor.DirectLaunchRuntimeConflict
+                            ):
+                                supervisor.start_worker_for_request(
+                                    self.config,
+                                    copy.deepcopy(snap),
+                                    copy.deepcopy(req),
+                                    dispatch_event=q_event,
+                                    queue_event_id="evt-restore-1",
+                                    attempt_count=1,
+                                    event_id_for_log="evt-restore-1",
+                                )
+                        self.assertEqual(len(case_processes), 0)
+                        self.assertEqual(
+                            runtime_state.load_runtime_state(self.config),
+                            disk_before,
+                        )
+                        self.assertEqual(
+                            supervisor.load_status(self.config),
+                            canonical_before,
+                        )
 
                 # Caller-side malformed top-level worker_worktrees with valid committed state.
-                with runtime_state.runtime_state_update(self.config) as rt:
-                    rt["worker_worktrees"] = {"leases": {}}
                 snap_bad = copy.deepcopy(snap)
                 snap_bad["worker_worktrees"] = "corrupted"
                 with self.assertRaises(supervisor.DirectLaunchRuntimeConflict):
                     supervisor.start_worker_for_request(
                         self.config,
                         snap_bad,
-                        req,
+                        copy.deepcopy(req),
                         dispatch_event=q_event,
                         queue_event_id="evt-restore-1",
                         attempt_count=1,
                         event_id_for_log="evt-restore-1",
                     )
                 self.assertEqual(len(case_processes), 0)
+                self.assertEqual(
+                    runtime_state.load_runtime_state(self.config), disk_before
+                )
+                self.assertEqual(
+                    supervisor.load_status(self.config), canonical_before
+                )
+
+                # Valid committed and caller state still launches and binds normally.
+                ok, run_id, _ = supervisor.start_worker_for_request(
+                    self.config,
+                    copy.deepcopy(snap),
+                    copy.deepcopy(req),
+                    dispatch_event=q_event,
+                    queue_event_id="evt-restore-1",
+                    attempt_count=1,
+                    event_id_for_log="evt-restore-1",
+                )
+                self.assertTrue(ok)
+                self.assertEqual(len(case_processes), 1)
+                expected_run_id = f"replacement-{case_processes[0].pid}"
+                self.assertEqual(run_id, expected_run_id)
+                rt_after_ok = runtime_state.load_runtime_state(self.config)
+                self.assertIn(expected_run_id, rt_after_ok.get("workers") or {})
+                q_after_ok = rt_after_ok["queue"]["events"]["evt-restore-1"]
+                self.assertEqual(q_after_ok["status"], "started")
+                self.assertEqual(q_after_ok["run_id"], expected_run_id)
+                r_rcpt_ok = rt_after_ok[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][
+                    "rcpt-TASK-1"
+                ]
+                self.assertEqual(r_rcpt_ok.get("runtime_status"), "materialized")
+                self.assertEqual(
+                    (r_rcpt_ok.get("replacement") or {}).get("worker_run_id"),
+                    expected_run_id,
+                )
+                c_after_ok = supervisor.load_status(self.config)
+                c_rcpt_ok = c_after_ok[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][
+                    "rcpt-TASK-1"
+                ]
+                self.assertEqual(c_rcpt_ok["status"], "materialized")
+                self.assertEqual(
+                    (c_rcpt_ok.get("replacement") or {}).get("worker_run_id"),
+                    expected_run_id,
+                )
 
     def _configure_codex3_fallback(self) -> None:
         test_supervisor.DurableWorkerRecoveryTests._add_agent(  # type: ignore[arg-type]
@@ -6609,7 +6668,7 @@ class SupervisorRecoveryCommitProcessE2ETests(unittest.TestCase):
         def _assert_rejected(
             *,
             locked: bool,
-            expected_leases: dict[str, object] | str,
+            expected_leases: dict[str, object],
         ) -> None:
             if locked:
                 adopted_syncs: list[
@@ -6995,6 +7054,7 @@ class SupervisorRecoveryCommitProcessE2ETests(unittest.TestCase):
                     res["launch_receipt"]["workspace_lease"] = tampered
 
                 _assert_rejected(locked=True, expected_leases={})
+                self.assertEqual(len(case_processes), 1)
 
                 with runtime_state.runtime_state_update(self.config) as rt:
                     res = rt["supervisor"]["runtime_phase_reservations"][
@@ -7003,9 +7063,114 @@ class SupervisorRecoveryCommitProcessE2ETests(unittest.TestCase):
                     res["launch_receipt"]["workspace_lease"] = copy.deepcopy(
                         res["launch_intent"]["workspace_lease"]
                     )
-                    rt["worker_worktrees"] = {"leases": "corrupted"}
 
-                _assert_rejected(locked=True, expected_leases="corrupted")
+                disk_before = runtime_state.load_runtime_state(self.config)
+                canonical_before = supervisor.load_status(self.config)
+                # Inject malformed committed worker_worktrees in memory so
+                # adoption defensive checks run without assuming formal
+                # runtime_state storage accepts schema-invalid leases.
+                malformed_committed_payloads = (
+                    ("leases_str", {"leases": "corrupted"}),
+                    ("task_lease_str", {"leases": {"TASK-1": "corrupted"}}),
+                    ("other_lease_str", {"leases": {"TASK-OTHER": "corrupted"}}),
+                    ("worktrees_str", "corrupted"),
+                )
+                for malformed_name, malformed_worktrees in malformed_committed_payloads:
+                    for locked in (True, False):
+                        with self.subTest(
+                            malformed_committed=malformed_name,
+                            locked=locked,
+                        ):
+
+                            def _load_malformed(
+                                _cfg, _bad=malformed_worktrees
+                            ):
+                                injected = copy.deepcopy(disk_before)
+                                injected["worker_worktrees"] = copy.deepcopy(_bad)
+                                return injected
+
+                            with mock.patch.object(
+                                supervisor,
+                                "load_runtime_state",
+                                side_effect=_load_malformed,
+                            ):
+                                _assert_rejected(
+                                    locked=locked, expected_leases={}
+                                )
+                            self.assertEqual(len(case_processes), 1)
+                            self.assertEqual(
+                                runtime_state.load_runtime_state(self.config),
+                                disk_before,
+                            )
+                            self.assertEqual(
+                                supervisor.load_status(self.config),
+                                canonical_before,
+                            )
+
+                # With the reservation preserved and valid committed state on
+                # disk, legitimate adoption succeeds without respawning.
+                adopted_syncs: list[
+                    tuple[dict[str, object], str | None, str | None]
+                ] = []
+                with (
+                    supervisor.runtime_state_lock(self.config),
+                    supervisor.deferred_dispatch_status_syncs(adopted_syncs),
+                ):
+                    adopted = supervisor._recover_runtime_phase_reservation(
+                        self.config,
+                        "process_queue",
+                        runtime_admission_locked=True,
+                    )
+                self.assertTrue(adopted)
+                supervisor.sync_dispatched_task_status_batch(
+                    self.config, adopted_syncs
+                )
+                self.assertEqual(len(case_processes), 1)
+                expected_run_id = f"replacement-{case_processes[0].pid}"
+                rt_adopted = runtime_state.load_runtime_state(self.config)
+                self.assertNotIn(
+                    "process_queue",
+                    (rt_adopted.get("supervisor") or {}).get(
+                        "runtime_phase_reservations"
+                    )
+                    or {},
+                )
+                self.assertIn(expected_run_id, rt_adopted.get("workers") or {})
+                q_adopted = rt_adopted["queue"]["events"]["evt-restore-1"]
+                self.assertEqual(q_adopted["status"], "started")
+                self.assertEqual(q_adopted["run_id"], expected_run_id)
+                r_rcpt_adopted = rt_adopted[
+                    supervisor.WORKER_RECOVERY_RECEIPTS_KEY
+                ]["rcpt-TASK-1"]
+                self.assertEqual(
+                    r_rcpt_adopted.get("runtime_status"), "materialized"
+                )
+                self.assertEqual(
+                    (r_rcpt_adopted.get("replacement") or {}).get(
+                        "worker_run_id"
+                    ),
+                    expected_run_id,
+                )
+                self.assertEqual(
+                    (
+                        ((rt_adopted.get("worker_worktrees") or {}).get("leases") or {}).get(
+                            "TASK-1"
+                        )
+                        or {}
+                    ).get("path"),
+                    str(self.root / "wt-task-1"),
+                )
+                c_adopted = supervisor.load_status(self.config)
+                c_rcpt_adopted = c_adopted[
+                    supervisor.WORKER_RECOVERY_RECEIPTS_KEY
+                ]["rcpt-TASK-1"]
+                self.assertEqual(c_rcpt_adopted["status"], "materialized")
+                self.assertEqual(
+                    (c_rcpt_adopted.get("replacement") or {}).get(
+                        "worker_run_id"
+                    ),
+                    expected_run_id,
+                )
 
     def test_receipt_only_reservation_adoption_and_legacy_cleanup_restart_and_promotion(
         self,
