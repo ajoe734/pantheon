@@ -307,6 +307,10 @@ def test_default_root_is_the_market_data_store_and_matches_compose_and_contract(
     assert "/data/source-ingest/market_data_store" in (PKG / "contract.md").read_text(encoding="utf-8")
 
 
+def _physical_dir(root, physical):
+    return root / ("keyed" if physical == "tw_market_breadth_daily" else "normalized") / physical
+
+
 def test_reader_follows_source_ingest_run_file_and_keyed_trees(tmp_path, monkeypatch):
     from services.research.regime.features import REGIME_INPUT_DATASETS, missing_input_datasets
     from services.source_ingestion.daily_bars_store import KEYED_DATASETS
@@ -315,8 +319,10 @@ def test_reader_follows_source_ingest_run_file_and_keyed_trees(tmp_path, monkeyp
     root = tmp_path / "market_data_store"
     assert missing_input_datasets(root) == list(REGIME_INPUT_DATASETS)
     for d in REGIME_INPUT_DATASETS:
-        (root / "normalized" / normalized_dataset_for(d)).mkdir(parents=True, exist_ok=True)
+        _physical_dir(root, normalized_dataset_for(d)).mkdir(parents=True, exist_ok=True)
     assert missing_input_datasets(root) == []
+    # Remove the one keyed directory already present before checking every absence.
+    (root / "keyed" / "tw_market_breadth_daily").rmdir()
     monkeypatch.setenv("PANTHEON_KEYED_DATASET_READER", "keyed")
     keyed = [d for d in REGIME_INPUT_DATASETS if normalized_dataset_for(d) in KEYED_DATASETS]
     assert keyed and set(missing_input_datasets(root)) == set(keyed)
@@ -337,7 +343,7 @@ def test_evaluate_succeeds_over_hosted_physical_store_and_409s_on_absent_dir(cli
     root = tmp_path / "market_data_store"
     for physical in ("tw_index_daily", "tw_market_breadth_daily", "tw_institutional_flow",
                      "tw_margin_short_balance", "taifex_futures_chip", "taifex_options_chip", "tw_macro_series"):
-        (root / "normalized" / physical).mkdir(parents=True, exist_ok=True)
+        _physical_dir(root, physical).mkdir(parents=True, exist_ok=True)
 
     # Poison flow and margin files: evaluate must never open them.
     for physical in ("tw_institutional_flow", "tw_margin_short_balance"):
@@ -463,7 +469,7 @@ def test_latest_complete_session_taifex_dedup_uses_evaluated_session_cutoff(monk
     root = tmp_path / "market_data_store"
     for physical in ("tw_index_daily", "tw_market_breadth_daily", "tw_institutional_flow",
                      "tw_margin_short_balance", "taifex_futures_chip", "taifex_options_chip", "tw_macro_series"):
-        (root / "normalized" / physical).mkdir(parents=True, exist_ok=True)
+        _physical_dir(root, physical).mkdir(parents=True, exist_ok=True)
 
     idx_path = root / "normalized" / "tw_index_daily" / "date=2026-12-23" / "run-1.jsonl"
     idx_path.parent.mkdir(parents=True, exist_ok=True)
@@ -549,9 +555,17 @@ def test_verify_inputs_detects_late_revisions_after_session_day(client, seeded, 
     root = tmp_path / "market_data_store"
     for physical in ("tw_index_daily", "tw_market_breadth_daily", "tw_institutional_flow",
                      "tw_margin_short_balance", "taifex_futures_chip", "taifex_options_chip", "tw_macro_series"):
-        (root / "normalized" / physical).mkdir(parents=True, exist_ok=True)
+        _physical_dir(root, physical).mkdir(parents=True, exist_ok=True)
 
     def _write_rec(rel_path: str, dataset: str, rows: list[dict]) -> None:
+        if dataset == "tw_market_breadth_daily":
+            from services.source_ingestion.daily_bars_store import keyed_dataset_store
+
+            keyed_dataset_store(root, dataset).write_records([
+                {"source_id": "test", "connector_id": "c-test", "dataset": dataset,
+                 "metadata": {"normalized_row": dict(r, market="TW")}} for r in rows
+            ])
+            return
         p = root / "normalized" / dataset / rel_path
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("\n".join(json.dumps({
@@ -794,7 +808,7 @@ def test_evaluate_reopens_only_changed_files(client, seeded, monkeypatch, tmp_pa
     headers = seeded[0]
     day, now = "2026-12-23", "2026-12-24T10:00:00Z"
     for name in data.HOSTED_PHYSICAL_DIRS:
-        (tmp_path / "normalized" / name).mkdir(parents=True)
+        _physical_dir(tmp_path, name).mkdir(parents=True)
     monkeypatch.setenv(routes.STORE_ROOT_ENV, str(tmp_path))
     monkeypatch.setattr(routes, "_observations_loader", _REAL_LOADER)
     monkeypatch.setattr(routes, "utc_now_iso", lambda: now)
@@ -911,7 +925,7 @@ def measure_history_preflight():
         history = pull_regime_records(files, root, patch, "collector-tw-twse-taiex-history")[1]
         assert len(panel) == 56 and len(history) == 15
         for name in data.HOSTED_PHYSICAL_DIRS:
-            (root / "normalized" / name).mkdir(parents=True)
+            _physical_dir(root, name).mkdir(parents=True)
 
         dates = []
         d = date(2026, 12, 28)

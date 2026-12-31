@@ -481,9 +481,7 @@ def missing_input_datasets(store_root: str | Path) -> list[str]:
     return [d for d in REGIME_INPUT_DATASETS if not normalized_dataset_base(root, normalized_dataset_for(d)).is_dir()]
 
 
-def _file_inputs(path: Path, dataset: str, note: dict[str, Any]) -> Iterable[dict[str, Any]]:
-    """Stream only request-independent inputs. TAIFEX selection still needs both request cutoffs."""
-    physical = normalized_dataset_for(dataset)
+def _file_metadata(path: Path, dataset: str) -> Iterable[dict[str, Any]]:
     opener = gzip.open if path.suffix == ".gz" else Path.open
     with opener(path, "rt", encoding="utf-8") as handle:  # type: ignore[operator]
         for line in handle:
@@ -491,37 +489,47 @@ def _file_inputs(path: Path, dataset: str, note: dict[str, Any]) -> Iterable[dic
                 continue
             if not line.strip():
                 continue
-            meta = json.loads(line).get("metadata") or {}
-            nrow = meta.get("normalized_row")
-            if not isinstance(nrow, dict):
+            record = json.loads(line)
+            if dataset == "tw_market_breadth_daily":
+                for earlier in record.get("breadth_versions", ()):
+                    yield earlier["metadata"]
+            yield record.get("metadata") or {}
+
+
+def _file_inputs(path: Path, dataset: str, note: dict[str, Any]) -> Iterable[dict[str, Any]]:
+    """Stream only request-independent inputs. TAIFEX selection still needs both request cutoffs."""
+    physical = normalized_dataset_for(dataset)
+    for meta in _file_metadata(path, dataset):
+        nrow = meta.get("normalized_row")
+        if not isinstance(nrow, dict):
+            continue
+        if dataset == "tw_macro_ndc":
+            series_id = str(nrow.get("series_id") or nrow.get("symbol") or "").strip()
+            expected_field = _NDC_MACRO_SERIES_FIELDS.get(series_id)
+            if expected_field is None or nrow.get("catalogue_dataset") not in (None, "", "tw_macro_ndc"):
                 continue
-            if dataset == "tw_macro_ndc":
-                series_id = str(nrow.get("series_id") or nrow.get("symbol") or "").strip()
-                expected_field = _NDC_MACRO_SERIES_FIELDS.get(series_id)
-                if expected_field is None or nrow.get("catalogue_dataset") not in (None, "", "tw_macro_ndc"):
-                    continue
-                if nrow.get("field") not in (None, "", expected_field):
-                    continue
-                nrow.setdefault("field", expected_field)
-            note["rows"] += 1
-            if dataset == "tw_index_daily":
-                entity = str(nrow.get("series_id") or nrow.get("symbol") or "")
-                if entity and entity != TAIEX_ENTITY:
-                    continue
-            nrow.setdefault("available_time", meta.get("available_time"))
-            nrow.setdefault("ingest_time", meta.get("ingest_time"))
-            nrow.setdefault("dataset", meta.get("dataset") or physical)
-            if dataset in _TAIFEX_DEDUP_DATASETS:
-                yield nrow
+            if nrow.get("field") not in (None, "", expected_field):
                 continue
-            try:
-                got = observations_from_row(dataset, nrow)
-            except (FeatureCatalogueError, ValueError, KeyError) as exc:
-                note.setdefault("error", f"{type(exc).__name__}:{exc}")
+            nrow.setdefault("field", expected_field)
+        note["rows"] += 1
+        if dataset == "tw_index_daily":
+            entity = str(nrow.get("series_id") or nrow.get("symbol") or "")
+            if entity and entity != TAIEX_ENTITY:
                 continue
-            for obs in got:
-                if dataset != "tw_index_daily" or obs["field"] == "close":
-                    yield obs
+        nrow.setdefault("available_time", meta.get("available_time"))
+        nrow.setdefault("ingest_time", meta.get("ingest_time"))
+        nrow.setdefault("dataset", meta.get("dataset") or physical)
+        if dataset in _TAIFEX_DEDUP_DATASETS:
+            yield nrow
+            continue
+        try:
+            got = observations_from_row(dataset, nrow)
+        except (FeatureCatalogueError, ValueError, KeyError) as exc:
+            note.setdefault("error", f"{type(exc).__name__}:{exc}")
+            continue
+        for obs in got:
+            if dataset != "tw_index_daily" or obs["field"] == "close":
+                yield obs
 
 
 def _input_paths(base: str) -> Iterable[str]:
@@ -533,6 +541,26 @@ def _input_paths(base: str) -> Iterable[str]:
             yield from _input_paths(entry.path)
         elif ".jsonl" in entry.name:
             yield entry.path
+
+
+def _dataset_paths(base: Path, dataset: str) -> Iterable[str]:
+    if dataset == "tw_market_breadth_daily":
+        # The manifest is the commit point. Temp files and uncommitted
+        # generations can coexist with the last good part during a write.
+        for path in sorted((base / "_manifest").glob("date=*.json")):
+            yield str(path)
+    else:
+        yield from _input_paths(str(base))
+
+
+def _breadth_part(manifest_path: Path) -> str:
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+
+    store = keyed_dataset_store(manifest_path.parents[3], "tw_market_breadth_daily")
+    manifest = json.loads(manifest_path.read_bytes())
+    # KeyedDatasetStore publishes a single gzip part per market date.
+    part, = store.committed_part_paths(manifest)
+    return str(part)
 
 
 def _identity(path: str) -> tuple[int, ...]:
@@ -547,6 +575,8 @@ class _FileInputs:
     error: str
     payload: tuple[bytes, ...]
     cost: int
+    part: str | None = None
+    part_identity: tuple[int, ...] | None = None
 
 
 def _cache_row(dataset: str, row: dict[str, Any]) -> dict[str, Any]:
@@ -578,7 +608,7 @@ class NormalizedFileCache:
     def read(self, dataset: str, base: Path, note: dict[str, Any]) -> Iterable[dict[str, Any]]:
         # Serialize scans so two cold callers cannot duplicate the fill or prune each other's files.
         with self._lock:
-            paths = list(_input_paths(str(base))) if base.is_dir() else []
+            paths = list(_dataset_paths(base, dataset)) if base.is_dir() else []
             files = self._files.setdefault(dataset, {})
             for key in files.keys() - set(paths):
                 self._bytes -= files.pop(key).cost
@@ -586,7 +616,8 @@ class NormalizedFileCache:
             for key in paths:
                 identity = _identity(key)
                 entry = files.get(key)
-                if entry is not None and entry.identity == identity:
+                if (entry is not None and entry.identity == identity
+                        and (entry.part is None or _identity(entry.part) == entry.part_identity)):
                     note["rows"] += entry.rows
                     if entry.error:
                         note.setdefault("error", entry.error)
@@ -602,7 +633,11 @@ class NormalizedFileCache:
                 cost = sys.getsizeof(key) + 512
                 local: dict[str, Any] = {"rows": 0}
                 payload: list[bytes] | None = [] if self._count < self.MAX_FILES else None
-                for row in _file_inputs(Path(key), dataset, local):
+                part = _breadth_part(Path(key)) if dataset == "tw_market_breadth_daily" else None
+                part_identity = _identity(part) if part else None
+                if part:
+                    cost += sys.getsizeof(part) + 256
+                for row in _file_inputs(Path(part or key), dataset, local):
                     if payload is not None:
                         encoded = marshal.dumps(_cache_row(dataset, row))
                         cost += sys.getsizeof(encoded) + 8  # bytes object and tuple slot
@@ -616,8 +651,9 @@ class NormalizedFileCache:
                 if error:
                     note.setdefault("error", error)
                 cost += sys.getsizeof(error)
-                if payload is not None and self._bytes + cost <= self.MAX_BYTES and _identity(key) == identity:
-                    files[key] = _FileInputs(identity, local["rows"], error, tuple(payload), cost)
+                if (payload is not None and self._bytes + cost <= self.MAX_BYTES and _identity(key) == identity
+                        and (part is None or _identity(part) == part_identity)):
+                    files[key] = _FileInputs(identity, local["rows"], error, tuple(payload), cost, part, part_identity)
                     self._bytes += cost
                     self._count += 1
 
@@ -634,6 +670,9 @@ def _normalized_rows(root: Path, logical_dataset: str, note: dict[str, Any],
     base = normalized_dataset_base(root, dataset)
     if cache is not None:
         yield from cache.read(logical_dataset, base, note)
+    elif logical_dataset == "tw_market_breadth_daily":
+        for key in _dataset_paths(base, logical_dataset):
+            yield from _file_inputs(Path(_breadth_part(Path(key))), logical_dataset, note)
     elif base.is_dir():
         for path in sorted(base.rglob("*.jsonl*")):
             yield from _file_inputs(path, logical_dataset, note)

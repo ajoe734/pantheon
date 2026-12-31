@@ -454,7 +454,9 @@ def test_cleanup_of_each_of_the_13_datasets_after_a_real_dual_write(tmp_path, da
     keyed_parts = sorted(keyed_dataset_dir(tmp_path, dataset).glob("date=*/part-*.jsonl.gz"))
     assert keyed_parts
     normalized = [p for p in run_files if "normalized" in p.parts]
-    assert _partitions(tmp_path, dataset) == (keyed_parts if auxiliary else normalized)
+    # Daily breadth still dual-writes, but only keyed contains the backfilled history.
+    keyed_by_default = auxiliary or dataset == "tw_market_breadth_daily"
+    assert _partitions(tmp_path, dataset) == (keyed_parts if keyed_by_default else normalized)
     monkeypatch.setenv("PANTHEON_KEYED_DATASET_READER", "keyed")
     assert _partitions(tmp_path, dataset) == keyed_parts
     neighbours = {p: p.read_bytes() for p in tmp_path.rglob("*.jsonl*") if other in p.parts}

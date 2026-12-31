@@ -263,7 +263,7 @@ def test_hosted_physical_directories_resolve_through_catalogue_mapping(tmp_path)
 
     root = tmp_path / "market_data_store"
     for d in HOSTED_PHYSICAL_DIRS:
-        (root / "normalized" / d).mkdir(parents=True)
+        (root / ("keyed" if d == "tw_market_breadth_daily" else "normalized") / d).mkdir(parents=True)
 
     # Passing catalogue names directly misses the exact five aliased inputs.
     direct_missing = [d for d in F.REGIME_INPUT_DATASETS if not normalized_dataset_base(root, d).is_dir()]
@@ -279,7 +279,7 @@ def test_hosted_physical_directories_resolve_through_catalogue_mapping(tmp_path)
 
     # Removing any physical directory still reports the corresponding catalogue name as missing.
     for dataset in F.REGIME_INPUT_DATASETS:
-        physical = root / "normalized" / normalized_dataset_for(dataset)
+        physical = normalized_dataset_base(root, normalized_dataset_for(dataset))
         physical.rmdir()
         assert F.missing_input_datasets(root) == [dataset]
         physical.mkdir()
@@ -500,7 +500,7 @@ def test_taifex_digest_time_exposes_late_revision_while_preserving_session_eod(t
 def test_flow_and_margin_files_are_never_opened_and_recorded_withheld(tmp_path, monkeypatch):
     root = tmp_path / "market_data_store"
     for d in HOSTED_PHYSICAL_DIRS:
-        (root / "normalized" / d).mkdir(parents=True)
+        (root / ("keyed" if d == "tw_market_breadth_daily" else "normalized") / d).mkdir(parents=True)
     for tree in ("normalized", "keyed"):
         for physical in ("tw_institutional_flow", "tw_margin_short_balance"):
             poison = root / tree / physical / "date=2026-12-23" / "poison.jsonl"
@@ -617,12 +617,14 @@ def test_series_folding_is_read_order_independent_for_reverting_corrections(tmp_
 
     def _breadth(adv: float, ts: str) -> list[dict]:
         return [_wrap("tw_market_breadth_daily", {
-            "dataset": "tw_market_breadth_daily", "date": "2026-09-30",
+            "dataset": "tw_market_breadth_daily", "market": "TW", "date": "2026-09-30",
             "whole_market_advancers": adv, "available_time": ts, "ingest_time": ts,
         })]
 
     macro_versions = [_macro_pair(33.0, t1), _macro_pair(35.0, t2), _macro_pair(33.0, t3)]
     idx_versions = [_idx(23000.0, t1), _idx(23100.0, t2), _idx(23000.0, t3)]
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+
     breadth_versions = [_breadth(500.0, t1), _breadth(520.0, t2), _breadth(500.0, t3)]
 
     baseline_obs = None
@@ -632,10 +634,7 @@ def test_series_folding_is_read_order_independent_for_reverting_corrections(tmp_
             fname = f"ingest-{f_idx:03d}.jsonl"
             _write_jsonl(root / "normalized" / "tw_macro_series" / "date=2026-11-01" / fname, macro_versions[v_idx])
             _write_jsonl(root / "normalized" / "tw_index_daily" / "date=2026-11-01" / fname, idx_versions[v_idx])
-            _write_jsonl(
-                root / "normalized" / "tw_market_breadth_daily" / "date=2026-11-01" / fname,
-                breadth_versions[v_idx],
-            )
+            keyed_dataset_store(root, "tw_market_breadth_daily").write_records(breadth_versions[v_idx])
         obs, _ = F.load_governed_observations(root)
         if baseline_obs is None:
             baseline_obs = obs
@@ -697,6 +696,63 @@ def test_series_folding_is_read_order_independent_for_reverting_corrections(tmp_
         (ts[0], 33.0, ts[0]), (ts[1], 33.0, ts[1]), (ts[2], 35.0, ts[2]),
         (ts[3], 35.0, ts[3]), (ts[4], 33.0, ts[4]), (ts[5], 33.0, ts[5]),
     ]
+
+
+def test_mi_overlap_revision_and_registry_cache(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from services.source_ingestion.tests.test_collector_bundle_connector import (
+        _BREADTH,
+        _MiReplay,
+        _mi_adapter,
+        _mi_intake,
+    )
+
+    days = [(datetime(2026, 11, 14) + timedelta(days=i)).date().isoformat() for i in range(26)]
+    writer = MarketDataStorageWriter(tmp_path)
+    adapter = _mi_adapter(tmp_path, _MiReplay(days, daily=days))
+    cursor = None
+    for i in range(4):
+        pull, _ = _mi_intake(adapter, writer, cursor, f"daily-{i}")
+        cursor = pull.next_cursor
+        if pull.complete:
+            break
+    store = keyed_dataset_store(tmp_path, _BREADTH)
+    assert store.partitions() == days
+    history = ["2012-01-02", "2026-11-13", *days]
+    backfill = _mi_adapter(tmp_path, _MiReplay(history))
+    _mi_intake(backfill, writer, run="history")
+    assert store.partitions() == history
+    poison = tmp_path / "normalized" / _BREADTH / "poison.jsonl"
+    poison.write_text("invalid JSON")
+    cache = F.NormalizedFileCache()
+    reads = []
+    original = F._file_inputs
+
+    def count(path, *args):
+        reads.append(path)
+        yield from original(path, *args)
+
+    monkeypatch.setattr(F, "_file_inputs", count)
+
+    def load():
+        obs, notes = F.load_governed_observations(tmp_path, datasets=[_BREADTH], file_cache=cache)
+        assert len(obs) == notes[_BREADTH]["rows"] * 14
+        return [(o["available_time"], o["value"]) for o in obs if o["field"] == "whole_market_advancers"]
+
+    expected = [(d + "T06:30:00Z", 10250) for d in history]
+    assert load() == expected and len(reads) == len(history)
+    reads.clear()
+    assert load() == expected and not reads
+    # A real daily panel with a correction remains visible only from the later capture.
+    correction = _MiReplay([days[-1]], daily=[days[-1]], correction=True)
+    _mi_intake(_mi_adapter(tmp_path, correction), writer, run="correction")
+    assert load() == expected + [("2026-12-30T07:00:00Z", 10251)] and len(reads) == 1
+    reads.clear()
+    _mi_intake(backfill, writer, run="history-repeat")
+    assert load() == expected + [("2026-12-30T07:00:00Z", 10251)] and not reads
 
 
 def test_cache_limits_deletion_and_failed_parse(tmp_path, monkeypatch):
