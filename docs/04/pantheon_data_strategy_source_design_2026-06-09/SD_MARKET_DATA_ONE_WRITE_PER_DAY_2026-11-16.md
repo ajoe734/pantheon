@@ -181,6 +181,7 @@ pragma journal_mode=WAL; synchronous=FULL; auto_vacuum=INCREMENTAL; busy_timeout
 |---|---|---|
 | Daily bars of **delisted ordinary shares** | **Kept**, frozen, never rewritten (backtest and survivorship proof need them) | partition immutability; no delete |
 | Daily bars of live symbols (shares, ETFs, listed warrants) | keep `retention_days` (2555 for prices) or until expiry for a warrant, whichever is first; then delete | retention sweeper (T5) |
+| Keyed `tw_market_breadth_daily` | No expiry (`retention_days=None`). The 2555-day default would truncate the ten-year regime training window. Keeping 3660 dates costs about 6 MB (estimate). The long-term retention policy is a pending operator decision. | T5 counts these partitions in the store total and skips age-based deletion. Same-date updates still replace the previous generation. |
 | Current-record rows of delisted shares and of **expired warrants** | **deleted** (bars of delisted shares stay in `daily_bars`; those of expired warrants are deleted) | T3 sweeper |
 | **Expired warrant**: daily bars, snapshot record, lineage | **deleted at the first sweeper run after expiry** (the listing no longer lists it); nothing is archived | T5 sweeper (warrant expiry step, uses the T8 listing) |
 | Superseded snapshot versions | do not exist (replace in place); the old journal's superseded lines disappear with the journal | T3 |
@@ -338,7 +339,7 @@ Same rule as `tw_price_daily`: the key is unique, a newer version replaces the o
 |---|---|---|---|---|---|
 | `tw_index_daily` | (index_code, trade_date) | partition replace by key | 2555 d (like prices) | <= 0.1 MB (about 40 indices) | regime evaluator (`registry/regime/evaluator.py`, `research/regime/features.py`), BFF/Agora projections |
 | `tw_index_ohlc_daily` | (index_code, trade_date) | same | 2555 d | <= 0.1 MB | collector bundle reader, regime features |
-| `tw_market_breadth_daily` | (market, trade_date) | same (one row per market per day) | 2555 d | <= 10 KB | regime features, `feature_catalogue.py` |
+| `tw_market_breadth_daily` | (market, trade_date) | same (one row per market per day) | no expiry to preserve the ten-year regime training window (pending operator decision, section 4.3) | <= 10 KB gzip per date, plus manifest. Estimate about 6 MB for 3660 dates. No aggregate cap. | regime features, `feature_catalogue.py` |
 | `tw_institutional_flow` | (symbol, trade_date, investor_class) | same | 2555 d | <= 1.0 MB gzip (full TWSE plus TPEx day about 0.5 MB, note below) | `registry/factor_rule.py`, `registry/sector_features.py` |
 | `tw_margin_short_balance` | (symbol, trade_date) | same | 2555 d | <= 1.0 MB gzip (full TWSE plus TPEx day about 0.44 MB, note below) | feature catalogue, factor rules |
 | `tw_broker_top` | (symbol, trade_date, side, rank) | same; whole market from one FinMind SponsorPro whole-day file per session, compact rows without raw price-level rows (SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127) | 750 d | <= 6 MB for the whole market (about 2,600 symbols x 20 buy + 20 sell; measured 2.15 MB gzip at 2,000 symbols) | `data-plane/taiwan_reference.py`, personas service |
