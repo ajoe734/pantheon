@@ -1,6 +1,7 @@
 """Dual write of tw_price_daily into daily_bars by MarketDataStorageWriter."""
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -392,3 +393,122 @@ def test_runtime_collector_market_source_record_readback_supports_keyed_gzip(tmp
         SourceIngestionRuntime.collector_market_record_from_partition(
             fake_runtime, rec.source_id, tenant_id="tenant-test"
         )
+
+
+# --- DEV-FIX-5CD5B2E1A96F27F6: history depth reads the source each dataset's reader takes ------------------
+
+from services.source_ingestion.daily_bars_store import KEYED_DATASETS as _KEYED, KeyedDatasetStore as _KeyedStore
+
+_DEPTH_DAYS = ("2026-11-10", "2026-11-13")  # apart, so first, last and count identify the set
+_MARKET_ROW_DATASETS = {"tw_market_breadth_daily", "tw_institutional_flow", "tw_margin_short_balance"}
+
+
+def _keyed_row(dataset, day):
+    """A stored row of ``dataset`` on ``day``; the market wide datasets get one that names no symbol or series."""
+    decl = _KEYED[dataset]
+    nrow = {"dataset": dataset, "date": day, "market": "TW", "venue": "TWSE"}
+    if dataset == "tw_market_breadth_daily":
+        nrow.update({f"{g}_{k}": 1 for g in ("market", "stocks")
+                     for k in ("advancers", "decliners", "limit_up", "limit_down", "unchanged")},
+                    available_time=f"{day}T10:00:00Z", ingest_time=f"{day}T10:00:00Z")
+    else:
+        for name, aliases in zip(decl.key_fields, decl.key_aliases):
+            if name != decl.partition_field and not (name == "symbol" and dataset in _MARKET_ROW_DATASETS):
+                nrow.setdefault(aliases[0], {"side": "buy", "rank": "1"}.get(name, "X1"))
+    return {"source_id": f"{dataset}:{day}", "connector_id": "c", "dataset": dataset,
+            "metadata": {"dataset": dataset, "normalized_row": nrow}}
+
+
+def _run_file(root, dataset, day, rows):
+    path = root / "normalized" / dataset / f"date={day}" / "run.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def _reader_dates(root, dataset):
+    """Dates the dataset's actual reader sees."""
+    if dataset == "tw_market_breadth_daily":
+        from services.research.regime.features import load_governed_observations
+
+        observations, _ = load_governed_observations(root, datasets=(dataset,))
+        return {str(o["event_time"])[:10] for o in observations}
+    if dataset == "tw_broker_top":
+        from importlib import import_module
+
+        read = import_module("services.data-plane.taiwan_reference").read_tw_broker_top_rows
+        return {r["date"] for r in read(root)}
+    from services.source_ingestion.candidate_pool_market_feed import _partitions
+    from services.source_ingestion.market_data_storage import _iter_normalized_rows
+
+    return {r["metadata"]["normalized_row"]["date"] for p in _partitions(root, dataset) for r in _iter_normalized_rows(p)
+            if r["metadata"]["normalized_row"].get("record_kind") != "fetch_coverage"}
+
+
+def _tree(root):
+    return {p.relative_to(root).as_posix(): (p.stat().st_size, p.stat().st_mtime_ns) for p in root.rglob("*")}
+
+
+@pytest.mark.parametrize("dataset", sorted(_KEYED))
+def test_history_depth_reads_every_keyed_dataset_as_its_reader_does_and_writes_nothing(tmp_path, monkeypatch, dataset):
+    from services.source_ingestion import daily_bars_store as dbs
+    from services.source_ingestion.market_data_storage import measure_stored_history_depth
+
+    monkeypatch.setenv("PANTHEON_KEYED_DATASET_READER", "keyed")
+    monkeypatch.delenv("PANTHEON_DAILY_PRICE_READER", raising=False)
+    _KeyedStore(tmp_path, _KEYED[dataset]).write_records([_keyed_row(dataset, d) for d in _DEPTH_DAYS])
+    _run_file(tmp_path, dataset, "2026-11-13", [_keyed_row(dataset, "2026-11-13")])  # the run files hold one day
+    part = tmp_path / "keyed" / dataset / "date=2026-11-20"  # a part no manifest commits
+    part.mkdir()
+    (part / "part-g1.jsonl.gz").write_bytes(b"not committed")
+    repairs = []
+    before = _tree(tmp_path)
+    monkeypatch.setattr(dbs, "_repair_keyed_broker_top_if_needed", lambda root: repairs.append(root))
+    entry = measure_stored_history_depth(tmp_path)["datasets"][dataset]
+    assert _tree(tmp_path) == before and not repairs
+    assert (entry["distinct_event_dates"], entry["first_event_date"], entry["last_event_date"]) == (2, *_DEPTH_DAYS)
+    assert entry["entity_count"] == 1 and entry["rows_without_entity_or_event_time"] == 0
+    (part / "part-g1.jsonl.gz").unlink()  # the generic readers glob parts; the depth above ignored it
+    assert _reader_dates(tmp_path, dataset) == set(_DEPTH_DAYS)
+
+
+@pytest.mark.parametrize("dataset", sorted(_KEYED))
+def test_history_depth_with_the_default_reader_setting_follows_the_reader(tmp_path, monkeypatch, dataset):
+    """Keyed for breadth, broker top and the survivorship aux datasets; run files for the others."""
+    from services.source_ingestion.market_data_storage import measure_stored_history_depth
+
+    for name in ("PANTHEON_KEYED_DATASET_READER", "PANTHEON_DAILY_PRICE_READER"):
+        monkeypatch.delenv(name, raising=False)
+    _KeyedStore(tmp_path, _KEYED[dataset]).write_records([_keyed_row(dataset, d) for d in _DEPTH_DAYS])
+    row = _keyed_row(dataset, "2026-11-13")
+    row["metadata"]["normalized_row"].setdefault("symbol", "X1")
+    _run_file(tmp_path, dataset, "2026-11-13", [row])
+    entry = measure_stored_history_depth(tmp_path)["datasets"][dataset]
+    assert entry["distinct_event_dates"] == len(_reader_dates(tmp_path, dataset))
+
+
+def test_history_depth_counts_backfilled_breadth_once_per_date(tmp_path, monkeypatch):
+    """The reported gap: two keyed days, one run file row, and the old measure reported 0 days."""
+    from services.source_ingestion.market_data_storage import measure_stored_history_depth
+
+    monkeypatch.delenv("PANTHEON_KEYED_DATASET_READER", raising=False)
+    dataset = "tw_market_breadth_daily"
+    store = _KeyedStore(tmp_path, _KEYED[dataset])
+    store.write_records([_keyed_row(dataset, d) for d in _DEPTH_DAYS])
+    revised = _keyed_row(dataset, _DEPTH_DAYS[0])  # a later publication of a stored date
+    revised["metadata"]["normalized_row"].update(market_advancers=2, available_time=f"{_DEPTH_DAYS[0]}T11:00:00Z")
+    store.write_records([revised])
+    _run_file(tmp_path, dataset, "2026-11-13", [_keyed_row(dataset, "2026-11-13")])
+    entry = measure_stored_history_depth(tmp_path)["datasets"][dataset]
+    assert (entry["row_count"], entry["distinct_event_dates"]) == (2, 2)
+    assert _reader_dates(tmp_path, dataset) == set(_DEPTH_DAYS)
+
+
+def test_history_depth_ignores_the_date_of_a_suspension_fetch_coverage_row(tmp_path):
+    from services.source_ingestion.daily_bars_store import _suspension_coverage_record
+    from services.source_ingestion.market_data_storage import measure_stored_history_depth
+
+    dataset = "tw_trading_suspension"
+    coverage = _suspension_coverage_record("TWSE", "2026-01-01", "2026-12-31", "https://example.invalid/x")
+    _KeyedStore(tmp_path, _KEYED[dataset]).write_records([_keyed_row(dataset, _DEPTH_DAYS[0]), coverage])
+    entry = measure_stored_history_depth(tmp_path)["datasets"][dataset]
+    assert (entry["distinct_event_dates"], entry["last_event_date"]) == (1, _DEPTH_DAYS[0])

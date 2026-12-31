@@ -1,0 +1,41 @@
+{
+  "task_id": "DEV-FIX-5CD5B2E1A96F27F6",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "base": "origin/dev 9b54035a14",
+  "origin_task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+  "resume_point": "Origin task acceptance 2 can read the backfilled breadth depth with `python3 -m services.source_ingestion.market_data_storage <market_data_store root>` once a release holding this change is deployed and the breadth import decision (#9624 rollout) is made. Model training, validation, approval and packet checks stay with the origin task.",
+  "manifest_sync_required": false,
+  "writer_changes": "none; the change is a read-only measurement",
+  "hosted_operations": "none; nothing was fetched, imported or written on hosted",
+  "source_selection": [
+    "tw_market_breadth_daily: keyed (normalized_dataset_base)",
+    "any KEYED_DATASETS entry with PANTHEON_KEYED_DATASET_READER=keyed: keyed (normalized_dataset_base)",
+    "tw_trading_suspension, tw_trading_holidays, tw_market_status_capture with a keyed manifest: keyed (candidate_pool_market_feed._aux_uses_keyed)",
+    "tw_broker_top with a keyed manifest: keyed (read_tw_broker_top_rows default)",
+    "otherwise: normalized run files, as before. The write mode does not change the choice because no reader chooses by it"
+  ],
+  "behaviour_notes": [
+    "With the default reader setting, broker top and the three survivorship datasets are now measured from keyed, where their readers already read, so their figures can differ from the previous run-file figures.",
+    "Run-file rows without a symbol or series are still counted under rows_without_entity_or_event_time (non-keyed results unchanged).",
+    "Suspension fetch_coverage rows are left out of the keyed measurement: their date is the end of the fetched range.",
+    "A committed part that is missing or has another size raises KeyedDatasetError, as for the breadth reader."
+  ],
+  "verification": {
+    "reproduction_before_fix": "the history_depth tests against the 9b54035a14 market_data_storage.py: 23 failed, 12 passed (fixtures as first written)",
+    "test_market_data_storage": "48 passed",
+    "related_suites": {
+      "paths": [
+        "services/source_ingestion/tests/test_feature_catalogue.py",
+        "services/source_ingestion/tests/test_finmind_fundamentals_history_page.py",
+        "services/source_ingestion/tests/test_collector_bundle_connector.py",
+        "services/source_ingestion/tests/test_datasets_keyed_write.py",
+        "scripts/test_publish_index_t86_available_time_version.py",
+        "scripts/test_cleanup_market_run_files.py",
+        "scripts/test_backfill_daily_bars.py",
+        "services/registry/regime/tests"
+      ],
+      "result": "476 passed, 4 skipped"
+    }
+  }
+}
