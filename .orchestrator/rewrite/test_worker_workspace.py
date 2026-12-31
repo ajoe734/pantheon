@@ -5167,6 +5167,53 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
                     worker_workspace._scan_process_users(("/nonexistent",), prefix="checkout")
         self.assertFalse(worker_workspace._process_is_exiting(Path("/proc/self")))
 
+    def test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities(self) -> None:
+        ptrace = 1 << 19
+        checkout = str(self.root / "leased")
+        read_link, read_caps = os.readlink, worker_workspace._capability_set
+        for label, argv, theirs, ours, hidden in (
+            ("extra capability", ["sh"], 0x400, 0, True),
+            ("no extra capability", ["sh"], 0x400, 0x400, False),
+            ("reader may trace", ["sh"], 0x400, ptrace, False),
+            ("git", ["git"], 0x400, 0, False),
+            ("names the checkout", ["sh", f"-C{checkout}"], 0x400, 0, False),
+        ):
+            with self.subTest(label):
+                # A shell blocked on stdin keeps whatever extra argv it is given.
+                child = subprocess.Popen(
+                    [argv[0], "-c", "read line", *argv[1:]],
+                    executable="/bin/sh", stdin=subprocess.PIPE,
+                )
+                self.addCleanup(child.communicate)
+                self.addCleanup(child.kill)
+                denied = f"/proc/{child.pid}/cwd"
+
+                def readlink(path, *args, **kwargs):
+                    if str(path) == denied:
+                        raise PermissionError(13, "Permission denied", denied)
+                    return read_link(path, *args, **kwargs)
+
+                def capabilities(process, name):
+                    if process.name == str(child.pid):
+                        return theirs
+                    return ours if process.name == "self" else read_caps(process, name)
+
+                with mock.patch.object(worker_workspace.os, "readlink", readlink), \
+                        mock.patch.object(worker_workspace, "_capability_set", capabilities):
+                    scan = lambda: worker_workspace._scan_process_users(
+                        (checkout,), prefix="checkout")
+                    if hidden:
+                        self.assertTrue(scan())
+                    else:
+                        with self.assertRaisesRegex(
+                            RuntimeError, "checkout_(process_view_unknown|in_use)",
+                        ) as refused:
+                            scan()
+                        if label.startswith(("no", "reader")):
+                            self.assertIn("CapPrm 400", str(refused.exception))
+                child.kill()
+                child.communicate()
+
     def _leased_paths(self, state):
         return state["worker_worktrees"]["leases"][self.task_id]["path"]
 

@@ -1122,13 +1122,22 @@ def _process_is_exiting(process: Path) -> bool:
     return True
 
 
+def _capability_set(process: Path, name: str) -> int:
+    for line in (process / "status").read_bytes().splitlines():
+        key, _, value = line.partition(b":")
+        if key == name.encode():
+            return int(value, 16)
+    raise PermissionError(errno.EACCES, f"no {name} in process status", str(process))
+
+
 def _scan_process_users(
     roots: tuple[str, ...], *, prefix: str, lock_stat: os.stat_result | None = None,
 ) -> bool:
     """Refuse visible users of roots; return True if some process is unreadable.
 
     A vanished process is absent. One that cannot be inspected is unknown: it
-    is returned as hidden only when it is a non-dumpable bystander candidate,
+    is returned as hidden only when it is a bystander candidate that is
+    non-dumpable or holds capabilities we lack,
     and the caller must then exclude its open files with kernel leases.
     """
 
@@ -1156,17 +1165,29 @@ def _scan_process_users(
                         raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
                     try:
                         cwd = os.readlink(process / "cwd")
-                    except PermissionError:
-                        # Linux changes ownership of sensitive proc entries for
-                        # non-dumpable tasks. A generic EACCES isn't that proof.
+                    except PermissionError as denied:
+                        # Linux denies this for non-dumpable tasks (the link
+                        # turns root-owned) and for tasks holding capabilities
+                        # we lack. A generic EACCES isn't either proof.
                         # Git can close a lock before committing it by rename.
-                        names = (os.path.basename(args[0]), (process / "comm").read_bytes().strip())
+                        comm = (process / "comm").read_bytes().strip()
+                        names = (os.path.basename(args[0]), comm)
+                        link_uid = (process / "cwd").lstat().st_uid
+                        permitted = _capability_set(process, "CapPrm")
+                        held = _capability_set(proc / "self", "CapEff")
+                        # CAP_SYS_PTRACE (bit 19) would override the subset rule.
+                        lacks = bool(permitted & ~held) and not held & (1 << 19)
                         if (
-                            (process / "cwd").lstat().st_uid == os.geteuid()
+                            (link_uid == os.geteuid() and not lacks)
                             or any(not name or name == b"git" or name.startswith(b"git-") for name in names)
                             or any(os.fsencode(root) in arg for root in roots for arg in args)
                         ):
-                            raise
+                            raise PermissionError(
+                                denied.errno,
+                                f"{denied.strerror} (comm {comm!r}, link uid {link_uid}, "
+                                f"CapPrm {permitted:x}, own CapEff {held:x})",
+                                denied.filename,
+                            ) from denied
                         hidden = True
                         continue
                     if refers(cwd):
