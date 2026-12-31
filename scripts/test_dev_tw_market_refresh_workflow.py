@@ -2575,6 +2575,9 @@ def test_non_broker_lease_timeout_writes_nothing_does_not_claim_freshness_and_co
     assert "**Result: FAILED**" in sum1_table
     assert "**Result: all statuses passing**" not in sum1_table
     assert "| refresh_execution | check | not_run |" in sum1_table
+    assert "| Acquire shared dev environment lease | step | failure | lease not acquired (exit 75) | no |" in sum1_table
+    assert sum1_table.count(receipt1["reason"]) == 2
+    assert sum(1 for line in sum1_table.splitlines() if line.startswith("| ") and receipt1["reason"] in line) == 1
     assert "no data written, source freshness unverified" in sum1_table
     assert receipt1["reason"] in sum1_table
     assert ("50303849844" if blocker_kind == "active_deploy" else holder) in sum1_table
@@ -3208,44 +3211,265 @@ def test_deploy_read_failures_and_lease_cli_error_record_failed_without_leaking_
     assert sentinel not in table75
     assert "holder=unverified" in table75
 
+    # HTTP 200 truncated body (IncompleteRead) maps to restricted failed/deploy_run_state_read_failed (exit 75, 0 acquires).
+    trunc_dir = tmp_path / "http_incomplete_read"
+    trunc_details: dict[str, Any] = {}
+    trunc_proc, trunc_acquires = _run_lease_step(
+        trunc_dir,
+        "0 7 * * 1-5",
+        "2026-12-30T07:00:00Z",
+        extra_env={"GITHUB_RUN_ID": "52900000010", "GITHUB_RUN_ATTEMPT": "1"},
+        deploy_responder=lambda _i, _r: (
+            200,
+            {"Content-Type": "application/json", "Content-Length": "100"},
+            '{"workflow_runs":',
+        ),
+        record_details=trunc_details,
+    )
+    assert trunc_proc.returncode == 75
+    assert trunc_acquires == []
+    assert trunc_details["sleeps"] == []
+    trunc_step_sum = (trunc_dir / "step_summary.md").read_text(encoding="utf-8")
+    trunc_raw = (trunc_dir / "runner_temp" / "tw-refresh-outcome.json").read_text(encoding="utf-8")
+    for text in (trunc_proc.stdout, trunc_proc.stderr, trunc_step_sum, trunc_raw):
+        assert '{"workflow_runs":' not in text
+        assert "IncompleteRead" not in text
+        assert "Traceback" not in text
+    trunc_rec = json.loads(trunc_raw)
+    assert trunc_rec["status"] == "failed"
+    assert trunc_rec["reason"] == "deploy_run_state_read_failed"
+    assert trunc_rec["exit_code"] == 75
+    assert trunc_rec["blocker"]["error_kind"] == "network_error"
+    trunc_sum_proc, trunc_table = _run_summary_step_with_lease(
+        trunc_dir, trunc_dir / "runner_temp", lease_outcome="failure", schedule="0 7 * * 1-5"
+    )
+    assert trunc_sum_proc.returncode == 1
+    for text in (trunc_sum_proc.stdout, trunc_sum_proc.stderr, trunc_table):
+        assert '{"workflow_runs":' not in text
+        assert "IncompleteRead" not in text
+        assert "Traceback" not in text
+    assert "| refresh_execution | check | failed |" in trunc_table
+    assert "error_kind=network_error" in trunc_table
+
+    # Malformed HTTP status line (real BadStatusLine via loopback raw TCP socket) stays redacted and exits 75.
+    import socket
+
+    bad_dir = tmp_path / "http_bad_status_line"
+    bad_ctrl_dir = bad_dir / ".lease-controller/scripts"
+    bad_ctrl_dir.mkdir(parents=True)
+    bad_acquire_log = bad_dir / "acquire.log"
+    bad_cli = bad_ctrl_dir / "dev_environment_lease.py"
+    bad_cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys\nopen(os.environ['ACQUIRE_LOG'], 'a').write('acquire\\n')\nsys.exit(0)\n",
+        encoding="utf-8",
+    )
+    bad_cli.chmod(0o755)
+    bad_sleep_log = bad_dir / "sleep.log"
+    _install_fixed_clock_summary_shim(bad_dir / "scripts", "2026-12-30T07:00:00Z", sleep_log=bad_sleep_log)
+    sock_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock_srv.bind(("127.0.0.1", 0))
+    sock_srv.listen(4)
+    sock_port = sock_srv.getsockname()[1]
+    stop_sock = threading.Event()
+
+    def _serve_bad_status() -> None:
+        sock_srv.settimeout(0.2)
+        while not stop_sock.is_set():
+            try:
+                conn, _addr = sock_srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                try:
+                    conn.recv(4096)
+                    conn.sendall(b"offline_marker_bad_status\r\n\r\n")
+                except OSError:
+                    pass
+
+    sock_thread = threading.Thread(target=_serve_bad_status, daemon=True)
+    sock_thread.start()
+    try:
+        bad_rt = bad_dir / "runner_temp"
+        bad_rt.mkdir()
+        bad_proc = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", lease_body],
+            cwd=bad_dir,
+            env={
+                **os.environ,
+                "CONTROLLER": str(bad_dir / ".lease-controller"),
+                "RUNNER_TEMP": str(bad_rt),
+                "GITHUB_RUN_ID": "52900000011",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_REPOSITORY": "ajoe734/pantheon",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_API_URL": f"http://127.0.0.1:{sock_port}",
+                "GITHUB_TOKEN": "ghs_test",
+                "PANTHEON_ENVIRONMENT_LEASE_TOKEN": "pat_test",
+                "GITHUB_OUTPUT": str(bad_dir / "gh_output"),
+                "GITHUB_STEP_SUMMARY": str(bad_dir / "step_summary.md"),
+                "SCHEDULE": "0 7 * * 1-5",
+                "ACQUIRE_LOG": str(bad_acquire_log),
+            },
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+    finally:
+        stop_sock.set()
+        sock_srv.close()
+        sock_thread.join(timeout=5)
+    assert bad_proc.returncode == 75
+    assert not bad_acquire_log.exists()
+    assert not bad_sleep_log.exists() or bad_sleep_log.read_text(encoding="utf-8").strip() == ""
+    bad_step_sum = (bad_dir / "step_summary.md").read_text(encoding="utf-8")
+    bad_raw = (bad_rt / "tw-refresh-outcome.json").read_text(encoding="utf-8")
+    for text in (bad_proc.stdout, bad_proc.stderr, bad_step_sum, bad_raw):
+        assert "offline_marker" not in text
+        assert "BadStatusLine" not in text
+        assert "Traceback" not in text
+    bad_rec = json.loads(bad_raw)
+    assert bad_rec["status"] == "failed"
+    assert bad_rec["reason"] == "deploy_run_state_read_failed"
+    assert bad_rec["blocker"]["error_kind"] == "network_error"
+    bad_sum_proc, bad_table = _run_summary_step_with_lease(
+        bad_dir, bad_rt, lease_outcome="failure", schedule="0 7 * * 1-5"
+    )
+    assert bad_sum_proc.returncode == 1
+    for text in (bad_sum_proc.stdout, bad_sum_proc.stderr, bad_table):
+        assert "offline_marker" not in text
+        assert "BadStatusLine" not in text
+        assert "Traceback" not in text
+    assert "| refresh_execution | check | failed |" in bad_table
+    assert "error_kind=network_error" in bad_table
+
 
 def test_unknown_holder_and_contradictory_deploy_identity_are_not_verified_or_echoed(tmp_path: Path) -> None:
-    # 1. Arbitrary non-run holder string stays unverified and is never echoed.
-    holder_dir = tmp_path / "unknown_holder"
-    holder_details: dict[str, Any] = {}
-    proc, acquires = _run_lease_step(
-        holder_dir,
-        "0 8 * * 1-5",
-        "2026-12-30T15:37:56Z",
-        acquire_busy_holder="review_fixture_20261231",
-        acquire_busy_until="2026-12-30T16:30:00Z",
-        record_details=holder_details,
-    )
-    assert proc.returncode == 75
-    assert len(acquires) == 31
-    assert len(holder_details["sleeps"]) == 30 and sum(holder_details["sleeps"]) == 1800.0
-    step_sum = (holder_dir / "step_summary.md").read_text(encoding="utf-8")
-    raw = (holder_dir / "runner_temp" / "tw-refresh-outcome.json").read_text(encoding="utf-8")
-    assert "review_fixture_20261231" not in proc.stdout
-    assert "review_fixture_20261231" not in proc.stderr
-    assert "review_fixture_20261231" not in step_sum
-    assert "review_fixture_20261231" not in raw
-    assert "holder unverified" in step_sum
-    receipt = json.loads(raw)
-    assert receipt["status"] == "not_run"
-    assert receipt["reason"] == "lease_busy"
-    assert receipt["blocker"] == {"kind": "lease_holder", "holder_verified": False}
-    sum_proc, table = _run_summary_step_with_lease(
-        holder_dir, holder_dir / "runner_temp", lease_outcome="failure", schedule="0 8 * * 1-5"
-    )
-    assert sum_proc.returncode == 1
-    assert "review_fixture_20261231" not in sum_proc.stdout
-    assert "review_fixture_20261231" not in sum_proc.stderr
-    assert "review_fixture_20261231" not in table
-    assert "| refresh_execution | check | not_run |" in table
-    assert "holder=unverified" in table
+    # 1. Arbitrary or mismatched/untrusted holder strings stay unverified and are never echoed.
+    for idx, untrusted_holder in enumerate((
+        "review_fixture_20261231",
+        "execute-plans:ajoe734/pantheon:123:1",
+        "pantheon:unrelated/pantheon:123:1",
+    )):
+        holder_dir = tmp_path / f"unknown_holder_{idx}"
+        holder_details: dict[str, Any] = {}
+        proc, acquires = _run_lease_step(
+            holder_dir,
+            "0 8 * * 1-5",
+            "2026-12-30T15:37:56Z",
+            acquire_busy_holder=untrusted_holder,
+            acquire_busy_until="2026-12-30T16:30:00Z",
+            record_details=holder_details,
+        )
+        assert proc.returncode == 75
+        assert len(acquires) == 31
+        assert len(holder_details["sleeps"]) == 30 and sum(holder_details["sleeps"]) == 1800.0
+        step_sum = (holder_dir / "step_summary.md").read_text(encoding="utf-8")
+        raw = (holder_dir / "runner_temp" / "tw-refresh-outcome.json").read_text(encoding="utf-8")
+        assert untrusted_holder not in proc.stdout
+        assert untrusted_holder not in proc.stderr
+        assert untrusted_holder not in step_sum
+        assert untrusted_holder not in raw
+        assert "holder unverified" in step_sum
+        receipt = json.loads(raw)
+        assert receipt["status"] == "not_run"
+        assert receipt["reason"] == "lease_busy"
+        assert receipt["blocker"] == {"kind": "lease_holder", "holder_verified": False}
+        sum_proc, table = _run_summary_step_with_lease(
+            holder_dir, holder_dir / "runner_temp", lease_outcome="failure", schedule="0 8 * * 1-5"
+        )
+        assert sum_proc.returncode == 1
+        assert untrusted_holder not in sum_proc.stdout
+        assert untrusted_holder not in sum_proc.stderr
+        assert untrusted_holder not in table
+        assert "| refresh_execution | check | not_run |" in table
+        assert "holder=unverified" in table
 
-    # 2. Contradictory active deploy id vs html_url and wrong repository fail closed as read failure.
+    # 2. Tampered receipts re-read by the Summarize step must fail validation and never echo untrusted identities.
+    tamper_base_dir = tmp_path / "tamper_source"
+    tamper_proc, _ = _run_lease_step(
+        tamper_base_dir,
+        "0 7 * * 1-5",
+        "2026-12-30T15:37:56Z",
+        deploy_responder=lambda _i, _r: (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps({
+                "workflow_runs": [{
+                    "id": 52780879579,
+                    "status": "in_progress",
+                    "html_url": "https://github.com/ajoe734/pantheon/actions/runs/52780879579",
+                }]
+            }),
+        ),
+    )
+    assert tamper_proc.returncode == 75
+    valid_deploy_receipt = json.loads(
+        (tamper_base_dir / "runner_temp" / "tw-refresh-outcome.json").read_text(encoding="utf-8")
+    )
+
+    tamper_cases = [
+        (
+            "tamper_deploy_origin",
+            {
+                **valid_deploy_receipt,
+                "blocker": {
+                    **valid_deploy_receipt["blocker"],
+                    "deploy_run_url": "https://example.invalid/ajoe734/pantheon/actions/runs/52780879579",
+                },
+            },
+            "example.invalid",
+        ),
+        (
+            "tamper_holder_unrelated_repo",
+            {
+                **valid_deploy_receipt,
+                "reason": "lease_busy",
+                "blocker": {
+                    "kind": "lease_holder",
+                    "holder_verified": True,
+                    "holder_owner": "pantheon:unrelated/pantheon:123:1",
+                    "holder_mode": "deployment",
+                    "holder_expires_at": "2026-12-30T16:30:00Z",
+                },
+            },
+            "unrelated/pantheon",
+        ),
+        (
+            "tamper_holder_prefix_mismatch",
+            {
+                **valid_deploy_receipt,
+                "reason": "lease_busy",
+                "blocker": {
+                    "kind": "lease_holder",
+                    "holder_verified": True,
+                    "holder_owner": "execute-plans:ajoe734/pantheon:123:1",
+                    "holder_mode": "deployment",
+                    "holder_expires_at": "2026-12-30T16:30:00Z",
+                },
+            },
+            "execute-plans:ajoe734/pantheon:123:1",
+        ),
+    ]
+    for case_name, tampered, forbidden in tamper_cases:
+        t_dir = tmp_path / case_name
+        t_rt = t_dir / "runner_temp"
+        t_rt.mkdir(parents=True)
+        _install_fixed_clock_summary_shim(t_dir / "scripts", "2026-12-30T16:07:56Z")
+        (t_rt / "tw-refresh-outcome.json").write_text(json.dumps(tampered) + "\n", encoding="utf-8")
+        t_sum_proc, t_table = _run_summary_step_with_lease(
+            t_dir, t_rt, lease_outcome="failure", schedule="0 7 * * 1-5"
+        )
+        assert t_sum_proc.returncode == 1
+        assert forbidden not in t_sum_proc.stdout
+        assert forbidden not in t_sum_proc.stderr
+        assert forbidden not in t_table
+        assert "| refresh_execution | check | not_run |" in t_table
+        assert "all refresh steps and steady check were skipped; source freshness unverified" in t_table
+
+    # 3. Contradictory active deploy id vs html_url and wrong repository fail closed as read failure.
     for case_name, entry, forbidden in (
         (
             "contradictory_id_url",

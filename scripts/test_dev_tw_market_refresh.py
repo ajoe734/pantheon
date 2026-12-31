@@ -6214,7 +6214,14 @@ def test_lease_outcome_receipt_schema_sanitization_cap_and_evaluate(tmp_path: Pa
         eval_dir,
     )
     assert fail_nr
+    assert any(
+        r["name"] == "Acquire shared dev environment lease"
+        and r["reason"] == "lease not acquired (exit 75)"
+        for r in rows_nr
+    )
     assert any(r["name"] == "refresh_execution" and r["status"] == "not_run" and "52780879579" in r["reason"] for r in rows_nr)
+    rendered_nr = summary.render(rows_nr, fail_nr)
+    assert rendered_nr.count("lease_blocked_by_active_deploy") == 2
 
     eval_fail_dir = tmp_path / "eval_failed"
     eval_fail_dir.mkdir()
@@ -6225,7 +6232,14 @@ def test_lease_outcome_receipt_schema_sanitization_cap_and_evaluate(tmp_path: Pa
         eval_fail_dir,
     )
     assert fail_rf
+    assert any(
+        r["name"] == "Acquire shared dev environment lease"
+        and r["reason"] == "lease not acquired (exit 75)"
+        for r in rows_rf
+    )
     assert any(r["name"] == "refresh_execution" and r["status"] == "failed" and "http_status=500" in r["reason"] for r in rows_rf)
+    rendered_rf = summary.render(rows_rf, fail_rf)
+    assert rendered_rf.count("deploy_run_state_read_failed") == 2
 
     eval_forged_dir = tmp_path / "eval_forged"
     eval_forged_dir.mkdir()
@@ -6261,6 +6275,9 @@ def test_lease_identity_verification_and_redacted_formatters(tmp_path: Path):
 
     for bad_stderr in (
         "dev environment is leased by review_fixture_20261231 (deployment) until 2026-12-30T16:30:00Z",
+        "dev environment is leased by execute-plans:ajoe734/pantheon:123:1 (deployment) until 2026-12-30T16:30:00Z",
+        "dev environment is leased by pantheon:ajoe734/execute-plans:123:1 (deployment) until 2026-12-30T16:30:00Z",
+        "dev environment is leased by pantheon:unrelated/pantheon:123:1 (deployment) until 2026-12-30T16:30:00Z",
         "dev environment is leased by pantheon:ajoe734/pantheon:52780879579:1 (bogus_mode) until 2026-12-30T16:30:00Z",
         "dev environment is leased by pantheon:evil/other:123:1 (deployment) until 2026-12-30T16:30:00Z",
         f"dev environment lease CAS remained contended; last owner=unknown_{sentinel}",
@@ -6271,10 +6288,15 @@ def test_lease_identity_verification_and_redacted_formatters(tmp_path: Path):
         assert "holder_owner" not in parsed
         rendered = summary.format_lease_busy_summary(bad_stderr, schedule="0 8 * * 1-5", wait_seconds=1800)
         assert "review_fixture_20261231" not in rendered
+        assert "execute-plans:ajoe734/pantheon:123:1" not in rendered
+        assert "pantheon:ajoe734/execute-plans:123:1" not in rendered
+        assert "unrelated/pantheon" not in rendered
         assert "evil/other" not in rendered
         assert "bogus_mode" not in rendered
         assert sentinel not in rendered
         assert "holder unverified" in rendered
+        # Default allowlist (allowed_repositories=None) must reject the same untrusted/mismatched owners.
+        assert summary._parse_lease_busy_holder(bad_stderr)["holder_verified"] is False
 
     # 2. Deploy run parser & blocker reject contradictory id/url, wrong repo, and wrong origin; rebuild canonical URL.
     with pytest.raises(summary.DeployRunReadError, match="contradictory"):
@@ -6340,6 +6362,8 @@ def test_lease_identity_verification_and_redacted_formatters(tmp_path: Path):
     for bad_blocker in (
         {"kind": "active_deploy", "deploy_run_id": "123", "deploy_run_status": "in_progress", "deploy_run_url": "https://github.com/ajoe734/pantheon/actions/runs/456"},
         {"kind": "active_deploy", "deploy_run_id": "123", "deploy_run_status": "in_progress", "deploy_run_url": "https://github.com/evil/other/actions/runs/123"},
+        {"kind": "active_deploy", "deploy_run_id": "123", "deploy_run_status": "in_progress", "deploy_run_url": "https://example.invalid/ajoe734/pantheon/actions/runs/123"},
+        {"kind": "active_deploy", "deploy_run_id": "123", "deploy_run_status": "in_progress", "deploy_run_url": "https://github.com/unrelated/pantheon/actions/runs/123"},
     ):
         payload = summary.build_lease_outcome_payload(
             status="not_run", reason="lease_blocked_by_active_deploy", exit_code=75, recorded_at=now,
@@ -6347,9 +6371,33 @@ def test_lease_identity_verification_and_redacted_formatters(tmp_path: Path):
             poll_count=31, sleep_count=30, acquire_attempts=0, current_run=base_run, blocker=bad_blocker,
         )
         assert summary.validate_lease_outcome_payload(payload) is None
+        # Even with empty current_run, untrusted origin or untrusted repo must fail validation.
+        empty_run_payload = {**payload, "current_run": {}}
+        assert summary.validate_lease_outcome_payload(empty_run_payload) is None
+        eval_dir = tmp_path / f"tamper_deploy_{hash(bad_blocker['deploy_run_url']) & 0xffff}"
+        eval_dir.mkdir(exist_ok=True)
+        summary.write_lease_outcome(eval_dir / "tw-refresh-outcome.json", payload)
+        rows_t, fails_t = summary.evaluate({"lease": "failure", "refresh": "skipped", "steady_check": "skipped"}, eval_dir)
+        assert fails_t
+        rendered_t = summary.render(rows_t, fails_t)
+        assert "example.invalid" not in rendered_t
+        assert "unrelated/pantheon" not in rendered_t
+        assert "evil/other" not in rendered_t
+
+    bad_url_run_payload = summary.build_lease_outcome_payload(
+        status="not_run", reason="lease_wait_budget_exceeded", exit_code=75, recorded_at=now,
+        schedule="0 8 * * 1-5", wait_seconds_budget=1800, poll_seconds=60, elapsed_wait_seconds=1800,
+        poll_count=31, sleep_count=30, acquire_attempts=0,
+        current_run={**base_run, "run_url": "https://example.invalid/ajoe734/pantheon/actions/runs/52782647346"},
+        blocker={"kind": "wait_budget_exceeded"},
+    )
+    assert summary.validate_lease_outcome_payload(bad_url_run_payload) is None
 
     for bad_holder in (
         {"kind": "lease_holder", "holder_verified": True, "holder_owner": "review_fixture_20261231", "holder_mode": "deployment", "holder_expires_at": "2026-12-30T16:30:00Z"},
+        {"kind": "lease_holder", "holder_verified": True, "holder_owner": "execute-plans:ajoe734/pantheon:123:1", "holder_mode": "deployment", "holder_expires_at": "2026-12-30T16:30:00Z"},
+        {"kind": "lease_holder", "holder_verified": True, "holder_owner": "pantheon:ajoe734/execute-plans:123:1", "holder_mode": "deployment", "holder_expires_at": "2026-12-30T16:30:00Z"},
+        {"kind": "lease_holder", "holder_verified": True, "holder_owner": "pantheon:unrelated/pantheon:123:1", "holder_mode": "deployment", "holder_expires_at": "2026-12-30T16:30:00Z"},
         {"kind": "lease_holder", "holder_verified": True, "holder_owner": "pantheon:ajoe734/pantheon:52780879579:1", "holder_mode": "bogus", "holder_expires_at": "2026-12-30T16:30:00Z"},
         {"kind": "lease_holder", "holder_verified": True, "holder_owner": "pantheon:ajoe734/pantheon:52780879579:1", "holder_run_id": "999999", "holder_mode": "deployment", "holder_expires_at": "2026-12-30T16:30:00Z"},
     ):
@@ -6359,6 +6407,76 @@ def test_lease_identity_verification_and_redacted_formatters(tmp_path: Path):
             poll_count=31, sleep_count=30, acquire_attempts=31, current_run=base_run, blocker=bad_holder,
         )
         assert summary.validate_lease_outcome_payload(payload) is None
+        eval_dir = tmp_path / f"tamper_holder_{hash(bad_holder['holder_owner']) & 0xffff}"
+        eval_dir.mkdir(exist_ok=True)
+        summary.write_lease_outcome(eval_dir / "tw-refresh-outcome.json", payload)
+        rows_h, fails_h = summary.evaluate({"lease": "failure", "refresh": "skipped", "steady_check": "skipped"}, eval_dir)
+        assert fails_h
+        rendered_h = summary.render(rows_h, fails_h)
+        assert bad_holder["holder_owner"] not in rendered_h
+        assert "holder_verified" not in rendered_h
+
+    # HTTP protocol errors (IncompleteRead / BadStatusLine) map to restricted DeployRunReadError in both layers.
+    import http.client
+
+    for proto_name, proto_exc in (
+        ("incomplete_read", http.client.IncompleteRead(b'{"workflow_runs":offline_marker', 83)),
+        ("bad_status_line", http.client.BadStatusLine("offline_marker")),
+    ):
+        def _proto_opener(req, timeout=30, exc=proto_exc):
+            raise exc
+
+        with pytest.raises(summary.DeployRunReadError) as exc_proto:
+            summary.fetch_active_dev_deploy_run(repository="ajoe734/pantheon", token="ghs_test", opener=_proto_opener)
+        assert exc_proto.value.error_kind == "network_error"
+        assert "offline_marker" not in str(exc_proto.value)
+        assert '{"workflow_runs":' not in str(exc_proto.value)
+
+        proto_out = tmp_path / f"proto_{proto_name}.json"
+        proto_acquires: list[list[str]] = []
+        p_rc, p_line = summary.acquire_refresh_lease(
+            schedule="0 7 * * 1-5",
+            lease_cli=tmp_path / "dev_environment_lease.py",
+            lease_repository="ajoe734/execute-plans",
+            lease_branch="environment-coordination",
+            lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+            lease_resource="pantheon-dev-environment",
+            lease_mode="deployment",
+            lease_owner="pantheon:ajoe734/pantheon:52782647346:1",
+            lease_ttl_seconds=300,
+            lease_state_file=tmp_path / "state.json",
+            lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52782647346",
+            deploy_repository="ajoe734/pantheon",
+            now_fn=lambda: now,
+            monotonic_fn=lambda: 0.0,
+            sleep_fn=lambda _s: pytest.fail("must not sleep"),
+            check_deploy_fn=lambda exc=proto_exc: (_ for _ in ()).throw(exc),
+            acquire_cli_fn=lambda cmd: (proto_acquires.append(cmd) or (0, "")),
+            outcome_out=proto_out,
+            run_id="52782647346",
+            run_attempt="1",
+        )
+        assert p_rc == 75
+        assert proto_acquires == []
+        assert "offline_marker" not in p_line
+        assert '{"workflow_runs":' not in p_line
+        assert "network error" in p_line
+        proto_raw = proto_out.read_text(encoding="utf-8")
+        assert "offline_marker" not in proto_raw
+        assert '{"workflow_runs":' not in proto_raw
+        proto_rec = json.loads(proto_raw)
+        assert proto_rec["status"] == "failed"
+        assert proto_rec["reason"] == "deploy_run_state_read_failed"
+        assert proto_rec["blocker"]["error_kind"] == "network_error"
+        eval_proto_dir = tmp_path / f"eval_proto_{proto_name}"
+        eval_proto_dir.mkdir()
+        summary.write_lease_outcome(eval_proto_dir / "tw-refresh-outcome.json", proto_rec)
+        p_rows, p_fails = summary.evaluate({"lease": "failure", "refresh": "skipped", "steady_check": "skipped"}, eval_proto_dir)
+        assert p_fails
+        p_rendered = summary.render(p_rows, p_fails)
+        assert "offline_marker" not in p_rendered
+        assert '{"workflow_runs":' not in p_rendered
+        assert "error_kind=network_error" in p_rendered
 
     stripped_payload = summary.build_lease_outcome_payload(
         status="not_run", reason="lease_busy", exit_code=75, recorded_at=now,

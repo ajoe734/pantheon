@@ -4,7 +4,7 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "register_class": "RC1: A Taiwan refresh can take the shared lease between a Root's Deploy and Admit jobs (docs/operations/problem-register.md:1284, L09)",
-  "base_dev_sha": "995c15d752527910e0cdacc39667b0b537fbe19b",
+  "base_dev_sha": "75f0996b6dc2e63ad8e537b1d29330372127535d",
   "delivery_state": "source_and_tests_ready_for_exact_head_review",
   "independent_review": {
     "status": "pending",
@@ -58,6 +58,15 @@
         "schedule": "",
         "blocking_deploy_run_id": 52913564215,
         "note": "Historical pre-fix success control (2026-12-31 06:40:35Z..07:10:56Z, 26 polls waited, acquired on poll #27, artifact 18311474066): must NOT be labeled not_run; does not replace post-fix timeout or overlap acceptance."
+      },
+      {
+        "run_id": 52951118275,
+        "job_id": 163940758476,
+        "run_attempt": 1,
+        "blocking_deploy_run_id": 52950934142,
+        "commit_sha": "995c15d75252",
+        "lease_blob_sha": "68c6c1222188ed054e3b5e34bfaf9e54c0be73fd",
+        "note": "Historical pre-fix failure control (2026-12-31 10:50:40Z..11:20:19Z, 30 active dev deploy wait lines ending at 1778s/1800s): exit 75, heartbeat/business/upload/release skipped, 0 artifacts. Cannot substitute for post-fix acceptance."
       }
     ]
   },
@@ -72,7 +81,7 @@
     "summary": [
       "Added closed-schema lease outcome receipt constants (tw_refresh_lease_outcome.v1, LEASE_OUTCOME_MAX_BYTES=4096) and strict regex/enum sanitizers in scripts/tw_refresh_outcome_summary.py so no arbitrary stderr, env vars, HTTP bodies, or secrets can enter tw-refresh-outcome.json or job summary output.",
       "Added structured error_kind, http_status, and detail_code attributes to DeployRunReadError across parse_active_dev_deploy_run() and fetch_active_dev_deploy_run(), with closed _classify_deploy_read_error_text() fallback.",
-      "Added pure helpers (_sanitize_utc_iso, _sanitize_run_url, _resolve_verified_run_identity, _parse_known_lease_owner, _owner_prefixed_fields, _parse_lease_busy_holder, _build_active_deploy_blocker, _build_current_run_identity, _classify_deploy_read_error_text, _build_deploy_read_error_blocker, format_lease_cli_error_summary, build_lease_outcome_payload, write_lease_outcome, validate_lease_outcome_payload, _format_lease_outcome_summary_reason) with atomic temp-sibling write and strict <= 4096 byte enforcement.",
+      "Added pure helpers (_trusted_lease_repositories, _normalize_allowed_repositories, _verify_run_url_parts, _sanitize_utc_iso, _sanitize_run_url, _resolve_verified_run_identity, _parse_known_lease_owner, _owner_prefixed_fields, _parse_lease_busy_holder, _build_active_deploy_blocker, _build_current_run_identity, _classify_deploy_read_error_text, _build_deploy_read_error_blocker, format_lease_outcome_step_summary, format_lease_cli_error_summary, build_lease_outcome_payload, write_lease_outcome, validate_lease_outcome_payload, _format_lease_outcome_summary_reason) with atomic temp-sibling write and strict <= 4096 byte enforcement.",
       "Updated acquire_refresh_lease() and acquire_dedicated_broker_lease() with optional outcome_out/run_id/run_attempt keyword args to emit not_run (active deploy, busy holder, wait budget exceeded, broker quiet/market window) or failed (deploy run-state read error, non-75 lease CLI error) into the existing tw-refresh-outcome.json path on non-zero exits only, writing nothing on rc == 0.",
       "Updated evaluate() to read and validate tw-refresh-outcome.json only when lease is not ok, surfacing validated reason/blocker/current_run identity and exact not_run/failed refresh_execution status while keeping all fallback, forged-receipt rejection, and lease-success behaviors unchanged.",
       "Wired --outcome-out, --run-id, --run-attempt (plus --repository/--run-url/--lease-owner on --broker-lease-window) into the existing lease step of .github/workflows/dev-tw-market-refresh.yml, widened if: ONLY on 'Upload refresh outcome artifact' and 'Summarize refresh outcomes and fail on any failed step' to always() && (steps.lease.outcome == 'success' || steps.lease.outcome == 'failure'), and passed LEASE_OUTCOME guarded by [[ -n \"${LEASE_OUTCOME:-}\" ]].",
@@ -97,6 +106,15 @@
       "Finding 2 (verifiable holder and deploy identity): Replaced permissive owner/mode regexes with strict KNOWN_LEASE_OWNER_RE (pantheon|execute-plans:<repo>:<run_id>:<attempt>[:rollback|restore|restore-final|verify]), VALID_LEASE_MODES (qualification, deployment), and repo/run/origin consistency checks via _parse_known_lease_owner() and _resolve_verified_run_identity(); unknown holders stay holder_verified=false and un-echoed; contradictory deploy id/url or wrong repo/origin fail closed as malformed_response/invalid_deploy_identity (rc=75, 0 acquires); canonical deploy/run URLs are rebuilt from trusted fields; validate_lease_outcome_payload() rejects contradictory identities and strips holder_owner when holder_verified=false."
     ]
   },
+  "review_round_2_fixes": {
+    "rejected_head_sha": "ef1e24a7d5ec14f437cd6907ccc8e800e8a27116",
+    "pr": 9611,
+    "reviewer": "Codex",
+    "findings_addressed": [
+      "Finding 1 (AC3, HTTP protocol/interrupted-read errors): Caught http.client.HTTPException (including IncompleteRead and BadStatusLine) in fetch_active_dev_deploy_run() and wrapped (DeployRunReadError, urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) at the check_deploy() boundary in acquire_refresh_lease(), mapping them to closed DeployRunReadError(error_kind='network_error') with exit 75, 0 acquires, 0 sleeps, failed/deploy_run_state_read_failed receipt, and no raw body/exception text in stdout, stderr, summaries, or JSON. Added unit and offline workflow tests including HTTP 200 Content-Length=100 truncated body and loopback raw-socket BadStatusLine.",
+      "Finding 2 (AC1, unified trusted origin/repo/owner pairing & single validated summary source): Added DEFAULT_DEPLOY_REPOSITORY, DEFAULT_LEASE_REPOSITORY, DEFAULT_TRUSTED_LEASE_REPOSITORIES, _trusted_lease_repositories(), _normalize_allowed_repositories(), and _verify_run_url_parts(). Enforced prefix.lower() == repo_name and repo allowlist membership in _parse_known_lease_owner() (rejecting execute-plans:ajoe734/pantheon:123:1, pantheon:ajoe734/execute-plans:123:1, and pantheon:unrelated/pantheon:123:1 on write, re-read, and summary). Enforced trusted origin and allowed repository in _verify_run_url_parts(), _resolve_verified_run_identity(), _sanitize_run_url(), _build_current_run_identity(), validate_lease_outcome_payload(), _format_deploy_blocker_target(), and evaluate()/main() (rejecting https://example.invalid and unrelated/pantheon). Added format_lease_outcome_step_summary() and routed acquire_refresh_lease() and closed broker window through build -> validate -> write -> format from one validated receipt. In evaluate(), kept full lease summary reason on refresh_execution when emitted and used concise 'lease not acquired (exit <rc>)' on the lease step row, reducing normal timeout table+result occurrences from 4 to 2 (1 table row + 1 Result line)."
+    ]
+  },
   "runtime_budget": {
     "cadence": "Existing 4 GitHub schedule crons + 5 dev-host refresh timer slots + 2 dev-host broker timer slots = 11 scheduled windows/weekday (plus existing manual workflow_dispatch). 0 new runs, 0 new retries, 0 new workflows/jobs, 0 persistent hosted writers.",
     "measured_receipt_bytes": {
@@ -109,6 +127,7 @@
       "broker_window_closed": 725,
       "deploy_run_state_read_failed": 824,
       "deploy_run_state_read_failed_detail_code": 853,
+      "deploy_run_state_read_failed_network_error": 806,
       "lease_cli_error": 728,
       "max_observed_bytes": 1007
     },
@@ -142,7 +161,7 @@
       "bound_status": "bounded",
       "cadence": "At most once per unacquired run of existing dev-tw-market-refresh.yml (4 GitHub crons + 5 dev-host refresh timer slots + 2 dev-host broker timer slots = 11 scheduled windows/weekday, plus existing manual workflow_dispatch); 0 new runs, 0 new retries, 0 hosted writes.",
       "count_at_hosted_scale": "At most 1 JSON receipt file per unacquired run (up to 11 scheduled/weekday plus manual runs); 0 hosted files.",
-      "size": "Measured 725-1007 B across all 10 closed-schema variants; hard cap 4096 B (4 KiB) per receipt.",
+      "size": "Measured 725-1007 B across all 11 closed-schema variants; hard cap 4096 B (4 KiB) per receipt.",
       "growth_per_day": "0 hosted bytes/day. At most 45056 B (44 KiB) per weekday of additional GitHub Actions artifact data across 11 scheduled windows, plus at most 4096 B (4 KiB) per unacquired manual dispatch.",
       "cap": "LEASE_OUTCOME_MAX_BYTES = 4096 enforced by write_lease_outcome(); closed-schema fields with regex/enum validation and no raw stderr/env/HTTP body output.",
       "cleanup": "Atomic runner temp file cleaned by GitHub Actions runner at job end; uploaded tw-refresh-outcome artifact expires under existing GitHub Actions artifact retention.",
@@ -159,32 +178,42 @@
   "validation": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'workflow_file or workflow_triggers or finmind or broker or dispatch or summary_step_reason or lease_wait_seconds or lease_busy or acquire_dedicated_broker or acquire_refresh_lease or parse_active_dev_deploy or fetch_active_dev_deploy or evaluate_rejects_failed_lease or summary_cli_requires_explicit_broker_completion_proof or lease_outcome or lease_identity or calendar_coverage' --disable-warnings",
-      "result": "206 passed, 450 deselected, 1 warning in 141.70s (0:02:21)",
+      "result": "206 passed, 450 deselected, 1 warning in 156.66s (0:02:36)",
       "exit_code": 0
     },
     {
       "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
-      "result": "118 passed in 326.73s (0:05:26)",
+      "result": "118 passed in 332.86s (0:05:32)",
       "exit_code": 0
     },
     {
-      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checkout_is_an_exact_immutable_separate_trust_root scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files scripts/test_dev_environment_lease_deploy_contract.py::test_every_clean_heartbeat_environment_preserves_only_the_actual_runner_marker scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller scripts/test_deploy_nonprod_vm.py::test_nonprod_deploy_and_refresh_workflows_separate_twse_and_taifex_bounded_runs scripts/test_intraday_refresh_deadline_alignment.py scripts/test_source_ingest_deploy_diagnostics_contract.py::test_workflows_dispatch_taifex_ssf_contracts_as_separate_bounded_run_after_twse scripts/test_source_ingest_deploy_diagnostics_contract.py::test_regression_no_wildcard_no_host_widening_and_never_merged_host_lists services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py",
-      "result": "172 passed in 128.65s (0:02:08)",
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checkout_is_an_exact_immutable_separate_trust_root scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files scripts/test_dev_environment_lease_deploy_contract.py::test_every_clean_heartbeat_environment_preserves_only_the_actual_runner_marker scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller",
+      "result": "4 passed in 7.36s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_deploy_nonprod_vm.py::test_nonprod_deploy_and_refresh_workflows_separate_twse_and_taifex_bounded_runs scripts/test_intraday_refresh_deadline_alignment.py scripts/test_source_ingest_deploy_diagnostics_contract.py::test_workflows_dispatch_taifex_ssf_contracts_as_separate_bounded_run_after_twse scripts/test_source_ingest_deploy_diagnostics_contract.py::test_regression_no_wildcard_no_host_widening_and_never_merged_host_lists",
+      "result": "22 passed in 15.09s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_finmind_broker_whole_market_per_symbol.py",
+      "result": "146 passed in 126.84s (0:02:06)",
       "exit_code": 0
     },
     {
       "command": "timeout 360 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings services/source_ingestion/tests/test_industry_classification_storage_guard.py",
-      "result": "8 passed in 149.64s (0:02:29)",
+      "result": "8 passed in 149.45s (0:02:29)",
       "exit_code": 0
     },
     {
       "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_deploy_nonprod_vm.py -q -k 'tw_refresh_outcome_summary or broker or outcome_summary' --disable-warnings",
-      "result": "7 passed, 358 deselected in 27.10s",
+      "result": "7 passed, 358 deselected in 33.42s",
       "exit_code": 0
     },
     {
       "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest scripts.test_branch_ci_gate_selection",
-      "result": "Ran 45 tests in 27.178s - OK",
+      "result": "Ran 45 tests in 31.162s - OK",
       "exit_code": 0
     },
     {
@@ -193,8 +222,8 @@
       "exit_code": 0
     },
     {
-      "command": "bash -n on all 15 workflow shell steps; sha256sum scripts/dev_environment_lease.py scripts/run_with_dev_environment_lease.sh; git diff --check",
-      "result": "15/15 workflow shell steps passed bash -n; pinned SHA-256 unchanged (81dcaf21c3c0751aed5569ce172e2956c5717a625717f5513df22c04ea8f35c6 / cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9); git diff --check exit 0",
+      "command": "bash -n on all 15 workflow shell steps; sha256sum scripts/dev_environment_lease.py scripts/run_with_dev_environment_lease.sh; receipt size check (11 variants); git diff --check",
+      "result": "15/15 workflow shell steps passed bash -n; pinned SHA-256 unchanged (81dcaf21c3c0751aed5569ce172e2956c5717a625717f5513df22c04ea8f35c6 / cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9); receipt sizes 725-1007 B (<= 4096 B); git diff --check exit 0",
       "exit_code": 0
     }
   ],
@@ -206,12 +235,12 @@
     },
     {
       "class": "RC1: A Taiwan refresh can take the shared lease between a Root's Deploy and Admit jobs (docs/operations/problem-register.md:1284, L09)",
-      "finding": "Real hosted overlap between nonprod-deploy.yml and dev-tw-market-refresh.yml producing a post-fix tw-refresh-outcome not_run artifact remains unverified offline; historical runs 52775282813, 52782647346, 52807110931 are pre-fix failures and 52917462054 is a pre-fix wait-then-acquire success control.",
+      "finding": "Real hosted overlap between nonprod-deploy.yml and dev-tw-market-refresh.yml producing a post-fix tw-refresh-outcome not_run artifact remains unverified offline; historical runs 52775282813, 52782647346, 52807110931, and 52951118275 are pre-fix failures and 52917462054 is a pre-fix wait-then-acquire success control.",
       "disposition": "Retained as pending post-merge/deploy hosted acceptance per L09 AC1 and No Natural-Event Waiting Gates; not claimed accepted here."
     },
     {
       "class": "Pre-existing slow backtracking regex in workflow contract test",
-      "finding": "scripts/test_dev_tw_market_refresh_workflow.py:1176 uses a nested quantifier regex (r\"^\\s+\\S+ \\S+ ((?:[a-z0-9.-]+,?)+)$\") in test_every_profile_of_the_workflow_is_inside_the_planned_union_and_runs_in_the_one_runtime, causing multi-second backtracking on workflow env/shell lines (e.g. lines 153, 183, 220-234, 268-272). Unchanged in this task to keep diff minimal.",
+      "finding": "scripts/test_dev_tw_market_refresh_workflow.py:1175 uses a nested quantifier regex (r\"^\\s+\\S+ \\S+ ((?:[a-z0-9.-]+,?)+)$\") in test_every_profile_of_the_workflow_is_inside_the_planned_union_and_runs_in_the_one_runtime, causing multi-second backtracking on workflow env/shell lines (e.g. lines 153, 183, 220-234, 268-272). Unchanged in this task to keep diff minimal.",
       "disposition": "Recorded as residual finding for future test hygiene cleanup (replace with [a-z0-9.-]+(?:,[a-z0-9.-]+)*)."
     }
   ]
