@@ -20,7 +20,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from unittest import mock
 
@@ -2478,6 +2478,63 @@ class CleanupFinalJudgmentTests(unittest.TestCase):
                 self.assertEqual(summary["removed"], 0 if draft else 1, summary)
                 self.assertEqual((workspace / name).exists(), draft)
 
+    def test_finished_card_ignored_draft_survives_both_cleanup_entries(self) -> None:
+        import ai_status
+        import task_archive
+
+        name = "docs/evidence/approval-notes.md"
+        for record, entry, content in itertools.product(
+            ("row", "projection", "projection, no archive"),
+            ("inactive lease", "lost lease"),
+            ("draft", "draft and visible", "none"),
+        ):
+            if record == "projection, no archive" and content == "none":
+                continue
+            with self.subTest(record=record, entry=entry, content=content):
+                if entry == "lost lease":
+                    fixture, task, state, workspace = self._unleased(
+                        status="done", dirty=False,
+                    )
+                else:
+                    fixture, task, state, workspace = self._cleanup_fixture()
+                task.update(
+                    artifacts=[f"pantheon:{name}"], terminal_outcome="superseded",
+                )
+                fixture._seed_status(fixture.config, task)
+                if record != "row":
+                    status_file = Path(fixture.config["paths"]["status_file"])
+                    directory = task_archive.archive_tasks_dir_for_status_root(status_file.parent)
+                    if record == "projection":
+                        directory.mkdir(parents=True, exist_ok=True)
+                        task_archive.archive_task_path_in_dir(task["id"], directory).write_text(
+                            json.dumps({"task_id": task["id"], "task": task}), encoding="utf-8",
+                        )
+                    compact = {"tasks": [], "terminal_facts": {
+                        task["id"]: ai_status._terminal_fact_for_task(task),
+                    }}
+                common = Path(fixture._git(workspace, "rev-parse", "--git-common-dir").strip())
+                exclude = (workspace / common).resolve() / "info" / "exclude"
+                exclude.parent.mkdir(exist_ok=True)
+                exclude.write_text(f"{name}\n", encoding="utf-8")
+                if content != "none":
+                    (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+                    (workspace / name).write_text("only copy\n", encoding="utf-8")
+                if content == "draft and visible":
+                    (workspace / "visible.txt").write_text("visible\n", encoding="utf-8")
+                patcher = (
+                    mock.patch.object(worker_workspace, "load_status", return_value=compact)
+                    if record != "row" else nullcontext()
+                )
+                with patcher:
+                    if entry == "inactive lease":
+                        worker_workspace.cleanup_inactive_worker_worktrees(fixture.config, state)
+                        summary = state["worker_worktree_cleanup"]["last_run"]
+                    else:
+                        summary = self._prune(fixture, state)
+                self.assertEqual(summary["removed"], 1 if content == "none" else 0, summary)
+                if content != "none":
+                    self.assertEqual((workspace / name).read_text(encoding="utf-8"), "only copy\n")
+
     def _unleased(self, *, status: str, dirty: bool = True):
         """An old, unmerged checkout of the card's branch with no lease."""
         fixture, task, state, workspace = self._cleanup_fixture(status=status)
@@ -3621,6 +3678,43 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         (ok, _), _ = self._prepare(config, task, "Claude2", state=state)
         self.assertFalse(ok)
         self.assertEqual(self._full_snapshot(), before)
+
+    def test_lost_lease_keeps_declared_review_notes_and_cleans_undeclared(self) -> None:
+        name = f".orchestrator/reviews/{self.task_id}-owner-finalization.md"
+        for shape, declared in itertools.product(
+            ("untracked", "added then edited", "modified"), (name, ".orchestrator/reviews/", None),
+        ):
+            with self.subTest(shape=shape, declared=declared):
+                self.setUp()
+                self.addCleanup(self.doCleanups)
+                config, task, state = self._exited_fixture()
+                self._git(self.worktree, "reset", "-q", "--hard")
+                self._git(self.worktree, "clean", "-qfd")
+                note = self.worktree / name
+                note.parent.mkdir(parents=True, exist_ok=True)
+                if shape == "modified":
+                    note.write_text("committed\n", encoding="utf-8")
+                    self._git(self.worktree, "add", "-f", name)
+                    self._git(self.worktree, "commit", "-qm", "note")
+                note.write_text("only copy\n", encoding="utf-8")
+                if shape == "added then edited":
+                    self._git(self.worktree, "add", "-f", name)
+                    note.write_text("only copy, edited\n", encoding="utf-8")
+                expected = note.read_text(encoding="utf-8")
+                index = self._git(self.worktree, "ls-files", "--stage")
+                if declared:
+                    task["artifacts"] = [*task["artifacts"], f"pantheon:{declared}"]
+                state["queue"]["events"].pop("evt-1")
+                state["worker_worktrees"]["leases"].clear()
+                launches, record = self._run_process_queue(config, task, "Claude2", state=state)
+                if declared:
+                    self.assertEqual(launches, [])
+                    self.assertEqual(record.get("status"), "pending")
+                    self.assertEqual(note.read_text(encoding="utf-8"), expected)
+                    self.assertEqual(self._git(self.worktree, "ls-files", "--stage"), index)
+                else:
+                    self.assertEqual(len(launches), 1, record)
+                    self.assertEqual(self._git(self.worktree, "status", "--porcelain"), "")
 
     def test_dead_terminal_worker_record_proves_exit_for_a_queued_retry(self) -> None:
         config, task, state = self._exited_fixture()

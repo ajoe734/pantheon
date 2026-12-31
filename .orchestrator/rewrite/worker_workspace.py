@@ -69,6 +69,12 @@ from multi_repo_registry import (
     validate_task_repository_scope,
 )
 from rewrite import host_storage
+from task_archive import (
+    archive_task_path_in_dir,
+    archive_tasks_dir_for_status_root,
+    read_task_archive_file_safe,
+    task_from_archive_snapshot,
+)
 from rewrite.task_identity import task_generation
 from rewrite.worker_recovery import (
     _canonical_worker_recovery_receipt,
@@ -1699,6 +1705,7 @@ def _refresh_reused_worker_worktree(
     check_unlocked_split: Callable[[], None] | None = None,
     allow_index_split_repair: bool = True,
     before_merge: Callable[[], str | None] | None = None,
+    read_declared: Callable[[], list[str] | None] | None = None,
 ) -> tuple[bool, str]:
     """Fast-forward a reused worker worktree to the cycle's pinned base SHA.
 
@@ -1771,6 +1778,14 @@ def _refresh_reused_worker_worktree(
             if classification == "real":
                 return False, "skipped_dirty_worktree"
         if scratch_paths:
+            if read_declared is not None:
+                # A scratch path the card declares is its work, not litter.
+                declared = read_declared()
+                if declared is None or any(
+                    _task_artifact_covers([item], path)
+                    for item in declared for path in scratch_paths
+                ):
+                    return False, "skipped_dirty_worktree: declared_scratch_wip"
             _check_no_git_activity(worktree_path)
             _restore_reusable_scratch(worktree_path, scratch_paths)
             if status()[0] != "clean":
@@ -5613,6 +5628,15 @@ def prepare_worker_workspace(
                     raise RuntimeError("index_lock_in_use")
                 _check_no_git_activity(worktree_path)
 
+            def read_declared() -> list[str] | None:
+                try:
+                    row = _supervisor_module().task_index_from_status(
+                        config, load_status(config),
+                    ).get(workspace_task_id)
+                except (RuntimeError, OSError, ValueError):
+                    return None if _has_task_store(config) else []
+                return _declared_card_paths(config, str(workspace_task_id or ""), row)
+
             refresh_ok, refresh_status = _refresh_reused_worker_worktree(
                 worktree_path, base_sha, task_id=workspace_task_id, branch=branch,
                 authorize_index_lock=authorize_index_lock if reused else None,
@@ -5624,6 +5648,7 @@ def prepare_worker_workspace(
                 ),
                 allow_index_split_repair=(request.reason == REASON_REVIEW_READY),
                 before_merge=action_refusal,
+                read_declared=read_declared,
             )
         write_activity_log(config, {
             "type": "worker_worktree_refreshed",
@@ -6538,6 +6563,37 @@ def _cleanup_activity_protection(
     return None
 
 
+def _declared_card_paths(
+    config: dict[str, Any], task_id: str, row: Any,
+) -> list[str] | None:
+    """Paths the card declares; None when no authoritative record says.
+
+    The compact projection of a finished card carries no artifacts, so its
+    scope comes from the archived card.
+    """
+    if not task_id:
+        return []
+    source = row
+    if not (isinstance(row, Mapping) and "artifacts" in row):
+        try:
+            archive = archive_task_path_in_dir(task_id, archive_tasks_dir_for_status_root(
+                config_path(config, "status_file").parent,
+            ))
+            source = task_from_archive_snapshot(json.loads(read_task_archive_file_safe(archive)))
+            if not isinstance(source, Mapping) or str(source.get("id") or "") != task_id:
+                return None
+        except FileNotFoundError:
+            return None if isinstance(row, Mapping) and not row.get("owner") else []
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            return None
+    # A repository prefix is dropped whichever it names: looking here is harmless.
+    paths = [
+        re.sub(r"^[\w.-]+:", "", str(item)).rstrip("/")
+        for item in (source.get("artifacts") or [])
+    ]
+    return [path for path in paths if path]
+
+
 def _has_ignored_artifact_wip(worktree_path: Path, artifacts: Any) -> bool:
     """True if Git ignores a file the card declares: status never shows it."""
     # A repository prefix is dropped whichever it names: looking here is harmless.
@@ -6549,8 +6605,12 @@ def _has_ignored_artifact_wip(worktree_path: Path, artifacts: Any) -> bool:
         worktree_path, "ls-files", "-z",
         "--others", "--ignored", "--exclude-standard", "--", *paths,
     )
-    # Interpreter caches under a declared directory are not anyone's draft.
-    return any("__pycache__" not in Path(name).parts for name in listed.split("\0") if name)
+    # Interpreter caches and generated worker context are not anyone's draft.
+    return any(
+        "__pycache__" not in Path(name).parts
+        and not name.startswith(".orchestrator/worker-runtime/")
+        for name in listed.split("\0") if name
+    )
 
 
 def _checkout_claimed_elsewhere(
@@ -6661,6 +6721,17 @@ def _cleanup_worktree_protection(
             or (not is_terminal_task and default_branch and actual_branch != default_branch)
         ):
             return "skipped", "branch_attribution_pending"
+    if is_terminal_task and exists:
+        # A finished card's ignored draft is still the only copy, and the
+        # disposal archive does not hold ignored files.
+        declared = _declared_card_paths(config, effective_task_id, task_row)
+        try:
+            if _has_ignored_artifact_wip(wt_path, ["."] if declared is None else declared):
+                return "skipped", (
+                    "artifact_scope_unknown" if declared is None else "ignored_artifact_wip"
+                )
+        except (OSError, RuntimeError):
+            return "skipped", "resumable_git_state"
     if not is_terminal_task:
         if any(lease.get(key) for key in ("wip_resume", "prelaunch_admission", "recovery_workspace")):
             return "skipped", "resumable_lease"
