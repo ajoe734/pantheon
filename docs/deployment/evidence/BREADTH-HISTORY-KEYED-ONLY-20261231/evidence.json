@@ -20,6 +20,7 @@
     "publisher": "services/source_ingestion/research_store/publish.py lines 53-64 and 170-182 include nested keyed datasets in TW_MARKET_SCOPE. list_datasets on the replay returned keyed/tw_market_breadth_daily.",
     "retention": "Already present on dev via the prerequisite. KEYED_DATASETS sets retention=None for tw_market_breadth_daily and leaves the 10000-byte gzip limit in place. SD_MARKET_DATA_ONE_WRITE_PER_DAY_2026-11-16.md lines 184 and 342 cover size and training window, pending operator decision. test_keyed_plan_keeps_breadth_training_history_and_expires_community expects zero breadth deletions among 3660 dates beginning 2012-01-02 and only the expired community partition selected (1/3661).",
     "assertion_changes": "test_datasets_keyed_write now requires keyed for breadth under default and explicit run_files and keeps the previous roots for every other dataset. Registry, persona and research fixtures create the physical breadth directory or write real keyed partitions with market=TW. The registry test removes that one directory before checking absence under the global keyed setting. All existing absence, revision order, PIT, fit and route assertions remain. No tests removed. The refusal test added in this PR originally expected a producer parse failure to hold the cursor. The review correction now requires complete traversal at the rejected cursor, with no_new_data set to false, while retaining the no-record, no-file and reason assertions. This describes queue progress only. The missing date has no data receipt.",
+    "cleanup_reader_assertion": "Branch CI 52985575290 job 164055691648 had one failing case at 84cf110e8ae9. In scripts/test_cleanup_market_run_files.py the dual-write test expected normalized files by default for tw_market_breadth_daily. AC4 requires the keyed partitions even when the daily normalized copy exists because only keyed includes backfill. The test compares exact partition paths under both default and explicit keyed settings. Other datasets keep their prior expectations. AC8 coverage still requires both run files, deletion of exactly those two paths, byte-identical neighbours and keyed parts, and all six keyed records after cleanup.",
     "partial_recovery": "test_mi_partial_backfill_does_not_strand_history_daily_or_retry reproduced #9624 review on the previous implementation. Only 2012-01-02 was stored. After the fix, the same queue stores Jan 2, 4 and 5, rejects Jan 3 with its -- reason, skips 168 historical index rows and writes all 56 daily indices plus breadth on 2026-12-30. A later complete backfill-2012-01-03 with a new finished_at writes the missing partition. A separate local pull starting at 2026-12-30T07:00:00Z#backfill-2012-01-03|items=0 with bare parse_failed reached #close-2026-12-30 and delivered 59 rows."
   },
   "replay": {
@@ -111,6 +112,14 @@
   "validation": {
     "environment": "Python 3.12 via scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d. All commands run from checkout root.",
     "passed": [
+      {
+        "command": "timeout 60 python -m pytest -q -rs --tb=short scripts/test_cleanup_market_run_files.py",
+        "passed": 62
+      },
+      {
+        "command": "export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1; timeout 180 python -m pytest -q --tb=short scripts/test_cleanup_market_run_files.py services/source_ingestion/tests/test_datasets_keyed_write.py",
+        "passed": 141
+      },
       {
         "command": "export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1; timeout 240 python -m pytest -q --tb=short --disable-warnings services/source_ingestion/tests/test_collector_{bundle_connector,market_provenance_bound}.py services/source_ingestion/tests/test_datasets_keyed_write.py -k 'test_mi_ or test_breadth_scheduled or scheduled_breadth_ack or regime_rows_fail_closed or tw_market_breadth_daily or every_keyed_dataset_reader or retention_is_declared'",
         "passed": 23
