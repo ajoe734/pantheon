@@ -125,8 +125,28 @@ class WorkshopCanonicalOperations:
             return self.transport(authority, method, base_url, path, payload)
         if authority == "research_orchestrator":
             from services.control_plane.bff.research.client import ResearchCommandError, ResearchServiceClient
+            from services.control_plane.bff.core.owner_reads import authorization as owner_auth, selected_tenant as owner_tenant
+            from services.control_plane.bff.command_adapters.base import ActionUnavailableError, bound_tenant
+            req_headers: Optional[Dict[str, str]] = None
+            auth_header = (_request_authorization.get() or owner_auth.get() or "").strip()
+            if auth_header:
+                caller_token = (
+                    auth_header.removeprefix("Bearer ").strip()
+                    if auth_header.lower().startswith("bearer ")
+                    else auth_header
+                )
+                try:
+                    trusted_tenant = bound_tenant(payload or {}, tenant_id=owner_tenant.get(), auth_token=caller_token)
+                except ActionUnavailableError as exc:
+                    raise CanonicalOperationError(
+                        authority,
+                        str(exc),
+                        status_code=exc.status_code,
+                        retryable=False,
+                    ) from exc
+                req_headers = {"Authorization": auth_header, "X-Tenant-Id": trusted_tenant}
             try:
-                return ResearchServiceClient(base_url=base_url)._call(method, path, payload)
+                return ResearchServiceClient(base_url=base_url)._call(method, path, payload, headers=req_headers)
             except ResearchCommandError as exc:
                 message = getattr(exc, "message", None) or str(exc)
                 raise CanonicalOperationError(

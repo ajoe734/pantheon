@@ -15,15 +15,29 @@ from services.control_plane.bff.console_gap.route_policies import create_route_p
 from services.control_plane.bff.console_gap.workflows_hooks import create_workflows_hooks_router
 from services.control_plane.bff.jobs.router import create_jobs_router
 from services.control_plane.bff.ports import create_in_memory_read_surface_ports
+from services.runtime_auth_inbound import encode_jwt_hs256
 
 
-HEADERS = {"Authorization": "Bearer op-console:operator"}
+_CALLER_TENANT = "tenant-console"
+_OTHER_TENANT = "tenant-other"
+_CALLER_TOKEN = encode_jwt_hs256(
+    {
+        "sub": "op-console",
+        "roles": ["operator"],
+        "tenant_id": _CALLER_TENANT,
+        "allowed_tenants": [_CALLER_TENANT],
+        "exp": 4102444800,
+    },
+    secret="console-data-route-workflows-projection-test-secret",
+)
+HEADERS = {"Authorization": f"Bearer {_CALLER_TOKEN}", "X-Tenant-Id": _CALLER_TENANT}
 
 
 def _extract_identity(authorization: Optional[str] = None) -> Any:
     class _Identity:
         operator_id = "op-console"
         roles = ["operator"]
+        claims = {"tenant_id": _CALLER_TENANT, "allowed_tenants": [_CALLER_TENANT]}
 
     return _Identity()
 
@@ -162,11 +176,24 @@ def _projected_store_client() -> Iterator[TestClient]:
                     "producer": "research_orchestrator",
                     "producer_job_id": "rrun-console-001",
                     "job_type": "research_orchestrator",
+                    "tenant_id": _CALLER_TENANT,
                     "status": "completed",
                     "created_at": "2026-06-15T00:00:00Z",
                     "summary": "real research run projection",
                     "source_ref": "research_orchestrator:rrun-console-001",
-                }
+                },
+                "research_orchestrator:rrun-console-other-002": {
+                    "id": "research_orchestrator:rrun-console-other-002",
+                    "job_id": "research_orchestrator:rrun-console-other-002",
+                    "producer": "research_orchestrator",
+                    "producer_job_id": "rrun-console-other-002",
+                    "job_type": "research_orchestrator",
+                    "tenant_id": _OTHER_TENANT,
+                    "status": "completed",
+                    "created_at": "2026-06-15T00:01:00Z",
+                    "summary": "foreign tenant research run projection",
+                    "source_ref": "research_orchestrator:rrun-console-other-002",
+                },
             },
         }
         try:
@@ -210,6 +237,11 @@ def test_console_data_route_workflows_projected_stores_are_ok() -> None:
                 items = data.get("items")
             assert items
             assert items[0][id_key] == expected_id
+            if path == "/bff/jobs":
+                assert len(items) == 1
+                assert "research_orchestrator:rrun-console-other-002" not in {
+                    item["job_id"] for item in items
+                }
             assert body["page_info"]["total"] == 1
             surface = body["meta"]["surfaces"][surface_key]
             assert surface["status"] == "ok"

@@ -435,7 +435,7 @@ def test_new_writer_http_whitelist_and_replay(runtime, event, authority):
 def test_research_http_entry_attribution_retry_restart_and_no_duplicates(runtime):
     _, rc, _, source = runtime
     run_id, artifact_id = _setup_completed_run_and_artifact(rc)
-    task = research.store.get_task(research.get_run(run_id)["task_id"])
+    task = research.store.get_task(research.store.get_run(run_id)["task_id"])
     task["constraints"] = {"research_demand": {"persona_id": "persona-alpha"}}
     research.store.put_task(task)
     path = f"/api/research-orchestrator/runs/{run_id}/memory-writeback"
@@ -535,7 +535,7 @@ def test_missing_credential_stays_queued_then_rotated_file_retries(runtime, monk
 def test_missing_attribution_is_refused_without_outbox_record(runtime):
     _, rc, _, _ = runtime
     run_id, artifact_id = _setup_completed_run_and_artifact(rc)
-    task = research.store.get_task(research.get_run(run_id)["task_id"])
+    task = research.store.get_task(research.store.get_run(run_id)["task_id"])
     task["constraints"] = {}
     research.store.put_task(task)
     response = rc.post(f"/api/research-orchestrator/runs/{run_id}/memory-writeback", json={"artifact_id": artifact_id})

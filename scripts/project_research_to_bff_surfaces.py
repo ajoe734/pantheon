@@ -20,6 +20,7 @@ Usage:
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -29,6 +30,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from services.service_token_file import configured_service_token
+
 
 StoreMap = dict[str, Any]
 _KW03_LINK_TYPES = {"supporting_evidence", "counter_evidence", "citation", "provenance", "corroboration"}
@@ -36,13 +39,53 @@ _KW03_CREDIBILITY_TIERS = {"primary", "secondary", "tertiary", "unverified"}
 _KW03_RESOLVED_AVAILABILITY = {"available", "unavailable", "external"}
 
 
-def _get(url: str) -> Any:
+def _research_headers(
+    *,
+    auth_token: str | None = None,
+    tenant_id: str | None = None,
+) -> dict[str, str]:
+    headers: dict[str, str] = {"Accept": "application/json"}
+    token = str(auth_token or "").strip()
+    if not token:
+        for var in (
+            "PANTHEON_RESEARCH_SERVICE_TOKEN",
+            "RESEARCH_AUTHORITY_READ_TOKEN",
+            "RESEARCH_SERVICE_TOKEN",
+        ):
+            value = configured_service_token(var)
+            if value:
+                token = value
+                break
+    if token:
+        headers["Authorization"] = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+    resolved_tenant = (
+        str(tenant_id or "").strip()
+        or os.getenv("PANTHEON_TENANT_ID", "").strip()
+        or os.getenv("PANTHEON_BFF_TENANT_ID", "").strip()
+        or os.getenv("PANTHEON_DEV_BFF_TENANT_ID", "").strip()
+    )
+    if resolved_tenant:
+        headers["X-Tenant-Id"] = resolved_tenant
+    return headers
+
+
+def _get(url: str, *, headers: dict[str, str] | None = None) -> Any:
     try:
-        with urllib.request.urlopen(url, timeout=15) as response:
+        req = urllib.request.Request(url, headers=headers or {}, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as response:
             return json.loads(response.read())
     except Exception as exc:  # noqa: BLE001
         print(f"  warn: GET {url} failed: {exc}", file=sys.stderr)
         return None
+
+
+def _call_get(url: str, headers: dict[str, str] | None = None) -> Any:
+    params = inspect.signature(_get).parameters
+    if headers and (
+        "headers" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    ):
+        return _get(url, headers=headers)
+    return _get(url)
 
 
 def _items(payload: Any) -> list[dict[str, Any]]:
@@ -637,10 +680,17 @@ def _memory_entries(memory_url: str | None) -> dict[str, dict[str, Any]]:
     return entries
 
 
-def project(ro_url: str, memory_url: str | None = None) -> StoreMap:
+def project(
+    ro_url: str,
+    memory_url: str | None = None,
+    *,
+    auth_token: str | None = None,
+    tenant_id: str | None = None,
+) -> StoreMap:
     ro_url = ro_url.rstrip("/")
-    tasks = _items(_get(f"{ro_url}/api/research-orchestrator/tasks"))
-    runs = _items(_get(f"{ro_url}/api/research-orchestrator/runs"))
+    research_headers = _research_headers(auth_token=auth_token, tenant_id=tenant_id)
+    tasks = _items(_call_get(f"{ro_url}/api/research-orchestrator/tasks", research_headers))
+    runs = _items(_call_get(f"{ro_url}/api/research-orchestrator/runs", research_headers))
     tasks_by_id = {_record_id(task, "task_id", "id"): task for task in tasks if _record_id(task, "task_id", "id")}
     runs_by_id = {_record_id(run, "run_id", "id"): run for run in runs if _record_id(run, "run_id", "id")}
 
@@ -648,7 +698,7 @@ def project(ro_url: str, memory_url: str | None = None) -> StoreMap:
     for run_id in runs_by_id:
         encoded_run_id = urllib.parse.quote(run_id, safe="")
         artifacts_by_run[run_id] = _items(
-            _get(f"{ro_url}/api/research-orchestrator/runs/{encoded_run_id}/artifacts")
+            _call_get(f"{ro_url}/api/research-orchestrator/runs/{encoded_run_id}/artifacts", research_headers)
         )
 
     all_artifacts = [artifact for artifacts in artifacts_by_run.values() for artifact in artifacts]

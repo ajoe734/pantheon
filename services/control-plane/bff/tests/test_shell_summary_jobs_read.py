@@ -163,10 +163,10 @@ def _summary() -> Dict[str, Any]:
 
 
 def _healthy_all(env: Dict[str, Any]) -> None:
-    _serve(env, "research_worker_gateway", {"jobs": [{"job_id": "w1", "status": "running", "created_at": "2026-11-05T01"}]})
-    _serve(env, "research_orchestrator", {"runs": [{"run_id": "o1", "status": "queued"}, {"run_id": "o2", "status": "completed"}]})
-    _serve(env, "training_session", [{"job_id": "t1", "status": "in_progress"}])
-    _serve(env, "policy_learning", {"jobs": [{"job_id": "p1", "status": "failed"}]})
+    _serve(env, "research_worker_gateway", {"jobs": [{"job_id": "w1", "tenant_id": "tenant-dev", "status": "running", "created_at": "2026-11-05T01"}]})
+    _serve(env, "research_orchestrator", {"runs": [{"run_id": "o1", "tenant_id": "tenant-dev", "status": "queued"}, {"run_id": "o2", "tenant_id": "tenant-dev", "status": "completed"}]})
+    _serve(env, "training_session", [{"job_id": "t1", "tenant_id": "tenant-dev", "status": "in_progress"}])
+    _serve(env, "policy_learning", {"jobs": [{"job_id": "p1", "tenant_id": "tenant-dev", "status": "failed"}]})
 
     def ingest(q: Dict[str, List[str]]) -> Dict[str, Any]:
         return {"runs": [{"ingest_run_id": "i1", "status": "queued"}], "receipts": [],
@@ -241,7 +241,7 @@ def test_stalled_source_does_not_delay_beyond_budget_and_other_counts_hold(env) 
         entered.set()
         try:
             release.wait(timeout=10.0)
-            return [{"job_id": "t-late", "status": "in_progress"}]
+            return [{"job_id": "t-late", "tenant_id": "tenant-dev", "status": "in_progress"}]
         finally:
             finished.set()
 

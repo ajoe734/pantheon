@@ -106,7 +106,10 @@ def _run(research, decision_id):
         "actor_id": "evolution-dispatch-worker", "idempotency_key": f"run-{decision_id}"}).json()
     deadline = time.monotonic() + 150
     while time.monotonic() < deadline:
-        got = client.get(f"/api/research-orchestrator/runs/{run['run_id']}").json()
+        got = client.get(
+            f"/api/research-orchestrator/runs/{run['run_id']}",
+            headers={"Authorization": "Bearer oos-reader:viewer", "X-Tenant-Id": TENANT},
+        ).json()
         if got["status"] in {"completed", "failed"}:
             return got
         time.sleep(0.2)

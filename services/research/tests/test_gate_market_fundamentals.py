@@ -46,6 +46,7 @@ from services.research.vectorbt.adapter.vectorbt_adapter import (
 )
 from services.source_ingestion import candidate_pool_market_feed as feed
 from services.source_ingestion import security_listing as listing
+from services.source_ingestion.connectors.taiwan_official import normalize_industry_classification_rows
 
 
 MONTHLY = "tw_monthly_revenue"
@@ -3756,3 +3757,244 @@ def test_mixed_preserves_existing_eps_gap_without_daily_scan(mixed_store):
             assert card_fundamental_coverage_reason(draft, market, dataset=dataset) == (
                 f"needs_data:{QUARTERLY}.eps:coverage=1/2:uncovered=2317.TW")
         scans.assert_not_called()
+
+
+# GATE-MARGIN-NOT-APPLICABLE-FINANCE-20261230: hosted read of 2026-12-30T22:44Z.
+MARGINS = ("gross_margin", "operating_margin")
+FINANCE = ["2881.TW", "2891.TW"]
+TPEX_FILER = "3081.TWO"
+
+
+def _write_industry(root, codes: dict[str, str]) -> None:
+    """Stored official classification, in the rows the real normalizer and run files carry."""
+    for venue, symbol_key, industry_key in (
+        ("TWSE", "公司代號", "產業別"), ("TPEx", "SecuritiesCompanyCode", "SecuritiesIndustryCode"),
+    ):
+        payload = [{symbol_key: listing.bare_symbol(s), industry_key: code} for s, code in codes.items()
+                   if (s == TPEX_FILER) == (venue == "TPEx")]
+        if not payload:
+            continue
+        rows = normalize_industry_classification_rows(
+            venue, payload, source_dataset="profiles", api_endpoint="https://example.invalid",
+            ingest_time="2026-10-01T01:00:00Z")
+        path = root / "normalized" / "tw_industry_classification" / "date=2026-10-01" / f"{venue}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps({"metadata": {"normalized_row": row}}) + "\n" for row in rows),
+                        encoding="utf-8")
+
+
+def _hosted_shape(tmp_path, monkeypatch, *, industry=None, listing_day=None, days=None, drop=()):
+    """55 filers: margins at 53 (not 2881/2891), roe at 54 (not 3081), monthly revenue at 25."""
+    filers = sorted([*(f"{1100 + i}.TW" for i in range(51)), "2330.TW", *FINANCE, TPEX_FILER])
+    assert len(filers) == 55
+    symbols = ["0050.TW", *filers]
+    day = listing_day or listing._taipei_today()
+    rows = {venue: tuple(listing.ListingRow(
+        listing.bare_symbol(s), venue, "fixture", "CEOGEU" if s == "0050.TW" else "ESVUFR", False)
+        for s in symbols if (s == TPEX_FILER) == (venue == "TPEX")) for venue in ("TWSE", "TPEX")}
+    state = listing.ListingState()
+    state.apply_listing([listing.ParsedListing(v, day, r) for v, r in rows.items()], listing_date=day)
+    state.save(tmp_path / listing.HOSTED_STATE_FILENAME)
+    store = tmp_path / "store"
+    codes = {s: "17" if s in FINANCE else "24" for s in filers} if industry is None else industry
+    _write_industry(store, codes)
+
+    statements = []
+    periods = [f"{year}-{month}" for year in (2024, 2025, 2026) for month in ("03-31", "06-30", "09-30", "12-31")]
+    for event in periods[:10]:
+        for s in filers:
+            values = {"eps": 1.0, "revenue": 100.0, "gross_margin": 30.0, "operating_margin": 20.0, "roe": 5.0}
+            if s in FINANCE:
+                del values["gross_margin"], values["operating_margin"]
+            if s == TPEX_FILER:
+                del values["roe"]
+            for field, symbol in drop:
+                if symbol == s:
+                    values.pop(field, None)
+            statements.append(_filing(STATEMENTS, symbol=s, event=event, available_time=f"{event}T12:00:00Z", **values))
+    _write(store, STATEMENTS, "2026-07-01", *statements)
+    _write(store, MONTHLY, "2026-07-01", *[
+        _filing(MONTHLY, symbol=s, event="2026-04-30", available_time="2026-05-10T10:00:00Z",
+                revenue=100, mom=1.0, yoy=15.0) for s in filers[:25]])
+
+    dataset = _daily_dataset(symbols, days or _trading_days(10, "2026-11-06"))
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+    return dataset, store, filers
+
+
+def _gaps(market, dataset, *pairs):
+    inputs = [{"name": f"i{n}", "dataset": ds, "field": field} for n, (ds, field) in enumerate(pairs)]
+    return {(g["dataset"], g["field"]): g
+            for g in tds.gate_market_fundamental_coverage_gaps(inputs, market, dataset=dataset)}
+
+
+def test_finance_margins_are_not_applicable_on_the_hosted_shape(tmp_path, monkeypatch):
+    dataset, store, filers = _hosted_shape(tmp_path, monkeypatch)
+    market = tds.market_from_dataset(dataset, root=store)
+    assert market["fundamental_universe"]["finance"] == FINANCE
+    fields = market["fundamentals"][QUARTERLY]["fields"]
+    for field in MARGINS:
+        assert fields[field]["coverage"] == "53/53"
+        assert fields[field]["not_applicable_symbols"] == FINANCE
+        assert all(f"{QUARTERLY}.{field}" not in market["symbols"][s]["features"] for s in FINANCE)
+    for field in ("eps", "roe"):
+        assert fields[field]["not_applicable_symbols"] == []
+        assert fields[field]["boundary_symbols"] == 55
+
+    gaps = _gaps(market, dataset, *((QUARTERLY, f) for f in (*MARGINS, "eps", "roe")), (MONTHLY, "yoy"))
+    assert set(gaps) == {(QUARTERLY, "roe"), (MONTHLY, "yoy")}
+    assert (gaps[(MONTHLY, "yoy")]["covered"], gaps[(MONTHLY, "yoy")]["boundary"]) == (25, 55)
+    assert gaps[(QUARTERLY, "roe")]["uncovered_symbols"] == [TPEX_FILER]
+    assert "not_applicable" not in gaps[(QUARTERLY, "roe")]
+
+
+@pytest.mark.parametrize("case", ["absent_from_latest_list", "moved_venue"])
+def test_finance_classification_follows_the_latest_listing(tmp_path, monkeypatch, case):
+    dataset, store, filers = _hosted_shape(tmp_path, monkeypatch)
+
+    def parsed(day, venue_of_2881):
+        venues = {s: "TPEX" if s == TPEX_FILER else "TWSE" for s in ["0050.TW", *filers]}
+        venues["2881.TW"] = venue_of_2881
+        return [listing.ParsedListing(venue, day, tuple(listing.ListingRow(
+            listing.bare_symbol(s), venue, "fixture", "CEOGEU" if s == "0050.TW" else "ESVUFR", False)
+            for s, v in venues.items() if v == venue)) for venue in ("TWSE", "TPEX")]
+
+    # Two daily updates: the share registry keeps the first venue and every symbol ever listed.
+    state = listing.ListingState()
+    state.apply_listing(parsed("2026-01-05", "TPEX" if case == "moved_venue" else "TWSE"),
+                        listing_date="2026-01-05")
+    today = listing._taipei_today()
+    state.apply_listing(parsed(today, "TWSE" if case == "moved_venue" else None), listing_date=today)
+    state.save(tmp_path / listing.HOSTED_STATE_FILENAME)
+    assert state.is_listed("2881") is (case == "moved_venue")
+
+    market = tds.market_from_dataset(dataset, root=store)
+    gaps = _gaps(market, dataset, *((QUARTERLY, field) for field in MARGINS))
+    fields = market["fundamentals"][QUARTERLY]["fields"]
+    for field in MARGINS:
+        if case == "moved_venue":
+            assert fields[field]["coverage"] == "53/53"
+            assert gaps == {}
+        else:
+            gap = gaps[(QUARTERLY, field)]
+            assert (gap["covered"], gap["boundary"], gap["uncovered_symbols"]) == (53, 54, ["2881.TW"])
+            assert gap["not_applicable"] == ["2891.TW"]
+
+
+@pytest.mark.parametrize("case", ["no_industry_file", "industry_unknown", "other_industry", "stale_listing"])
+def test_margin_still_holds_without_a_finance_classification(tmp_path, monkeypatch, case):
+    kwargs: dict[str, Any] = {}
+    if case == "no_industry_file":
+        kwargs["industry"] = {}
+    elif case == "industry_unknown":
+        kwargs["industry"] = {"2891.TW": "17"}
+    elif case == "other_industry":
+        kwargs["drop"] = [("gross_margin", "2330.TW")]
+    else:
+        kwargs["listing_day"] = "2026-01-05"
+    dataset, store, _ = _hosted_shape(tmp_path, monkeypatch, **kwargs)
+    market = tds.market_from_dataset(dataset, root=store)
+    gaps = tds.gate_market_fundamental_coverage_gaps(
+        [{"name": "gm", "dataset": QUARTERLY, "field": "gross_margin"}], market, dataset=dataset)
+    if case == "stale_listing":
+        assert [g["reason"] for g in gaps] == ["needs_data:instrument_type:listing_unavailable"]
+        return
+    expected = {"no_industry_file": FINANCE, "industry_unknown": ["2881.TW"], "other_industry": ["2330.TW"]}[case]
+    assert gaps[0]["uncovered_symbols"] == expected
+    if case == "other_industry":
+        assert tds.format_fundamental_coverage_reason(gaps) == (
+            f"needs_data:{QUARTERLY}.gross_margin:coverage=52/53:uncovered=2330.TW:not_applicable=2881.TW,2891.TW")
+
+
+@pytest.mark.parametrize("field", ["eps", "roe"])
+def test_finance_company_still_holds_fields_that_apply_to_it(tmp_path, monkeypatch, field):
+    dataset, store, _ = _hosted_shape(tmp_path, monkeypatch, drop=[(field, "2881.TW")])
+    gaps = _gaps(tds.market_from_dataset(dataset, root=store), dataset, (QUARTERLY, field))
+    assert "2881.TW" in gaps[(QUARTERLY, field)]["uncovered_symbols"]
+
+
+def test_margin_boundary_emptied_by_finance_stays_held(tmp_path, monkeypatch):
+    symbols = FINANCE
+    _write_listing(tmp_path, symbols)
+    _write_industry(tmp_path / "store", {s: "17" for s in symbols})
+    monkeypatch.setattr(tds, "attest_daily_bars_window", lambda root, sessions, **kw: _attested_owner(sessions))
+    dataset = _daily_dataset(symbols, _trading_days(10, "2026-11-06"))
+    market = tds.market_from_dataset(dataset, root=tmp_path / "store")
+    gaps = tds.gate_market_fundamental_coverage_gaps(
+        [{"name": "gm", "dataset": QUARTERLY, "field": "gross_margin"}], market, dataset=dataset)
+    assert tds.format_fundamental_coverage_reason(gaps) == (
+        f"needs_data:{QUARTERLY}.gross_margin:coverage=0/0:not_applicable=2881.TW,2891.TW")
+
+
+def test_finance_is_no_candidate_for_a_margin_card_only(tmp_path, monkeypatch):
+    days = _trading_days(530, "2026-11-06")
+    dataset, store, filers = _hosted_shape(tmp_path, monkeypatch, days=days)
+    market = tds.market_from_dataset(dataset, root=store)
+    symbols = ["0050.TW", *filers]
+    art = _statements_card_artifact("strat-margin", symbols=symbols)
+    logic = art["strategy_logic"]
+    logic["inputs"][1].update(name="gm_val", field="gross_margin")
+    logic["screen"]["steps"][0]["expression"]["args"][0] = {"ref": "gm_val"}
+    logic["signal"] = {"ref": "gm_val"}
+    validate_strategy_artifact(art)
+
+    snapshot = cp.build_candidate_pool_snapshot(art, market, f"{days[-1]}T13:30:00+08:00")
+    excluded = {row["symbol"]: row["reason"] for row in snapshot["excluded"] if row["symbol"] in {"0050.TW", *FINANCE}}
+    assert excluded == {"0050.TW": "fundamentals_non_filer", **{s: "fundamentals_not_applicable" for s in FINANCE}}
+    assert snapshot["members"] and not set(FINANCE) & set(snapshot["members"])
+
+    payload = {**dataset, "strategy_id": art["strategy_id"], "candidate_pool_market": market}
+    _, bars, details = _measure_pit_history(payload, art)
+    assert bars >= 480
+    assert set(details["features"]["gm_val"]["per_instrument"]) == {
+        listing.bare_symbol(s) for s in filers if s not in FINANCE}
+    assert not details["features"]["gm_val"].get("missing")
+
+    # A price-only card keeps every symbol, finance included.
+    price = cp.build_candidate_pool_snapshot(
+        _price_card_artifact("strat-px", symbols=symbols), market, f"{days[-1]}T13:30:00+08:00")
+    assert price["excluded"] == [] and set(FINANCE) <= set(price["members"])
+
+    from services.research import governed_market_dataset as gmd
+
+    dataset["strategy_id"] = art["strategy_id"]
+    with mock.patch.object(gmd, "load_settled_market_dataset", return_value=dataset):
+        resolver = build_gate_dataset_resolver({gmd.STORE_ROOT_ENV: str(store)})
+        bt, _ = _run_card_gate(tmp_path / "gate", art, resolver)
+    assert bt["status"] == "completed", bt
+    metrics = bt["artifact_bundle"]["per_instrument_metrics"]
+    assert [metrics.get(s, {}).get("trade_count", 0) for s in FINANCE] == [0, 0]
+    assert metrics["2330.TW"]["trade_count"] > 0
+    assert bt["benchmarks"]["benchmark_0050"]["instruments"] == ["0050.TW"]
+
+
+def test_probe_prints_not_applicable_symbols_and_counts_emptied_boundary_as_held(tmp_path, monkeypatch):
+    from scripts import probe_gate_market_fundamentals as probe
+    from services.research import governed_market_dataset as gmd
+
+    dataset, store, filers = _hosted_shape(tmp_path, monkeypatch)
+    cards_file = tmp_path / "cards.json"
+
+    def run(symbols, source):
+        art = _statements_card_artifact("strat-margin", symbols=symbols)
+        logic = art["strategy_logic"]
+        logic["inputs"][1].update(name="gm_val", field="gross_margin")
+        logic["screen"]["steps"][0]["expression"]["args"][0] = {"ref": "gm_val"}
+        logic["signal"] = {"ref": "gm_val"}
+        cards_file.write_text(json.dumps({"items": [{"entry": _draft_card_entry("reg-gm", art)}]}),
+                              encoding="utf-8")
+        with mock.patch.object(gmd, "load_settled_market_dataset", return_value=source):
+            return probe.run_probe(store_root=store, cards_file=cards_file)
+
+    rc, report = run(["0050.TW", *filers], dataset)
+    assert rc == 0, report["errors"]
+    fields = report["datasets"][QUARTERLY]["fields"]
+    for field in MARGINS:
+        assert fields[field]["not_applicable_symbols"] == FINANCE
+    assert report["cards"][0]["verdict"] == "served"
+
+    only_finance = _daily_dataset(FINANCE, _trading_days(10, "2026-11-06"))
+    rc, report = run(FINANCE, only_finance)
+    assert rc == 0, report["errors"]
+    assert report["summary"]["held_cards"] == 1
+    assert report["cards"][0]["reason"].endswith("coverage=0/0:not_applicable=2881.TW,2891.TW")

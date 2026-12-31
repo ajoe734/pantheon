@@ -756,6 +756,7 @@ def test_p3a_real_e2e_three_producers_reconciliation_and_readonly_probe(
     monkeypatch.setenv("PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED", "true")
     monkeypatch.setenv("REGISTRY_STORE_BACKEND", "memory")
     monkeypatch.setenv("PERSONA_RESEARCH_COMPUTE_SERVICE_TOKEN", "p3a-local-compute")
+    monkeypatch.setenv("RESEARCH_AUTHORITY_READ_TOKEN", "p3a-research-reader:service")
 
     # 1. Start REAL HTTP uvicorn research-orchestrator service.
     repo_root = Path(__file__).resolve().parents[2]

@@ -76,6 +76,7 @@ def test_research_orchestrator_lifecycle_handoff_is_idempotent() -> None:
             "title": "Evaluate research signal",
             "objective": "Normalize a governed research note into a registry-ready draft.",
             "source_refs": [{"type": "search_result", "id": "search-1"}],
+            "constraints": {"tenant_id": "tenant-dev"},
             "idempotency_key": "task-key-1",
             "created_at": "2026-04-28T20:00:00Z",
         },
@@ -184,7 +185,10 @@ def test_research_orchestrator_lifecycle_handoff_is_idempotent() -> None:
     assert completed.status_code == 200
     assert completed.json()["status"] == "completed"
 
-    status = client.get(f"/api/research-orchestrator/runs/{run['run_id']}/status")
+    status = client.get(
+        f"/api/research-orchestrator/runs/{run['run_id']}/status",
+        headers={"Authorization": "Bearer test-reader:viewer", "X-Tenant-Id": "tenant-dev"},
+    )
     assert status.status_code == 200
     payload = status.json()
     assert payload["artifact_refs"] == [{"artifact_id": artifact["artifact_id"], "artifact_type": "strategy_spec"}]
@@ -201,6 +205,7 @@ def test_research_orchestrator_writeback_registers_completed_run_artifact(monkey
         json={
             "title": "EXP-005 writeback",
             "objective": "Register a completed experiment artifact.",
+            "constraints": {"tenant_id": "tenant-dev"},
             "created_at": "2026-05-16T09:10:00Z",
         },
     ).json()
@@ -299,7 +304,10 @@ def test_research_orchestrator_writeback_registers_completed_run_artifact(monkey
     assert replay.status_code == 201
     assert replay.json()["registry_id"] == "reg-exp005-model"
 
-    status = client.get(f"/api/research-orchestrator/runs/{run['run_id']}/status")
+    status = client.get(
+        f"/api/research-orchestrator/runs/{run['run_id']}/status",
+        headers={"Authorization": "Bearer test-reader:viewer", "X-Tenant-Id": "tenant-dev"},
+    )
     assert status.status_code == 200
     assert status.json()["registry_writebacks"][0]["registry_id"] == "reg-exp005-model"
     reset_store()
@@ -423,6 +431,7 @@ def test_research_orchestrator_open_gate_routes_offline_adapter_to_gateway() -> 
         json={
             "title": "Offline qlib route",
             "objective": "Run qlib offline research through the gateway.",
+            "constraints": {"tenant_id": "tenant-dev"},
             "created_at": "2026-04-30T06:30:00Z",
         },
     ).json()
@@ -467,7 +476,10 @@ def test_research_orchestrator_open_gate_routes_offline_adapter_to_gateway() -> 
     assert captured["input_refs"] == [{"type": "dataset", "id": "ds-001"}]
     assert captured["parameters"] == {"QLIB_BACKEND": "stub"}
 
-    status = client.get(f"/api/research-orchestrator/runs/{run['run_id']}/status")
+    status = client.get(
+        f"/api/research-orchestrator/runs/{run['run_id']}/status",
+        headers={"Authorization": "Bearer test-reader:viewer", "X-Tenant-Id": "tenant-dev"},
+    )
     assert status.status_code == 200
     assert status.json()["gateway_ref"]["gateway_job_id"] == "wjob-20260430-010"
 
@@ -1598,7 +1610,7 @@ def test_cancel_run_stores_typed_cancellation_field_and_event() -> None:
 
     task = client.post(
         "/api/research-orchestrator/tasks",
-        json={"title": "Cancel run typed reason", "objective": "template search"},
+        json={"title": "Cancel run typed reason", "objective": "template search", "constraints": {"tenant_id": "tenant-dev"}},
     ).json()
     run = client.post(
         f"/api/research-orchestrator/tasks/{task['task_id']}/runs",
@@ -1635,7 +1647,10 @@ def test_cancel_run_stores_typed_cancellation_field_and_event() -> None:
     persisted = module.store.get_run(run["run_id"])
     assert persisted is not None
     assert persisted["cancellation"] == body["cancellation"]
-    status_resp = client.get(f"/api/research-orchestrator/runs/{run['run_id']}/status")
+    status_resp = client.get(
+        f"/api/research-orchestrator/runs/{run['run_id']}/status",
+        headers={"Authorization": "Bearer test-reader:viewer", "X-Tenant-Id": "tenant-dev"},
+    )
     assert status_resp.status_code == 200
     assert status_resp.json()["cancellation"] == body["cancellation"]
 
@@ -2348,7 +2363,7 @@ def test_retry_run_records_verified_actor_on_behalf_of_typed_retry_events_and_fe
 
     task = client.post(
         "/api/research-orchestrator/tasks",
-        json={"title": "Typed retry record", "objective": "template search", "tenant_id": "tenant-dev"},
+        json={"title": "Typed retry record", "objective": "template search", "constraints": {"tenant_id": "tenant-dev"}},
     ).json()
     run = client.post(
         f"/api/research-orchestrator/tasks/{task['task_id']}/runs",
@@ -2421,7 +2436,10 @@ def test_retry_run_records_verified_actor_on_behalf_of_typed_retry_events_and_fe
     assert cleared["retry_run_id"] == new_run["run_id"]
 
     # Status route exposes the typed retry record too.
-    status_resp = client.get(f"/api/research-orchestrator/runs/{new_run['run_id']}/status")
+    status_resp = client.get(
+        f"/api/research-orchestrator/runs/{new_run['run_id']}/status",
+        headers={"Authorization": f"Bearer {op_jwt}", "X-Tenant-Id": "tenant-dev"},
+    )
     assert status_resp.status_code == 200
     assert status_resp.json()["retry"] == new_run["retry"]
 
@@ -2689,10 +2707,34 @@ def test_verified_run_reads_use_run_stamp_for_legacy_unstamped_parent_hosted_sha
     assert dev_both.headers["X-Total-Count"] == "3"
     assert dev_both.headers["X-Export-Total-Count"] == "5"
 
-    # Unauthenticated read still returns all 5 rows.
+    # Unauthenticated read is now rejected (fail closed).
     anon = client.get("/api/research-orchestrator/runs")
-    assert anon.status_code == 200, anon.text
-    assert len(anon.json()) == 5
+    assert anon.status_code in (401, 403), anon.text
+    assert client.get(
+        "/api/research-orchestrator/runs/rrun-20261016-006"
+    ).status_code in (401, 403)
+    assert client.get(
+        "/api/research-orchestrator/runs/rrun-20261016-006/status"
+    ).status_code in (401, 403)
+    # Cross-tenant detail and status reads return 404 (non-disclosure).
+    assert client.get(
+        "/api/research-orchestrator/runs/rrun-20261016-006",
+        headers=headers("tenant-other"),
+    ).status_code == 404
+    assert client.get(
+        "/api/research-orchestrator/runs/rrun-20261016-006/status",
+        headers=headers("tenant-other"),
+    ).status_code == 404
+    # Unstamped run under unstamped parent is not disclosed to any tenant.
+    assert client.get(
+        "/api/research-orchestrator/runs/rrun-20261016-008",
+        headers=headers("tenant-dev"),
+    ).status_code == 404
+    # Own-tenant detail read succeeds (minimal legacy fixture omits /status mode fields).
+    assert client.get(
+        "/api/research-orchestrator/runs/rrun-20261016-006",
+        headers=headers("tenant-dev"),
+    ).status_code == 200
 
     # No stored record is rewritten.
     assert module.store.tasks_path.read_text(encoding="utf-8") == tasks_before
