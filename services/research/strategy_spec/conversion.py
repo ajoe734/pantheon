@@ -404,7 +404,7 @@ def _apply_hypothesis_card(
 
     if not isinstance(rule, Mapping):
         return draft("no_compiled_rule")
-    if not dataset_binding or not dataset_binding.get("dataset_id") or not dataset_binding.get("symbols"):
+    if not dataset_binding or not all(dataset_binding.get(k) for k in ("dataset_id", "symbols", "bar_frequency")):
         return draft("governed_dataset_binding_unavailable")
     try:
         artifact = build_card_strategy_artifact(
@@ -420,13 +420,15 @@ def _apply_hypothesis_card(
         "dataset_id": dataset_id,
         "source_dataset_refs": list(dataset_binding.get("source_dataset_refs") or [dataset_id]),
         "binding": "governed_reference",
+        # The binding's own list and frequency, kept apart from artifact.parameters so registration can
+        # re-derive the artifact from them (verify_card_artifact_identity).
+        "symbols": copy.deepcopy(dataset_binding["symbols"]),
+        "bar_frequency": dataset_binding["bar_frequency"],
     }
     # Keep the governed choice with the compiled reference, before the StrategySpec checksum is built.
-    # Legacy callers without this evidence retain their existing binding shape.
-    if "market_boundary" in dataset_binding:
-        for key in ("symbols", "scope", "market_boundary", "price_adjustment"):
-            if key in dataset_binding:
-                metadata["backtest_dataset"][key] = copy.deepcopy(dataset_binding[key])
+    for key in ("scope", "market_boundary", "price_adjustment"):
+        if key in dataset_binding:
+            metadata["backtest_dataset"][key] = copy.deepcopy(dataset_binding[key])
     metadata[CARD_WIRING_KEY] = {"status": CARD_STATUS_GATE_READY, "reason": "compiled_rule_bound"}
     return [{"ref": dataset_id, "kind": "dataset"}]
 

@@ -350,6 +350,13 @@ class CardSpecAdmissionOwner:
                        if d.get("tenant_id") == tenant_id and self._matcher(entry, d)), None)
         if demand is None:
             return {"status": "draft", "reason": "no_open_demand_match", "registry_id": registry_id}
+        # A card whose stored binding cannot re-derive its artifact would be rejected at registration, after
+        # Governance and queue writes. Hold it here; "held" (not "draft") keeps it visible in the tick results.
+        spec_meta = ((entry.get("metadata") or {}).get("strategy_spec") or {}).get("metadata") or {}
+        try:
+            verify_card_artifact_identity(entry, spec_meta.get("strategy_artifact") or {})
+        except CardAdmissionError as exc:
+            return {"status": "held", "reason": str(exc), "registry_id": registry_id}
         existing = self._store.get_admission(tenant_id, registry_id)
         if existing is not None:
             return {"status": "admitted", "admission": existing, "registry_id": registry_id}
