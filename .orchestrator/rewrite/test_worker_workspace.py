@@ -3144,6 +3144,50 @@ class ReviewIndexLockTests(unittest.TestCase):
                 (f"cwd_dotgit_raw_{label}", ["git", "update-ref", "--stdin"], raw_cwd, None),
             ))
 
+        # Git pointer files > 8192 bytes (including 1 MiB boundary) and empty argv option values.
+        ptr_8200_bytes = b"gitdir: " + os.fsencode(gitdir) + b"\n" * 8200
+        ptr_8200 = ptr_dir / "gitptr-8200"
+        ptr_8200.write_bytes(ptr_8200_bytes)
+        self.assertTrue(os.path.samefile(
+            self.fixture._git("/", f"--git-dir={ptr_8200}", "rev-parse", "--absolute-git-dir"),
+            gitdir,
+        ))
+
+        ext_cwd_8200 = self.root / "ext-cwd-8200"
+        nested_cwd_8200 = ext_cwd_8200 / "sub"
+        nested_cwd_8200.mkdir(parents=True)
+        (ext_cwd_8200 / ".git").write_bytes(ptr_8200_bytes)
+        for check_dir in (ext_cwd_8200, nested_cwd_8200):
+            self.assertTrue(os.path.samefile(
+                self.fixture._git(check_dir, "rev-parse", "--absolute-git-dir"),
+                gitdir,
+            ))
+
+        prefix_1mib = b"gitdir: " + os.fsencode(gitdir)
+        ptr_1mib = ptr_dir / "gitptr-1mib"
+        ptr_1mib.write_bytes(prefix_1mib + b"\n" * ((1 << 20) - len(prefix_1mib)))
+        self.assertEqual(ptr_1mib.stat().st_size, 1 << 20)
+        self.assertTrue(os.path.samefile(
+            self.fixture._git("/", f"--git-dir={ptr_1mib}", "rev-parse", "--absolute-git-dir"),
+            gitdir,
+        ))
+
+        other_ptr_8200_bytes = b"gitdir: " + os.fsencode(other_repo / ".git") + b"\n" * 8200
+        other_ptr_8200 = ptr_dir / "other-gitptr-8200"
+        other_ptr_8200.write_bytes(other_ptr_8200_bytes)
+        other_ext_8200 = self.root / "other-ext-cwd-8200"
+        other_ext_8200.mkdir()
+        (other_ext_8200 / ".git").write_bytes(other_ptr_8200_bytes)
+
+        for label, verify_cmd in (
+            ("empty_dash_C_git_dir_eq", ["git", "-C", "", f"--git-dir={gitdir}", "rev-parse", "--absolute-git-dir"]),
+            ("empty_dash_C_git_dir_sep", ["git", "-C", "", "--git-dir", str(gitdir), "rev-parse", "--absolute-git-dir"]),
+            ("empty_namespace_git_dir_eq", ["git", "--namespace", "", f"--git-dir={gitdir}", "rev-parse", "--absolute-git-dir"]),
+            ("empty_dash_C_ptr_8200", ["git", "-C", "", f"--git-dir={ptr_8200}", "rev-parse", "--absolute-git-dir"]),
+        ):
+            resolved_empty = self.fixture._git("/", *verify_cmd[1:])
+            self.assertTrue(os.path.samefile(resolved_empty, gitdir), label)
+
         refusal_cases = (
             ("git_dir_eq_external_pointer", ["git", f"--git-dir={pointer}", "update-ref", "--stdin"], "/", None),
             ("git_dir_sep_external_pointer", ["git", "--git-dir", str(pointer), "update-ref", "--stdin"], "/", None),
@@ -3168,6 +3212,20 @@ class ReviewIndexLockTests(unittest.TestCase):
                 "/",
                 None,
             ),
+            ("empty_dash_C_git_dir_eq", ["git", "-C", "", f"--git-dir={gitdir}", "update-ref", "--stdin"], "/", None),
+            ("empty_dash_C_git_dir_sep", ["git", "-C", "", "--git-dir", str(gitdir), "update-ref", "--stdin"], "/", None),
+            ("empty_namespace_git_dir_eq", ["git", "--namespace", "", f"--git-dir={gitdir}", "update-ref", "--stdin"], "/", None),
+            ("empty_dash_C_ptr_8200", ["git", "-C", "", f"--git-dir={ptr_8200}", "update-ref", "--stdin"], "/", None),
+            ("ptr_8200_git_dir_eq", ["git", f"--git-dir={ptr_8200}", "update-ref", "--stdin"], "/", None),
+            (
+                "ptr_8200_git_dir_env",
+                ["git", "update-ref", "--stdin"],
+                "/",
+                dict(os.environ, GIT_DIR=str(ptr_8200)),
+            ),
+            ("ptr_8200_cwd_dotgit", ["git", "update-ref", "--stdin"], ext_cwd_8200, None),
+            ("ptr_8200_nested_cwd_dotgit", ["git", "update-ref", "--stdin"], nested_cwd_8200, None),
+            ("ptr_1mib_git_dir_eq", ["git", f"--git-dir={ptr_1mib}", "update-ref", "--stdin"], "/", None),
             *raw_ptr_cases,
         )
         for label, cmd, cwd, env in refusal_cases:
@@ -3189,6 +3247,43 @@ class ReviewIndexLockTests(unittest.TestCase):
                     self.assertEqual(self.index.read_bytes(), self.original)
                     self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
 
+        for label, cmd, cwd in (
+            ("unresolved_ptr_8200_git_dir_eq_fails_closed", ["git", f"--git-dir={ptr_8200}", "update-ref", "--stdin"], "/"),
+            ("unresolved_ptr_8200_cwd_dotgit_fails_closed", ["git", "update-ref", "--stdin"], ext_cwd_8200),
+        ):
+            with self.subTest(label):
+                info = self._setup_clean_zero_lock()
+                orig_lock_ino = info.st_ino
+                aged = self._aged_time_ns(info, 4560)
+                prior_lease = dict(self.leases[self.task["id"]])
+                with self._git_update_ref_tx(cmd, cwd=cwd):
+                    with mock.patch.object(self.module, "_GITFILE_MAX_BYTES", 4096), \
+                            mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                        ok, error, request = self.prepare()
+                    self.assertFalse(ok, error)
+                    self.assertIn("index_lock_process_view_unknown", error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                    self.assertTrue(self.lock.exists())
+                    self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                    self.assertEqual(self.lock.read_bytes(), b"")
+                    self.assertEqual(self.index.read_bytes(), self.original)
+                    self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+
+        with self.subTest("gitfile_and_discovery_bounds_fail_closed_helpers"):
+            over_1mib_gitfile = ptr_dir / "gitptr-over-1mib"
+            over_1mib_gitfile.write_bytes(prefix_1mib + b"\n" * ((1 << 20) + 1 - len(prefix_1mib)))
+            with self.assertRaises(self.module._UnresolvedGitCandidateError):
+                self.module._resolve_gitfile_targets(str(over_1mib_gitfile))
+            large_non_gitfile = ptr_dir / "large-non-gitfile"
+            large_non_gitfile.write_bytes(b"not a git pointer\n" + b"X" * (1 << 20))
+            self.assertEqual(self.module._resolve_gitfile_targets(str(large_non_gitfile)), ())
+            deep_empty = self.root / "deep-empty" / "a" / "b"
+            deep_empty.mkdir(parents=True)
+            with mock.patch.object(self.module, "_GIT_DISCOVERY_MAX_DEPTH", 1):
+                with self.assertRaises(self.module._UnresolvedGitCandidateError):
+                    self.module._discover_git_dotgit_targets(str(deep_empty))
+
         control_cases = (
             ("unrelated_pointer_git_dir_eq_control", ["git", f"--git-dir={other_ptr}", "update-ref", "--stdin"], "/", None),
             (
@@ -3198,6 +3293,20 @@ class ReviewIndexLockTests(unittest.TestCase):
                 dict(os.environ, GIT_DIR=str(other_ptr)),
             ),
             ("unrelated_external_cwd_dotgit_control", ["git", "update-ref", "--stdin"], other_ext, None),
+            (
+                "unrelated_empty_dash_C_git_dir_eq_control",
+                ["git", "-C", "", f"--git-dir={other_repo / '.git'}", "update-ref", "--stdin"],
+                "/",
+                None,
+            ),
+            ("unrelated_ptr_8200_git_dir_eq_control", ["git", f"--git-dir={other_ptr_8200}", "update-ref", "--stdin"], "/", None),
+            (
+                "unrelated_ptr_8200_git_dir_env_control",
+                ["git", "update-ref", "--stdin"],
+                "/",
+                dict(os.environ, GIT_DIR=str(other_ptr_8200)),
+            ),
+            ("unrelated_ptr_8200_cwd_dotgit_control", ["git", "update-ref", "--stdin"], other_ext_8200, None),
         )
         for label, cmd, cwd, env in control_cases:
             with self.subTest(label):

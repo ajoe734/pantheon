@@ -1270,9 +1270,13 @@ def _extract_cmdline_path_candidates(
 
 _SCAN_PROCESS_USERS_MAX_PASSES = 8
 _SCAN_PROC_EXITING = object()
-_GITFILE_MAX_BYTES = 8192
+_GITFILE_MAX_BYTES = 1 << 20
 _GITFILE_MAX_HOPS = 4
 _GIT_DISCOVERY_MAX_DEPTH = 128
+
+
+class _UnresolvedGitCandidateError(RuntimeError):
+    """Raised when a Git pointer or discovery candidate cannot be resolved within bounds."""
 
 
 def _parse_gitfile_target_bytes(raw: bytes) -> bytes | None:
@@ -1291,8 +1295,10 @@ def _resolve_gitfile_targets(
     cache: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[str, ...]:
     """Safely resolve a Git pointer file (`gitdir: ...`) without blocking or loops."""
-    if not path or not os.path.isabs(path) or "\0" in path or len(path) > 4096:
+    if not path or not os.path.isabs(path):
         return ()
+    if "\0" in path or len(path) > 4096:
+        raise _UnresolvedGitCandidateError("gitfile path invalid or too long")
     if cache is not None and path in cache:
         return cache[path]
     results: list[str] = []
@@ -1301,38 +1307,67 @@ def _resolve_gitfile_targets(
     queue: list[tuple[str, int]] = [(path, 0)]
     while queue:
         current, hop = queue.pop(0)
-        if not current or not os.path.isabs(current) or "\0" in current or len(current) > 4096:
+        if not current or not os.path.isabs(current):
             continue
+        if "\0" in current or len(current) > 4096:
+            raise _UnresolvedGitCandidateError("gitfile candidate path invalid or too long")
         try:
             st_pre = os.stat(current)
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             continue
-        if not stat.S_ISREG(st_pre.st_mode) or st_pre.st_size < 9 or st_pre.st_size > 65536:
+        except OSError as exc:
+            raise _UnresolvedGitCandidateError(f"cannot stat gitfile candidate: {exc}") from exc
+        if not stat.S_ISREG(st_pre.st_mode) or st_pre.st_size < 9:
             continue
         fd = -1
         try:
             fd = os.open(current, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size < 9 or st.st_size > 65536:
+            if not stat.S_ISREG(st.st_mode) or st.st_size < 9:
                 continue
             inode_key = (st.st_dev, st.st_ino)
             if inode_key in seen_inodes:
                 continue
+            header_chunks: list[bytes] = []
+            header_total = 0
+            while header_total < 8:
+                chunk = os.read(fd, 8 - header_total)
+                if not chunk:
+                    break
+                header_chunks.append(chunk)
+                header_total += len(chunk)
+            header = b"".join(header_chunks)
+            if header != b"gitdir: ":
+                continue
+            if hop >= _GITFILE_MAX_HOPS:
+                raise _UnresolvedGitCandidateError(
+                    f"gitfile chain exceeded {_GITFILE_MAX_HOPS} hops"
+                )
+            if st.st_size > _GITFILE_MAX_BYTES:
+                raise _UnresolvedGitCandidateError(
+                    f"gitfile exceeds {_GITFILE_MAX_BYTES} bytes ({st.st_size} bytes)"
+                )
             seen_inodes.add(inode_key)
-            chunks: list[bytes] = []
-            total = 0
+            chunks: list[bytes] = [header]
+            total = header_total
             limit = _GITFILE_MAX_BYTES + 1
             while total < limit:
-                chunk = os.read(fd, limit - total)
+                chunk = os.read(fd, min(65536, limit - total))
                 if not chunk:
                     break
                 chunks.append(chunk)
                 total += len(chunk)
             if total > _GITFILE_MAX_BYTES:
-                continue
+                raise _UnresolvedGitCandidateError(
+                    f"gitfile grew beyond {_GITFILE_MAX_BYTES} bytes"
+                )
             raw = b"".join(chunks)
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             continue
+        except _UnresolvedGitCandidateError:
+            raise
+        except OSError as exc:
+            raise _UnresolvedGitCandidateError(f"cannot read gitfile candidate: {exc}") from exc
         finally:
             if fd >= 0:
                 with suppress(OSError):
@@ -1356,8 +1391,7 @@ def _resolve_gitfile_targets(
             if cand not in seen_targets:
                 seen_targets.add(cand)
                 results.append(cand)
-                if hop + 1 < _GITFILE_MAX_HOPS:
-                    queue.append((cand, hop + 1))
+                queue.append((cand, hop + 1))
     resolved = tuple(results)
     if cache is not None:
         cache[path] = resolved
@@ -1371,43 +1405,62 @@ def _discover_git_dotgit_targets(
     gitfile_cache: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[str, ...]:
     """Discover `.git` upward from start_dir and resolve pointer files without blocking."""
-    if not start_dir or not os.path.isabs(start_dir) or "\0" in start_dir or len(start_dir) > 4096:
+    if not start_dir or not os.path.isabs(start_dir):
         return ()
+    if "\0" in start_dir or len(start_dir) > 4096:
+        raise _UnresolvedGitCandidateError("git discovery start_dir invalid or too long")
     try:
         cur = os.path.realpath(start_dir)
-    except OSError:
-        cur = os.path.normpath(start_dir)
+    except OSError as exc:
+        raise _UnresolvedGitCandidateError(f"cannot resolve git discovery start_dir: {exc}") from exc
     visited: list[str] = []
     result: tuple[str, ...] = ()
+    completed = False
     for _ in range(_GIT_DISCOVERY_MAX_DEPTH):
         if dir_cache is not None and cur in dir_cache:
             result = dir_cache[cur]
+            completed = True
             break
         visited.append(cur)
         dot_git = os.path.join(cur, ".git")
         try:
             st = os.lstat(dot_git)
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             parent = os.path.dirname(cur)
             if parent == cur:
+                completed = True
                 break
             cur = parent
             continue
+        except OSError as exc:
+            raise _UnresolvedGitCandidateError(f"cannot lstat git discovery candidate: {exc}") from exc
         if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
             result = (dot_git, *_resolve_gitfile_targets(dot_git, cache=gitfile_cache))
+            completed = True
             break
         if stat.S_ISDIR(st.st_mode):
-            if os.path.lexists(os.path.join(dot_git, "HEAD")):
-                result = (dot_git,)
-                break
-            parent = os.path.dirname(cur)
-            if parent == cur:
-                break
-            cur = parent
-            continue
+            try:
+                os.lstat(os.path.join(dot_git, "HEAD"))
+            except (FileNotFoundError, NotADirectoryError):
+                parent = os.path.dirname(cur)
+                if parent == cur:
+                    completed = True
+                    break
+                cur = parent
+                continue
+            except OSError as exc:
+                raise _UnresolvedGitCandidateError(f"cannot lstat gitdir HEAD candidate: {exc}") from exc
+            result = (dot_git,)
+            completed = True
+            break
         # Non-regular, non-symlink, non-directory (FIFO/socket/device): never open it.
         result = (dot_git,)
+        completed = True
         break
+    if not completed:
+        raise _UnresolvedGitCandidateError(
+            f"git discovery exceeded {_GIT_DISCOVERY_MAX_DEPTH} levels"
+        )
     if dir_cache is not None:
         for d in visited:
             dir_cache[d] = result
@@ -1576,10 +1629,15 @@ def _scan_process_users(
             for process, identity, raw_cmdline in pending:
                 pid_name = process.name
                 try:
-                    args = raw_cmdline.split(b"\0")
+                    if raw_cmdline.endswith(b"\0"):
+                        args = raw_cmdline[:-1].split(b"\0")
+                    elif raw_cmdline:
+                        args = raw_cmdline.split(b"\0")
+                    else:
+                        args = []
                     argv0_base = os.path.basename(args[0]) if args else b""
                     is_git_proc = argv0_base == b"git" or argv0_base.startswith(b"git-")
-                    decoded_args = [os.fsdecode(arg) for arg in args if arg]
+                    decoded_args = [os.fsdecode(arg) for arg in args]
                     abs_candidates, abs_gitdir_candidates, abs_effective_base = _extract_cmdline_path_candidates(
                         decoded_args, is_git_proc=is_git_proc,
                     )
@@ -1607,7 +1665,7 @@ def _scan_process_users(
                         # we lack. A generic EACCES isn't either proof.
                         # Git can close a lock before committing it by rename.
                         comm = (process / "comm").read_bytes().strip()
-                        names = (os.path.basename(args[0]), comm)
+                        names = (os.path.basename(args[0]) if args else b"", comm)
                         link_uid = (process / "cwd").lstat().st_uid
                         permitted = _capability_set(process, "CapPrm")
                         held = _capability_set(proc / "self", "CapEff")
@@ -1687,6 +1745,11 @@ def _scan_process_users(
                                 raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
                     inspect_fds(process)
                     scanned[pid_name] = identity
+                except _UnresolvedGitCandidateError as exc:
+                    if _process_is_exiting(process):
+                        scanned[pid_name] = (identity[0], identity[1], identity[2], _SCAN_PROC_EXITING)
+                        continue
+                    raise RuntimeError(f"{prefix}_process_view_unknown: pid {pid_name}: {exc}") from exc
                 except (ProcessLookupError, FileNotFoundError):
                     if _process_is_exiting(process):
                         scanned[pid_name] = (identity[0], identity[1], identity[2], _SCAN_PROC_EXITING)
