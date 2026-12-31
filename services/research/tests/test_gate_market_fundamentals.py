@@ -318,7 +318,7 @@ def _governed_card_metadata(artifact: dict[str, Any]) -> dict[str, Any]:
     list is the one the fixture declared, never one read back from artifact.parameters."""
     rule = {key: artifact[key] for key in ("strategy_logic", "parameters", "mutation_surface")}
     binding = {"dataset_id": "gmd-2026-10-30-aaaaaaaaaaaa", "symbols": list(_GOVERNED_SYMBOLS[artifact["strategy_id"]]),
-               "source_dataset_refs": [f"daily_bars:{"gmd-2026-10-30-aaaaaaaaaaaa"}"]}
+               "source_dataset_refs": ["daily_bars:gmd-2026-10-30-aaaaaaaaaaaa"]}
     compiled = build_card_strategy_artifact(rule, strategy_id=artifact["strategy_id"], dataset_binding=binding,
                                             source_ids=_strategy_spec()["provenance"]["source_refs"])
     return {
