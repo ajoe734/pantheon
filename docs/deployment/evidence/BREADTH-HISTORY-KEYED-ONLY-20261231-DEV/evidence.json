@@ -1,0 +1,68 @@
+{
+  "task_id": "BREADTH-HISTORY-KEYED-ONLY-20261231-DEV",
+  "owner": "Codex",
+  "reviewer": "Antigravity2",
+  "scope": "RC2 offline retention change only. No hosted access, provider fetch, backfill or operational sweep. No change to TAIEX, readers, write modes, scheduler, planner, guards or other dataset policies.",
+  "integration": {
+    "parent_task": "BREADTH-HISTORY-KEYED-ONLY-20261231",
+    "resume_at": "Use the merged KEYED_DATASETS declaration for tw_market_breadth_daily in services/source_ingestion/daily_bars_store.py. Do not reimplement retention. Wait for REGIME-EVALUATE-REREADS-HISTORY-20261231 before reader changes.",
+    "remaining_with_parent": "Backfill write routing, daily compatibility, source times, revisions and deduplication, rejection handling, 3660-record replay, consolidated storage registration and evidence. Provider and hosted backfill require separate authorization.",
+    "operator_decision": "Long-term breadth retention policy pending operator decision. No expiry preserves the ten-year regime training window."
+  },
+  "manifest_sync_required": true,
+  "manifest_sync_task": "BREADTH-HISTORY-KEYED-ONLY-20261231",
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_writers": 0,
+    "manifest_parent": "Source-ingest market_data_store tree",
+    "proposed_manifest_entry": {
+      "task": "BREADTH-HISTORY-KEYED-ONLY-20261231-DEV",
+      "name": "Keyed Taiwan market breadth history",
+      "owner": "source_ingestion (market-data)",
+      "kind": "runtime_budget",
+      "register_class": "RC2 / RC3",
+      "pattern": "market_data_store/keyed/tw_market_breadth_daily/{date=*/part-g*.jsonl.gz,_manifest/date=*.json}",
+      "writer": "MarketDataStorageWriter.write_run via KeyedDatasetStore.write_records",
+      "cadence": "Existing collector-tw-twse-index-breadth cadence 86400 seconds in services/source_ingestion/connector_definitions.py. One partition per distinct trade date. Replays may touch multiple dates.",
+      "count_at_hosted_scale": "Model 3660 dates, 3660 current gzip parts and 3660 manifests plus a shared lock. One row per (market, trade_date), 7320 rows at two markets per date.",
+      "size": "Planning estimate about 6 MB for 3660 dates. Logical bytes only, excluding filesystem allocation. No hosted measurement.",
+      "growth_per_day": "About 1640 B and two current files per new trading date at the planning estimate. Unchanged retries add zero. A revised date replaces its generation.",
+      "cap": "10000 B gzip per date, plus manifest overhead. At 3660 dates the maximum payload is 36600000 B. No age, date-count or aggregate byte cap.",
+      "cleanup": "After atomic manifest swap, remove superseded parts. Reject and unlink an oversized part before publication. RetentionSweeper._plan_keyed counts bytes and partitions but skips age expiry for None. Other datasets retain their own cutoffs, pins and 20% store deletion safeguard. No raw or normalized cleanup changes.",
+      "bound_status": "unbounded",
+      "bound_proof": {
+        "file": "services/source_ingestion/daily_bars_store.py",
+        "contains": "retention=None, budget=10_000, readers=(\"services/research/regime/features.py\", \"services/source_ingestion/feature_catalogue.py\")"
+      }
+    },
+    "offline_measurements": {
+      "minimal_two_key_rows_per_date": {
+        "dates": 3660,
+        "gzip_bytes": 336231,
+        "manifest_bytes": 1529880
+      },
+      "design_checker_two_row_day_gzip_bytes": 252,
+      "note": "The isolated planner fixture stores only market and trade_date. The design checker uses its own generated records. Neither sample measures a vendor backfill."
+    }
+  },
+  "verification": {
+    "baseline": "75f0996b6dc2e63ad8e537b1d29330372127535d",
+    "assertion_change": "The former 2555-day expectation encoded the price default that truncated training history. Only breadth now expects None. The full 16-entry map still checks every dataset including macro and both index series.",
+    "fixture": "world with real keyed files for 3660 weekdays from 2012-01-02 through 2026-01-09, two markets per date and one tw_community_daily partition on 2012-01-02. RetentionSweeper.run in dry_run mode as of 2026-11-17. No pins or override for these dates. The 20% refusal applies only in enforcement mode.",
+    "before": {
+      "command": "python -m pytest -q services/source_ingestion/tests/test_datasets_keyed_write.py::test_retention_is_declared_next_to_the_key_as_in_section_6a services/source_ingestion/tests/test_retention.py::test_keyed_plan_keeps_breadth_training_history_and_expires_community",
+      "exit": 1,
+      "result": "2 expected failures with updated tests on the old declaration. 15 other retention values identical. Breadth was 2555 days, cutoff 2019-11-19.",
+      "total_partitions": 3661,
+      "would_delete": {"tw_market_breadth_daily": 2056, "tw_community_daily": 1},
+      "delete_share": 0.5618683419830648,
+      "deleted_partitions": 0
+    },
+    "design_checks": [
+      "python -m pytest -q scripts/test_check_market_data_budget.py::DesignTableTests (7 passed)",
+      "python scripts/check_market_data_budget.py --only tw_market_breadth_daily (2 passed, 252 B sample, 10000 B declared and design limits)",
+      "Checked the breadth rows in sections 4.3 and 6A for no expiry, ten-year regime training window, 3660 dates, 6 MB and pending operator decision. Section 6A retains six columns and <= 10 KB.",
+      "git diff --check origin/dev"
+    ]
+  }
+}
