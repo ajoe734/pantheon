@@ -7048,6 +7048,132 @@ def test_acquire_refresh_lease_rate_limit_79_refuses_preexisting_state_file(tmp_
 
 
 @pytest.mark.parametrize(
+    "scenario",
+    [
+        "created_during_sleep",
+        "created_during_second_deploy_check",
+        "intermediate_deploy_then_created_during_sleep",
+        "intermediate_deploy_then_created_during_third_deploy_check",
+        "unverifiable_stat_not_a_dir_on_first_79",
+        "unverifiable_stat_permission_error_before_retry",
+    ],
+)
+def test_acquire_refresh_lease_rate_limit_79_refuses_post_79_or_unverifiable_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+):
+    from scripts import tw_refresh_outcome_summary as summary
+
+    owner = "pantheon:ajoe734/pantheon:52960000008:1"
+    active_deploy = {
+        "id": "52960000888",
+        "status": "in_progress",
+        "html_url": "https://github.com/ajoe734/pantheon/actions/runs/52960000888",
+    }
+    if scenario == "unverifiable_stat_not_a_dir_on_first_79":
+        blocker_file = tmp_path / "not-a-dir"
+        blocker_file.write_text("file\n", encoding="utf-8")
+        state_file = blocker_file / "state.json"
+    else:
+        state_file = tmp_path / f"state-{scenario}.json"
+
+    clock = [datetime(2026, 12, 31, 11, 56, 15, tzinfo=timezone.utc)]
+    mono = [0.0]
+    sleeps: list[float] = []
+    deploys = [0]
+    acquires = [0]
+    out_file = tmp_path / f"outcome-{scenario}.json"
+
+    if scenario == "unverifiable_stat_permission_error_before_retry":
+        real_lstat = os.lstat
+
+        def _fake_lstat(path, *args, **kwargs):
+            if str(path) == str(state_file):
+                if sleeps:
+                    raise PermissionError(13, "Permission denied", str(path))
+                raise FileNotFoundError(2, "No such file or directory", str(path))
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", _fake_lstat)
+
+    def sleep_fn(sec: float) -> None:
+        sleeps.append(sec)
+        mono[0] += sec
+        clock[0] += timedelta(seconds=sec)
+        if scenario == "created_during_sleep" and len(sleeps) == 1:
+            state_file.write_text('{"leaseId":"late"}\n', encoding="utf-8")
+        elif scenario == "intermediate_deploy_then_created_during_sleep" and len(sleeps) == 2:
+            state_file.write_text('{"leaseId":"late-after-deploy"}\n', encoding="utf-8")
+
+    def check_deploy():
+        deploys[0] += 1
+        if scenario == "created_during_second_deploy_check" and deploys[0] == 2:
+            state_file.write_text('{"leaseId":"created-in-deploy-2"}\n', encoding="utf-8")
+            return None
+        if scenario in {
+            "intermediate_deploy_then_created_during_sleep",
+            "intermediate_deploy_then_created_during_third_deploy_check",
+        }:
+            if deploys[0] == 2:
+                return active_deploy
+            if scenario == "intermediate_deploy_then_created_during_third_deploy_check" and deploys[0] == 3:
+                state_file.write_text('{"leaseId":"created-in-deploy-3"}\n', encoding="utf-8")
+                return None
+        return None
+
+    def run_acquire(_cmd: list[str]) -> tuple[int, str]:
+        acquires[0] += 1
+        return 79, _rate_limit_79_stderr(owner=owner, reset_desc="42.7s", wait_seconds="42.7", http_status="429")
+
+    rc, line = summary.acquire_refresh_lease(
+        schedule=summary.BROKER_WINDOW_SLOT,
+        lease_cli=tmp_path / "dev_environment_lease.py",
+        lease_repository="ajoe734/execute-plans",
+        lease_branch="environment-coordination",
+        lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+        lease_resource="pantheon-dev-environment",
+        lease_mode="deployment",
+        lease_owner=owner,
+        lease_ttl_seconds=300,
+        lease_state_file=state_file,
+        lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52960000008",
+        deploy_repository="ajoe734/pantheon",
+        now_fn=lambda: clock[0],
+        monotonic_fn=lambda: mono[0],
+        sleep_fn=sleep_fn,
+        check_deploy_fn=check_deploy,
+        acquire_cli_fn=run_acquire,
+        outcome_out=out_file,
+        run_id="52960000008",
+        run_attempt="1",
+    )
+    assert rc == 79
+    assert acquires[0] == 1
+    assert "rollback" not in line.lower()
+    if scenario == "unverifiable_stat_not_a_dir_on_first_79":
+        assert sleeps == []
+    elif scenario in {
+        "created_during_sleep",
+        "created_during_second_deploy_check",
+        "unverifiable_stat_permission_error_before_retry",
+    }:
+        assert len(sleeps) == 1
+    else:
+        assert len(sleeps) == 2
+    raw = out_file.read_bytes()
+    assert len(raw) <= summary.LEASE_OUTCOME_MAX_BYTES
+    rec = json.loads(raw.decode("utf-8"))
+    assert rec["status"] == "failed"
+    assert rec["reason"] == "lease_cli_error"
+    assert rec["exit_code"] == 79
+    assert rec["lease_acquired"] is False
+    assert rec["data_written"] is False
+    assert rec["source_freshness_verified"] is False
+    assert rec["blocker"] == {"kind": "lease_cli_error", "cli_exit_code": 79}
+
+
+@pytest.mark.parametrize(
     ("case_name", "bad_stderr"),
     [
         ("empty", ""),
@@ -7091,10 +7217,64 @@ def test_acquire_refresh_lease_rate_limit_79_refuses_preexisting_state_file(tmp_
             _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", reset_desc="42.7s", http_status="429")
             + '{"leaseId": "abc"}\n',
         ),
+        (
+            "epoch_min_year_0001",
+            _rate_limit_79_stderr(
+                owner="pantheon:ajoe734/pantheon:52960000005:1",
+                reset_desc="0001-01-01T00:00:00Z",
+                wait_seconds="42.7",
+                http_status="429",
+            ),
+        ),
+        (
+            "overflow_year_9999_offset",
+            _rate_limit_79_stderr(
+                owner="pantheon:ajoe734/pantheon:52960000005:1",
+                reset_desc="9999-12-31T23:59:59-01:00",
+                wait_seconds="42.7",
+                http_status="429",
+            ),
+        ),
+        (
+            "underflow_year_0001_offset",
+            _rate_limit_79_stderr(
+                owner="pantheon:ajoe734/pantheon:52960000005:1",
+                reset_desc="0001-01-01T00:00:00+01:00",
+                wait_seconds="42.7",
+                http_status="429",
+            ),
+        ),
+        (
+            "far_future_contradiction",
+            _rate_limit_79_stderr(
+                owner="pantheon:ajoe734/pantheon:52960000005:1",
+                reset_desc="9999-12-31T23:59:59Z",
+                wait_seconds="42.7",
+                http_status="403",
+            ),
+        ),
+        (
+            "invalid_calendar_date",
+            _rate_limit_79_stderr(
+                owner="pantheon:ajoe734/pantheon:52960000005:1",
+                reset_desc="2026-02-30T00:00:00Z",
+                wait_seconds="42.7",
+                http_status="403",
+            ),
+        ),
+        (
+            "multiline_leased_by_other",
+            _rate_limit_79_stderr(owner="pantheon:ajoe734/pantheon:52960000005:1", reset_desc="42.7s", http_status="429")
+            + "dev environment is leased by other (deployment) until 2026-12-31T12:05:00Z\n",
+        ),
     ],
 )
 def test_acquire_refresh_lease_rate_limit_79_refuses_ambiguous_stderr(tmp_path: Path, case_name: str, bad_stderr: str):
     from scripts import tw_refresh_outcome_summary as summary
+
+    assert summary._sanitize_utc_iso("0001-01-01T00:00:00Z") == "0001-01-01T00:00:00Z"
+    assert summary._sanitize_utc_iso("9999-12-31T23:59:59-01:00") is None
+    assert summary._sanitize_utc_iso("0001-01-01T00:00:00+01:00") is None
 
     owner = "pantheon:ajoe734/pantheon:52960000005:1"
     sleeps: list[float] = []
@@ -7124,10 +7304,15 @@ def test_acquire_refresh_lease_rate_limit_79_refuses_ambiguous_stderr(tmp_path: 
     )
     assert rc == 79 and acquires[0] == 1 and sleeps == []
     assert "rollback" not in line.lower()
-    rec = json.loads(out_file.read_text(encoding="utf-8"))
+    raw = out_file.read_bytes()
+    assert len(raw) <= summary.LEASE_OUTCOME_MAX_BYTES
+    rec = json.loads(raw.decode("utf-8"))
     assert rec["status"] == "failed"
     assert rec["reason"] == "lease_cli_error"
     assert rec["exit_code"] == 79
+    assert rec["lease_acquired"] is False
+    assert rec["data_written"] is False
+    assert rec["source_freshness_verified"] is False
     assert rec["blocker"] == {"kind": "lease_cli_error", "cli_exit_code": 79}
 
 
@@ -7418,6 +7603,116 @@ def test_acquire_refresh_lease_rate_limit_79_real_pinned_cli_loopback(tmp_path: 
     assert events[0:2] == ["deploy", "acquire"]
     assert events[2].startswith("sleep:")
     assert events[3:] == ["deploy", "acquire"]
+
+
+def test_acquire_refresh_lease_rate_limit_79_real_pinned_cli_loopback_min_year_reset(tmp_path: Path):
+    """Real pinned CLI 429 with X-RateLimit-Reset=-62135596800 and Retry-After=42 fails closed with exit-79 receipt."""
+    import email.utils
+    from scripts import tw_refresh_outcome_summary as summary
+
+    pinned_cli = ROOT / "scripts" / "dev_environment_lease.py"
+    owner = "pantheon:ajoe734/pantheon:52960000009:1"
+    state_file = tmp_path / "real-state-min-year.json"
+    out_file = tmp_path / "real-outcome-min-year.json"
+    base_now = datetime(2026, 12, 31, 11, 56, 15, tzinfo=timezone.utc)
+    sleeps: list[float] = []
+    acquires = [0]
+    captured_stderr: list[str] = []
+
+    class _StubGitHubMinYear(BaseHTTPRequestHandler):
+        def _send(self, code: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Date", email.utils.format_datetime(base_now, usegmt=True))
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if "/git/ref/" in self.path:
+                self._send(200, {"object": {"sha": "a" * 40}})
+                return
+            if "/contents/" in self.path:
+                self._send(
+                    429,
+                    {"message": "You have exceeded a secondary rate limit"},
+                    {"X-RateLimit-Reset": "-62135596800", "Retry-After": "42"},
+                )
+                return
+            self._send(404, {"message": "Not Found"})
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), _StubGitHubMinYear)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        def run_real_cli(cmd: list[str]) -> tuple[int, str]:
+            acquires[0] += 1
+            assert cmd[cmd.index("--wait-seconds") + 1] == "0"
+            child_env = dict(os.environ)
+            child_env.pop("GITHUB_TOKEN", None)
+            child_env["PANTHEON_ENVIRONMENT_LEASE_TOKEN"] = "offline-dummy-lease-token"
+            proc = subprocess.run(
+                [*cmd, "--api-url", f"http://127.0.0.1:{port}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=child_env,
+                timeout=20,
+            )
+            captured_stderr.append(proc.stderr)
+            return proc.returncode, proc.stderr
+
+        rc, line = summary.acquire_refresh_lease(
+            schedule=summary.BROKER_WINDOW_SLOT,
+            lease_cli=pinned_cli,
+            lease_repository="ajoe734/execute-plans",
+            lease_branch="environment-coordination",
+            lease_path=".pantheon/environment-leases/pantheon-dev-environment.json",
+            lease_resource="pantheon-dev-environment",
+            lease_mode="deployment",
+            lease_owner=owner,
+            lease_ttl_seconds=300,
+            lease_state_file=state_file,
+            lease_run_url="https://github.com/ajoe734/pantheon/actions/runs/52960000009",
+            deploy_repository="ajoe734/pantheon",
+            now_fn=lambda: base_now,
+            monotonic_fn=lambda: 0.0,
+            sleep_fn=sleeps.append,
+            check_deploy_fn=lambda: None,
+            acquire_cli_fn=run_real_cli,
+            outcome_out=out_file,
+            run_id="52960000009",
+            run_attempt="1",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert len(captured_stderr) == 1
+    assert "0001-01-01T00:00:00Z" in captured_stderr[0]
+    assert rc == 79
+    assert acquires[0] == 1
+    assert sleeps == []
+    assert not state_file.exists()
+    assert "rollback" not in line.lower()
+    raw = out_file.read_bytes()
+    assert len(raw) <= summary.LEASE_OUTCOME_MAX_BYTES
+    rec = json.loads(raw.decode("utf-8"))
+    assert rec["status"] == "failed"
+    assert rec["reason"] == "lease_cli_error"
+    assert rec["exit_code"] == 79
+    assert rec["lease_acquired"] is False
+    assert rec["data_written"] is False
+    assert rec["source_freshness_verified"] is False
+    assert rec["blocker"] == {"kind": "lease_cli_error", "cli_exit_code": 79}
 
 
 def _deploy_script_real_preflight_without_readback(tmp_path: Path) -> Path:

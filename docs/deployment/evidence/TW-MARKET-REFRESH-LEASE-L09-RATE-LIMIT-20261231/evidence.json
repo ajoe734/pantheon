@@ -38,9 +38,10 @@
     "summary": [
       "Added LEASE_CLI_RATE_LIMIT_EXIT_CODE = 79, anchored _LEASE_ACQUIRE_RATE_LIMIT_RE, _RATE_LIMIT_DURATION_RE, and pure helper _parse_pinned_acquire_rate_limit() in scripts/tw_refresh_outcome_summary.py to strictly recognize pinned zero-wait (remaining lease budget 0.0s) HTTP 403/429 acquire rate-limit stderr for the exact expected owner without scanning or echoing untrusted trailing text.",
       "Computed required_wait_seconds as max(reported_wait, max(0.0, (reset_at - now_utc).total_seconds())) for ISO UTC reset timestamps (rejecting stale deltas < -300s) or matching duration strings (within 0.11s), respecting both X-RateLimit-Reset and Retry-After.",
-      "Integrated exit-79 wait into the existing single polling loop of acquire_refresh_lease() while keeping inner CLI --wait-seconds 0: refuses retry if os.path.lexists(lease_state_file) or if stderr is ambiguous/conflicting/non-matching, sleeps max(effective_poll, required_wait_seconds) (>= 60s) only when within deadline_mono (checked before timedelta to prevent overflow) and dedicated broker 22:20:00Z quiet cutoff, logs a redacted rate-limit line with no raw stderr or 'rollback' wording, and re-checks quiet cutoff, deadline, and active deploy state on the next iteration before retrying acquire.",
-      "Preserved exit-79 failed/lease_cli_error receipt semantics when rate-limit recovery cannot fit in remaining budget, hits quiet cutoff, encounters a pre-existing state file, receives ambiguous stderr, or oversleeps/overshoots during post-sleep check_deploy() I/O.",
-      "Added 27 deterministic offline tests in scripts/test_dev_tw_market_refresh.py covering exact 52956638799 broker_window recovery, non-broker 1800s recovery and ceilings (including tail overflow, immediate overflow, huge wait, zero wait, repeated 79 poll caps), quiet cutoffs, new active deploy blocking retry, post-sleep I/O overshoot, pre-existing state file refusal (regular, empty, dangling symlink), 14 ambiguous/spoofed stderr variants, secret redaction and evaluate() regression, exit 2/78/75/0 regressions, and two offline loopback proofs executing the real pinned scripts/dev_environment_lease.py CLI against HTTP 403 (X-RateLimit-Reset) and HTTP 429 (Retry-After: 90)."
+      "Integrated exit-79 wait into the existing single polling loop of acquire_refresh_lease() while keeping inner CLI --wait-seconds 0: refuses retry if _lease_state_file_is_absent(lease_state_file) is False (checking os.lstat() strictly for ENOENT so existing files, symlinks, blank paths, and OSError failures fail closed) or if stderr is ambiguous/conflicting/non-matching, sleeps max(effective_poll, required_wait_seconds) (>= 60s) only when within deadline_mono (checked before timedelta to prevent overflow) and dedicated broker 22:20:00Z quiet cutoff, logs a redacted rate-limit line with no raw stderr or 'rollback' wording, and re-checks state file absence (preserved across intermediate active-deploy rounds, cleared on exit-75 busy), quiet cutoff, deadline, and active deploy state before retrying acquire and after loop exit.",
+      "Hardened _sanitize_utc_iso() to catch (ValueError, OverflowError) and emit 4-digit zero-padded UTC ISO via replace(microsecond=0).isoformat().replace('+00:00', 'Z') instead of strftime(), and tightened _parse_pinned_acquire_rate_limit() to require a single non-empty diagnostic line (rejecting contradictory multi-line output such as trailing 'dev environment is leased by other ...'), strict 4-digit UTC Z reset timestamps (rejecting non-UTC offsets like 9999-12-31T23:59:59-01:00 and invalid dates), stale resets (< -300s including 0001-01-01T00:00:00Z), and far-future contradictions (reset_delta - reported_wait > 300s).",
+      "Preserved exit-79 failed/lease_cli_error receipt semantics via _finalize_lease_cli_error() when rate-limit recovery cannot fit in remaining budget, hits quiet cutoff, encounters a pre-existing/post-79/unverifiable state file, receives ambiguous or abnormal-date stderr, or oversleeps/overshoots during post-sleep check_deploy() I/O.",
+      "Added 40 deterministic offline rate_limit_79 tests (27 initial + 13 AC2 review regressions) in scripts/test_dev_tw_market_refresh.py covering exact 52956638799 broker_window recovery, non-broker 1800s recovery and ceilings, quiet cutoffs, new active deploy blocking retry, post-sleep I/O overshoot, pre-existing state file refusal, post-79 state creation during sleep/2nd deploy check/intermediate deploy rounds, unverifiable os.lstat errors (NotADirectoryError, PermissionError), 20 ambiguous/abnormal-date/contradictory-multiline stderr variants (including 0001-01-01T00:00:00Z, 9999-12-31T23:59:59-01:00, 0001-01-01T00:00:00+01:00, 9999-12-31T23:59:59Z, 2026-02-30T00:00:00Z, and trailing 'dev environment is leased by other ...'), secret redaction and evaluate() regression, exit 2/78/75/0 regressions, and three offline loopback proofs executing the real pinned scripts/dev_environment_lease.py CLI against HTTP 403 (X-RateLimit-Reset), HTTP 429 (Retry-After: 90), and HTTP 429 (X-RateLimit-Reset=-62135596800, Retry-After=42)."
     ],
     "explicitly_unchanged": [
       "Pinned lease controller commit 6619ff9c08273afc72fbf1984106b488ba9b2741 and scripts/dev_environment_lease.py / scripts/run_with_dev_environment_lease.sh checksums (81dcaf21c3c0751aed5569ce172e2956c5717a625717f5513df22c04ea8f35c6 / cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9)",
@@ -74,40 +75,53 @@
       }
     }
   },
+  "review_revisions": [
+    {
+      "reviewed_head_sha": "578c449d0853e15bd73f710df1de35cc1a64c9ca",
+      "reviewer": "Codex",
+      "decision": "reopen",
+      "findings_fixed": [
+        "Re-check _lease_state_file_is_absent(lease_state_file) via os.lstat (ENOENT-only absence) at top of polling loop, before acquire after check_deploy(), on exit 79, and after loop exit; preserve pending_rate_limit_retry across intermediate active-deploy rounds and clear on exit 75 busy.",
+        "Fix _sanitize_utc_iso() to catch (ValueError, OverflowError) and emit zero-padded UTC ISO via replace(microsecond=0).isoformat().replace('+00:00', 'Z') instead of strftime().",
+        "Enforce len(lines) == 1 in _parse_pinned_acquire_rate_limit() (removing trailing-line denylist), strict 4-digit UTC Z reset regex, safe datetime/tz parsing, and far-future contradiction rejection (reset_delta - reported_wait > 300s).",
+        "Added 13 regression tests (6 post-79/unverifiable state scenarios, 6 abnormal-date/contradictory-multiline cases, 1 real pinned CLI loopback test for 429 + X-RateLimit-Reset=-62135596800 + Retry-After=42), all asserting acquires==1, rc==79, failed/lease_cli_error receipt <= 4096 B, lease_acquired=False, data_written=False, source_freshness_verified=False."
+      ]
+    }
+  ],
   "validation": [
     {
-      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'workflow_file or workflow_triggers or finmind or broker or dispatch or summary_step_reason or lease_wait_seconds or lease_busy or acquire_dedicated_broker or acquire_refresh_lease or parse_active_dev_deploy or fetch_active_dev_deploy or evaluate_rejects_failed_lease or summary_cli_requires_explicit_broker_completion_proof or lease_outcome or lease_identity or calendar_coverage or rate_limit' --disable-warnings",
-      "result": "233 passed, 450 deselected, 1 warning in 133.09s (0:02:13)",
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'rate_limit_79' --disable-warnings",
+      "result": "40 passed, 656 deselected in 7.50s",
       "exit_code": 0
     },
     {
-      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'rate_limit_79' --disable-warnings (post ff-only onto 147966e5661fe9e30dcd63d27353bc4d9405a399)",
-      "result": "27 passed, 656 deselected in 9.65s",
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh.py -q -k 'workflow_file or workflow_triggers or finmind or broker or dispatch or summary_step_reason or lease_wait_seconds or lease_busy or acquire_dedicated_broker or acquire_refresh_lease or parse_active_dev_deploy or fetch_active_dev_deploy or evaluate_rejects_failed_lease or summary_cli_requires_explicit_broker_completion_proof or lease_outcome or lease_identity or calendar_coverage or rate_limit' --disable-warnings",
+      "result": "246 passed, 450 deselected, 1 warning in 120.17s (0:02:00)",
       "exit_code": 0
     },
     {
       "command": "timeout 480 .venv-pantheon/bin/python3 -m pytest scripts/test_dev_tw_market_refresh_workflow.py -q --disable-warnings",
-      "result": "118 passed in 328.44s (0:05:28)",
+      "result": "118 passed in 264.41s (0:04:24)",
       "exit_code": 0
     },
     {
       "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checkout_is_an_exact_immutable_separate_trust_root scripts/test_dev_environment_lease_deploy_contract.py::test_controller_checksums_match_pinned_controller_files scripts/test_dev_environment_lease_deploy_contract.py::test_every_clean_heartbeat_environment_preserves_only_the_actual_runner_marker scripts/test_dev_environment_lease_deploy_contract.py::test_compensation_and_other_lease_callers_use_the_repaired_controller",
-      "result": "4 passed in 5.78s",
+      "result": "4 passed in 4.63s",
       "exit_code": 0
     },
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_deploy_nonprod_vm.py -k 'tw_refresh_outcome_summary or broker or outcome_summary or test_controller'",
-      "result": "7 passed, 358 deselected in 27.86s",
+      "result": "7 passed, 358 deselected in 25.07s",
       "exit_code": 0
     },
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q --disable-warnings scripts/test_deploy_nonprod_vm.py::test_nonprod_deploy_and_refresh_workflows_separate_twse_and_taifex_bounded_runs scripts/test_intraday_refresh_deadline_alignment.py scripts/test_source_ingest_deploy_diagnostics_contract.py::test_workflows_dispatch_taifex_ssf_contracts_as_separate_bounded_run_after_twse scripts/test_source_ingest_deploy_diagnostics_contract.py::test_regression_no_wildcard_no_host_widening_and_never_merged_host_lists",
-      "result": "22 passed in 12.45s",
+      "result": "22 passed in 9.86s",
       "exit_code": 0
     },
     {
-      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output \"$TMPDIR/storage-manifest-report.json\"; sha256sum scripts/dev_environment_lease.py scripts/run_with_dev_environment_lease.sh; python3 -m py_compile scripts/tw_refresh_outcome_summary.py scripts/test_dev_tw_market_refresh.py; exit-79 receipt byte check; git diff --check",
-      "result": "entries=408, failures=[], passed=true, waivers=4; pinned SHA-256 unchanged (81dcaf21c3c0751aed5569ce172e2956c5717a625717f5513df22c04ea8f35c6 / cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9); py_compile ok; exit-79 receipts 724-737 B (<= 4096 B); git diff --check exit 0",
+      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output \"$TMPDIR/storage-manifest-report.json\"; sha256sum scripts/dev_environment_lease.py scripts/run_with_dev_environment_lease.sh; python3 -m py_compile scripts/tw_refresh_outcome_summary.py scripts/test_dev_tw_market_refresh.py; git diff --check; edge-case checks for _lease_state_file_is_absent, _sanitize_utc_iso, _parse_pinned_acquire_rate_limit, and exit-79 receipt byte check (0001-01-01T00:00:00Z refusal)",
+      "result": "entries=408, failures=[], passed=true, waivers=4; pinned SHA-256 unchanged (81dcaf21c3c0751aed5569ce172e2956c5717a625717f5513df22c04ea8f35c6 / cd7a574a3690ccc9c3bd58798ca0d7408c79fd30ab42bdfdb1428e7f95c80eb9); py_compile ok; git diff --check exit 0; all edge cases ok; exit-79 receipt 732 B (<= 4096 B)",
       "exit_code": 0
     }
   ],
