@@ -544,19 +544,23 @@ def _input_paths(base: str) -> Iterable[str]:
 
 
 def _dataset_paths(base: Path, dataset: str) -> Iterable[str]:
-    if dataset != "tw_market_breadth_daily":
+    if dataset == "tw_market_breadth_daily":
+        # The manifest is the commit point. Temp files and uncommitted
+        # generations can coexist with the last good part during a write.
+        for path in sorted((base / "_manifest").glob("date=*.json")):
+            yield str(path)
+    else:
         yield from _input_paths(str(base))
-        return
-    # A new generation may already be on disk while the old one is still
-    # committed. Never cache a temporary, orphaned or uncommitted part.
+
+
+def _breadth_part(manifest_path: Path) -> str:
     from services.source_ingestion.daily_bars_store import keyed_dataset_store
 
-    store = keyed_dataset_store(base.parent.parent, dataset)
-    for day in store.partitions():
-        manifest = store.read_manifest(day)
-        if manifest:
-            for path in store.committed_part_paths(manifest):
-                yield str(path)
+    store = keyed_dataset_store(manifest_path.parents[3], "tw_market_breadth_daily")
+    manifest = json.loads(manifest_path.read_bytes())
+    # KeyedDatasetStore publishes a single gzip part per market date.
+    part, = store.committed_part_paths(manifest)
+    return str(part)
 
 
 def _identity(path: str) -> tuple[int, ...]:
@@ -571,6 +575,8 @@ class _FileInputs:
     error: str
     payload: tuple[bytes, ...]
     cost: int
+    part: str | None = None
+    part_identity: tuple[int, ...] | None = None
 
 
 def _cache_row(dataset: str, row: dict[str, Any]) -> dict[str, Any]:
@@ -610,7 +616,8 @@ class NormalizedFileCache:
             for key in paths:
                 identity = _identity(key)
                 entry = files.get(key)
-                if entry is not None and entry.identity == identity:
+                if (entry is not None and entry.identity == identity
+                        and (entry.part is None or _identity(entry.part) == entry.part_identity)):
                     note["rows"] += entry.rows
                     if entry.error:
                         note.setdefault("error", entry.error)
@@ -626,7 +633,11 @@ class NormalizedFileCache:
                 cost = sys.getsizeof(key) + 512
                 local: dict[str, Any] = {"rows": 0}
                 payload: list[bytes] | None = [] if self._count < self.MAX_FILES else None
-                for row in _file_inputs(Path(key), dataset, local):
+                part = _breadth_part(Path(key)) if dataset == "tw_market_breadth_daily" else None
+                part_identity = _identity(part) if part else None
+                if part:
+                    cost += sys.getsizeof(part) + 256
+                for row in _file_inputs(Path(part or key), dataset, local):
                     if payload is not None:
                         encoded = marshal.dumps(_cache_row(dataset, row))
                         cost += sys.getsizeof(encoded) + 8  # bytes object and tuple slot
@@ -640,8 +651,9 @@ class NormalizedFileCache:
                 if error:
                     note.setdefault("error", error)
                 cost += sys.getsizeof(error)
-                if payload is not None and self._bytes + cost <= self.MAX_BYTES and _identity(key) == identity:
-                    files[key] = _FileInputs(identity, local["rows"], error, tuple(payload), cost)
+                if (payload is not None and self._bytes + cost <= self.MAX_BYTES and _identity(key) == identity
+                        and (part is None or _identity(part) == part_identity)):
+                    files[key] = _FileInputs(identity, local["rows"], error, tuple(payload), cost, part, part_identity)
                     self._bytes += cost
                     self._count += 1
 
@@ -658,9 +670,12 @@ def _normalized_rows(root: Path, logical_dataset: str, note: dict[str, Any],
     base = normalized_dataset_base(root, dataset)
     if cache is not None:
         yield from cache.read(logical_dataset, base, note)
+    elif logical_dataset == "tw_market_breadth_daily":
+        for key in _dataset_paths(base, logical_dataset):
+            yield from _file_inputs(Path(_breadth_part(Path(key))), logical_dataset, note)
     elif base.is_dir():
-        for path in _dataset_paths(base, logical_dataset):
-            yield from _file_inputs(Path(path), logical_dataset, note)
+        for path in sorted(base.rglob("*.jsonl*")):
+            yield from _file_inputs(path, logical_dataset, note)
 
 
 def load_governed_observations(
