@@ -781,7 +781,7 @@ def test_regime_fit_runs_in_child_process_without_importing_training_libraries(t
         "before = rss_bytes()\n"
         "outcome = None\n"
         "try:\n"
-        "    m._execute_regime_fit('rrun-iso', m.get_run('rrun-iso')['parameters'])\n"
+        "    m._execute_regime_fit('rrun-iso', m.store.get_run('rrun-iso')['parameters'])\n"
         "except m._RetrainFinished as done:\n"
         "    outcome = (done.outcome, done.reason)\n"
         "after = rss_bytes()\n"
@@ -792,7 +792,7 @@ def test_regime_fit_runs_in_child_process_without_importing_training_libraries(t
         "    'services.research.regime.validation',\n"
         "}\n"
         "found = sorted(mod for mod in sys.modules if mod in forbidden or mod.split('.')[0] in forbidden)\n"
-        "run = m.get_run('rrun-iso')\n"
+        "run = m.store.get_run('rrun-iso')\n"
         "print(json.dumps({\n"
         "    'outcome': outcome,\n"
         "    'rss_before': before,\n"
@@ -931,7 +931,7 @@ def test_regime_fit_child_failures_end_run_failed_with_readable_reason(
     module._trigger_retrain_execution(run_id, params)
     _join_worker(run_id, timeout=30.0)
 
-    run = module.get_run(run_id)
+    run = module.store.get_run(run_id)
     assert run["status"] == "failed"
     assert module.store.get_task(run_id)["status"] == "failed"
     assert run["failed_step"] == "regime_fit"
@@ -1014,7 +1014,7 @@ def test_regime_fit_and_template_search_never_overlap_and_cancellation_stays_can
     assert fit_entered.wait(5.0)
     module._trigger_retrain_execution("rrun-search-slot", s_params)
     time.sleep(0.2)
-    assert module.get_run("rrun-search-slot")["status"] == "queued"
+    assert module.store.get_run("rrun-search-slot")["status"] == "queued"
     fit_release.set()
     _join_worker(fit_id, 30.0)
     _join_worker("rrun-search-slot", 30.0)
@@ -1034,7 +1034,7 @@ def test_regime_fit_and_template_search_never_overlap_and_cancellation_stays_can
         module._template_search_slot.release()
     _join_worker(queued_id, 30.0)
     assert spawned == []
-    assert module.get_run(queued_id)["status"] == "canceled"
+    assert module.store.get_run(queued_id)["status"] == "canceled"
 
     # 3. Cancelling an in-flight fit leaves the run canceled with zero registry writes.
     inflight_entered = threading.Event()
@@ -1063,6 +1063,6 @@ def test_regime_fit_and_template_search_never_overlap_and_cancellation_stays_can
     module.cancel_run(inflight_id)
     inflight_release.set()
     _join_worker(inflight_id, 30.0)
-    canceled_run = module.get_run(inflight_id)
+    canceled_run = module.store.get_run(inflight_id)
     assert canceled_run["status"] == "canceled"
     assert "regime_fit" not in canceled_run

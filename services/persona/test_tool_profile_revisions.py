@@ -824,10 +824,18 @@ def test_p1b_rejects_invalid_expired_revoked_superseded_conditional_and_wrong_sc
     p_client = env["persona_client"]
     admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
 
-    def _submit(key: str, *, gap_type: str = "existing_tool_permission") -> dict[str, Any]:
+    def _submit(
+        key: str,
+        *,
+        gap_type: str = "existing_tool_permission",
+        request_overrides: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload = _valid_tcr_body(gap_type=gap_type)
+        if request_overrides:
+            payload["request"].update(request_overrides)
         r = p_client.post(
             "/api/personas/persona-alpha/tool-capability-requests",
-            json=_valid_tcr_body(gap_type=gap_type),
+            json=payload,
             headers={**admin_hdr, "Idempotency-Key": key},
         )
         assert r.status_code == 201, r.text
@@ -894,13 +902,22 @@ def test_p1b_rejects_invalid_expired_revoked_superseded_conditional_and_wrong_sc
     r_sup = _apply(req_sup)
     assert r_sup.status_code == 409 and r_sup.json()["detail"]["reason"] == "approval_superseded"
 
+    # Incompatible adapter_gap without existing_adapter_ref or underlying_oss_candidate is refused pre-submission.
+    r_incompat_adapter = p_client.post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        json=_valid_tcr_body(gap_type="adapter_gap"),
+        headers={**admin_hdr, "Idempotency-Key": "neg-adapter-missing-refs"},
+    )
+    assert r_incompat_adapter.status_code == 422
+    assert "adapter_gap_requires_existing_adapter_or_oss_ref" in r_incompat_adapter.text
+
     # 7. Separate decision kinds: engineering_approval, worker_activation, data_entitlement NEVER grant tool use!
-    for idx, (gap_type, dkind) in enumerate([
-        ("adapter_gap", "engineering_approval"),
-        ("worker_activation", "worker_activation"),
-        ("source_or_entitlement_gap", "data_entitlement"),
+    for idx, (gap_type, dkind, req_overrides) in enumerate([
+        ("adapter_gap", "engineering_approval", {"existing_adapter_ref": "services/research/adapters/statsmodels_adapter.py"}),
+        ("worker_activation", "worker_activation", None),
+        ("source_or_entitlement_gap", "data_entitlement", None),
     ]):
-        req_sep = _submit(f"neg-sep-{idx}", gap_type=gap_type)
+        req_sep = _submit(f"neg-sep-{idx}", gap_type=gap_type, request_overrides=req_overrides)
         assert _approve_in_governance(
             env, req_sep, grant_scope=_make_grant_scope(req_sep, tools=[], decision_kind=dkind),
         ).status_code == 200

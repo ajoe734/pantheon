@@ -165,14 +165,18 @@ def test_recorded_bars_tick_to_research_trial_and_sixty_day_parent_removal(
     monkeypatch.setattr(shared_stores, 'SharedReplicationGate', Gate)
 
     research_client = TestClient(research.app)
-    def http_json(method, url, *, payload, timeout):
+    def http_json(method, url, *, payload=None, timeout=20.0, headers=None):
         if (payload or {}).get('parameters', {}).get('pool_member'):
             # Controlled proposer declaration: the scheduler itself must not
             # invent a claim that a structural mutation addresses a lesson.
             payload['parameters']['pool_member']['addresses_lessons'] = {'lesson_ids': [LESSON]}
-        response = research_client.request(method, url.split('http://research', 1)[1], json=payload)
+        response = research_client.request(method, url.split('http://research', 1)[1], json=payload, headers=headers)
         return response.status_code, response.json()
-    evolution_main.receipt_registry['research'] = ResearchPlaneAdapter(api_url='http://research', http_json=http_json)
+    evolution_main.receipt_registry['research'] = ResearchPlaneAdapter(
+        api_url='http://research',
+        http_json=http_json,
+        research_auth_token='evolution-test:viewer',
+    )
     tick = runtime.run_consumer_tick(env, transport)
     assert not tick['errors'] and not tick['schedule']['errors'], tick
     assert len(tick['approved']) == 1
@@ -409,11 +413,15 @@ def test_legacy_close_fill_canonical_momentum_reproduces_blockers_and_fails_requ
 
     research_client = TestClient(research.app)
 
-    def http_json(method, url, *, payload=None, timeout=20.0):
-        resp = research_client.request(method, url.split("http://research", 1)[1], json=payload)
+    def http_json(method, url, *, payload=None, timeout=20.0, headers=None):
+        resp = research_client.request(method, url.split("http://research", 1)[1], json=payload, headers=headers)
         return resp.status_code, resp.json()
 
-    evolution_main.receipt_registry["research"] = ResearchPlaneAdapter(api_url="http://research", http_json=http_json)
+    evolution_main.receipt_registry["research"] = ResearchPlaneAdapter(
+        api_url="http://research",
+        http_json=http_json,
+        research_auth_token="evolution-test:viewer",
+    )
 
     tick = runtime.run_consumer_tick(env, transport)
     assert not tick["errors"] and not tick["schedule"]["errors"], tick
@@ -686,11 +694,15 @@ def test_legacy_close_fill_member_defers_on_unusable_data_or_owner_error_then_re
 
     research_client = TestClient(research.app)
 
-    def http_json(method, url, *, payload=None, timeout=20.0):
-        resp = research_client.request(method, url.split("http://research", 1)[1], json=payload)
+    def http_json(method, url, *, payload=None, timeout=20.0, headers=None):
+        resp = research_client.request(method, url.split("http://research", 1)[1], json=payload, headers=headers)
         return resp.status_code, resp.json()
 
-    evolution_main.receipt_registry["research"] = ResearchPlaneAdapter(api_url="http://research", http_json=http_json)
+    evolution_main.receipt_registry["research"] = ResearchPlaneAdapter(
+        api_url="http://research",
+        http_json=http_json,
+        research_auth_token="evolution-test:viewer",
+    )
 
     # Each "next cadence" is one scheduler interval later on the research orchestrator's clock: a deferred run is
     # re-executed at most once per cadence (REQUALIFY-REFUSAL-NOT-CRASH-20261125).
@@ -987,11 +999,15 @@ def test_refused_requalified_replacement_defers_to_operator_then_reuses_the_regi
     monkeypatch.setattr(research, "_RETRAIN_DATASET_LOADER", lambda *_: dataset_2yr)
     research_client = TestClient(research.app)
 
-    def http_json(method, url, *, payload=None, timeout=20.0):
-        resp = research_client.request(method, url.split("http://research", 1)[1], json=payload)
+    def http_json(method, url, *, payload=None, timeout=20.0, headers=None):
+        resp = research_client.request(method, url.split("http://research", 1)[1], json=payload, headers=headers)
         return resp.status_code, resp.json()
 
-    evolution_main.receipt_registry["research"] = ResearchPlaneAdapter(api_url="http://research", http_json=http_json)
+    evolution_main.receipt_registry["research"] = ResearchPlaneAdapter(
+        api_url="http://research",
+        http_json=http_json,
+        research_auth_token="evolution-test:viewer",
+    )
 
     # One clock drives the research orchestrator (deferral stamp and due check) and the dispatch worker's claims.
     from datetime import timedelta, timezone

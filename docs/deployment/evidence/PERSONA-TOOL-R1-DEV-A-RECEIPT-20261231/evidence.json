@@ -1,0 +1,38 @@
+{
+  "task_id": "PERSONA-TOOL-R1-DEV-A-RECEIPT-20261231",
+  "owner": "Claude2",
+  "reviewer": "Antigravity",
+  "baseline": "6e6f14bf97",
+  "scope_note": "Isolated test-fixture proof only. No hosted connection, no real pending request, feature flag untouched. Not a production incident.",
+  "problem": {
+    "pending_writeback": "A request still under review produced a 'rejected' receipt whose target status stayed under_review; the pump POSTed it to engineering-sync, which accepts only approved, expired and revoked (HTTP 422).",
+    "swallowed_failure": "HttpPersonaRequestOwner.record_apply_transition returned None on HTTPError, so pump_persona_tool_gaps and sync_drained_receipts reported status=ok, errors=[] for a failed write.",
+    "swallowed_read_failure": "Same symptom for the owner GET: sync_restricted_receipt_to_owner (persona_tool_gap_intake.py) turns a failed get into None.",
+    "reported_evidence_digest": "cfe0306742a3e00e48ed927fe87cd27f56003239cb416f67a1b90831874652c2 (from the task brief, not re-measured here)"
+  },
+  "change": {
+    "removed": "The 'except HTTPError: return None' in record_apply_transition. Removed because it reported failed writes as success; the existing per-record and per-receipt handlers already isolate the error and record only request_id and exception class name.",
+    "added": [
+      "No POST unless the target status is approved, expired or revoked.",
+      "sync_receipt_over_http re-raises a failed owner GET."
+    ],
+    "kept": "persona_tool_gap_intake.py is unchanged (outside scope): digest, tenant, terminal-state, approval and replay rules are the same. No new service, queue, writer, config, retry, persistence or polling."
+  },
+  "tests": {
+    "command": "PYTHONPATH=.orchestrator $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider .orchestrator/development_bridge/tests/test_persona_tool_gap_pump.py .orchestrator/development_bridge/tests/test_persona_tool_gap_intake.py",
+    "result": "23 passed",
+    "baseline_red": "New pump test file run against an export of 6e6f14bf97: 6 failed (all new cases), 5 passed (all existing cases).",
+    "new_cases": [
+      "adapter_gap and missing_mcp_facade: two requests stay pending over two rounds with zero engineering-sync POSTs and unchanged owner records; approving one admits one task through the real inbox drain and leaves the other unchanged.",
+      "adapter_gap and missing_mcp_facade, HTTP 503 on owner GET or POST: pump and drain sync each report partial with a sanitized error, the other request still syncs, and the next pump round writes the receipt without a second task."
+    ]
+  },
+  "rollback": "Revert the task merge commit. No data or schema migration.",
+  "limits_and_residuals": [
+    "Drain receipt sync is still attempted once; recovery depends on a later pump round replaying the request, so it needs the pump enabled, the request within the list limit and Governance readable.",
+    "Any HTTP error from the owner read or write (including 403, 404, 409) now makes the summary partial, and repeats each round while the cause persists.",
+    "The summary is recorded in supervisor state; this task adds no alerting.",
+    "Not exercised against a hosted environment; 'Worker starts once' is shown here as exactly one materialized task, not a live worker launch."
+  ],
+  "manifest_sync_required": false
+}

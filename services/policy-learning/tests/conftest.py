@@ -39,6 +39,7 @@ def policy_learning_service_auth():
         {
             "POLICY_LEARNING_SERVICE_TOKEN": TEST_SERVICE_TOKEN,
             "POLICY_LEARNING_SERVICE_TENANTS": TEST_SERVICE_TENANTS,
+            "POLICY_LEARNING_RESEARCH_SERVICE_TOKEN": "policy-learning-test-reader:viewer",
         },
     ):
         yield

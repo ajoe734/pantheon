@@ -2775,6 +2775,567 @@ class PaperRuntimeServiceTest(unittest.TestCase):
                 [sibling.name],
             )
 
+    def _build_valid_outbox_payload_pair(self):
+        from services.trade_journey.correlation_envelope import mint_trade_envelope
+
+        def _admit_env(ob, note, now_iso):
+            env = mint_trade_envelope(
+                {"tenant_id": "default", "environment": "paper"},
+                producer="paper_runtime",
+                now=now_iso,
+            )
+            ob.admit(
+                payload={
+                    "event_id": env["event_id"],
+                    "aggregate_type": "trade_journey",
+                    "aggregate_id": env["journey_id"],
+                    "sequence_no": 1,
+                    "causal_parent_id": env["causation_event_id"],
+                    "correlation_envelope": env,
+                    "note": note,
+                },
+                journey_id=env["journey_id"],
+                checkpoint={
+                    "sequence_no": 1,
+                    "event_id": env["event_id"],
+                    "correlation_envelope": env,
+                },
+            )
+            return env
+
+        with tempfile.TemporaryDirectory() as sd:
+            seed = Path(sd) / "seed.json"
+            ob = LifecycleTelemetryOutbox(seed)
+            _admit_env(ob, "event-a", "2026-12-30T00:00:00Z")
+            bytes_a = seed.read_bytes()
+            LifecycleTelemetryOutbox._validate_state(json.loads(bytes_a))
+            _admit_env(ob, "event-b-extra", "2026-12-30T00:01:00Z")
+            bytes_b = seed.read_bytes()
+            LifecycleTelemetryOutbox._validate_state(json.loads(bytes_b))
+        return bytes_a, bytes_b, _admit_env
+
+    def test_lifecycle_outbox_startup_preserves_differing_valid_temps(self):
+        from services.foundation.reliable_delivery import atomic_temp_path
+
+        bytes_a, bytes_b, _ = self._build_valid_outbox_payload_pair()
+        # Fixed synthetic past epoch (2023-11-14T22:13:20Z) avoids wall-clock reads while
+        # keeping both temp mtimes in the past for sweep_stale_temp_siblings(..., 0).
+        base_ns = 1_700_000_000 * 10**9
+        target_mtime_ns = base_ns - 3600 * 10**9
+        age_cases = (
+            ("newer_30s", base_ns - 30 * 10**9),
+            ("older_48h", base_ns - 48 * 3600 * 10**9),
+        )
+        unrelated_kept = 0
+        for target_state in ("present_A", "absent"):
+            for name_kind in ("fixed", "legacy_33333333"):
+                for age_label, temp_mtime_ns in age_cases:
+                    with self.subTest(
+                        target_state=target_state,
+                        name_kind=name_kind,
+                        age_label=age_label,
+                    ):
+                        with tempfile.TemporaryDirectory() as d:
+                            root = Path(d)
+                            target = root / "rb-a.json.lifecycle-outbox.json"
+                            if target_state == "present_A":
+                                target.write_bytes(bytes_a)
+                                os.utime(target, ns=(target_mtime_ns, target_mtime_ns))
+                            temp = (
+                                atomic_temp_path(target)
+                                if name_kind == "fixed"
+                                else target.with_name(f"{target.name}.33333333.tmp")
+                            )
+                            temp.write_bytes(bytes_b)
+                            os.utime(temp, ns=(temp_mtime_ns, temp_mtime_ns))
+                            unrelated = None
+                            if age_label == "newer_30s":
+                                unrelated = root / "other-store.json.tmp"
+                                unrelated.write_text("keep-me", encoding="utf-8")
+
+                            with self.assertLogs(
+                                "services.foundation.reliable_delivery",
+                                level="WARNING",
+                            ) as cm:
+                                outbox = LifecycleTelemetryOutbox(target)
+
+                            self.assertTrue(temp.exists())
+                            self.assertEqual(temp.read_bytes(), bytes_b)
+                            self.assertEqual(temp.stat().st_mtime_ns, temp_mtime_ns)
+                            if target_state == "present_A":
+                                self.assertEqual(target.read_bytes(), bytes_a)
+                                self.assertEqual(len(outbox.pending()), 1)
+                            else:
+                                self.assertFalse(target.exists())
+                                self.assertEqual(outbox.pending(), [])
+                                self.assertEqual(outbox.chains(), {})
+                            if unrelated is not None:
+                                self.assertTrue(unrelated.exists())
+                                self.assertEqual(
+                                    unrelated.read_text(encoding="utf-8"),
+                                    "keep-me",
+                                )
+                                unrelated_kept += 1
+                            snap = outbox.snapshot()
+                            self.assertEqual(snap["status"], "ok")
+                            self.assertIsNone(snap["last_error"])
+                            self.assertNotIn("preserved_temp_count", snap)
+                            self.assertNotIn("preserved_temp_paths", snap)
+                            self.assertEqual(
+                                [p.name for p in root.iterdir() if p.name.endswith(".lock")],
+                                [],
+                            )
+                            self.assertTrue(
+                                any(str(temp) in msg for msg in cm.output)
+                            )
+        self.assertEqual(unrelated_kept, 4)
+
+    def test_lifecycle_outbox_fixed_differing_temp_blocks_writes_and_service_drain(self):
+        from services.foundation.reliable_delivery import atomic_temp_path
+
+        bytes_a, bytes_b, admit_env = self._build_valid_outbox_payload_pair()
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "rb-block.json.lifecycle-outbox.json"
+            target.write_bytes(bytes_a)
+            fixed_temp = atomic_temp_path(target)
+            fixed_temp.write_bytes(bytes_b)
+            before_temp = fixed_temp.read_bytes()
+            before_target = target.read_bytes()
+
+            outbox = LifecycleTelemetryOutbox(target)
+            before_pending = outbox.pending()
+            before_chains = outbox.chains()
+            first_event_id = before_pending[0]["event_id"]
+
+            with self.assertRaises(LifecycleTelemetryOutboxError):
+                outbox.verify_writable()
+            with self.assertRaises(LifecycleTelemetryOutboxError):
+                admit_env(outbox, "blocked-admit", "2026-12-30T00:02:00Z")
+            with self.assertRaises(LifecycleTelemetryOutboxError):
+                outbox.admit_many([], batch_id="")
+            with tempfile.TemporaryDirectory() as sd2:
+                seed2 = Path(sd2) / "seed2.json"
+                ob2 = LifecycleTelemetryOutbox(seed2)
+                env2 = admit_env(ob2, "batch-item", "2026-12-30T00:03:00Z")
+                item2 = json.loads(seed2.read_text(encoding="utf-8"))["pending"][0]
+                with self.assertRaises(LifecycleTelemetryOutboxError):
+                    outbox.admit_many(
+                        [
+                            {
+                                "payload": item2["payload"],
+                                "journey_id": item2["journey_id"],
+                                "checkpoint": {
+                                    "sequence_no": item2["sequence_no"],
+                                    "event_id": env2["event_id"],
+                                    "correlation_envelope": env2,
+                                },
+                            }
+                        ],
+                        batch_id="batch-blocked",
+                    )
+            with self.assertRaises(LifecycleTelemetryOutboxError):
+                outbox.acknowledge_many([first_event_id])
+
+            self.assertEqual(fixed_temp.read_bytes(), before_temp)
+            self.assertEqual(target.read_bytes(), before_target)
+            self.assertEqual(outbox.pending(), before_pending)
+            self.assertEqual(outbox.chains(), before_chains)
+            snap = outbox.snapshot()
+            self.assertEqual(snap["status"], "degraded")
+            self.assertNotIn("preserved_temp_count", snap)
+            self.assertNotIn("preserved_temp_paths", snap)
+            self.assertIn("FileExistsError", snap["last_error"])
+
+            # PaperRuntimeService.drain_once() must fail closed, degrade, and emit nothing.
+            binding = self._binding()
+            signal = self._canonical_signal(binding, "blocked-by-temp")
+            store = InMemoryPendingSignalStore([signal])
+            telemetry = _FakeTelemetryEmitter()
+            with patch.dict(
+                os.environ,
+                {"PANTHEON_LIFECYCLE_OUTBOX_PATH": str(target)},
+            ):
+                service = PaperRuntimeService(
+                    store=store,
+                    identity=self._identity(),
+                    runtime_manager_client=_FakeRuntimeManagerClient([binding]),
+                    telemetry_emitter=telemetry,
+                    poll_interval_seconds=3600,
+                    max_batch_size=10,
+                )
+            svc_snap = service.drain_once()
+            self.assertEqual(svc_snap["status"], "degraded")
+            self.assertNotIn("preserved_temp_count", svc_snap["lifecycle_outbox"])
+            self.assertNotIn("preserved_temp_paths", svc_snap["lifecycle_outbox"])
+            self.assertIn(
+                "FileExistsError",
+                svc_snap["lifecycle_outbox"]["persistence_error"],
+            )
+            self.assertEqual(store.queue_depth(), 1)
+            self.assertEqual(telemetry.events, [])
+            self.assertEqual(fixed_temp.read_bytes(), before_temp)
+            self.assertEqual(target.read_bytes(), before_target)
+
+            # After operator disposes the preserved temp, writes recover cleanly.
+            fixed_temp.unlink()
+            outbox.verify_writable()
+            self.assertFalse(fixed_temp.exists())
+            recovered_snap = outbox.snapshot()
+            self.assertEqual(recovered_snap["status"], "ok")
+            self.assertIsNone(recovered_snap["last_error"])
+            self.assertNotIn("preserved_temp_count", recovered_snap)
+            self.assertNotIn("preserved_temp_paths", recovered_snap)
+
+        # Removing a preserved legacy .33333333.tmp leaves no stale snapshot fields after verify_writable.
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "legacy-clear.lifecycle-outbox.json"
+            target.write_bytes(bytes_a)
+            legacy_temp = target.with_name(f"{target.name}.33333333.tmp")
+            legacy_temp.write_bytes(bytes_b)
+            outbox = LifecycleTelemetryOutbox(target)
+            self.assertTrue(legacy_temp.exists())
+            legacy_temp.unlink()
+            outbox.verify_writable()
+            self.assertEqual(
+                [p.name for p in Path(d).iterdir() if p.name.endswith(".tmp")],
+                [],
+            )
+            snap = outbox.snapshot()
+            self.assertEqual(snap["status"], "ok")
+            self.assertIsNone(snap["last_error"])
+            self.assertNotIn("preserved_temp_count", snap)
+            self.assertNotIn("preserved_temp_paths", snap)
+
+        # Regular file at parent directory path degrades cleanly without reporting parent as a temp.
+        with tempfile.TemporaryDirectory() as d:
+            file_as_parent = Path(d) / "not-a-dir"
+            file_as_parent.write_text("regular-file", encoding="utf-8")
+            outbox = LifecycleTelemetryOutbox(file_as_parent / "outbox.json")
+            with self.assertRaises(LifecycleTelemetryOutboxError):
+                outbox.verify_writable()
+            snap = outbox.snapshot()
+            self.assertEqual(snap["status"], "degraded")
+            self.assertTrue(snap["last_error"])
+            self.assertNotIn("preserved_temp_count", snap)
+            self.assertNotIn("preserved_temp_paths", snap)
+
+    def test_lifecycle_outbox_preserves_post_init_symlink_unreadable_and_unknown_schema_temps(self):
+        from contextlib import contextmanager
+        from services.foundation.reliable_delivery import atomic_temp_path
+
+        bytes_a, bytes_b, _ = self._build_valid_outbox_payload_pair()
+
+        # Post-init fixed-name differing temp
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "post-init.lifecycle-outbox.json"
+            target.write_bytes(bytes_a)
+            outbox = LifecycleTelemetryOutbox(target)
+            self.assertEqual(outbox.snapshot()["status"], "ok")
+            fixed_temp = atomic_temp_path(target)
+            fixed_temp.write_bytes(bytes_b)
+            with self.assertRaises(LifecycleTelemetryOutboxError):
+                outbox.verify_writable()
+            self.assertTrue(fixed_temp.exists())
+            self.assertEqual(fixed_temp.read_bytes(), bytes_b)
+            self.assertEqual(target.read_bytes(), bytes_a)
+            snap = outbox.snapshot()
+            self.assertEqual(snap["status"], "degraded")
+            self.assertIn("FileExistsError", snap["last_error"])
+
+        # Dangling symlink and symlink to existing regular file
+        for dangling in (True, False):
+            with self.subTest(symlink_dangling=dangling):
+                with tempfile.TemporaryDirectory() as d:
+                    root = Path(d)
+                    target = root / "sym.lifecycle-outbox.json"
+                    target.write_bytes(bytes_a)
+                    fixed_temp = atomic_temp_path(target)
+                    victim = root / "victim.json"
+                    if not dangling:
+                        victim.write_text("do-not-touch", encoding="utf-8")
+                    os.symlink(victim, fixed_temp)
+                    outbox = LifecycleTelemetryOutbox(target)
+                    self.assertTrue(fixed_temp.is_symlink())
+                    with self.assertRaises(LifecycleTelemetryOutboxError):
+                        outbox.verify_writable()
+                    self.assertTrue(fixed_temp.is_symlink())
+                    self.assertEqual(target.read_bytes(), bytes_a)
+                    snap = outbox.snapshot()
+                    self.assertEqual(snap["status"], "degraded")
+                    self.assertIn("FileExistsError", snap["last_error"])
+                    if not dangling:
+                        self.assertEqual(
+                            victim.read_text(encoding="utf-8"),
+                            "do-not-touch",
+                        )
+
+        # Unreadable temp file (simulated deterministically so root CI matches)
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "unreadable.lifecycle-outbox.json"
+            target.write_bytes(bytes_a)
+            fixed_temp = atomic_temp_path(target)
+            fixed_temp.write_bytes(bytes_b)
+            with patch(
+                "services.foundation.reliable_delivery.classify_json_object_file",
+                return_value="unreadable",
+            ), patch(
+                "services.execution.lean_runtime.paper_runtime.classify_json_object_file",
+                return_value="unreadable",
+            ):
+                outbox = LifecycleTelemetryOutbox(target)
+                self.assertTrue(fixed_temp.exists())
+                with self.assertRaises(LifecycleTelemetryOutboxError):
+                    outbox.verify_writable()
+            self.assertTrue(fixed_temp.exists())
+            self.assertEqual(fixed_temp.read_bytes(), bytes_b)
+            snap = outbox.snapshot()
+            self.assertEqual(snap["status"], "degraded")
+            self.assertIn("FileExistsError", snap["last_error"])
+
+        # Valid JSON with unknown schema at fixed temp
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "unknown-schema.lifecycle-outbox.json"
+            target.write_bytes(bytes_a)
+            fixed_temp = atomic_temp_path(target)
+            unknown_bytes = json.dumps({"schema_version": "unknown.v99", "items": [1]}).encode("utf-8")
+            fixed_temp.write_bytes(unknown_bytes)
+            outbox = LifecycleTelemetryOutbox(target)
+            self.assertTrue(fixed_temp.exists())
+            with self.assertRaises(LifecycleTelemetryOutboxError):
+                outbox.verify_writable()
+            self.assertEqual(fixed_temp.read_bytes(), unknown_bytes)
+            self.assertEqual(target.read_bytes(), bytes_a)
+            snap = outbox.snapshot()
+            self.assertEqual(snap["status"], "degraded")
+            self.assertIn("FileExistsError", snap["last_error"])
+
+        # Missing parent directory at startup must not create directory or lock files.
+        with tempfile.TemporaryDirectory() as d:
+            missing_dir = Path(d) / "missing-dir"
+            outbox = LifecycleTelemetryOutbox(missing_dir / "outbox.json")
+            self.assertFalse(missing_dir.exists())
+            self.assertEqual(outbox.snapshot()["status"], "ok")
+            self.assertEqual(
+                [p.name for p in Path(d).iterdir() if p.name.endswith(".lock")],
+                [],
+            )
+
+        # Guard unavailable (yields False or raises OSError) skips startup sweep safely.
+        @contextmanager
+        def _guard_false(_target, *, blocking=False):
+            yield False
+
+        for mode in ("yield_false", "raise_oserror"):
+            with self.subTest(guard_mode=mode):
+                with tempfile.TemporaryDirectory() as d:
+                    root = Path(d)
+                    target = root / "guard.lifecycle-outbox.json"
+                    corrupt = atomic_temp_path(target)
+                    corrupt.write_bytes(b"{corrupt")
+                    guard_patch = (
+                        patch(
+                            "services.execution.lean_runtime.paper_runtime.atomic_write_guard",
+                            _guard_false,
+                        )
+                        if mode == "yield_false"
+                        else patch(
+                            "services.execution.lean_runtime.paper_runtime.atomic_write_guard",
+                            side_effect=OSError("flock unsupported"),
+                        )
+                    )
+                    with guard_patch, self.assertLogs(
+                        "services.execution.lean_runtime.paper_runtime",
+                        level="WARNING",
+                    ) as cm:
+                        outbox = LifecycleTelemetryOutbox(target)
+                    self.assertTrue(corrupt.exists())
+                    self.assertEqual(corrupt.read_bytes(), b"{corrupt")
+                    self.assertEqual(outbox.snapshot()["status"], "ok")
+                    self.assertEqual(
+                        [p.name for p in root.iterdir() if p.name.endswith(".lock")],
+                        [],
+                    )
+                    self.assertTrue(
+                        any("skipped lifecycle outbox startup temp sweep" in msg for msg in cm.output)
+                    )
+
+    def test_lifecycle_outbox_sweeps_corrupt_and_identical_temps_safely(self):
+        from services.foundation.reliable_delivery import atomic_temp_path, atomic_write_text as rd_atomic_write_text
+
+        bytes_a, _, admit_env = self._build_valid_outbox_payload_pair()
+        now_ns = time.time_ns()
+        for age_label, mtime_ns in (
+            ("recent_30s", now_ns - 30 * 10**9),
+            ("aged_48h", now_ns - 48 * 3600 * 10**9),
+        ):
+            for kind, content in (
+                ("corrupt", b"{truncated"),
+                ("empty", b""),
+                ("non_object", b"[1,2,3]"),
+                ("identical", bytes_a),
+            ):
+                for name_kind in ("fixed", "legacy"):
+                    with self.subTest(
+                        age=age_label,
+                        kind=kind,
+                        name_kind=name_kind,
+                    ):
+                        with tempfile.TemporaryDirectory() as d:
+                            root = Path(d)
+                            target = root / "safe.lifecycle-outbox.json"
+                            target.write_bytes(bytes_a)
+                            temp = (
+                                atomic_temp_path(target)
+                                if name_kind == "fixed"
+                                else target.with_name(f"{target.name}.deadbeef.tmp")
+                            )
+                            temp.write_bytes(content)
+                            os.utime(temp, ns=(mtime_ns, mtime_ns))
+                            outbox = LifecycleTelemetryOutbox(target)
+                            self.assertFalse(temp.exists())
+                            self.assertEqual(outbox.snapshot()["status"], "ok")
+                            self.assertEqual(
+                                [p.name for p in root.iterdir() if p.name.endswith(".lock")],
+                                [],
+                            )
+                            outbox.verify_writable()
+                            admit_env(outbox, "after-sweep", "2026-12-30T00:04:00Z")
+                            self.assertEqual(
+                                [p.name for p in root.iterdir() if p.name.endswith(".tmp")],
+                                [],
+                            )
+                            self.assertEqual(len(outbox.pending()), 2)
+
+        # Post-init corrupt or byte-identical fixed temps are safely replaced on write.
+        for kind, content in (("corrupt", b"{bad"), ("identical", bytes_a)):
+            with self.subTest(post_init_replace=kind):
+                with tempfile.TemporaryDirectory() as d:
+                    root = Path(d)
+                    target = root / "post-safe.lifecycle-outbox.json"
+                    target.write_bytes(bytes_a)
+                    outbox = LifecycleTelemetryOutbox(target)
+                    fixed_temp = atomic_temp_path(target)
+                    fixed_temp.write_bytes(content)
+                    outbox.verify_writable()
+                    self.assertFalse(fixed_temp.exists())
+                    admit_env(outbox, f"post-{kind}", "2026-12-30T00:04:30Z")
+                    self.assertEqual(
+                        [p.name for p in root.iterdir() if p.name.endswith(".tmp")],
+                        [],
+                    )
+                    self.assertEqual(len(outbox.pending()), 2)
+
+        # Default atomic_write_text without preserve_existing_temp keeps prior overwrite behavior.
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "default-write.json"
+            fixed_temp = atomic_temp_path(target)
+            fixed_temp.write_text('{"other":true}', encoding="utf-8")
+            rd_atomic_write_text(target, '{"ok":true}')
+            self.assertFalse(fixed_temp.exists())
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"ok":true}')
+
+        # Failed os.replace still cleans up the temp created by this write.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            target = root / "fail-replace.lifecycle-outbox.json"
+            target.write_bytes(bytes_a)
+            outbox = LifecycleTelemetryOutbox(target)
+            with patch(
+                "services.foundation.reliable_delivery.os.replace",
+                side_effect=OSError("disk full"),
+            ):
+                with self.assertRaises(LifecycleTelemetryOutboxError):
+                    admit_env(outbox, "replace-fail", "2026-12-30T00:05:00Z")
+            self.assertFalse(atomic_temp_path(target).exists())
+            self.assertEqual(target.read_bytes(), bytes_a)
+            self.assertEqual(len(outbox.pending()), 1)
+
+    def test_lifecycle_outbox_startup_sweep_excludes_inflight_atomic_write(self):
+        import inspect
+        import sys
+        from services.foundation import reliable_delivery as rd_mod
+        from services.foundation.reliable_delivery import atomic_temp_path
+
+        bytes_a, _, admit_env = self._build_valid_outbox_payload_pair()
+        rd_file = os.path.abspath(rd_mod.__file__)
+        lines, start = inspect.getsourcelines(rd_mod.atomic_write_text)
+        l_replace = next(
+            start + offset
+            for offset, text in enumerate(lines)
+            if "os.replace(temporary, target)" in text
+        )
+
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "concurrent.lifecycle-outbox.json"
+            target.write_bytes(bytes_a)
+            writer_ob = LifecycleTelemetryOutbox(target)
+            temp = atomic_temp_path(target)
+            w_paused = threading.Event()
+            w_resume = threading.Event()
+            s_started = threading.Event()
+            s_done = threading.Event()
+            hit = {"replace": False}
+            errors: list[BaseException] = []
+            reloaded_box: dict[str, LifecycleTelemetryOutbox] = {}
+
+            def _trace(frame, event, _arg):
+                if (
+                    event == "line"
+                    and not hit["replace"]
+                    and os.path.abspath(frame.f_code.co_filename) == rd_file
+                    and frame.f_lineno == l_replace
+                ):
+                    hit["replace"] = True
+                    w_paused.set()
+                    w_resume.wait(timeout=10.0)
+                return _trace
+
+            def _writer():
+                sys.settrace(_trace)
+                try:
+                    admit_env(writer_ob, "inflight", "2026-12-30T00:06:00Z")
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+                finally:
+                    sys.settrace(None)
+
+            def _startup():
+                s_started.set()
+                try:
+                    reloaded_box["ob"] = LifecycleTelemetryOutbox(target)
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+                finally:
+                    s_done.set()
+
+            wt = threading.Thread(target=_writer)
+            st = threading.Thread(target=_startup)
+            wt.start()
+            try:
+                self.assertTrue(w_paused.wait(timeout=10.0))
+                self.assertTrue(temp.exists())
+                st.start()
+                self.assertTrue(s_started.wait(timeout=5.0))
+                # Startup sweep must block on atomic_write_guard while writer holds it.
+                self.assertFalse(s_done.wait(timeout=0.15))
+                self.assertTrue(temp.exists())
+                w_resume.set()
+                wt.join(timeout=10.0)
+                st.join(timeout=10.0)
+            finally:
+                w_resume.set()
+                if wt.is_alive():
+                    wt.join(timeout=10.0)
+                if st.is_alive():
+                    st.join(timeout=10.0)
+
+            self.assertEqual(errors, [])
+            self.assertTrue(hit["replace"])
+            self.assertFalse(temp.exists())
+            reloaded = reloaded_box["ob"]
+            self.assertEqual(reloaded.snapshot()["status"], "ok")
+            self.assertEqual(len(reloaded.pending()), 2)
+
     def test_lifecycle_outbox_exact_pending_readmission_is_idempotent(self):
         class PendingTelemetry(_FakeTelemetryEmitter):
             def emit_payload(self, payload):
@@ -11824,10 +12385,10 @@ class TestPaperCorporateActionQuantityAdjustment(unittest.TestCase):
             # Phase 1: Fault-inject staging/commit persistence failure on the account ledger write.
             from services.execution.lean_runtime.paper_runtime import atomic_write_text as _real_atomic_write_text
 
-            def _fail_ledger_write(path, content):
+            def _fail_ledger_write(path, content, **kwargs):
                 if Path(path) == ledger_path:
                     raise OSError("ENOSPC: simulated staging persistence failure")
-                return _real_atomic_write_text(path, content)
+                return _real_atomic_write_text(path, content, **kwargs)
 
             svc_disk_fail = _make_service(deliver_ok=True)
             with patch(

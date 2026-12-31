@@ -477,6 +477,8 @@ def test_research_retrain_executor_principals_are_exact_and_mounted_read_only():
         "RESEARCH_MEMORY_WRITE_TOKEN",  # DEV-MEMORY-WRITEBACK-PRINCIPALS-20261209
         # TEMPLATE-PASS-GOVERNANCE-WIRING-20261210: same dev-paper subjects as alpha-replication-worker
         "RESEARCH_GOVERNANCE_PROPOSER_TOKEN", "RESEARCH_GOVERNANCE_GATE_TOKEN",
+        # BFF-JOBS-TENANT-SCOPE-ENFORCEMENT-20261230: internal read-only research authority/probe reader
+        "RESEARCH_AUTHORITY_READ_TOKEN",
     )
     values = issue_environment(configured(), now=NOW)
 
@@ -515,9 +517,14 @@ def test_research_retrain_executor_principals_are_exact_and_mounted_read_only():
     for variable in (
         registry_var, training_var, bff_var,
         "RESEARCH_GOVERNANCE_PROPOSER_TOKEN", "RESEARCH_GOVERNANCE_GATE_TOKEN",
+        "RESEARCH_AUTHORITY_READ_TOKEN",
     ):
         assert research["environment"][variable + "_FILE"].endswith("/run/pantheon-principals/" + variable + "}")
         assert variable not in research["environment"]  # no published fixture token
+    assert research["environment"]["PANTHEON_RESEARCH_SERVICE_TOKEN_FILE"].endswith(
+        "/run/pantheon-principals/RESEARCH_AUTHORITY_READ_TOKEN}"
+    )
+    assert "PANTHEON_RESEARCH_SERVICE_TOKEN" not in research["environment"]
     assert research["environment"]["PANTHEON_GOVERNANCE_URL"] == "${PANTHEON_GOVERNANCE_URL:-http://governance:8082}"
     assert research["environment"]["RESEARCH_GOVERNANCE_PROPOSER_ID"] == "${RESEARCH_GOVERNANCE_PROPOSER_ID:-}"
     assert research["environment"]["RESEARCH_GOVERNANCE_GATE_ID"] == "${RESEARCH_GOVERNANCE_GATE_ID:-}"
@@ -1632,3 +1639,95 @@ def test_only_one_env_path_remains_the_interim_runtime_env_helper_is_gone(tmp_pa
     usage = capsys.readouterr().err
     assert "--output-env" in usage and "runtime" not in usage.split("error:")[0]
     assert not (tmp_path / "rt.env").exists()
+
+
+def test_research_reader_principals_are_viewer_only_mounted_and_accepted_in_strict_mode(monkeypatch):
+    import time
+    import yaml
+    from services.deployment.auth import TenantBoundaryError, authenticate_tenant
+    from services.research.main import _ALPHA_REPLICATION_READ_ROLES, _RUN_RETRY_ROLES
+
+    root = Path(__file__).resolve().parents[1]
+    now = int(time.time())
+    values = issue_environment(configured(), now=now)
+    specs = (
+        ("EVOLUTION_RESEARCH_SERVICE_TOKEN", "pantheon-dev-evolution-research-reader", "evolution"),
+        ("POLICY_LEARNING_RESEARCH_SERVICE_TOKEN", "pantheon-dev-policy-learning-research-reader", "policy-learning-svc"),
+        ("RESEARCH_AUTHORITY_READ_TOKEN", "pantheon-dev-research-authority-reader", "research-orchestrator-svc"),
+    )
+    for var, subject, consumer in specs:
+        assert var in READERS and var not in WRITERS
+        assert var in CONSUMER_FILES[consumer]
+        assert all(var not in names for c, names in CONSUMER_FILES.items() if c != consumer)
+        claims = verify(values[var], now=now + 1)
+        assert claims["sub"] == claims["service"] == subject
+        assert claims["roles"] == ["viewer"]
+        assert claims["scope"] == "pantheon:dev-owner-read"
+        assert claims["tenant_id"] == "tenant-dev" and claims["allowed_tenants"] == ["tenant-dev"]
+        assert not {"operator", "admin", "service", "registry-writer", "automated_gate", "approval_proposer"} & set(claims["roles"])
+        assert values[var + "_FILE"] == f"/run/pantheon-principals/{var}"
+
+    revoked = issuer.revoked_environment({**configured(), "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "false"})
+    for var, _, _ in specs:
+        assert revoked[var] == ""
+
+    compose = yaml.safe_load((root / "docker-compose.yml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    assert "dev-paper-policy-learning-tokens:/issued/policy-learning-svc" in services["dev-paper-principal-issuer"]["volumes"]
+    assert "dev-paper-policy-learning-tokens" in compose["volumes"]
+    for svc_name in ("evolution", "evolution-dispatch-worker"):
+        env = services[svc_name]["environment"]
+        assert env["EVOLUTION_RESEARCH_SERVICE_TOKEN_FILE"].endswith("/run/pantheon-principals/EVOLUTION_RESEARCH_SERVICE_TOKEN}")
+    for svc_name in ("policy-learning-svc", "policy-learning-shadow-eval-scheduler"):
+        env = services[svc_name]["environment"]
+        assert env["POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE"].endswith("/run/pantheon-principals/POLICY_LEARNING_RESEARCH_SERVICE_TOKEN}")
+        assert "dev-paper-policy-learning-tokens:/run/pantheon-principals:ro" in services[svc_name]["volumes"]
+    research_env = services["research-orchestrator-svc"]["environment"]
+    assert research_env["RESEARCH_AUTHORITY_READ_TOKEN_FILE"].endswith("/run/pantheon-principals/RESEARCH_AUTHORITY_READ_TOKEN}")
+    assert research_env["PANTHEON_RESEARCH_SERVICE_TOKEN_FILE"].endswith("/run/pantheon-principals/RESEARCH_AUTHORITY_READ_TOKEN}")
+    assert "RESEARCH_AUTHORITY_READ_TOKEN" not in research_env
+
+    class _ComposeLoader(yaml.SafeLoader):
+        pass
+
+    def _passthrough_tag(loader, _suffix, node):
+        if isinstance(node, yaml.SequenceNode):
+            return loader.construct_sequence(node, deep=True)
+        if isinstance(node, yaml.MappingNode):
+            return loader.construct_mapping(node, deep=True)
+        return loader.construct_scalar(node)
+
+    _ComposeLoader.add_multi_constructor("!", _passthrough_tag)
+    control = yaml.load((root / "docker-compose.control.yml").read_text(encoding="utf-8"), Loader=_ComposeLoader)
+    control_evo_env = control["services"]["evolution"]["environment"]
+    assert "EVOLUTION_RESEARCH_SERVICE_TOKEN" in control_evo_env
+    assert "EVOLUTION_RESEARCH_SERVICE_TOKEN_FILE" in control_evo_env
+
+    monkeypatch.setenv("PANTHEON_ENV", "dev")
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", KEY)
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_ISSUER", "isolated-issuer")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_AUDIENCE", "isolated-audience")
+    for var, subject, _ in specs:
+        actor = authenticate_tenant(
+            authorization="Bearer " + values[var],
+            tenant_id="tenant-dev",
+            service_prefix="RESEARCH",
+            required_roles=_ALPHA_REPLICATION_READ_ROLES,
+        )
+        assert actor.actor_id == subject and actor.tenant_id == "tenant-dev"
+        with pytest.raises(TenantBoundaryError):
+            authenticate_tenant(
+                authorization="Bearer " + values[var],
+                tenant_id="tenant-other",
+                service_prefix="RESEARCH",
+                required_roles=_ALPHA_REPLICATION_READ_ROLES,
+            )
+        with pytest.raises(AuthError) as denied:
+            authenticate_tenant(
+                authorization="Bearer " + values[var],
+                tenant_id="tenant-dev",
+                service_prefix="RESEARCH",
+                required_roles=_RUN_RETRY_ROLES,
+            )
+        assert denied.value.status_code == 403

@@ -213,3 +213,108 @@ def test_http_intake_and_readback_error_handling():
         with pytest.raises(ResearchCandidateClientError) as exc_info:
             post_imitation_candidate_intake_http(candidate, research_url="http://research-svc:8200")
         assert "readback identity mismatch" in str(exc_info.value)
+
+
+@pytest.mark.no_autouse_research_http_mock
+def test_research_candidate_client_strict_mode_reads_token_file_and_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import base64
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    secret = "strict-policy-learning-research-" * 2
+    iss, aud = "pl-issuer", "pl-audience"
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", secret)
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_ISSUER", iss)
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_AUDIENCE", aud)
+    for var in (
+        "POLICY_LEARNING_RESEARCH_SERVICE_TOKEN",
+        "POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE",
+        "PANTHEON_RESEARCH_SERVICE_TOKEN",
+        "PANTHEON_RESEARCH_SERVICE_TOKEN_FILE",
+        "RESEARCH_SERVICE_TOKEN",
+        "RESEARCH_SERVICE_TOKEN_FILE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    client = TestClient(research_app)
+    seen_readback_auth: list[str | None] = []
+
+    def _strict_urlopen(req, timeout=None):
+        del timeout
+        url = req.full_url
+        method = req.get_method()
+        headers = dict(req.headers)
+        if method == "POST" and "/api/research-orchestrator/intake/imitation-candidate" in url:
+            resp = client.post("/api/research-orchestrator/intake/imitation-candidate", content=req.data, headers=headers)
+        elif method == "GET" and "/api/research-orchestrator/runs/" in url:
+            seen_readback_auth.append(next((v for k, v in headers.items() if k.lower() == "authorization"), None))
+            run_id = url.split("/api/research-orchestrator/runs/")[1]
+            resp = client.get(f"/api/research-orchestrator/runs/{run_id}", headers=headers)
+        else:
+            raise AssertionError(f"Unexpected call: {method} {url}")
+        if resp.status_code >= 400:
+            import urllib.error
+            import io
+            raise urllib.error.HTTPError(url, resp.status_code, resp.text, hdrs=None, fp=io.BytesIO(resp.content))
+
+        class _Resp:
+            status = resp.status_code
+            def read(self):
+                return resp.content
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+        return _Resp()
+
+    candidate = _sample_processed_candidate("sic-strict-jwt-001")
+    with mock.patch("urllib.request.urlopen", side_effect=_strict_urlopen):
+        # 1. No credential configured -> no placeholder sent, strict 401 -> ResearchCandidateClientError.
+        with pytest.raises(ResearchCandidateClientError, match="status 401"):
+            post_imitation_candidate_intake_http(candidate, research_url="http://research-svc:8200")
+        assert seen_readback_auth[-1] is None
+
+        # 2. Missing *_TOKEN_FILE fails closed.
+        missing_file = tmp_path / "missing-pl-token"
+        monkeypatch.setenv("POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE", str(missing_file))
+        with pytest.raises(ResearchCandidateClientError, match="unavailable"):
+            post_imitation_candidate_intake_http(candidate, research_url="http://research-svc:8200")
+
+        # 3. Mode-0600 HS256 JWT token file succeeds for intake + readback in strict mode.
+        now = int(time.time())
+        enc = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=")
+        head = enc(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+        body = enc(
+            json.dumps(
+                {
+                    "sub": "pantheon-dev-policy-learning-research-reader",
+                    "service": "pantheon-dev-policy-learning-research-reader",
+                    "tenant_id": "tenant-a",
+                    "allowed_tenants": ["tenant-a"],
+                    "roles": ["viewer"],
+                    "scope": "pantheon:dev-owner-read",
+                    "iss": iss,
+                    "aud": aud,
+                    "iat": now - 5,
+                    "nbf": now - 5,
+                    "exp": now + 3600,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        )
+        jwt_token = (head + b"." + body + b"." + enc(hmac.new(secret.encode(), head + b"." + body, hashlib.sha256).digest())).decode("ascii")
+        token_file = tmp_path / "POLICY_LEARNING_RESEARCH_SERVICE_TOKEN"
+        token_file.write_text(jwt_token, encoding="utf-8")
+        token_file.chmod(0o600)
+        monkeypatch.setenv("POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE", str(token_file))
+
+        receipt = post_imitation_candidate_intake_http(candidate, research_url="http://research-svc:8200")
+        assert receipt.run_id == "rrun-exp-sic-strict-jwt-001"
+        assert seen_readback_auth[-1] == f"Bearer {jwt_token}"

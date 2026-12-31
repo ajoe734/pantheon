@@ -336,3 +336,105 @@ def test_daily_bars_seed_miss_is_bounded_and_cached(tmp_path, clock, monkeypatch
     assert uni._last_seed["path"] == "daily_bars" and uni._last_seed["records"] == 0 and len(opened) <= 60
     uni._last_seed = None
     assert uni.snapshot_for_request("1101.TWSE") is None and uni._last_seed is None  # cached miss
+
+
+def test_governed_holiday_not_counted_as_trading_day_across_restart_and_sweep(tmp_path, clock):
+    ref = _build(tmp_path, n=20)
+    clock.state["now"] = datetime(2026, 12, 11, 2, 0, tzinfo=timezone.utc)  # Taipei 2026-12-11 10:00:00+08:00
+    _store, uni = _universe(tmp_path, clock)
+    first = uni.snapshot_for_request(TARGET)
+    assert first is not None and uni.is_member(TARGET)
+
+    # Taipei 2026-12-28 00:03:03+08:00 (UTC 2026-12-27): 12/25 is a TWSE holiday,
+    # so only 9 trading days have closed (10th trading day in progress; count == 10, not > 10).
+    clock.state["now"] = datetime(2026, 12, 27, 16, 3, 3, tzinfo=timezone.utc)
+    store2 = LatestMarketSnapshotStore(tmp_path / "cand.jsonl")
+    uni2 = SnapshotUniverse(
+        store2,
+        state_path=tmp_path / "cand.universe.json",
+        storage_root=tmp_path / "store",
+        connector_market=lambda _c: "TW",
+        clock=clock,
+    )
+    init_res = uni2.initialize()
+    assert init_res["withdrawn"] == 0 and init_res["transitions"] == 0
+    assert uni2.is_member(TARGET) and store2.get(TARGET) is not None
+
+    sweep_res = uni2.sweep()
+    assert sweep_res["withdrawn"] == 0 and sweep_res["transitions"] == 0
+    assert uni2.is_member(TARGET) and store2.get(TARGET) is not None
+
+    # Taipei 2026-12-29 00:03:03+08:00 (UTC 2026-12-28): 11th trading day (> 10).
+    clock.state["now"] = datetime(2026, 12, 28, 16, 3, 3, tzinfo=timezone.utc)
+    expired = uni2.sweep()
+    assert expired["withdrawn"] == 1 and expired["transitions"] == 1
+    assert store2.get(TARGET) is None and not uni2.is_member(TARGET)
+    state = json.loads((tmp_path / "cand.universe.json").read_text())
+    assert state["transitions_total"] == 1 and len(state["transitions"]) == 1
+    transition = state["transitions"][0]
+    assert transition["symbol"] == TARGET
+    assert transition["to_tier"] == "archive_universe"
+    assert transition["reason"] == "not_requested_10_trading_days"
+    assert transition["triggered_by"] == "snapshot_universe"
+    assert transition["metadata"] == {"last_requested_date": "2026-12-11"}
+
+    # Repeated sweeps and restart initialize must not record duplicate transitions.
+    repeat_sweep = uni2.sweep()
+    repeat_init = uni2.initialize()
+    assert repeat_sweep["withdrawn"] == 0 and repeat_sweep["transitions"] == 0
+    assert repeat_init["withdrawn"] == 0 and repeat_init["transitions"] == 0
+    state_after = json.loads((tmp_path / "cand.universe.json").read_text())
+    assert state_after["transitions_total"] == 1 and len(state_after["transitions"]) == 1
+
+    store2.compact(force=True)
+    again = uni2.snapshot_for_request(TARGET)
+    assert again is not None
+    assert again.snapshot_id == first.snapshot_id == ref.get(TARGET).snapshot_id
+
+
+def test_normal_week_tenth_and_eleventh_trading_day_boundaries_and_alias_single_transition(tmp_path, clock):
+    ref = _build(tmp_path, n=20)
+    # clock starts on Taipei 2026-11-16; holiday-free through 2026-12-01.
+    store, uni = _universe(tmp_path, clock)
+    first = uni.snapshot_for_request("3008.TW")
+    assert first is not None and uni.is_member(TARGET)
+
+    # 10th trading day: Taipei 2026-11-30 00:03:03+08:00 (UTC 2026-11-29).
+    clock.state["now"] = datetime(2026, 11, 29, 16, 3, 3, tzinfo=timezone.utc)
+    tenth = uni.sweep()
+    assert tenth["withdrawn"] == 0 and tenth["transitions"] == 0
+    assert uni.is_member(TARGET) and store.get(TARGET) is not None
+
+    # 11th trading day: Taipei 2026-12-01 00:03:03+08:00 (UTC 2026-11-30).
+    clock.state["now"] = datetime(2026, 11, 30, 16, 3, 3, tzinfo=timezone.utc)
+    res = uni.sweep()
+    assert res["withdrawn"] == 1 and res["transitions"] == 1
+    assert store.get(TARGET) is None and not uni.is_member(TARGET)
+    state = json.loads((tmp_path / "cand.universe.json").read_text())
+    assert state["transitions_total"] == 1 and len(state["transitions"]) == 1
+    assert state["transitions"][-1]["to_tier"] == "archive_universe"
+    assert state["transitions"][-1]["reason"] == "not_requested_10_trading_days"
+
+    repeat = uni.sweep()
+    assert repeat["withdrawn"] == 0 and repeat["transitions"] == 0
+    assert json.loads((tmp_path / "cand.universe.json").read_text())["transitions_total"] == 1
+
+    store.compact(force=True)
+    again = uni.snapshot_for_request("3008.TW")
+    assert again is not None
+    assert again.snapshot_id == first.snapshot_id == ref.get(TARGET).snapshot_id
+
+
+def test_trading_days_between_uses_governed_calendar_and_handles_boundaries():
+    from services.source_ingestion.snapshot_universe import trading_days_between
+
+    assert trading_days_between("2026-12-11", "2026-12-11") == 0
+    assert trading_days_between("2026-12-12", "2026-12-11") == 0
+    assert trading_days_between("2026-12-11", "2026-12-24") == 9
+    assert trading_days_between("2026-12-11", "2026-12-25") == 9  # 12/25 TWSE holiday excluded
+    assert trading_days_between("2026-12-11", "2026-12-28") == 10  # 10th trading day, not > 10
+    assert trading_days_between("2026-12-11", "2026-12-29") == 11  # 11th trading day, > 10
+    assert trading_days_between("2026-11-16", "2026-11-30") == 10  # holiday-free weeks
+    assert trading_days_between("2026-11-16", "2026-12-01") == 11
+    assert trading_days_between("2026-10-22", "2026-10-27") == 1  # 10/23 typhoon + 10/26 holiday excluded
+    assert trading_days_between("2026-12-31", "2027-01-04") == 1  # 2027-01-01 New Year holiday excluded

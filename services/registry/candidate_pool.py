@@ -31,6 +31,10 @@ GATE_MARKET_FUNDAMENTAL_FIELDS: dict[str, tuple[str, ...]] = {
     "tw_quarterly_statements": ("eps", "gross_margin", "operating_margin", "roe"),
 }
 GATE_MARKET_FUNDAMENTAL_DATASETS: frozenset[str] = frozenset(GATE_MARKET_FUNDAMENTAL_FIELDS)
+# Finance and insurance statements carry no gross profit line: these fields do not apply to those companies.
+FINANCE_NOT_APPLICABLE_FIELDS: frozenset[tuple[str, str]] = frozenset({
+    ("tw_quarterly_statements", "gross_margin"), ("tw_quarterly_statements", "operating_margin"),
+})
 
 
 def missing_survivorship_attestations(market: Mapping[str, Any]) -> tuple[str, ...]:
@@ -1004,10 +1008,13 @@ def build_candidate_pool_snapshot(artifact: Mapping, market: Mapping, decision_t
     window = _param(eligibility["liquidity_window"], parameters, "liquidity", integer=True)
     min_value = _param(eligibility["min_median_traded_value"], parameters, "liquidity value")
     memo = replay._stages if replay is not None else {}
-    non_filers = set()
+    excluded_reasons: dict[str, str] = {}
+    universe = raw.get("fundamental_universe") or {}
+    if any((item["dataset"], item["field"]) in FINANCE_NOT_APPLICABLE_FIELDS for item in validated["inputs"]):
+        excluded_reasons.update((s, "fundamentals_not_applicable") for s in universe.get("finance", ()))
     if any(item["dataset"] in GATE_MARKET_FUNDAMENTAL_DATASETS for item in validated["inputs"]):
-        non_filers = set((raw.get("fundamental_universe") or {}).get("non_filers", ()))
-    pool_symbols = ({s: p for s, p in symbols.items() if s not in non_filers} if non_filers else symbols)
+        excluded_reasons.update((s, "fundamentals_non_filer") for s in universe.get("non_filers", ()))
+    pool_symbols = ({s: p for s, p in symbols.items() if s not in excluded_reasons} if excluded_reasons else symbols)
 
     def boundary(on: date) -> tuple[set[str], dict[str, str]]:
         if replay is not None and on in replay._boundary:
@@ -1015,7 +1022,7 @@ def build_candidate_pool_snapshot(artifact: Mapping, market: Mapping, decision_t
             return set(members), dict(reasons)
         cutoff = _cutoff(on)
         all_bars = {}
-        reasons = {s: "fundamentals_non_filer" for s in symbols if s in non_filers}
+        reasons = {s: excluded_reasons[s] for s in symbols if s in excluded_reasons}
         for symbol, payload in pool_symbols.items():
             try:
                 if replay is None:

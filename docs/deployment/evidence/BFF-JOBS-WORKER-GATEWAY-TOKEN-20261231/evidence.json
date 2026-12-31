@@ -1,0 +1,49 @@
+{
+  "task_id": "BFF-JOBS-WORKER-GATEWAY-TOKEN-20261231",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "problem_register_class": "Job owner reads are tenant-scoped in some forms only, and the BFF jobs list does not filter by tenant itself",
+  "scope": "Local functional verification only. Hosted verification belongs to the operator acceptance task.",
+  "compose": {
+    "variable": "RESEARCH_WORKER_GATEWAY_AUTH_TOKEN",
+    "default": "empty",
+    "added_consumers": ["operator-bff", "research-worker-gateway-svc"],
+    "existing_consumers": ["research-worker-gateway-compute-svc", "openclaw-gateway-adapter (tool broker alias)"],
+    "diff": "Two environment entries added. The issuer, secret files, service code and existing assertions are unchanged.",
+    "validation": "Docker Compose v5.5.0 config --no-env-resolution --format json with --profile '*' and --env-file /dev/null in an isolated environment. Both new consumers matched the compute gateway for unset, empty and randomly generated inputs. The generated value appeared only at the four expected bindings. Output compared in memory.",
+    "negative_control": "The new contract test rejected two temporary Compose copies, one missing the BFF binding and one missing the read gateway binding."
+  },
+  "functional_probe": {
+    "method": "Local temporary harness using test_bff_jobs_tenant_scoping._configure_strict_bff_env, _auth_headers and _build_bff_client(create_read_surface_ports()). Ran the actual gateway app from test_research_worker_gateway_r2_authority._load with a temporary JSONL store on loopback Uvicorn. Used a generated service token, no tenant tokens and the default JobReadPort HTTP transport.",
+    "empty_gateway": {
+      "gateway_get_jobs": 200,
+      "bff_get_jobs_filtered_by_research_worker_gateway": 200,
+      "job_list_status": "ok",
+      "total": 0,
+      "degraded_sources": {},
+      "unfiltered": "GET /bff/jobs returned 200 with zero rows. Only the four unrelated unconfigured local sources were degraded."
+    },
+    "gateway_refusals": {
+      "missing_bearer": 401,
+      "wrong_bearer": 403,
+      "empty_service_configuration_with_bearer": 503
+    },
+    "empty_service_configuration": "Filtered and unfiltered GET /bff/jobs returned 200 with zero rows and meta.surfaces.job_list.degraded_sources.research_worker_gateway equal to unreachable.",
+    "tenant_isolation": "Generated two distinct stored jobs through dispatch_isolated_statsmodels_job with the R2 _args and _ctx helpers for tenant-a and tenant-b. As in the R2 worker exception test, stubbed readiness, dataset verification and worker failure only for fixture creation. Each tenant saw exactly its own job ID on the direct gateway list and its matching job-worker- ID on both filtered and unfiltered BFF lists."
+  },
+  "tests": [
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider --disable-warnings services/research-worker-gateway/tests/test_research_worker_gateway_{compose_activation,http_service,r2_authority}.py",
+      "passed": 18,
+      "exit_code": 0
+    },
+    {
+      "command": "python3 -m pytest -q -p no:cacheprovider --disable-warnings services/control-plane/bff/tests/test_{bff_jobs_tenant_scoping,job_read_bounded_owner_list}.py",
+      "passed": 39,
+      "exit_code": 0
+    }
+  ],
+  "runtime_budget": "No recurring job, emitter or persistent writer changes. No additional storage or daily growth.",
+  "manifest_sync_required": false,
+  "residual_findings": []
+}
