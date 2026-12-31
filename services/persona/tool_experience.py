@@ -36,6 +36,7 @@ import json
 import logging
 import math
 import os
+import unicodedata
 import statistics
 import threading
 import time
@@ -47,6 +48,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from integrations.openclaw.persona_ooda_runtime import PACKET_LIST_BOUND
 from services.persona.tool_usage_measurements import (
     FAILURE_OUTCOME_CATEGORIES,
     FORBIDDEN_RECEIPT_SOURCE_KINDS,
@@ -3494,24 +3496,158 @@ def project_relevant_tool_experiences(
         return []
 
 
+_CANONICAL_TOOL_EXPERIENCE_PREFIX = "persona_memory:"
+_REF_LEFT_OPENING_CHARS = frozenset({'"', "'", "`", "<"})
+_REF_RIGHT_CLOSING_CHARS = frozenset({'"', "'", "`", ">"})
+_REF_UNAMBIGUOUS_PROSE_PUNCT = frozenset({
+    ",", ";",
+    "。", "，", "、", "；", "：", "！", "？", "—", "–", "…",
+})
+_REF_RIGHT_TERMINAL_PUNCT = frozenset({".", "．", "?", "!"})
+_REF_BRACKET_QUOTE_CATS = frozenset({"Ps", "Pi", "Pe", "Pf"})
+
+
+def _is_cjk_prose_char(ch: str) -> bool:
+    if unicodedata.category(ch) != "Lo":
+        return False
+    code = ord(ch)
+    return (
+        0x3040 <= code <= 0x30FF       # Hiragana & Katakana letters
+        or 0x3100 <= code <= 0x312F    # Bopomofo letters
+        or 0x31F0 <= code <= 0x31FF    # Katakana Phonetic Extensions
+        or 0x3400 <= code <= 0x4DBF    # CJK Unified Ideographs Extension A
+        or 0x4E00 <= code <= 0x9FFF    # CJK Unified Ideographs
+        or 0xAC00 <= code <= 0xD7AF    # Hangul Syllables
+        or 0xF900 <= code <= 0xFAFF    # CJK Compatibility Ideographs
+        or 0x20000 <= code <= 0x2FA1F  # CJK Unified Ideographs Ext B-F & Compat Supplement
+    )
+
+
+def _is_immediate_right_boundary_char(ch: str) -> bool:
+    return (
+        ch.isspace()
+        or ch in _REF_RIGHT_CLOSING_CHARS
+        or ch in _REF_UNAMBIGUOUS_PROSE_PUNCT
+        or _is_cjk_prose_char(ch)
+        or unicodedata.category(ch) in _REF_BRACKET_QUOTE_CATS
+    )
+
+
+def _is_valid_left_boundary(text: str, start: int) -> bool:
+    if start == 0:
+        return True
+    ch = text[start - 1]
+    if ch.isspace() or ch in _REF_LEFT_OPENING_CHARS or ch in _REF_UNAMBIGUOUS_PROSE_PUNCT:
+        return True
+    if _is_cjk_prose_char(ch):
+        return True
+    return unicodedata.category(ch) in _REF_BRACKET_QUOTE_CATS
+
+
+def _is_valid_right_boundary(text: str, end: int) -> bool:
+    if end == len(text):
+        return True
+    ch = text[end]
+    if _is_immediate_right_boundary_char(ch):
+        return True
+    if ch == ":":
+        return end + 1 == len(text) or _is_immediate_right_boundary_char(text[end + 1])
+    if ch in _REF_RIGHT_TERMINAL_PUNCT:
+        idx = end + 1
+        while idx < len(text) and text[idx] in _REF_RIGHT_TERMINAL_PUNCT:
+            idx += 1
+        return idx == len(text) or _is_immediate_right_boundary_char(text[idx])
+    return False
+
+
+def _find_exact_ref_spans(text: str, ref: str) -> list[tuple[int, int]]:
+    if not text or not ref:
+        return []
+    spans: list[tuple[int, int]] = []
+    ref_len = len(ref)
+    pos = 0
+    while True:
+        start = text.find(ref, pos)
+        if start < 0:
+            break
+        end = start + ref_len
+        if _is_valid_left_boundary(text, start) and _is_valid_right_boundary(text, end):
+            spans.append((start, end))
+        pos = start + 1
+    return spans
+
+
+def _valid_shown_canonical_ref(raw_ref: Any) -> str:
+    """Return the exact shown ``persona_memory:<id>`` canonical_ref, or ``""`` when absent/malformed."""
+    if not isinstance(raw_ref, str):
+        return ""
+    if (
+        raw_ref != raw_ref.strip()
+        or not raw_ref.startswith(_CANONICAL_TOOL_EXPERIENCE_PREFIX)
+        or not raw_ref[len(_CANONICAL_TOOL_EXPERIENCE_PREFIX):].strip()
+        or "\x00" in raw_ref
+        or any(ch.isspace() for ch in raw_ref)
+    ):
+        return ""
+    return raw_ref
+
+
+def _contains_exact_ref_token(
+    text: str,
+    ref: str,
+    longer_shown_refs: Sequence[str] = (),
+) -> bool:
+    """Match ``ref`` in natural text only as a complete token without identifier prefix/suffix extensions."""
+    spans = _find_exact_ref_spans(text, ref)
+    if not spans:
+        return False
+    if not longer_shown_refs:
+        return True
+    covering_spans: list[tuple[int, int]] = []
+    for other in longer_shown_refs:
+        if len(other) > len(ref) and ref in other:
+            covering_spans.extend(_find_exact_ref_spans(text, other))
+    if not covering_spans:
+        return True
+    return any(
+        not any(c_start <= start and end <= c_end for c_start, c_end in covering_spans)
+        for start, end in spans
+    )
+
+
 def evaluate_tool_experience_decisions(
     observed_experiences: Sequence[Mapping[str, Any]],
     output: Any,
     tool_use: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Record how the Persona adopted, ignored, or retested each loaded tool experience."""
-    if not observed_experiences:
+    if (
+        not isinstance(observed_experiences, Sequence)
+        or isinstance(observed_experiences, (str, bytes))
+        or not observed_experiences
+        or len(observed_experiences) > PACKET_LIST_BOUND
+    ):
         return []
     tu = tool_use if isinstance(tool_use, Mapping) else {}
     reread_snapshot_performed = bool(tu.get("capability_snapshot_ids"))
     proposals = getattr(output, "proposals", None) or []
+
+    shown_valid_refs = tuple(dict.fromkeys(
+        valid
+        for item in observed_experiences
+        if isinstance(item, Mapping)
+        for valid in (_valid_shown_canonical_ref(item.get("canonical_ref")),)
+        if valid
+    ))
 
     records: list[dict[str, Any]] = []
     for exp in observed_experiences:
         if not isinstance(exp, Mapping):
             continue
         mem_id = str(exp.get("memory_id") or "")
-        cref = str(exp.get("canonical_ref") or f"persona_memory:{mem_id}")
+        raw_cref = exp.get("canonical_ref")
+        match_cref = _valid_shown_canonical_ref(raw_cref)
+        cref = raw_cref if isinstance(raw_cref, str) else ""
         eid = str(exp.get("source_event_id") or "")
         tool_id = str(exp.get("tool_id") or "")
         reread_required = bool(exp.get("reread_capability_snapshot_required"))
@@ -3521,30 +3657,58 @@ def evaluate_tool_experience_decisions(
         matched_proposals: list[Any] = []
         explicit_disposition = ""
         explicit_reason = ""
-        for prop in proposals:
-            ev_refs = [str(r) for r in (getattr(prop, "evidence_refs", None) or [])]
-            cf_refs = [str(r) for r in (getattr(prop, "case_file_item_ids", None) or [])]
-            params = getattr(prop, "parameters", None) or {}
-            prop_reason = str(getattr(prop, "reason", None) or "")
-            cited = any(x in {cref, mem_id, eid} for x in [*ev_refs, *cf_refs]) or (
-                cref in prop_reason or eid in prop_reason
+        fallback_reason = ""
+        if match_cref:
+            longer_shown_refs = tuple(
+                other for other in shown_valid_refs if len(other) > len(match_cref) and match_cref in other
             )
-            if not cited and isinstance(params, Mapping):
-                p_exp = params.get("tool_experience_ref") or params.get("experience_ref")
-                if str(p_exp or "").strip() in {cref, mem_id, eid}:
-                    cited = True
-            if cited:
-                matched_proposals.append(prop)
-                if isinstance(params, Mapping):
-                    disp = str(params.get("tool_experience_disposition") or "").strip().lower()
-                    if disp in {"adopted", "ignored", "retested"}:
-                        explicit_disposition = disp
-                    d_reason = str(params.get("tool_experience_reason") or "").strip()
-                    if d_reason:
-                        explicit_reason = d_reason
-                if not explicit_reason and prop_reason:
-                    explicit_reason = prop_reason[:240]
+            for prop in proposals:
+                raw_ev = getattr(prop, "evidence_refs", None)
+                ev_refs = (
+                    [r for r in raw_ev if isinstance(r, str)]
+                    if isinstance(raw_ev, Sequence) and not isinstance(raw_ev, (str, bytes))
+                    else []
+                )
+                raw_cf = getattr(prop, "case_file_item_ids", None)
+                cf_refs = (
+                    [r for r in raw_cf if isinstance(r, str)]
+                    if isinstance(raw_cf, Sequence) and not isinstance(raw_cf, (str, bytes))
+                    else []
+                )
+                params = getattr(prop, "parameters", None)
+                params_map = params if isinstance(params, Mapping) else {}
+                raw_reason = getattr(prop, "reason", None)
+                prop_reason = raw_reason if isinstance(raw_reason, str) else ""
 
+                has_param_ref = False
+                param_ref_raw: Any = None
+                if "tool_experience_ref" in params_map and params_map.get("tool_experience_ref") not in (None, ""):
+                    has_param_ref = True
+                    param_ref_raw = params_map.get("tool_experience_ref")
+                elif "experience_ref" in params_map and params_map.get("experience_ref") not in (None, ""):
+                    has_param_ref = True
+                    param_ref_raw = params_map.get("experience_ref")
+                param_matches = isinstance(param_ref_raw, str) and param_ref_raw == match_cref
+
+                cited = (
+                    param_matches
+                    or match_cref in ev_refs
+                    or match_cref in cf_refs
+                    or _contains_exact_ref_token(prop_reason, match_cref, longer_shown_refs=longer_shown_refs)
+                )
+                if cited:
+                    matched_proposals.append(prop)
+                    if not has_param_ref or param_matches:
+                        disp = str(params_map.get("tool_experience_disposition") or "").strip().lower()
+                        if disp in {"adopted", "ignored", "retested"}:
+                            explicit_disposition = disp
+                        d_reason = str(params_map.get("tool_experience_reason") or "").strip()
+                        if d_reason:
+                            explicit_reason = d_reason
+                    if not fallback_reason and prop_reason:
+                        fallback_reason = prop_reason[:240]
+
+        chosen_reason = explicit_reason or fallback_reason
         cited_in_proposals = bool(matched_proposals)
         if not cited_in_proposals:
             disposition = "deferred_confounded" if is_confounded else "not_referenced"
@@ -3553,17 +3717,20 @@ def evaluate_tool_experience_decisions(
                 if is_confounded
                 else "Experience was not cited by any proposal in this cycle."
             )
-        elif reread_required and not reread_snapshot_performed and explicit_disposition == "adopted":
-            disposition = "stale_unverified_ignored"
-            reason = "Drift required P0 capability snapshot re-read before adopting prior experience."
         else:
             if explicit_disposition:
-                disposition = explicit_disposition
+                candidate_disposition = explicit_disposition
             elif is_confounded:
-                disposition = "ignored"
+                candidate_disposition = "ignored"
             else:
-                disposition = "adopted"
-            reason = explicit_reason or f"Persona {disposition} experience {cref}."
+                candidate_disposition = "adopted"
+
+            if reread_required and not reread_snapshot_performed and candidate_disposition == "adopted":
+                disposition = "stale_unverified_ignored"
+                reason = "Drift required P0 capability snapshot re-read before adopting prior experience."
+            else:
+                disposition = candidate_disposition
+                reason = chosen_reason or f"Persona {disposition} experience {match_cref}."
 
         snapshot_drift_respected = (
             (not reread_required)

@@ -3806,8 +3806,10 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
     controller.turn_runner = runner
     persona = owner.get("persona-cycle-test").model_dump(mode="json")
     use = {}
-    _, output, _ = controller._brokered_turn(persona, "daily prompt", use)
+    _, output, returned = controller._brokered_turn(persona, "daily prompt", use)
     assert len(output.proposals) == 1
+    assert captured_snapshot["result"]["canonical_ref"] in returned
+    assert output.proposals[0].case_file_item_ids == [] and not use["cited_native_targets"]
     assert use["measurement_delivery"]["added"] == 5, use
     # The HTTP app and production CycleOwners share the persistent Persona owner.
     view = persona_app.state.tool_measurement_owner.get_measurements(
@@ -5368,6 +5370,75 @@ def test_cycle_tool_use_counts_only_broker_successes_and_matching_citations(syst
     assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"]["tool_use"] == use
 
 
+@pytest.mark.parametrize("tool,prefix", [
+    ("market_data_get_snapshot", "market_snapshot:"),
+    ("read_action_evidence_segment", "research_note:"),
+])
+def test_native_citation_consumes_one_ordered_attempt_per_authorization(tool, prefix):
+    segment = tool == "read_action_evidence_segment"
+    record = {"allowed_tools": ["tool_call", tool], "granted_tools": [] if segment else [tool],
+              "native_overflow": {"tool_call:" + tool: 2}}
+    auth = {"tool": "tool_call", "outcome": "ok", "native_target_id": tool}
+
+    def result(name, outcome="ok"):
+        return {"tool": tool, "outcome": outcome, "canonical_ids": [prefix + name]}
+
+    calls = [
+        result("early"), auth, result("native"), result("direct"),
+        auth, result("denied", "refused"), result("retry"),
+        auth, result("failed", "unavailable"), result("recovered"),
+        auth, {"tool": tool, "outcome": "ok", "canonical_ids": []}, result("after_empty"),
+        {**auth, "outcome": "refused"}, result("after_refusal"),
+        auth, auth, result("first"), result("second"), result("overflow"), auth,
+    ]
+    use, sources = {}, {}
+    regime_consumer._record_tool_use(use, record, calls, sources)
+    assert use["tool_call_by_target"] == {tool: 9}
+    assert use["granted_tool_calls_ok"] == ({} if segment else {tool: 11})
+    assert use["read_action_evidence_segment_ok"] == (11 if segment else 0)
+    for name in ("early", "native", "direct", "retry", "recovered", "after_empty",
+                 "after_refusal", "first", "second", "overflow"):
+        proposal = CaseFileProposal(kind="no_action", reason="used one read", evidence_refs=[],
+                                    case_file_item_ids=[prefix + name])
+        output = regime_consumer.CaseFileTurnOutput(proposals=[proposal])
+        regime_consumer._record_tool_citations(use, output, sources)
+        assert use["cited_tools"] == [tool], name
+        assert use["cited_native_targets"] == ([tool] if name in {"native", "first", "second"} else []), name
+
+
+def test_native_citation_follows_proposal_order_and_run_boundaries():
+    tool = "market_data_get_snapshot"
+    record = {"allowed_tools": ["tool_call", tool], "granted_tools": [tool]}
+    auth = {"tool": "tool_call", "outcome": "ok", "native_target_id": tool}
+    submit = {"tool": "persona_proposal_submit", "outcome": "recorded"}
+    read = {"tool": tool, "outcome": "ok", "canonical_ids": ["market_snapshot:one"]}
+    use, sources = {}, {}
+
+    def check(ids, native):
+        output = regime_consumer.CaseFileTurnOutput(proposals=[
+            CaseFileProposal(kind="no_action", reason="checked", evidence_refs=[], case_file_item_ids=[ref])
+            for ref in ids])
+        regime_consumer._record_tool_citations(use, output, sources)
+        assert use["cited_tools"] == [tool]
+        assert use["cited_native_targets"] == ([tool] if native else [])
+
+    # A later native result repeats the direct receipt after the first submission.
+    other = {**read, "canonical_ids": ["market_snapshot:two"]}
+    regime_consumer._record_tool_use(use, record, [read, other, submit, auth, read, submit, auth], sources)
+    check(["market_snapshot:one", "market_snapshot:two"], False)
+    check(["market_snapshot:two", "market_snapshot:one"], True)
+    # Only actual results carry into a revision. Neither an unmatched draft
+    # authorization nor overflow can make the revision's direct read native.
+    revision = {**record, "native_overflow": {"tool_call:" + tool: 1}}
+    fresh = {**read, "canonical_ids": ["market_snapshot:three"]}
+    regime_consumer._record_tool_use(use, revision, [fresh, auth, submit], sources)
+    check(["market_snapshot:three"], False)
+    check(["market_snapshot:one"], True)
+    check(["market_snapshot:two"], False)
+    assert use["tool_call_by_target"] == {tool: 4}
+    assert use["granted_tool_calls_ok"] == {tool: 4}
+
+
 def test_revision_replaces_initial_citations_and_keeps_counts():
     use, sources = {}, {}
     segment = "read_action_evidence_segment"
@@ -5803,7 +5874,7 @@ def _neutral_turn(day):
     return {"persona_id": text(30)}, observe, case
 
 
-@pytest.mark.parametrize("day,raw,case_size", [(11, 115849, 32592), (14, 116064, 32434)])
+@pytest.mark.parametrize("day,raw,case_size", [(11, 116028, 32592), (14, 116243, 32434)])
 @pytest.mark.parametrize("revision", [False, True])
 def test_neutral_turn_decision_view_and_floor(day, raw, case_size, revision):
     c = regime_consumer
@@ -6123,6 +6194,183 @@ def _review_material_turn(widths, revision):
     return persona, obs, case, args
 
 
+# Dec 28–30: fixed mandate padding calibrated on 8eb0120e91 without previews
+# or advisory sections. Never recalibrate against the renderer under test.
+_P3B_PRESSURE = [
+    (1896, (3219, 2314), (1193, 211)),
+    (1871, (3511, 2324), (1463, 203)),
+    (1877, (3689, 2324), (1643, 203)),
+]
+
+
+def _experience_pressure_turn(pressure, revision):
+    from services.persona.tool_experience import _EXPERIENCE_PROMPT_TIP
+
+    widths = [[375, 402, 402, 340, 148, 148, 148], [340, 148], [370]]
+    persona, obs, case, args = _review_material_turn(widths, revision)
+    padding, sizes, source_sizes = pressure
+    persona["mandate"] = "M" * padding
+
+    def size(data):
+        return len(regime_consumer._compact_json(data).encode())
+
+    for i, exp in enumerate(obs["tool_experiences"]):
+        memory = f"pmem-{i}" + "a" * 35
+        refs = [f"work:{i}-{j}-" + "q" * 85 for j in range(source_sizes[i] // 105)]
+        refs.append(f"receipt:{i}-")
+        refs[-1] += "r" * (source_sizes[i] - size(refs))
+        assert size(refs) == source_sizes[i]
+        exp.update(memory_id=memory, canonical_ref="persona_memory:" + memory,
+                   source_event_id=f"event-{i}" + "b" * 34, source_refs=refs,
+                   tool_id=f"research-{i}".ljust(25, "t"), outcome="confounded",
+                   drift_reasons=["capability_snapshot_unavailable"],
+                   guidance_prompt=_EXPERIENCE_PROMPT_TIP,
+                   confounders=[dict(kind="provider_outage", detail="Shared upstream timeout across tools."),
+                                dict(kind="market_disruption", detail="Missing quotes in both comparisons.")],
+                   summary="同一資料源逾時，無法比較工具品質。 ")
+        exp["summary"] += "s" * (sizes[i] - size(exp))
+        assert size(exp) == sizes[i]
+    return persona, obs, case, args
+
+
+def _vary_experience_pressure_inputs(persona, obs, case):
+    # Same Dec 30 floor with distinct source IDs, excerpts, bundles and
+    # observations. Only the owner packet, query and policy are shared.
+    persona["mandate"] = "M" * 1972
+    for group in case["groups"].values():
+        for i, row in enumerate(group["items"]):
+            if row["kind"] in ("removed_member", "search_excerpt", "lesson_candidate_status"):
+                row["source_id"] = str(i) + row["source_id"][1:]
+                row["excerpt"] = str(i) + row["excerpt"][1:]
+                if row["kind"] == "search_excerpt":
+                    row["evidence_bundle_id"] = str(i) + row["evidence_bundle_id"][1:]
+                if row["kind"] == "lesson_candidate_status":
+                    row["subject_fields"] = dict(
+                        lesson_candidate_id=row["source_id"], status="draft", reason="human_endorsement_required",
+                        human_endorsement_required=True, next_owner_route="operator_trade_journal_review",
+                        source_packet_id="x" * 75, source_recorded_at="x" * 18)
+            row["item_id"] = f"{row['group']}:{row['kind']}:{row['source_id']}"
+    obs["observations"] = [
+        dict(date=f"2026-12-{i+1:02d}", source_ref="pool_risk_snapshot:" + "x" * 45 + f":2026-12-{i+1:02d}:" + "a" * 12,
+             gross_notional=0.0, gross_limit=1.0, drawdown=i / 1000, drawdown_limit=0.2) for i in range(19)]
+    obs["telemetry"][0]["pool_observations"] = obs["observations"][-1:]
+
+
+def _expand_case_fields(case, actions=None):
+    result = copy.deepcopy(case)
+    for group in result["groups"].values():
+        shared = group.pop("shared_by_kind", {})
+        for item in group["items"]:
+            fields = dict(shared.get(item.get("kind"), {}))
+            if isinstance(fields.get("source_id"), dict):
+                prefix = fields["source_id"]["item_id_without_prefix"]
+                assert item["item_id"].startswith(prefix)
+                fields["source_id"] = item["item_id"][len(prefix):]
+            if "subject_fields" in fields and "subject_fields" in item:
+                assert not (fields["subject_fields"].keys() & item["subject_fields"].keys())
+                item["subject_fields"].update(fields.pop("subject_fields"))
+            assert not (fields.keys() & item.keys())
+            item.update(fields)
+            for lane in ("runnable", "verified_results"):
+                for idx, row in enumerate((actions or {}).get(lane, [])):
+                    for key in ("subject_fields", "evidence_refs"):
+                        value = item.get(key)
+                        if isinstance(value, dict) and "observe_ref" in value:
+                            value["observe_ref"] = value["observe_ref"].replace(
+                                f".{lane}[{idx}]", f".{lane}[ticket_id={row['ticket_id']}]")
+    return result
+
+
+def _expand_observations(sent):
+    cols = sent.pop("observation_columns")
+    common = sent.pop("observation_constants", {})
+    assert not set(cols).intersection(common)
+    sent["observations"] = [dict(zip(cols, values, strict=True), **common) for values in sent["observations"]]
+
+
+@pytest.mark.parametrize("revision", [False, True])
+@pytest.mark.parametrize("pressure,varied", [
+    *[(p, False) for p in _P3B_PRESSURE], (_P3B_PRESSURE[-1], True),
+], ids=["Dec28", "Dec29", "Dec30", "Dec30-distinct"])
+def test_p3b_pressure_preserves_complete_experience_and_meeting_material(pressure, varied, revision):
+    from services.persona.tool_experience import evaluate_tool_experience_decisions
+
+    c = regime_consumer
+    persona, obs, case, args = _experience_pressure_turn(pressure, revision)
+    if varied:
+        _vary_experience_pressure_inputs(persona, obs, case)
+    before = copy.deepcopy((persona, obs, case, args))
+    cuts = {}
+    prompt = c._build_budgeted_case_prompt(persona, obs, case, *args, advisory_cuts=cuts)
+    assert len(prompt.encode()) <= 65536
+    assert (persona, obs, case, args) == before
+    _, sent, cycle = _prompt_parts(prompt)
+    first, second = obs["tool_experiences"]
+    kept = 2 if pressure == _P3B_PRESSURE[0] and not revision else 1
+    assert sent["tool_experiences"] == obs["tool_experiences"][:kept]
+    if kept == 1:
+        assert cuts == {"tool_experiences": dict(before=sum(pressure[1]) + 3, after=pressure[1][0] + 2, removed=1)}
+        assert second["canonical_ref"] not in prompt
+    else:
+        assert not cuts
+    assert "only shown Observe.tool_experiences canonical_ref" in prompt
+    assert "if version or grant changed" in prompt
+    assert ("ProposalCaseFiles: " in prompt) == revision
+
+    removed = c._removed_members(obs)
+    bounded = c._decision_observe(obs, removed)
+    expected = c._compact_action_snapshot_fields(c._bound_prior_submission_excerpts(bounded, 0))
+    expected = c._bound_action_source_excerpts(expected, 0, keep_meeting=True)
+    _expand_observations(sent)
+    assert sent == {**expected, "tool_experiences": obs["tool_experiences"][:kept]}
+    excerpts = [r["excerpt"] for row in sent["meeting_actions"]["runnable"] for r in row["evidence_refs"]]
+    assert len(excerpts) == 10 and sum(len(s.encode()) for s in excerpts) == 2821
+    projected = c._project_case_file_for_prompt(c._project_case_history_for_prompt(case, removed=removed), bounded)
+    expanded = _expand_case_fields(cycle, sent["meeting_actions"])
+    for group in ("facts", "similar_history", "lessons"):
+        assert expanded["groups"][group] == projected["groups"][group]
+    assert c.case_file_item_ids(cycle) == c.case_file_item_ids(case)
+
+    shown = c._shown_tool_experience_refs(obs, cuts.get("tool_experiences", {}).get("removed", 0))
+    assert shown == {row["canonical_ref"] for row in sent["tool_experiences"]}
+    proposal = CaseFileProposal(kind="no_action", reason="Recheck provider outage", evidence_refs=[],
+                                case_file_item_ids=[first["canonical_ref"]],
+                                parameters={"tool_experience_ref": first["canonical_ref"],
+                                            "tool_experience_disposition": "adopted"})
+    c.check_proposal_citations(proposal, case, shown)
+    for ref in (*(row["canonical_ref"] for row in obs["tool_experiences"][kept:]),
+                first["memory_id"], first["source_event_id"], *first["source_refs"],
+                "persona_memory:other-persona", "persona_memory:expired"):
+        with pytest.raises(c.CaseFileCitationError):
+            c.check_proposal_citations(proposal.model_copy(update={"case_file_item_ids": [ref]}), case, shown)
+    decisions = evaluate_tool_experience_decisions(sent["tool_experiences"], c.CaseFileTurnOutput(proposals=[proposal]))
+    assert len(decisions) == kept and not any(d["cited_in_proposals"] for d in decisions[1:])
+    decision = decisions[0]
+    assert decision["disposition"] == "stale_unverified_ignored"
+    assert decision["canonical_ref"] == first["canonical_ref"] and decision["confounder_count"] == 2
+
+
+def test_shared_fields_are_local_lossless_and_never_complete_legacy_rows():
+    c = regime_consumer
+    rows = [dict(item_id=f"facts:lesson:source:{i}", kind="lesson", source_id=f"source:{i}",
+                 excerpt="重" * 120, subject_fields=dict(status="waiting", candidate=i),
+                 score=score) for i, score in enumerate((True, 1, 1.0))]
+    legacy = [dict(item_id=f"legacy-{i}", kind="old", excerpt="old" * 100) for i in range(2)]
+    legacy[0].update(source_id="not-a-suffix", subject_fields={"status": None})
+    case = {"groups": {"facts": {"items": [*rows, *legacy, {"case_file_ref": "CaseFile", "item_id": "a"}]}}}
+    before = copy.deepcopy(case)
+    compact = c._share_case_fields(case, {})
+    assert compact != case == before and c._share_case_fields(compact, {}) == compact
+    assert c._json_equal(_expand_case_fields(compact), before)
+    assert "score" not in compact["groups"]["facts"]["shared_by_kind"]["lesson"]
+    mixed = {"observations": [{"date": "one"}, {"other": "two"}]}
+    assert c._share_observation_keys(mixed) == mixed
+    observations = [{"date": str(i), "source_ref": f"ref:{i}", "drawdown": i / 100} for i in range(20)]
+    table = c._share_observation_keys({"observations": observations})
+    _expand_observations(table)
+    assert table["observations"] == observations
+
+
 @pytest.mark.parametrize("revision", [False, True])
 @pytest.mark.parametrize("widths", [
     [[340, 148, 148]],
@@ -6167,7 +6415,8 @@ def test_runnable_meeting_excerpts_survive_search_and_old_results(widths, revisi
     if len(widths) == 1:
         assert not cuts and sent["tool_experiences"] == obs["tool_experiences"]
     else:
-        assert cuts and all(cut["after"] == 0 for cut in cuts.values())
+        assert list(cuts) == ["tool_experiences"] and cuts["tool_experiences"]["removed"] == 1
+        assert sent["tool_experiences"] == obs["tool_experiences"][:1]
 
 
 @pytest.mark.parametrize("revision", [False, True])
@@ -6195,6 +6444,8 @@ def test_advisory_tier_fits_the_dec_23_turn_without_touching_decision_inputs(mon
     assert len(prompt.encode()) <= c.TURN_INPUT_BYTES_BUDGET and not details
     assert (obs, case) == before
     _, observe, sent_case = _prompt_parts(prompt)
+    _expand_observations(observe)
+    sent_case = _expand_case_fields(sent_case, observe["meeting_actions"])
     # The zero-preview floor must still match exactly after removing the restored text.
     stripped = c._bound_action_source_excerpts(observe, 0)
     assert {k: v for k, v in stripped.items() if k not in sections} == (
@@ -6202,18 +6453,14 @@ def test_advisory_tier_fits_the_dec_23_turn_without_touching_decision_inputs(mon
     returned = observe["meeting_actions"]["runnable"][0]
     original = obs["meeting_actions"]["runnable"][0]["evidence_refs"]
     restored = [r.get("excerpt") for r in returned["evidence_refs"]]
-    if revision:
-        assert returned["source_excerpts_omitted"] is True
-        assert sum(bool(text) for text in restored) == 1
-        assert original[1]["excerpt"] == restored[1]
-    else:
-        assert restored == [r["excerpt"] for r in original]
+    assert restored == [r["excerpt"] for r in original]
+    assert observe["tool_experiences"] == obs["tool_experiences"][:1 if revision else 2]
     for name in ("facts", "similar_history", "lessons"):
         assert sent_case["groups"][name] == old_case["groups"][name]
     assert [i["item_id"] for i in sent_case["groups"]["evidence"]["items"]] == (
         [i["item_id"] for i in case["groups"]["evidence"]["items"]])
 
-    assert cuts and list(cuts) == list(sections[:len(cuts)])
+    assert list(cuts) == (["tool_experiences"] if revision else [])
     for name, cut in cuts.items():
         assert set(cut) == {"before", "after", "removed"}
         assert cut["before"] == len(c._compact_json(old_observe[name]).encode()) > cut["after"]
@@ -6238,6 +6485,8 @@ def test_advisory_tier_shortens_in_declared_order_then_fails_on_the_floor_withou
     assert short["candidate_ids"] == [row["lesson_candidate_id"] for row in short["candidates"]]
 
     persona, obs, case, _ = _advisory_entry(c, False)
+    # Even after sharing every duplicate the first complete experience cannot fit.
+    obs["tool_experiences"][0]["source_refs"].append("work:" + "x" * 9000)
     bare = {k: v for k, v in obs.items() if k not in c._ADVISORY_OBSERVE_SECTIONS}
     removed = c._removed_members(obs)
     bounded = c._decision_observe(obs, removed)
@@ -7652,8 +7901,11 @@ def test_tool_experience_elided_over_bound_mutual_exclusion_and_meeting_action_b
     assert pkt_ma["persona_cycle"]["tool_use"]["cited_native_targets"] == []
 
     # 4. meeting_action with valid ticket + shown tool_experiences ref never credits read_action_evidence_segment.
-    sources = {("read_action_evidence_segment", False): {f"{regime_consumer._SEGMENT_DIRECT_SENTINEL}{exp_ref}"}}
-    use = {}
+    use, sources = {}, {}
+    regime_consumer._record_tool_use(use, {}, [
+        {"tool": "read_action_evidence_segment", "outcome": "ok", "canonical_ids": [exp_ref]}
+    ], sources)
+    assert use["read_action_evidence_segment_ok"] == 1
     regime_consumer._record_tool_citations(
         use,
         regime_consumer.CaseFileTurnOutput(proposals=[CaseFileProposal(

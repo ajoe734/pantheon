@@ -10,7 +10,7 @@ from scripts.probe_template_search_same_day_reuse import audit
 from services.registry.alpha_template import alpha_template_definition_checksum
 from services.research import template_demand_search as search_module
 from services.research.alpha_replication import admission
-from services.research.tests.test_template_demand_search import BODY, entries, setup_search
+from services.research.tests.test_template_demand_search import BODY, _signal_context, entries, setup_search
 from services.research.tests.test_research_orchestrator_http_service import _load_service_module
 
 
@@ -435,3 +435,44 @@ def test_timing_probe_reports_the_evaluations_of_each_run(pair):
     del record["templates_attempted"]
     row, = timing_audit(day, {"r": run})["runs"]
     assert row["evaluations"] == 3
+
+
+def test_timing_probe_rechecks_real_gate_once_across_retries_and_reuse(pair, tmp_path, capsys):
+    from scripts.probe_template_search_timing import main
+
+    search, first, other, context = pair
+    context.update(_signal_context(history_days=None))
+    context["templates"] = entries("qlib_alpha158:KMID")
+    record = result(search.run(first))
+    receipt, = record["attempts"].values()
+    assert receipt["status"] == "rejected"
+    reused = result(search.run(other))
+    assert reused["templates_attempted"] == 0 and "reused_from" in next(iter(reused["attempts"].values()))
+    runs = {name: {"parameters": {"action_type": "template_search", "demand_id": demand["demand_id"]},
+                   "template_search": data}
+            for name, demand, data in (("first", first, record), ("retry", first, record), ("reuse", other, reused))}
+    path = tmp_path / "research_runs.json"
+    args = [record["run_at"][:10], "--verify-backtests"]
+    path.write_text(json.dumps(runs))
+    assert main(args, root=tmp_path) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["backtests"] == {"verified": 1, "decisions_checked": 7, "performance_groups": 1,
+                                   "largest_group": 1, "groups_by_demand": {first["demand_id"]: 1}}
+    assert json.loads(path.read_text()) == runs
+    detail = next(r["details"] for r in receipt["gate"]["results"] if r["criterion_id"] == "real_backtest_validation")
+    detail["checks"]["oos_sharpe_positive_after_costs"] = not detail["checks"]["oos_sharpe_positive_after_costs"]
+    path.write_text(json.dumps(runs))
+    assert main(args, root=tmp_path) == 1
+    assert json.loads(capsys.readouterr().out)["errors"][0]["reason"] == "daily gate decisions disagree"
+
+
+def test_failed_persona_and_daily_overrun_are_visible_after_retry():
+    run = _completed_run("d", "2026-12-23T10:05:00Z")
+    reason = "template_search_unavailable:persona_startup:gaierror"
+    failed = {**run, "status": "failed", "template_search": {**run["template_search"], "reason": reason}}
+    run["template_search"]["attempts"] = {
+        str(i): {"attempt_day": "2026-12-23", "template_id": str(i), "dataset_id": "market", "family_id": "f"}
+        for i in range(11)}
+    errors = audit(date(2026, 12, 23), {"parent": failed, "child": run}, [])["errors"]
+    assert {"search_unavailable": "d", "reason": reason, "template_id": None} in errors
+    assert {"daily_budget_exceeded": "d", "count": 11} in errors

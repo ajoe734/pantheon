@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 import jsonschema
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from services.knowledge import case_file as cf  # noqa: E402
@@ -809,6 +810,129 @@ def test_search_gateway_timeout_is_bounded_named_and_does_not_fail_other_sources
     for name in ("facts", "similar_history", "lessons"):
         assert out["groups"][name] == baseline["groups"][name], name
     jsonschema.validate(out, SCHEMA)
+
+
+def _compose_with_search_outcomes(*outcomes):
+    """Compose while the Search query returns or raises ``outcomes`` in order."""
+    other, queue, sent, waits = fake(), list(outcomes), [], []
+
+    def call(endpoint, path, **kw):
+        if path != "/api/search/v2/query":
+            return other(endpoint, path, **kw)
+        sent.append(json.dumps([kw["tenant_id"], kw["method"], kw["timeout"], kw["body"]], sort_keys=True))
+        outcome = queue.pop(0)
+        if isinstance(outcome, str):
+            raise cf.OwnerUnavailable(outcome)
+        return outcome
+
+    owners = cf.Owners(*(cf.OwnerEndpoint("http://x") for _ in range(6)))
+    with mock.patch.object(cf, "http_json", call):
+        out = cf.compose_case_file(subject(), OP, owners, record_search_request=True, sleep=waits.append)
+    assert not queue, "fewer Search attempts than expected"
+    return out["groups"]["evidence"], sent, waits
+
+
+@pytest.mark.parametrize("first", ["owner_timeout:8s", "http_504:search_timeout"])
+def test_search_timeout_is_retried_once_with_the_identical_request(first):
+    answer = {"retrieval_mode": "hybrid", "results": [
+        {"result_id": "ko-1", "answer_context": "2330 news", "citations": ["c1"]}]}
+    evidence, sent, waits = _compose_with_search_outcomes(first, answer)
+    assert len(sent) == 2 and sent[0] == sent[1]
+    assert waits == [cf.SEARCH_RETRY_BACKOFF_SECONDS] and 0 < waits[0] <= 0.5
+    assert evidence["status"] == "ok" and not evidence["unavailable"]
+    assert [i["source_id"] for i in evidence["items"]] == ["ko-1"]
+
+
+@pytest.mark.parametrize("failure,reason", [
+    ("owner_timeout:8s", "owner_timeout:8s"),
+    ("http_504:search_timeout", "owner_timeout:http_504"),
+])
+def test_search_two_timeouts_fail_closed_with_the_existing_reason(failure, reason):
+    evidence, sent, waits = _compose_with_search_outcomes(failure, failure)
+    assert len(sent) == 2 and len(waits) == 1
+    assert evidence["status"] == "unavailable" and not evidence["items"]
+    assert evidence["unavailable"] == [{"owner": "search_gateway", "reason": reason}]
+    assert evidence["search_request_id"] == json.loads(sent[0])[3]["request_id"]
+
+
+@pytest.mark.parametrize("failure,reason", [
+    ("http_401:credential_missing", "http_401:credential_missing"),
+    ("http_403:authz_denied", "http_403:authz_denied"),
+    ("http_400:bad request", "http_400"),
+    ("http_408:request timeout", "http_408:timeout"),
+    ("http_429:rate_limited", "http_429"),
+    ("http_503:timeout", "http_503:timeout"),
+    ("http_504", "http_504"),
+    ("owner_unreachable:OSError", "owner_unreachable:OSError"),
+])
+def test_search_refusals_and_other_errors_are_not_retried(failure, reason):
+    evidence, sent, waits = _compose_with_search_outcomes(failure)
+    assert len(sent) == 1 and not waits
+    assert evidence["unavailable"] == [{"owner": "search_gateway", "reason": reason}]
+
+
+def test_search_refusal_after_a_timeout_stops_and_reports_the_refusal():
+    evidence, sent, waits = _compose_with_search_outcomes("owner_timeout:8s", "http_403:authz_denied")
+    assert len(sent) == 2 and len(waits) == 1
+    assert evidence["unavailable"] == [{"owner": "search_gateway", "reason": "http_403:authz_denied"}]
+
+
+@pytest.mark.parametrize("decision_type,before,first,second_timeout", [
+    ("research_demand", 0.0, 8.0, None),  # a default client timeout leaves no room inside a 10 s caller
+    ("research_demand", 0.0, 6.0, 1.7),   # 8 s budget - 6 s first attempt - 0.25 s backoff
+    ("research_demand", 0.5, 6.0, 1.2),   # time spent on the other sources counts too
+    ("research_demand", 1.0, 6.0, None),  # under the minimum Search timeout: no retry
+    ("research_demand", 0.0, 3.0, 4.7),
+    ("evolution_proposal", 3.8, 8.0, 8.0),  # only the research-demand caller is bounded
+])
+def test_research_demand_retry_waits_only_for_the_remaining_budget(decision_type, before, first, second_timeout):
+    other, now, timeouts, waits, spent = fake(), [100.0], [], [], [before]
+
+    def call(endpoint, path, **kw):
+        if path != "/api/search/v2/query":
+            now[0] += spent.pop() if spent else 0.0  # earlier sources, charged once
+            return other(endpoint, path, **kw)
+        timeouts.append(kw["timeout"])
+        now[0] += first if len(timeouts) == 1 else kw["timeout"]
+        raise cf.OwnerUnavailable("http_504:search_timeout" if first < kw["timeout"] and len(timeouts) == 1
+                                  else f"owner_timeout:{kw['timeout']:g}s")
+
+    def sleep(seconds):
+        waits.append(seconds)
+        now[0] += seconds
+
+    owners = cf.Owners(*(cf.OwnerEndpoint("http://x") for _ in range(6)))
+    with mock.patch.object(cf, "http_json", call):
+        out = cf.compose_case_file(subject(decision_type=decision_type), OP, owners,
+                                   sleep=sleep, clock=lambda: now[0])
+    assert timeouts == [8.0] + ([second_timeout] if second_timeout else [])
+    assert len(waits) == len(timeouts) - 1
+    assert out["groups"]["evidence"]["status"] == "unavailable"
+    if decision_type == "research_demand":
+        # The meeting dispatcher gives up after 10 s; keep 2 s for transit and the save.
+        assert now[0] - 100.0 <= 8.0 == cf.RESEARCH_DEMAND_SEARCH_BUDGET_SECONDS
+
+
+def test_research_demand_short_retry_still_succeeds():
+    answer = {"retrieval_mode": "hybrid", "results": [
+        {"result_id": "ko-1", "answer_context": "2330 news", "citations": ["c1"]}]}
+    other, queue, sent = fake(), ["http_504:search_timeout", answer], []
+
+    def call(endpoint, path, **kw):
+        if path != "/api/search/v2/query":
+            return other(endpoint, path, **kw)
+        sent.append((kw["timeout"], kw["body"]["request_id"]))
+        outcome = queue.pop(0)
+        if isinstance(outcome, str):
+            raise cf.OwnerUnavailable(outcome)
+        return outcome
+
+    owners = cf.Owners(*(cf.OwnerEndpoint("http://x") for _ in range(6)))
+    with mock.patch.object(cf, "http_json", call):
+        out = cf.compose_case_file(subject(decision_type="research_demand"), OP, owners,
+                                   sleep=lambda _: None, clock=lambda: 0.0)
+    assert len(sent) == 2 and sent[0][1] == sent[1][1] and sent[1][0] == 7.7
+    assert [i["source_id"] for i in out["groups"]["evidence"]["items"]] == ["ko-1"]
 
 
 def test_search_timeout_seconds_default_and_clamped():
