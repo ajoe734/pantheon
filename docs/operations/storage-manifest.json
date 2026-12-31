@@ -5958,7 +5958,8 @@
     "services/control-plane/persona/persona_policy_resolver.py",
     "services/persona/tool_usage_measurements.py",
     "services/persona/tool_experience.py",
-    "services/persona/tool_lifecycle_governance.py"
+    "services/persona/tool_lifecycle_governance.py",
+    "services/persona/case_file_outcomes.py"
    ],
    "register_class": "RC3",
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
@@ -5983,6 +5984,20 @@
      "growth_per_day": "About 0.68–8.8 KB/day at 3–24 queued events before filling.",
      "cap": "40 tool_experience_queued events per persona.",
      "cleanup": "Drop oldest queued events on write. Preserve other harness history."
+    }
+   },
+   "case_file_outcomes": {
+    "task": "PERSONA-USEFULNESS-LESSON-ONLY-20261230, PERSONA-P3B-CASE-OUTCOME-20261231",
+    "writer": "OutcomeTrackingController calls CaseFileOutcomes.reconcile on metadata.case_file_outcomes.{decisions,outbox} in existing Persona rows. The case_file_usefulness emitter sends lesson marks to Memory. Only Memory writes persona and institutional marks.",
+    "cadence": "After each pass the controller waits PANTHEON_PERSONA_CYCLE_POLL_SECONDS (default 120 s, minimum 1 s). Evaluate after 10 reported trading dates or record missing data at the 30-day deadline. Neither expires history.",
+    "count_at_hosted_scale": "Three active paper personas. Per persona per pass, at most one changed reconciliation CAS and five delivery updates. Up to 15 HTTP attempts per pass or 10800/day at 720 nominal passes without restarts. Unchanged idle state skips writes. No extra rows, queues or jobs.",
+    "size": "Local compact UTF-8 sample with one decision, one target and one delivery. Mixed versus control was 5696 vs 5643 B of Persona state, 737 vs 695 B per HTTP payload and 418 vs 376 B per Memory mark. At 15 mixed sends this is about 11055 B of payload per pass. Excludes database and transport overhead.",
+    "growth_per_day": "At one daily run each and up to 20 proposals per run, budget up to 60 new decisions/day. One mixed correction per persona daily adds 159 B of Persona state, 126 B of separate Memory marks and 126 B in transit before retries versus the control. Candidate removal saves about 1.66 KB once for 11 targets. Actual history grows with decisions, payloads and receipts.",
+    "cap": "deliver selects up to five pending decisions per persona per pass by fewest attempts, once each. Memory accepts up to 100 marks/request and 100 cited IDs/mark. No verified whole-history count or byte ceiling.",
+    "cleanup": "_repair_targets removes candidate statuses from pending targets and marks and drops empty unsent intents. Recheck eligible pending mixed citations in place against available packets. Retries replace fields on the same intent. Preserve observed outcomes and delivered receipts for replay. No verified TTL or purge for decision, receipt or mark histories.",
+    "bound_proof": {
+     "file": "services/persona/case_file_outcomes.py",
+     "contains": "DELIVERY_LIMIT = 5"
     }
    }
   },
@@ -8771,22 +8786,44 @@
    "owner": "development-tooling (.orchestrator/rewrite/worker_workspace.py, .orchestrator/rewrite/host_storage.py)",
    "task": "OPS-DEV-HOST-DISK-BOUND-20261212",
    "register_class": "RC3",
-   "writer": "_archive_dirty_worktree, called by _cleanup_registered_worker_worktrees before a dirty worker worktree is removed (lifecycle cleanup every supervisor cycle, orphan prune every 600 s) and by recovery quarantine",
-   "bound_status": "bounded",
-   "cadence": "Event-driven: one archive per dirty worker worktree that is removed. A failed attempt deletes its partial copy and is not repeated while the worktree's git status is unchanged (retry after archive_failure_retry_seconds = 21600 s); before 2026-12-12 a failed attempt was kept and repeated every tick (98 copies of 358 MB on 2026-12-10)",
-   "count_at_hosted_scale": "Development host only (0 hosted product files); 3 archives (1.9 MB) on 2026-12-12 15:1x Taipei; a few per day",
-   "size": "Usually under 10 MB per archive; at most archive_max_total_bytes = 1 GiB per archive, refused before anything is copied",
-   "growth_driver": "Dirty worker worktrees removed by lifecycle or orphan cleanup",
-   "growth_per_day": "About 1 to 20 MB/day measured; at most a few GiB/day in the worst case, 0 B net once retention is reached",
-   "cap": "archive_retention_days = 14 and archive_max_total_gb = 20 for disposal archives, oldest first, archives younger than 1 hour kept; recovery quarantine archives (reason recovery_uncommitted_wip_quarantine) back a canonical recovery receipt and are not expired",
-   "cleanup": "sweep_host_storage -> host_storage.sweep_worktree_archives in prune_orphan_worktrees (host Supervisor maintenance, every orphan_prune_interval_seconds = 600 s, at most 2000 removals per pass); /tmp is also cleared on host reboot",
+   "writer": "_archive_dirty_worktree serves disposal, owner resume and recovery quarantine. _archive_review_index shares the same archive_root.",
+   "bound_status": "unbounded",
+   "cadence": "Lifecycle cleanup each supervisor cycle and orphan pruning every 600 s. One archive per dirty disposal. Unchanged failed disposal retries after archive_failure_retry_seconds = 21600. Review, resume and quarantine are event driven.",
+   "count_at_hosted_scale": "Development host only, 0 hosted files or bytes. Historical disposal sample on 2026-12-12 in Taipei was 3 archives totaling 1.9 MB. No fixed directory count.",
+   "size": "Typically under 10 MB for disposal. Defaults are archive_max_file_bytes = 20 MiB and archive_max_total_bytes = 1 GiB for planned disposal copies. Disposal patches and metadata can add bytes beyond that budget.",
+   "growth_driver": "Dirty worktrees, distinct review index incidents, interrupted owners and recovery receipts.",
+   "growth_per_day": "Historical disposal estimate 1–20 MB/day plus incident budgets below. No aggregate daily maximum. Protected archives can accumulate indefinitely.",
+   "cap": "Disposal, review index and owner resume share archive_retention_days = 14 and archive_max_total_gb = 20 GiB. The sweep excludes recovery quarantine from both age and byte accounting. No hard ceiling on the whole root.",
+   "cleanup": "sweep_host_storage calls host_storage.sweep_worktree_archives during orphan maintenance every 600 s. Remove oldest first by mtime, at most 2000 per pass. Keep entries younger than 1 hour even over budget. Incomplete dirty copies are discarded. The temporary root is not durable across host cleanup.",
    "readers": [
     ".orchestrator/rewrite/worker_workspace.py (_quarantine_recovery_worktree replays recovery archives)",
-    "operators inspecting removed worker WIP"
+    "operators inspecting removed worker WIP",
+    ".orchestrator/rewrite/worker_workspace.py (_owner_archive_matches and _archive_review_index verify reuse)"
    ],
    "bound_proof": {
     "file": ".orchestrator/rewrite/host_storage.py",
     "contains": "def sweep_worktree_archives("
+   },
+   "review_index": {
+    "task": "DEV-FIX-EE94F995ACA5847D",
+    "writer": "_restore_reused_index_split calls _archive_review_index during eligible locked review checkout recovery. Verify and reuse review-index-<sha256> for the same checkout, head, lock identity and original index digest.",
+    "size": "Three files per incident. index <= 20971520 B, empty index.lock and manifest.json <= 16384 B.",
+    "growth_per_day": "0 B without incidents. At most 20987904 B per distinct incident before the disposal sweep, excluding filesystem overhead.",
+    "cleanup": "No protected receipt. One private review-* directory per attempt in the linked Git directory holds a working index and transient Git lock. TemporaryDirectory cleans on normal exit and exceptions. Abrupt exit can leave scratch until worktree metadata removal."
+   },
+   "owner_wip_resume_preserve": {
+    "task": "DEV-FIX-51F0EDBD8F8E03ED",
+    "writer": "_preserve_owner_wip on admission of an exited owner with dirty work. Reuse an intact matching archive and refresh mtime even after refused admissions.",
+    "size": "One copy per distinct WIP while intact. Default 20 MiB per file including old blobs checked on admission. bound_patches=True shares the 1 GiB budget between copies and patches, excluding metadata.",
+    "growth_per_day": "0 B for no interruption or intact reuse. Estimate a few new archives per day, typically under 10 MB each.",
+    "cleanup": "Shared disposal sweep. A newly damaged copy can be discarded while the source still matches. Preserve it if the source also changed."
+   },
+   "recovery_uncommitted_wip_quarantine": {
+    "task": "DEV-FIX-51F0EDBD8F8E03ED",
+    "writer": "_quarantine_recovery_worktree preserves the source head under refs/pantheon/recovery/ and publishes the archive binding to the recovery receipt. Resume reuses the bound archive.",
+    "size": "One new directory per fresh quarantine. Default 20 MiB per copied regular file. This call leaves max_total_bytes=0 and bound_patches=False.",
+    "growth_per_day": "0 B without new quarantines. Add copied bytes, patches and metadata per new archive with no verified aggregate byte or count limit.",
+    "cleanup": "PROTECTED_ARCHIVE_REASONS excludes these receipt archives from disposal. No automatic expiry or verified cleanup of the preserved refs."
    }
   },
   {
@@ -9379,6 +9416,72 @@
    "bound_proof": {
     "file": "services/persona/pool_autonomy_cycle.py",
     "contains": "def _page_token("
+   }
+  },
+  {
+   "name": "worker_worktrees.root/**/.recovery-hold-*/{source,moved}",
+   "kind": "development_host_recovery_hold_dir",
+   "owner": "development-tooling",
+   "task": "DEV-FIX-51F0EDBD8F8E03ED",
+   "register_class": "RC3",
+   "writer": "_quarantine_recovery_worktree creates a checkout sibling .recovery-hold-<path hash>-<random>. _remove_archived_source reuses it for each untracked removal.",
+   "cadence": "Only during recovery removal. A pending hold blocks further quarantine at this path (recovery_hold_pending).",
+   "count_at_hosted_scale": "Development host only, 0 hosted files or bytes. At most one directory per checkout path with two names that can refer to different files.",
+   "size": "source starts as a hard link to the archived draft (default 20 MiB per file) with no data copy. moved receives the renamed path, possibly a replacement. Either can be the only remaining copy.",
+   "growth_per_day": "Normally 0 B retained. Interruptions or concurrent changes can retain the affected file bytes indefinitely.",
+   "cap": "No byte ceiling on later writes or replacements and no global checkout count cap.",
+   "cleanup": "Restore without overwriting or retain uncertain content. Remove the empty directory on exit. At the next quarantine of this checkout, _reclaim_recovery_holds requires a write lease and another link or a matching checksum and mode in a verified archive before unlinking. Otherwise retain for operator reconciliation.",
+   "readers": [
+    ".orchestrator/rewrite/worker_workspace.py"
+   ],
+   "bound_status": "unbounded",
+   "bound_proof": {
+    "file": ".orchestrator/rewrite/worker_workspace.py",
+    "contains": "def _reclaim_recovery_holds("
+   }
+  },
+  {
+   "name": ".orchestrator/worker-runtime/state.json#delivery_health",
+   "kind": "cache",
+   "owner": "Development tooling / supervisor",
+   "task": "ORCH-REVIEW-ECD7B53BB6AE, OPS-HEALTH-AFTER-PRUNE-R2-20261230",
+   "register_class": "RC3",
+   "writer": "apply_delivery_health_observations updates the existing runtime state by identity.",
+   "cadence": "Demand driven in the 30 s supervisor cycle. Evidence TTL 300 s, retry 60 s. Immediate queue refresh and revalidated post-prune refresh share refresh_max_per_cycle = 4 distinct endpoints.",
+   "count_at_hosted_scale": "One development-host subtree, sampled with 12 endpoints and 6 accounts. 0 hosted files or bytes.",
+   "size": "3803 B (#9370) and 6698 B (#9574) in UTF-8 JSON samples. Size varies with current evidence.",
+   "growth_per_day": "At 2880 nominal cycles, up to 11520 refresh probes/day. No appended history or new files.",
+   "cap": "Configured endpoint and account identities limit count. No separate byte ceiling.",
+   "cleanup": "Replace observations by identity. reconcile_delivery_health_topology removes unconfigured identities during maintenance. TTL controls freshness. Targets and snapshots expire with the cycle.",
+   "readers": [
+    ".orchestrator/supervisor.py"
+   ],
+   "bound_status": "unbounded",
+   "bound_proof": {
+    "file": ".orchestrator/supervisor.py",
+    "contains": "if len(targets) >= limit:"
+   }
+  },
+  {
+   "name": "<status_root>/.orchestrator/worker-runtime/auto-integrator-pr-cache.json",
+   "kind": "development_host_cache_file",
+   "owner": "development-tooling (scripts/git/auto_integrator.py PrObservationCache)",
+   "task": "GITHUB-API-QUOTA-BUDGET-20261227, AUTO-INTEGRATOR-WORKFLOW-LOOKUP-QUOTA-RESILIENCE-20261230",
+   "register_class": "RC4",
+   "writer": "PrObservationCache.save writes PR observations and a single workflow ID map shared by the canonical gate and branch-ci.yml.",
+   "cadence": "At most one save per 5-minute --execute cron run when dirty, expired or over budget, including idle pruning.",
+   "count_at_hosted_scale": "One development-host file, up to 64 PR entries and 32 workflow IDs. 0 hosted files or bytes.",
+   "size": "At most 131072 B (128 KiB) plus a temporary sibling during atomic replacement.",
+   "growth_per_day": "Up to 288 scheduled rewrites/day. 0 B/day steady-state growth after filling the cache.",
+   "cap": "PR_CACHE_MAX_ENTRIES = 64, PR_CACHE_MAX_WORKFLOW_IDS = 32, PR_CACHE_MAX_BYTES = 131072 for the combined file.",
+   "cleanup": "Waiting observations are reusable for 1800 s without extension by HTTP 304. Ignore invalid cache data. Prune PRs and workflow IDs older than 21600 s on save, then evict oldest entries to meet count and byte limits. Atomic 0600 replacement cleans its temporary sibling in finally.",
+   "readers": [
+    "scripts/git/auto_integrator.py"
+   ],
+   "bound_status": "bounded",
+   "bound_proof": {
+    "file": "scripts/git/auto_integrator.py",
+    "contains": "PR_CACHE_MAX_BYTES = 131072"
    }
   }
  ]

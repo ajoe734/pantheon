@@ -1,0 +1,194 @@
+{
+  "task_id": "SUP-WORKTREE-LEASE-CACHE-20261231",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "phase": "RC4 WP4.3",
+  "delivery_state": "in_review_candidate",
+  "base_sha": "383dc342a2ad7a8c5c97fb21ac96dae60b440e2b",
+  "prior_base_sha": "dd55414ccf9d05d96759ad11942f0981b4de2371",
+  "original_runtime_state_blob_sha": "ec05bdb4333be58dc9456345fafe0615f85b948c",
+  "blob_shas": {
+    ".orchestrator/runtime_state.py": "f937108700fe393a4cf8b8b48ac14d8629927788",
+    ".orchestrator/test_runtime_state.py": "8e11773ab7b0d108be73d00b805a6770ce9d9073"
+  },
+  "lineage": {
+    "related_work_packages": [
+      "RC4 WP4.3 native worktree lease and restart contract",
+      "OPS-WORKER-MOUNTS-001 (PR #5669)",
+      "SUP-PROMOTION-CLEANUP-R2-20261230 (PR #9573)",
+      "SUP-PROMOTION-RECOVERY-COMMIT-20261231 (PR #9594, commit 9f54d15b)"
+    ],
+    "residual_source_id": "RESIDUAL-RUNTIME-STATE-NON-DICT-WORKTREES",
+    "isolated_baseline_ref": "supervisor-9594-worktree-cache-20261231.json",
+    "isolated_baseline_sha256": "285405ea95c07f9b18d69dfcdc8fc5881a3864a957676e117f8c1ee282dbdb40",
+    "live_state_observation": "Live containers read back healthy; no live lease loss observed; live state untouched."
+  },
+  "scope_boundaries": {
+    "declared_artifacts_only": true,
+    "problem_register_unchanged": true,
+    "problem_register_holder": "#9453",
+    "storage_manifest_unchanged": true,
+    "manifest_sync_required": false,
+    "live_runtime_modified": false,
+    "new_writers_or_dependencies": false,
+    "direct_replacement_contract_unchanged": true
+  },
+  "runtime_budget": {
+    "manifest_sync_required": false,
+    "new_persistent_writers": 0,
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_services": 0,
+    "new_schedules": 0,
+    "new_storage_files": 0,
+    "new_long_scans": 0,
+    "notes": "Validation runs strictly in memory inside existing runtime_state.normalize_v2_runtime_cache; no new files, writers, jobs, or dependencies."
+  },
+  "changes": [
+    "Rejected non-dict top-level worker_worktrees with RuntimeStateSchemaError('runtime cache worker_worktrees must be an object') in runtime_state.normalize_v2_runtime_cache.",
+    "Rejected explicitly provided non-dict worker_worktrees.leases with RuntimeStateSchemaError('runtime cache worker_worktrees.leases must be an object') in runtime_state.normalize_v2_runtime_cache.",
+    "Rejected non-dict entries inside worker_worktrees.leases with RuntimeStateSchemaError('runtime cache worker_worktrees lease <key> is not an object') in runtime_state.normalize_v2_runtime_cache.",
+    "Preserved raw=None first-start, omitted worker_worktrees/leases optional fields, sibling dict metadata, empty dicts, legacy minimal and modern V2 lease entries without adding new lease field requirements, and explicit direct-replacement rebuild via save_runtime_state.",
+    "Added isolated unit and persistence tests in WorkerWorktreesCacheValidationTests inside .orchestrator/test_runtime_state.py without modifying any existing tests."
+  ],
+  "pre_fix_reproduction": {
+    "blob_sha": "ec05bdb4333be58dc9456345fafe0615f85b948c",
+    "cases_tested": 18,
+    "non_dict_types": [
+      "null",
+      "list",
+      "str",
+      "int",
+      "bool_true",
+      "bool_false"
+    ],
+    "worker_worktrees_non_dict": {
+      "cases": 6,
+      "observed": "normalize_v2_runtime_cache/load_runtime_state/load_runtime_state_snapshot silently reset worker_worktrees to {'leases': {}}; runtime_state_update entered the body and overwrote state.json (all 6 before hashes collapsed to 0d694afd6c76)."
+    },
+    "leases_non_dict": {
+      "cases": 6,
+      "observed": "normalize_v2_runtime_cache/load_runtime_state/load_runtime_state_snapshot/runtime_state_update passed malformed leases straight through without RuntimeStateSchemaError; runtime_state_update entered the body and rewrote state.json."
+    },
+    "lease_entry_non_dict": {
+      "cases": 6,
+      "observed": "normalize_v2_runtime_cache/load_runtime_state/load_runtime_state_snapshot/runtime_state_update passed malformed TASK-1 lease entry straight through without RuntimeStateSchemaError; runtime_state_update entered the body and rewrote state.json."
+    }
+  },
+  "post_fix_verification": {
+    "comparison_matrix": [
+      {
+        "scenario": "Non-dict worker_worktrees (null/list/str/int/bool_true/bool_false)",
+        "before": "Silently reset to {'leases': {}}; update entered body and overwrote state.json",
+        "after": "Raises RuntimeStateSchemaError in normalize/load/snapshot/update/save; update body not entered; state.json bytes unchanged"
+      },
+      {
+        "scenario": "Non-dict worker_worktrees.leases (null/list/str/int/bool_true/bool_false)",
+        "before": "Silently passed through; update entered body and rewrote state.json",
+        "after": "Raises RuntimeStateSchemaError in normalize/load/snapshot/update/save; update body not entered; state.json bytes unchanged"
+      },
+      {
+        "scenario": "Non-dict worker_worktrees.leases['TASK-1'] (null/list/str/int/bool_true/bool_false)",
+        "before": "Silently passed through; update entered body and rewrote state.json",
+        "after": "Raises RuntimeStateSchemaError in normalize/load/snapshot/update/save; update body not entered; state.json bytes unchanged"
+      },
+      {
+        "scenario": "First start, omitted optional fields, sibling metadata without leases, empty dicts",
+        "before": "Allowed",
+        "after": "Allowed and preserved across snapshot/load/update"
+      },
+      {
+        "scenario": "Legacy minimal V2 leases ({}, {'task_id': ...}, minimal fields) and modern full V2 lease with active worker",
+        "before": "Preserved",
+        "after": "Exact identity and contents preserved across snapshot/load/update/save"
+      },
+      {
+        "scenario": "Direct replacement via save_runtime_state(config, default_state()) on malformed state.json",
+        "before": "Allowed",
+        "after": "Ordinary restart fails closed preserving bytes; explicit direct replacement rebuilds cleanly"
+      }
+    ],
+    "commands": [
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -v .orchestrator/test_runtime_state.py",
+        "exit_code": 0,
+        "summary": "49 passed, 60 subtests passed in 3.66s"
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py -k \"malformed_runtime or worktree_lease\"",
+        "exit_code": 0,
+        "summary": "4 passed, 599 deselected, 25 subtests passed in 3.16s"
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"leases_is_list or unreadable_or_foreign_identity or test_unproven_owner_absent_or_malformed_leases_never_repairs_split\"",
+        "exit_code": 0,
+        "summary": "2 passed, 264 deselected, 10 subtests passed in 9.41s"
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py -k \"runtime_state or worktree_lease\"",
+        "exit_code": 0,
+        "summary": "2 passed, 522 deselected in 3.28s"
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_trade_journey_parked_expired.py",
+        "exit_code": 0,
+        "summary": "14 passed, 3 warnings in 10.97s (read-only confirmation after syncing PR #9604 from origin/dev)"
+      },
+      {
+        "command": "python3 -m py_compile .orchestrator/runtime_state.py .orchestrator/test_runtime_state.py",
+        "exit_code": 0,
+        "summary": "ok"
+      },
+      {
+        "command": "git diff --check origin/dev...HEAD",
+        "exit_code": 0,
+        "summary": "ok"
+      }
+    ]
+  },
+  "limitations_and_residuals": [
+    {
+      "id": "RESIDUAL-LIVE-ACTIVATION-PENDING",
+      "disposition": "coordinator_promotion_required",
+      "detail": "Source merge alone does not activate the live supervisor runtime; requires merge via canonical integrator followed by coordinator-owned native runtime promotion."
+    },
+    {
+      "id": "LIMITATION-CONTAINER-ONLY-VALIDATION",
+      "disposition": "intentional_scope_boundary",
+      "detail": "normalize_v2_runtime_cache validates only container types (worker_worktrees, worker_worktrees.leases, and each lease entry) without enforcing lease sub-fields, preserving legacy V2 compatibility and leaving semantic lease checks in worker_workspace.py, supervisor.py, and ai_status.py."
+    },
+    {
+      "id": "LIMITATION-OTHER-CACHE-BUCKETS",
+      "disposition": "intentional_scope_boundary",
+      "detail": "Other optional cache buckets outside worker_worktrees, workers, queue.events, and promotion keep their existing normalization behavior per minimal local scope."
+    },
+    {
+      "id": "BOUNDARY-PROBLEM-REGISTER",
+      "disposition": "held_by_other_pr",
+      "detail": "docs/operations/problem-register.md (held by #9453) is intentionally untouched; RC4 WP4.3 and #9594 residual linkage are recorded in this evidence manifest."
+    }
+  ],
+  "dev_sync_resubmission": {
+    "pr_number": 9605,
+    "prior_approved_head_sha": "905558953443a70ade0d9f8aa66031a358fedf06",
+    "prior_approval_review_id": "PRR_kwDOR5tTNs8AAAABh7JJ0Q",
+    "ci_red_run_id": 52923542118,
+    "ci_red_job_id": 163849589931,
+    "ci_red_job_name": "Test sweep (shard 0)",
+    "ci_red_aggregator_job_id": 163855682681,
+    "ci_red_failure": "services/control-plane/bff/tests/test_trade_journey_parked_expired.py:104 (test_park_then_runtime_release_preserves_park_in_same_journey - assert [1, 1, 2] == [1, 2, 3]); pre-existing upstream failure on old base dd55414ccf",
+    "upstream_fix_pr": 9604,
+    "upstream_fix_merge_commit": "383dc342a2ad7a8c5c97fb21ac96dae60b440e2b",
+    "upstream_fix_merged_at": "2026-12-31T07:50:30Z",
+    "dev_merge_commit": "5fb0e39f1c02181b2eba6941a34e9755a7aed3c6",
+    "task_file_overlap_with_dev": false,
+    "unchanged_code_and_test_blob_shas": {
+      ".orchestrator/runtime_state.py": "f937108700fe393a4cf8b8b48ac14d8629927788",
+      ".orchestrator/test_runtime_state.py": "8e11773ab7b0d108be73d00b805a6770ce9d9073"
+    }
+  },
+  "independent_review": {
+    "status": "pending_claude_review",
+    "reviewer": "Claude"
+  }
+}
