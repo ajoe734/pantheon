@@ -5,13 +5,13 @@
   "phase": "RC4 WP4.3",
   "delivery_state": "in_review_candidate",
   "base_sha": "dd55414ccf9d05d96759ad11942f0981b4de2371",
-  "code_commit_sha": "70b03215f755ee1144ed77b159aaf9bb9322a56c",
+  "code_commit_sha": "b5cdd8f6b30423e05efc1c9fb3e058494b7c83d2",
   "round_3_fix_commit_sha": "04c522400e54394a4ce25bce2356bfada515aad0",
   "round_4_fix_commit_sha": "4b50d3cbe2eee43a53cf818fe5334edd15a97595",
-  "previous_reviewed_head_sha": "284d79bc8ac4ab2807fdc0af23344cee2ea84bf1",
+  "previous_reviewed_head_sha": "9f54d15b001c76ac2e9c7476c108016c20045416",
   "blob_shas": {
-    ".orchestrator/supervisor.py": "5df329143fe0a6009b84c25514fb62fe12862608",
-    ".orchestrator/test_supervisor_recovery_process_e2e.py": "c9a2acf54522d1124f1c24b9f6b8a4ba4d48cd53"
+    ".orchestrator/supervisor.py": "c1f3fbc7e7e4060eb29e64a5dbd94bc73bfe1430",
+    ".orchestrator/test_supervisor_recovery_process_e2e.py": "e2c5a3a48465d5d0118c88ac8912874622ebe1e7"
   },
   "related_work_packages": [
     "RC4 WP4.3 promotion drain / worker recovery",
@@ -69,7 +69,8 @@
     "Added _sync_started_todo_worker_status / _sync_started_todo_workers_status (lease-, PID-generation-, assignment-, and receipt-verified) invoked from reconcile_pending_worker_recoveries and process_queue so post-CAS todo materialization failures idempotently backfill in_progress without redispatch or duplicate worker_started events.",
     "Added DirectLaunchRuntimeConflict(StaleDispatchBeforeLaunch), _pending_runtime_phase_launch_reservation, _direct_launch_runtime_conflict_reason, and _merge_direct_launch_into_committed_state; wired latest committed-state load/check/merge into start_worker_for_request and reservation/pre-workspace conflict guards (preserving historical materialized handoffs and direct first-launch) into process_queue.",
     "Added pending-launch reservation identity helpers (_extract_pending_launch_reservation_identity, _pending_launch_reservation_matches_recovery_receipt, _pending_launch_reservation_matches_task, _recover_pending_runtime_phase_launch_reservations), ran pre-plan launch reservation recovery in run_once before poll_workers_before_plan_reserved, and guarded reconcile_pending_worker_recoveries, reconcile_unavailable_assignments, reconcile_unavailable_approved_closeouts, and reconcile_failure_loops against reassigning/rearming tasks with matching pending launch intents/receipts.",
-    "Added direct-launch workspace lease validation and selective merge helpers (_UNSET_WORKSPACE_LEASE, _direct_launch_runtime_leases, _workspace_paths_overlap, _direct_launch_workspace_lease_check_and_extract), wired pre_workspace and pre-spawn checks into process_queue and start_worker_for_request (including prior_workspace_lease snapshotting and caller rollback on DirectLaunchRuntimeConflict), and merged only the exact prepared workspace lease into committed runtime state in _merge_direct_launch_into_committed_state."
+    "Added direct-launch workspace lease validation and selective merge helpers (_UNSET_WORKSPACE_LEASE, _direct_launch_runtime_leases, _workspace_paths_overlap, _direct_launch_workspace_lease_check_and_extract), wired pre_workspace and pre-spawn checks into process_queue and start_worker_for_request (including prior_workspace_lease snapshotting and caller rollback on DirectLaunchRuntimeConflict), and merged only the exact prepared workspace lease into committed runtime state in _merge_direct_launch_into_committed_state.",
+    "Preserved exact prepared workspace lease and prior-lease precondition inside reserved-phase launch_intent and launch_receipt (_build_reservation_workspace_lease_record, _persist_runtime_phase_launch_intent, _persist_runtime_phase_launch_receipt), extracted shared cross-key/path/branch conflict helpers (_normalize_workspace_branch, _workspace_lease_other_key_conflict with shared-root parent safeguard), added strict status_root and branch checks plus untouched-prior-lease handling in _direct_launch_workspace_lease_check_and_extract, snapshotted prior_ws_lease unconditionally in process_queue, validated identity, exact workspace_task_id/prior_lease presence, prior-lease CAS, and conflicts under lock in _recover_runtime_phase_reservation (_validate_reservation_workspace_lease_for_adoption), and selectively merged only the adopted lease while preserving unrelated writers and never fabricating legacy leases."
   ],
   "rework_after_reopen": {
     "reopened_pr": 9594,
@@ -119,6 +120,15 @@
       "test_direct_reentry_with_stale_snapshot_cannot_override_committed_recovery_run (extended direct_first_launch_preserves_unrelated_committed_runtime_state with unrelated TASK-OTHER lease and disk re-read equality assertions for TASK-1)",
       "test_direct_launch_workspace_lease_conflicts_rejected_before_spawn",
       "test_restart_and_promotion_adopt_pending_launch_before_unavailable_reassignment"
+    ],
+    "round_7_reopened_head_sha": "9f54d15b001c76ac2e9c7476c108016c20045416",
+    "round_7_p1_fixes": {
+      "p1_reserved_phase_workspace_lease_preservation_validation_and_merge": "Saved validated exact prepared workspace lease, prior_lease_present, and prior_lease in reserved-phase launch_intent and launch_receipt (verifying scratch consistency before receipt persistence, unconditional prior_ws_lease snapshot in process_queue, and defensive fallback when launch_intent is absent). Shared _normalize_workspace_branch and _workspace_lease_other_key_conflict (including shared-root parent overlap safeguard) across direct and adoption checks, hardened _validate_reservation_workspace_lease_for_adoption (requiring ws_task_id == task_id, prior_lease key presence, exact intent/receipt match, metadata consistency, prior-lease CAS, and cross-key/path/branch conflict rejection under lock before any write), selectively merged only the adopted lease into committed worker_worktrees.leases while preserving unrelated writers, and never fabricated a lease for legacy reservations without workspace_lease."
+    },
+    "added_tests_round_7": [
+      "test_restart_and_promotion_adopt_pending_launch_before_unavailable_reassignment (extended restart and promotion subtests to assert both TASK-1 and TASK-2 workspace leases exist on disk with matching task_id and path)",
+      "test_reserved_phase_launch_adoption_preserves_and_merges_workspace_leases",
+      "test_reserved_phase_launch_adoption_rejects_workspace_lease_conflicts"
     ]
   },
   "verification": {
@@ -129,33 +139,34 @@
       "round_3_p1_reproduction": "11 failed, 4 passed, 11 deselected, 3 subtests passed in 8.56s.",
       "round_4_p1_reproduction": "P1 #1 boot_started_valid_lease_and_live_marker & boot_expired_lease_with_live_marker failed (AssertionError: True is not false on outcome.launched); P1 #2 legacy_durable_launch_receipt_review locked=False/True failed (AssertionError: False is not true on adopted); P1 #3 mark_materialized_raises_once & batch_sync_fails_round1_then_recovers_round2 failed (AssertionError: 'todo' != 'in_progress'). Control/negative subtests passed pre-fix.",
       "round_5_p1_reproduction": "All 4 subtests failed pre-fix with BEFORE_PIDS=/AFTER_PIDS= empty: unadopted_launch_receipt_blocks_direct_reentry_and_adopts (AssertionError: True is not false), unadopted_launch_intent_only_blocks_direct_reentry (AssertionError: True is not false), stale_snapshot_direct_process_queue_and_start_worker (AssertionError: True is not false), direct_first_launch_preserves_unrelated_committed_runtime_state (AssertionError: unrelated-run-1 clobbered).",
-      "round_6_p1_p2_reproduction": "6 failed, 3 passed, 19 deselected, 3 subtests passed in 13.11s (BEFORE_PIDS= AFTER_PIDS=): concurrent_task_lease_mutation_rejected_before_spawn (AssertionError: True is not false), isolated_worktree_path_or_branch_collision_rejected_before_spawn (FileNotFoundError reaching adapter.deliver instead of raising DirectLaunchRuntimeConflict), malformed_committed_worker_worktrees_rejected_before_spawn (AssertionError: DirectLaunchRuntimeConflict not raised), direct_first_launch_preserves_unrelated_committed_runtime_state (AssertionError: 'TASK-1' not found in final_leases), restart_with_launch_receipt_and_unavailable_codex (AssertionError: 1 != 2), pending_launch_intent_only_within_grace_protected_from_rearm_and_unavailable_reassignment (AssertionError: 'Codex3' != 'Codex')."
+      "round_6_p1_p2_reproduction": "6 failed, 3 passed, 19 deselected, 3 subtests passed in 13.11s (BEFORE_PIDS= AFTER_PIDS=): concurrent_task_lease_mutation_rejected_before_spawn (AssertionError: True is not false), isolated_worktree_path_or_branch_collision_rejected_before_spawn (FileNotFoundError reaching adapter.deliver instead of raising DirectLaunchRuntimeConflict), malformed_committed_worker_worktrees_rejected_before_spawn (AssertionError: DirectLaunchRuntimeConflict not raised), direct_first_launch_preserves_unrelated_committed_runtime_state (AssertionError: 'TASK-1' not found in final_leases), restart_with_launch_receipt_and_unavailable_codex (AssertionError: 1 != 2), pending_launch_intent_only_within_grace_protected_from_rearm_and_unavailable_reassignment (AssertionError: 'Codex3' != 'Codex').",
+      "round_7_p1_reproduction": "16 failed, 2 passed, 22 deselected, 3 subtests passed in 11.90s (BEFORE_PIDS= AFTER_PIDS=, PYTEST_RC=1): all 4 crash-after-receipt modes (AssertionError: None != workspace_lease record), both intent_only locked=False/True subtests (AssertionError: 'workspace_lease' not found in launch_intent), prior_lease_present_update_preserves_unrelated_writer (KeyError: 'workspace_lease'), all 6 same-key/path/branch conflict subtests + intent_only conflict + prior_lease_deleted_after_crash (AssertionError: True is not false on _recover_runtime_phase_reservation), and contradictory_workspace_lease_and_corrupted_committed_worktrees (KeyError: 'workspace_lease'). Control and legacy non-fabrication subtests passed."
     },
     "post_fix_commands": [
       {
         "command": "./.venv-pantheon/bin/python3 -m pytest -v .orchestrator/test_supervisor_recovery_process_e2e.py (with pgrep BEFORE/AFTER)",
         "exit_code": 0,
-        "summary": "22 passed, 56 subtests passed in 80.38s (0:01:20); BEFORE_PIDS= AFTER_PIDS="
+        "summary": "24 passed, 75 subtests passed in 95.56s (0:01:35); BEFORE_PIDS= AFTER_PIDS=; E2E_RC=0"
       },
       {
-        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py -k \"SupervisorRecoveryDispatchCostTests or DurableWorkerRecoveryTests or RuntimeAdmissionReentryTests or test_lost_reserved_phase or test_spawn_boundary or test_promotion_launch_guard or test_boot_reconciliation\"",
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py -k \"SupervisorRecoveryDispatchCostTests or DurableWorkerRecoveryTests or RuntimeAdmissionReentryTests or test_lost_reserved_phase or test_spawn_boundary or test_promotion_launch_guard or test_boot_reconciliation or test_reserved_phase_can_publish_launch_intent\"",
         "exit_code": 0,
-        "summary": "89 passed, 435 deselected, 41 subtests passed in 87.53s (0:01:27)"
+        "summary": "90 passed, 434 deselected, 41 subtests passed in 62.85s (0:01:02) pre-hardening; post-hardening sanity (-k \"test_reserved_phase_can_publish_launch_intent or RuntimeAdmissionReentryTests\"): 4 passed, 520 deselected in 3.07s"
       },
       {
         "command": "./.venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_recovery.py .orchestrator/test_recovery_contract_boundaries.py",
         "exit_code": 0,
-        "summary": "45 passed, 112 subtests passed in 25.06s"
+        "summary": "45 passed, 112 subtests passed in 14.34s"
       },
       {
         "command": "./.venv-pantheon/bin/python3 -m pytest -q scripts/test_promote_supervisor_runtime.py -k \"reservation or recovery or drain\"",
         "exit_code": 0,
-        "summary": "80 passed, 94 deselected in 22.98s"
+        "summary": "80 passed, 94 deselected in 9.63s"
       },
       {
         "command": "python3 -m py_compile .orchestrator/supervisor.py .orchestrator/test_supervisor_recovery_process_e2e.py",
         "exit_code": 0,
-        "summary": "PY_COMPILE_OK"
+        "summary": "SYNTAX_AND_HYGIENE_OK"
       },
       {
         "command": "python3 scripts/check_test_wall_clock.py check",
@@ -165,12 +176,12 @@
       {
         "command": "git diff --check",
         "exit_code": 0,
-        "summary": "HYGIENE_OK"
+        "summary": "SYNTAX_AND_HYGIENE_OK"
       },
       {
         "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
         "exit_code": 0,
-        "summary": "production +3053/-108 (net +2945), test +5029/-1 (net +5028), docs/evidence +205/-0 (net +205)"
+        "summary": "production +3503/-100 (net +3403), test +6150/-1 (net +6149), docs/evidence +205/-0 (net +205) prior to Round 7 evidence.json update"
       }
     ]
   },
@@ -201,5 +212,6 @@
     "reviewer": "Codex"
   },
   "round_5_fix_commit_sha": "baec0afc40f4e114fde428db4368fdbe0e765ed5",
-  "round_6_fix_commit_sha": "093aa20cc6a6bc62ff697fb38e64a7f565b4b707"
+  "round_6_fix_commit_sha": "093aa20cc6a6bc62ff697fb38e64a7f565b4b707",
+  "round_7_fix_commit_sha": "b5cdd8f6b30423e05efc1c9fb3e058494b7c83d2"
 }
