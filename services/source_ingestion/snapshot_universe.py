@@ -26,7 +26,7 @@ import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .active_universe import (
     GOVERNED_ACTIVE_TW_PAPER_PERSONAS,
@@ -36,6 +36,7 @@ from .active_universe import (
     _normalize_tw_underlying_code,
 )
 from .connectors.base import SourceRecord
+from .connectors.taiwan_official import governed_taiwan_calendar_evidence
 from .requirement_state import (
     DAILY_SNAPSHOT_DATASET,
     LatestMarketSnapshot,
@@ -71,13 +72,31 @@ def static_member_symbols() -> dict[str, str]:
     return symbols
 
 
-def weekdays_between(start: str, end: str) -> int:
-    """Weekdays in (start, end]; the trading-day measure (no exchange calendar is available)."""
+def _is_governed_trading_day(day: date) -> bool:
+    """Whether ``day`` is a Taiwan trading day under the local governed TWSE calendar."""
+    if day.weekday() >= 5:
+        return False
+    evidence = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=day.isoformat())
+    if not isinstance(evidence, Mapping):
+        return True
+    day_iso = day.isoformat()
+    holidays = evidence.get("holidays")
+    if isinstance(holidays, Mapping) and day_iso in holidays:
+        return False
+    trading_days = evidence.get("trading_days")
+    if isinstance(trading_days, Sequence) and not isinstance(trading_days, (str, bytes)):
+        if day_iso not in trading_days:
+            return False
+    return True
+
+
+def trading_days_between(start: str, end: str) -> int:
+    """Governed Taiwan trading days in ``(start, end]`` using the local TWSE calendar."""
     first, last = date.fromisoformat(start), date.fromisoformat(end)
     count, day = 0, first
     while day < last:
         day += timedelta(days=1)
-        if day.weekday() < 5:
+        if _is_governed_trading_day(day):
             count += 1
     return count
 
@@ -523,21 +542,27 @@ class SnapshotUniverse:
             effective_at = _utc_iso(self._clock())
             statics = static_member_symbols()
             transitions: list[UniverseTransition] = []
+            elapsed_by_date: dict[str, int] = {}
             for key, entry in list(self._members.items()):
                 if key in statics:
                     continue
-                if weekdays_between(entry["last_requested_date"], today) > self.window:
+                last_date = entry["last_requested_date"]
+                elapsed = elapsed_by_date.get(last_date)
+                if elapsed is None:
+                    elapsed = trading_days_between(last_date, today)
+                    elapsed_by_date[last_date] = elapsed
+                if elapsed > self.window:
                     del self._members[key]
                     transitions.append(UniverseTransition(
                         symbol=entry["symbol"], from_tier=UniverseTier.CANDIDATE, to_tier=UniverseTier.ARCHIVE,
                         reason=f"not_requested_{self.window}_trading_days", triggered_by=TRIGGERED_BY,
-                        effective_at=effective_at, metadata={"last_requested_date": entry["last_requested_date"]}))
+                        effective_at=effective_at, metadata={"last_requested_date": last_date}))
             live = self.store.live_symbols()
             drop = [sym for sym in live if member_key(sym) not in self._members and member_key(sym) not in statics]
             removed = self.store.withdraw_symbols(drop, observed_at=effective_at) if drop else []
-            seen = {t.symbol for t in transitions}
+            seen = {member_key(t.symbol) for t in transitions}
             for sym in removed:
-                if sym not in seen:
+                if member_key(sym) not in seen:
                     transitions.append(UniverseTransition(
                         symbol=sym, from_tier=UniverseTier.CANDIDATE, to_tier=UniverseTier.ARCHIVE,
                         reason="not_a_member_of_active_universe", triggered_by=TRIGGERED_BY, effective_at=effective_at))
