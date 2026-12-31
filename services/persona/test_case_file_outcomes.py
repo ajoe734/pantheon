@@ -24,7 +24,9 @@ from services.memory.test_usefulness import auth, memory  # noqa: F401
 from services.memory.usefulness import usefulness_score
 from services.persona.case_file_outcomes import CaseFileOutcomes, OutcomeTrackingController, STATE_KEY
 from services.persona.cron_ooda_closure import append_ooda_packet
-from services.persona.persona_cycle_controller import _action_case_file, lesson_endorsement_waiting
+from services.persona.persona_cycle_controller import (
+    CaseFileProposal, _action_case_file, _advisory_cuts, check_proposal_citations, lesson_endorsement_waiting,
+)
 
 DECIDED = "2026-11-13T15:00:00+00:00"
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
@@ -107,9 +109,38 @@ def reviewed(o):
     return next(iter(o.tracker.reconcile("persona-1", o.packets)["decisions"].values()))
 
 
+EXPERIENCE = "persona_memory:pmem-shown"
+
+
+def _cite_experience(o, *, initial=1, revision=None, ref=EXPERIENCE):
+    cycle = o.packets["decision-packet"]["persona_cycle"]
+    decision = cycle["decisions"][0]
+    observe = cycle["observe_bundle"]
+    experiences = [{"canonical_ref": EXPERIENCE, "source_refs": ["persona_memory:nested"]},
+                   {"canonical_ref": "persona_memory:pmem-cut"}]
+    observe.update(persona_id="persona-1", tenant_id="tenant-a", tool_experiences=experiences)
+    for prefix, keep in (("", initial), ("revision_", revision)):
+        if keep is None:
+            continue
+        cycle[prefix + "turn"] = {"persona_id": "persona-1", "status": "completed"}
+        if keep < len(experiences):
+            shown = {"tool_experiences": experiences[:keep]} if keep else {}
+            cycle[prefix + "advisory_cuts"] = _advisory_cuts(observe, shown)
+    decision["cited_case_file_item_ids"].append(ref)
+    proposal = CaseFileProposal(kind=decision["kind"], reason="Remove loser", evidence_refs=[],
+                                case_file_item_ids=decision["cited_case_file_item_ids"])
+    cycle["output"] = {"proposals": [proposal.model_dump(mode="json")]}
+    return cycle
+
+
+@pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("returns,expected", [(-.01, "helped"), (.01, "hurt"), (0., "no_effect")])
-def test_real_pool_removal_routes_mark_cited_lesson_and_change_ranking(outcome, returns, expected):
+def test_real_pool_removal_routes_mark_cited_lesson_and_change_ranking(outcome, returns, expected, mixed):
     o = outcome
+    if mixed:
+        cycle = _cite_experience(o)
+        proposal = CaseFileProposal.model_validate(cycle["output"]["proposals"][0])
+        check_proposal_citations(proposal, next(iter(cycle["case_files"].values())), {EXPERIENCE})
     assert reviewed(o)["status"] == "pending"
     assert not o.sent
     before_score = usefulness_score(o.per.require(o.learned.memory_id))
@@ -128,6 +159,10 @@ def test_real_pool_removal_routes_mark_cited_lesson_and_change_ranking(outcome, 
     assert (usefulness_score(entry) < before_score) == (expected == "hurt")
     assert reviewed(o)["outcome"] == expected
     assert len(o.sent) == 1
+    mark, = o.sent[0]["marks"]
+    assert mark["entry_id"] == o.learned.memory_id
+    assert mark["mark"]["cited_item_ids"] == row["cited_item_ids"][:1]
+    assert entry.usefulness_marks == {row["decision_id"]: mark["mark"]}
     # Process replacement recovers the same stable decision and delivered receipt.
     o.tracker = CaseFileOutcomes(o.owner, o.pool, now=lambda: NOW, sender=o.tracker.sender)
     assert reviewed(o)["outcome"] == expected and len(o.sent) == 1
@@ -161,8 +196,11 @@ def test_unresolved_outcomes_never_claim_improvement(outcome, missing):
     assert usefulness_score(o.per.require(o.learned.memory_id)) == 0
 
 
-def test_delivery_retry_repairs_lost_receipt_without_double_counting(outcome):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_delivery_retry_repairs_lost_receipt_without_double_counting(outcome, mixed):
     o = outcome
+    if mixed:
+        _cite_experience(o)
     window(o)
     sender = o.tracker.sender
     def lost_receipt(payload):
@@ -330,6 +368,146 @@ def _controller(o):
 
 def _state(o):
     return o.owner.get("persona-1").metadata[STATE_KEY]
+
+
+@pytest.mark.parametrize("initial,revision", [(1, 0), (0, 1), (0, 2), (2, None)])
+def test_controller_keeps_longer_completed_prefix_without_marking_experience(outcome, initial, revision):
+    o = outcome
+    _cite_candidates(o, mixed=True)
+    cycle = _cite_experience(o, initial=initial, revision=revision)
+    cited = cycle["decisions"][0]["cited_case_file_item_ids"]
+    window(o)
+    controller = _controller(o)
+    for _ in range(2):
+        assert controller.reconcile_once()["failures"] == []
+    row, = _state(o)["decisions"].values()
+    assert row["outcome"] == "helped" and row["cited_item_ids"] == cited
+    payload, = o.sent
+    mark, = payload["marks"]
+    assert mark["entry_id"] == o.learned.memory_id and mark["mark"]["cited_item_ids"] == cited[:1]
+
+
+@pytest.mark.parametrize("candidate", [False, True])
+def test_experience_without_lesson_never_creates_an_intent(outcome, candidate):
+    o = outcome
+    if candidate:
+        _cite_candidates(o)
+    else:
+        o.packets["decision-packet"]["persona_cycle"]["decisions"][0]["cited_case_file_item_ids"] = []
+    _cite_experience(o)
+    window(o)
+    row = reviewed(o)
+    assert row["outcome"] == "helped" and not row["lessons"]
+    assert not _state(o)["outbox"] and not o.sent
+
+
+@pytest.mark.parametrize("fault", [
+    "cut", "both_cut", "phantom_revision", "failed_revision", "bad_count", "elided", "missing", "typo",
+    "nested", "tool_result", "persona", "tenant", "turn", "digest", "case_body", "proposal", "index", "kind",
+    "item_owner", "proposal_owner", "case_scope", "unknown_alongside_shown",
+])
+def test_experience_requires_same_visible_proposal_and_case(outcome, fault):
+    o = outcome
+    ref = {"typo": EXPERIENCE + "7", "nested": "persona_memory:nested",
+           "tool_result": "persona_memory:other"}.get(fault, EXPERIENCE)
+    cycle = _cite_experience(o, initial=0 if fault in {"cut", "both_cut", "phantom_revision", "failed_revision"} else 1,
+                             revision={"both_cut": 0, "failed_revision": 2}.get(fault), ref=ref)
+    observe = cycle["observe_bundle"]
+    proposal = cycle["output"]["proposals"][0]
+    if fault == "phantom_revision":
+        cycle["revision_advisory_cuts"] = {"tool_experiences": {"removed": 0}}
+    elif fault == "failed_revision":
+        cycle["revision_turn"]["status"] = "error"
+    elif fault == "bad_count":
+        cycle["advisory_cuts"]["tool_experiences"]["removed"] = "0"
+    elif fault == "elided":
+        observe["tool_experiences"] *= 33
+    elif fault == "missing":
+        del observe["tool_experiences"]
+    elif fault == "tool_result":
+        cycle["tool_use"] = {"returned_ids": [ref]}
+    elif fault in {"persona", "tenant"}:
+        observe[fault + "_id"] = "other"
+    elif fault == "turn":
+        del cycle["turn"]
+    elif fault == "digest":
+        cycle["decisions"][0]["case_file_digest"] = "wrong"
+    elif fault == "case_body":
+        next(iter(cycle["case_files"].values()))["lesson_query"] = "changed"
+    elif fault == "proposal":
+        del cycle["output"]
+    elif fault == "index":
+        cycle["output"]["proposals"].insert(0, dict(proposal, case_file_item_ids=[]))
+    elif fault == "kind":
+        proposal["kind"] = "no_action"
+    elif fault == "item_owner":
+        observe["tool_experiences"][0]["persona_id"] = "other"
+    elif fault == "proposal_owner":
+        proposal["tenant_id"] = "other"
+    elif fault == "case_scope":
+        cycle["decisions"][0]["case_file_scope"] = "cycle"
+    elif fault == "unknown_alongside_shown":
+        proposal["case_file_item_ids"].append("persona_memory:unknown")
+        cycle["decisions"][0]["cited_case_file_item_ids"].append("persona_memory:unknown")
+    window(o)
+    row = reviewed(o)
+    assert row["outcome"] == "confounded" and row["reason"] == "case_file_binding_invalid"
+    assert usefulness_score(o.per.require(o.learned.memory_id)) == 0
+
+
+@pytest.mark.parametrize("change", [
+    "none", "missing", "packet_id", "time", "harness", "receipt", "pool", "case", "citations", "visibility",
+    "other_check", "observed",
+])
+def test_recheck_only_identical_pending_mixed_decision(outcome, monkeypatch, change):
+    o = outcome
+    packet = o.packets["decision-packet"]
+    cycle = _cite_experience(o)
+    if change == "observed":
+        window(o)
+    if change == "other_check":
+        cycle["decisions"][0]["status"] = "requires_owner_gate"
+    # Capture with the previous case-only allowlist, including real CAS and delivery.
+    with monkeypatch.context() as old:
+        old.setattr("services.persona.case_file_outcomes._shown_tool_experience_refs", lambda *a: set())
+        original = reviewed(o)
+    assert "case_file_binding_invalid" in original["checks"]
+    frozen = _state(o)
+    o.tracker = CaseFileOutcomes(o.owner, o.pool, now=lambda: NOW, sender=o.tracker.sender)
+    if change == "observed":
+        assert reviewed(o) == original and _state(o) == frozen and len(o.sent) == 1
+        return
+    if change == "missing":
+        del o.packets["decision-packet"]
+    elif change == "packet_id":
+        packet["packet_id"] = "replacement"
+    elif change == "time":
+        packet["created_at"] = "2026-11-13T15:01:00+00:00"
+    elif change == "harness":
+        cycle["harness_version"] = 2
+    elif change == "receipt":
+        cycle["risk_result"]["receipt_ref"] = ""
+    elif change == "pool":
+        cycle["observe_bundle"]["pool"]["pool_version"] = 2
+    elif change == "case":
+        del cycle["case_files"]
+    elif change == "citations":
+        cycle["decisions"][0]["cited_case_file_item_ids"].reverse()
+        cycle["output"]["proposals"][0]["case_file_item_ids"].reverse()
+    elif change == "visibility":
+        cycle["advisory_cuts"]["tool_experiences"]["removed"] = 2
+    expected = copy.deepcopy(original)
+    if change in {"none", "other_check"}:
+        expected["checks"].remove("case_file_binding_invalid")
+    assert reviewed(o) == expected and not o.sent
+    window(o, count=9)
+    assert reviewed(o) == expected and not o.sent
+    window(o)
+    row = reviewed(o)
+    assert row["outcome"] == ("helped" if change == "none" else "confounded")
+    if change == "other_check":
+        assert row["reason"] == "applied_pool_decision_unavailable"
+    assert reviewed(o) == row and len(o.sent) == 1
 
 
 def test_mixed_citations_only_mark_the_lesson_once(outcome):

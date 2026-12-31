@@ -274,7 +274,7 @@ def test_total_adds_counted_rows_of_unbounded_sources_and_merge_is_newest_first(
     owner = _BoundedOwner(runs)
     owners("PANTHEON_SOURCE_INGEST_API_URL", _INGEST_PATH, owner.respond)
     policy_rows = [
-        {"job_id": f"pol-{i:03d}", "status": "queued", "created_at": _ts(2 * i + 1)}  # odd minutes
+        {"job_id": f"pol-{i:03d}", "tenant_id": "tenant-dev", "status": "queued", "created_at": _ts(2 * i + 1)}  # odd minutes
         for i in range(30)
     ]
     owners("PANTHEON_POLICY_LEARNING_API_URL", _POLICY_PATH, {"items": policy_rows})
@@ -359,9 +359,11 @@ def test_deadline_default_and_env() -> None:
 # --------------------------------------------------------------------------
 
 def _bounded_spec(name: str, prefix: str, env: str) -> JobSourceSpec:
+    from services.control_plane.bff.ports.job_read import TENANT_SCOPE_SHARED_MARKET_DATA
+
     return JobSourceSpec(prefix=prefix, name=name, base_url_envs=(env,), list_path=_INGEST_PATH,
                          get_path_template=_INGEST_PATH + "/{native_id}", native_id_field="ingest_run_id",
-                         bounded_list=True)
+                         bounded_list=True, tenant_scope=TENANT_SCOPE_SHARED_MARKET_DATA)
 
 
 def _http_get_for(owners_by_base: Dict[str, _BoundedOwner], calls: List[str]) -> Callable[[str], Tuple[bool, Any]]:
@@ -456,7 +458,7 @@ def test_training_session_source_is_bounded_with_200_cap(monkeypatch: pytest.Mon
     spec = next(s for s in _JOB_SOURCES if s.name == "training_session")
     assert spec.bounded_list and spec.owner_max_page_size == 200
     monkeypatch.setenv("PANTHEON_TRAINING_SESSION_API_URL", "http://owner-t")
-    rows = [{"job_id": f"pj-{i:04d}", "status": "queued", "requested_at": _ts(i)} for i in range(450)]
+    rows = [{"job_id": f"pj-{i:04d}", "tenant_id": "tenant-dev", "status": "queued", "requested_at": _ts(i)} for i in range(450)]
     seen: List[str] = []
 
     def http_get(url: str) -> Tuple[bool, Any]:
@@ -472,11 +474,11 @@ def test_training_session_source_is_bounded_with_200_cap(monkeypatch: pytest.Mon
 
     port = JobReadPort(http_get=http_get, sources=tuple(s for s in _JOB_SOURCES if s.name == "training_session"))
     diagnostics: Dict[str, Any] = {}
-    jobs = port.list_jobs_bff(diagnostics=diagnostics, limit=30)
+    jobs = port.list_jobs_bff(diagnostics=diagnostics, limit=30, caller_tenant="tenant-dev")
     assert len(seen) == 1 and "page_size=30" in seen[0]
     assert [j["id"] for j in jobs][0] == "job-trainer-pj-0000"
     assert diagnostics["total"] == 450
-    full = port.list_jobs_bff(diagnostics=diagnostics)
+    full = port.list_jobs_bff(diagnostics=diagnostics, caller_tenant="tenant-dev")
     assert len(full) == 450 and diagnostics["total"] == 450
 
 
@@ -484,11 +486,11 @@ def test_training_preview_rows_with_only_requested_at_sort_newest_first(monkeypa
     from services.control_plane.bff.ports.job_read import _JOB_SOURCES
 
     monkeypatch.setenv("PANTHEON_TRAINING_SESSION_API_URL", "http://owner-t")
-    rows = [{"job_id": "pj-b", "status": "queued", "requested_at": "2026-12-02T00:00:00Z"},
-            {"job_id": "pj-a", "status": "queued", "requested_at": "2026-12-01T00:00:00Z"}]
+    rows = [{"job_id": "pj-b", "tenant_id": "tenant-dev", "status": "queued", "requested_at": "2026-12-02T00:00:00Z"},
+            {"job_id": "pj-a", "tenant_id": "tenant-dev", "status": "queued", "requested_at": "2026-12-01T00:00:00Z"}]
     port = JobReadPort(http_get=lambda url: (True, {"jobs": rows, "page_info": {"total": 2, "next_page_token": None}}),
                        sources=tuple(s for s in _JOB_SOURCES if s.name == "training_session"))
-    assert [j["id"] for j in port.list_jobs_bff(limit=10)] == ["job-trainer-pj-b", "job-trainer-pj-a"]
+    assert [j["id"] for j in port.list_jobs_bff(limit=10, caller_tenant="tenant-dev")] == ["job-trainer-pj-b", "job-trainer-pj-a"]
 
 
 def test_gateway_service_call_sends_the_tenant_header_the_gateway_reads(monkeypatch: pytest.MonkeyPatch) -> None:

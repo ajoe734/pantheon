@@ -52,6 +52,7 @@ services:
       - dev-paper-training-session-tokens:/issued/training-session-svc
       - dev-paper-training-worker-tokens:/issued/training-session-preview-worker
       - dev-paper-research-tokens:/issued/research-orchestrator-svc
+      - dev-paper-policy-learning-tokens:/issued/policy-learning-svc
       - dev-paper-learning-feedback-bridge-tokens:/issued/learning-feedback-bridge
       - dev-paper-consultation-tokens:/issued/consultation-svc
       - dev-paper-agora-projector-tokens:/issued/source-ingest-agora-projector
@@ -952,6 +953,8 @@ services:
       # PANTHEON_PERSISTENCE_POSTURE is staging or prod; a real deployment
       # supplies its own POLICY_LEARNING_SERVICE_TOKEN.
       POLICY_LEARNING_SERVICE_TOKEN: ${POLICY_LEARNING_SERVICE_TOKEN:-pantheon-local-policy-learning-service}
+      POLICY_LEARNING_RESEARCH_SERVICE_TOKEN: ${POLICY_LEARNING_RESEARCH_SERVICE_TOKEN:-}
+      POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE: ${POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE:-/run/pantheon-principals/POLICY_LEARNING_RESEARCH_SERVICE_TOKEN}
       POLICY_LEARNING_SERVICE_TENANTS: ${POLICY_LEARNING_SERVICE_TENANTS:-${POLICY_LEARNING_AGORA_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-pantheon-local}}}
       POLICY_LEARNING_AGORA_TENANT_ID: ${POLICY_LEARNING_AGORA_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-pantheon-local}}
       POLICY_LEARNING_AGORA_USER_ID: ${POLICY_LEARNING_AGORA_USER_ID:-}
@@ -963,6 +966,7 @@ services:
       AGORA_DATASET_STORE_SCHEMA: ${AGORA_DATASET_STORE_SCHEMA:-agora}
     volumes:
       - policy-learning-data:/data/policy-learning
+      - dev-paper-policy-learning-tokens:/run/pantheon-principals:ro
     ports:
       - "${POLICY_LEARNING_PORT:-18100}:8100"
     depends_on:
@@ -1012,6 +1016,8 @@ services:
       # authorizes, so they are interpolated from the same variables.
       PANTHEON_PERSISTENCE_POSTURE: ${PANTHEON_PERSISTENCE_POSTURE:-dev}
       POLICY_LEARNING_SERVICE_TOKEN: ${POLICY_LEARNING_SERVICE_TOKEN:-pantheon-local-policy-learning-service}
+      POLICY_LEARNING_RESEARCH_SERVICE_TOKEN: ${POLICY_LEARNING_RESEARCH_SERVICE_TOKEN:-}
+      POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE: ${POLICY_LEARNING_RESEARCH_SERVICE_TOKEN_FILE:-/run/pantheon-principals/POLICY_LEARNING_RESEARCH_SERVICE_TOKEN}
       # This second credential is intentionally distinct: it can drain the
       # operator-BFF handoff store but cannot call policy-learning APIs.
       AGORA_HANDOFF_SERVICE_TOKEN: ${AGORA_HANDOFF_SERVICE_TOKEN:-pantheon-local-agora-handoff-service-token}
@@ -1019,6 +1025,7 @@ services:
       POLICY_LEARNING_AGORA_USER_ID: ${POLICY_LEARNING_AGORA_USER_ID:-}
     volumes:
       - worker-health-data:/data/health
+      - dev-paper-policy-learning-tokens:/run/pantheon-principals:ro
     depends_on:
       policy-learning-svc:
         condition: service_healthy
@@ -1119,6 +1126,9 @@ services:
       # Research demand case-file Search reader (operator decision 2026-12-08). Named file only: the default
       # PANTHEON_SEARCH_SERVICE_TOKEN(_FILE) stays unset so the evolution executor case file sends no credential.
       RESEARCH_CASE_FILE_SEARCH_READ_TOKEN_FILE: ${RESEARCH_CASE_FILE_SEARCH_READ_TOKEN_FILE:-/run/pantheon-principals/RESEARCH_CASE_FILE_SEARCH_READ_TOKEN}
+      # Internal research-authority and probe read-only principal (viewer, file-delivered only).
+      RESEARCH_AUTHORITY_READ_TOKEN_FILE: ${RESEARCH_AUTHORITY_READ_TOKEN_FILE:-/run/pantheon-principals/RESEARCH_AUTHORITY_READ_TOKEN}
+      PANTHEON_RESEARCH_SERVICE_TOKEN_FILE: ${RESEARCH_AUTHORITY_READ_TOKEN_FILE:-/run/pantheon-principals/RESEARCH_AUTHORITY_READ_TOKEN}
       # Regime classifier fit reads governed index, breadth and chip rows from the read-only source-ingest volume.
       RESEARCH_REGIME_STORE_ROOT: ${RESEARCH_REGIME_STORE_ROOT:-/data/source-ingest/market_data_store}
       # Template search dataset: the governed whole-market dataset read from the stored daily bars (read-only mount).
@@ -2913,6 +2923,8 @@ services:
       PERSONA_URL: ${PERSONA_URL:-http://persona:8002}
       EVOLUTION_PERSONA_SERVICE_TOKEN: ${EVOLUTION_PERSONA_SERVICE_TOKEN:-}
       EVOLUTION_PERSONA_SERVICE_TOKEN_FILE: ${EVOLUTION_PERSONA_SERVICE_TOKEN_FILE:-}
+      EVOLUTION_RESEARCH_SERVICE_TOKEN: ${EVOLUTION_RESEARCH_SERVICE_TOKEN:-}
+      EVOLUTION_RESEARCH_SERVICE_TOKEN_FILE: ${EVOLUTION_RESEARCH_SERVICE_TOKEN_FILE:-/run/pantheon-principals/EVOLUTION_RESEARCH_SERVICE_TOKEN}
       DATABASE_URL: ${DATABASE_URL:-postgresql://pantheon_app:pantheon_app@postgres:5432/pantheon}
       PANTHEON_PERSISTENCE_POSTURE: ${PANTHEON_PERSISTENCE_POSTURE:-dev}
       EVOLUTION_STORE_BACKEND: ${EVOLUTION_STORE_BACKEND:-json}
@@ -2971,6 +2983,8 @@ services:
       EVOLUTION_GOVERNANCE_BASE_URL: ${EVOLUTION_GOVERNANCE_BASE_URL:-http://governance:8082}
       EVOLUTION_GOVERNANCE_SERVICE_TOKEN: ${EVOLUTION_GOVERNANCE_SERVICE_TOKEN:-}
       EVOLUTION_GOVERNANCE_SERVICE_TOKEN_FILE: ${EVOLUTION_GOVERNANCE_SERVICE_TOKEN_FILE:-}
+      EVOLUTION_RESEARCH_SERVICE_TOKEN: ${EVOLUTION_RESEARCH_SERVICE_TOKEN:-}
+      EVOLUTION_RESEARCH_SERVICE_TOKEN_FILE: ${EVOLUTION_RESEARCH_SERVICE_TOKEN_FILE:-/run/pantheon-principals/EVOLUTION_RESEARCH_SERVICE_TOKEN}
       DATABASE_URL: ${DATABASE_URL:-postgresql://pantheon_app:pantheon_app@postgres:5432/pantheon}
       PANTHEON_TENANT_ID: ${PANTHEON_TENANT_ID:-${PANTHEON_BFF_TENANT_ID:-default}}
       PANTHEON_PERSISTENCE_POSTURE: ${PANTHEON_PERSISTENCE_POSTURE:-dev}
@@ -3949,6 +3963,7 @@ volumes:
   dev-paper-training-session-tokens:
   dev-paper-training-worker-tokens:
   dev-paper-research-tokens:
+  dev-paper-policy-learning-tokens:
   dev-paper-learning-feedback-bridge-tokens:
   dev-paper-consultation-tokens:
   dev-paper-agora-projector-tokens:

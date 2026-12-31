@@ -12,7 +12,9 @@ the producer mode, and production activation remains disabled.
 
 from __future__ import annotations
 
+import inspect
 import json
+import os
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,6 +22,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol
 
 from services.research.experiments.models import ExperimentRun, ExperimentTask
+from services.service_token_file import configured_service_token
 from services.research.strategy_spec.models import (
     ApprovedStrategySpecVerificationError,
     StrategySpec,
@@ -131,6 +134,8 @@ class ResearchAuthorityHttpClient:
         actor_id: str = "alpha-replication-worker",
         timeout_seconds: float = 10.0,
         transport: JsonTransport | None = None,
+        auth_token: str | None = None,
+        tenant_id: str | None = None,
     ) -> None:
         self._base_url = str(base_url or "").rstrip("/")
         if not self._base_url:
@@ -138,6 +143,44 @@ class ResearchAuthorityHttpClient:
         self._actor_id = _required_text(actor_id, "actor_id")
         self._timeout_seconds = float(timeout_seconds)
         self._transport = transport or self._urlopen_transport
+        self._auth_token = str(auth_token or "").strip() or None
+        self._tenant_id = str(tenant_id or "").strip() or None
+
+    def _resolve_auth_token(self) -> str:
+        if self._auth_token:
+            return self._auth_token
+        for var in (
+            "ALPHA_REPLICATION_RESEARCH_SERVICE_TOKEN",
+            "RESEARCH_AUTHORITY_READ_TOKEN",
+            "PANTHEON_RESEARCH_SERVICE_TOKEN",
+            "RESEARCH_SERVICE_TOKEN",
+        ):
+            try:
+                value = configured_service_token(var)
+            except RuntimeError as exc:
+                raise ResearchAuthorityError(
+                    f"configured research authority credential {var} is unavailable",
+                    reason="research_auth_credential_unavailable",
+                ) from exc
+            if value:
+                return value
+        return ""
+
+    def _auth_headers(self, tenant_id: str | None = None) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        token = self._resolve_auth_token()
+        if token:
+            headers["Authorization"] = token if token.startswith("Bearer ") else f"Bearer {token}"
+        resolved_tenant = str(
+            tenant_id
+            or self._tenant_id
+            or os.getenv("PANTHEON_TENANT_ID")
+            or os.getenv("PANTHEON_BFF_TENANT_ID")
+            or ""
+        ).strip()
+        if resolved_tenant:
+            headers["X-Tenant-Id"] = resolved_tenant
+        return headers
 
     def ensure_task(
         self,
@@ -191,7 +234,7 @@ class ResearchAuthorityHttpClient:
             "created_at": task.created_at,
         }
         created = _mapping(
-            self._request("POST", "/api/research-orchestrator/tasks", body),
+            self._request("POST", "/api/research-orchestrator/tasks", body, tenant_id=tenant_id),
             "create ExperimentTask response",
         )
         authority_task_id = _required_text(created.get("task_id"), "authority task_id")
@@ -200,6 +243,7 @@ class ResearchAuthorityHttpClient:
                 "GET",
                 f"/api/research-orchestrator/tasks/{urllib.parse.quote(authority_task_id, safe='')}",
                 None,
+                tenant_id=tenant_id,
             ),
             "ExperimentTask readback",
         )
@@ -262,6 +306,7 @@ class ResearchAuthorityHttpClient:
                 "POST",
                 f"/api/research-orchestrator/tasks/{urllib.parse.quote(task_id, safe='')}/runs",
                 body,
+                tenant_id=tenant_id,
             ),
             "create ExperimentRun response",
         )
@@ -276,12 +321,14 @@ class ResearchAuthorityHttpClient:
                     "actor_id": self._actor_id,
                     "completed_at": run.finished_at or run.updated_at or run.created_at,
                 },
+                tenant_id=tenant_id,
             )
         readback = _mapping(
             self._request(
                 "GET",
                 f"/api/research-orchestrator/runs/{urllib.parse.quote(authority_run_id, safe='')}",
                 None,
+                tenant_id=run.tenant_id,
             ),
             "ExperimentRun readback",
         )
@@ -350,6 +397,7 @@ class ResearchAuthorityHttpClient:
                 "POST",
                 f"/api/research-orchestrator/runs/{urllib.parse.quote(run_id, safe='')}/artifacts",
                 body,
+                tenant_id=clean_tenant,
             ),
             "create ResearchArtifact response",
         )
@@ -389,6 +437,7 @@ class ResearchAuthorityHttpClient:
                 "GET",
                 f"/api/research-orchestrator/tasks/{urllib.parse.quote(task_id, safe='')}",
                 None,
+                tenant_id=tenant_id,
             ),
             "ExperimentTask GET readback",
         )
@@ -405,14 +454,23 @@ class ResearchAuthorityHttpClient:
     def get_run(self, authority_run_id: str, *, tenant_id: str | None = None) -> Mapping[str, Any]:
         """Independent GET readback of one Research Authority run with optional tenant verification."""
         run_id = _required_text(authority_run_id, "authority_run_id")
-        record = _mapping(
-            self._request(
-                "GET",
-                f"/api/research-orchestrator/runs/{urllib.parse.quote(run_id, safe='')}",
-                None,
-            ),
-            "ExperimentRun GET readback",
-        )
+        try:
+            record = _mapping(
+                self._request(
+                    "GET",
+                    f"/api/research-orchestrator/runs/{urllib.parse.quote(run_id, safe='')}",
+                    None,
+                    tenant_id=tenant_id,
+                ),
+                "ExperimentRun GET readback",
+            )
+        except ResearchAuthorityError as exc:
+            if tenant_id is not None and ("HTTP 403" in str(exc) or "HTTP 404" in str(exc)):
+                raise ResearchAuthorityError(
+                    "authority run tenant_id mismatch during readback",
+                    reason="tenant_isolation_denied",
+                ) from exc
+            raise
         if tenant_id is not None:
             params = record.get("parameters") if isinstance(record.get("parameters"), Mapping) else {}
             rec_tenant = str(params.get("tenant_id") or record.get("tenant_id") or "").strip()
@@ -435,6 +493,7 @@ class ResearchAuthorityHttpClient:
             "GET",
             f"/api/research-orchestrator/runs/{urllib.parse.quote(run_id, safe='')}/artifacts",
             None,
+            tenant_id=tenant_id,
         )
         if not isinstance(payload, list):
             raise ResearchAuthorityError("ExperimentRun artifacts readback must be an array")
@@ -459,7 +518,7 @@ class ResearchAuthorityHttpClient:
         tenant_id: str | None = None,
         strategy_spec_id: str | None = None,
     ) -> list[ExperimentRun]:
-        payload = self._request("GET", "/api/research-orchestrator/runs", None)
+        payload = self._request("GET", "/api/research-orchestrator/runs", None, tenant_id=tenant_id)
         if not isinstance(payload, list):
             raise ResearchAuthorityError("ExperimentRun list readback must be an array")
         results: list[ExperimentRun] = []
@@ -537,8 +596,16 @@ class ResearchAuthorityHttpClient:
         method: str,
         path: str,
         body: Mapping[str, Any] | None,
+        *,
+        tenant_id: str | None = None,
     ) -> Any:
         try:
+            headers = self._auth_headers(tenant_id=tenant_id)
+            accepted = inspect.signature(self._transport).parameters
+            if "headers" in accepted or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in accepted.values()
+            ):
+                return self._transport(method, path, body, headers=headers)
             return self._transport(method, path, body)
         except ResearchAuthorityError:
             raise
@@ -550,12 +617,17 @@ class ResearchAuthorityHttpClient:
         method: str,
         path: str,
         body: Mapping[str, Any] | None,
+        *,
+        headers: Mapping[str, str] | None = None,
     ) -> Any:
         data = None if body is None else json.dumps(body, sort_keys=True).encode("utf-8")
+        req_headers = dict(headers) if headers else {}
+        if data is not None:
+            req_headers["Content-Type"] = "application/json"
         request = urllib.request.Request(
             f"{self._base_url}{path}",
             data=data,
-            headers={"Content-Type": "application/json"} if data is not None else {},
+            headers=req_headers,
             method=method,
         )
         try:
