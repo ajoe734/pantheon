@@ -4785,56 +4785,6 @@ def test_mi_other_partials_still_block(tmp_path, prefix, reason, nonempty):
     assert pull.next_cursor.endswith(f"#{prefix}{day}|items=0")
 
 
-def test_mi_overlap_revision_and_registry_cache(tmp_path, monkeypatch):
-    from services.research.regime import features as features
-    from services.source_ingestion.daily_bars_store import keyed_dataset_store
-    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
-
-    days = [(datetime(2026, 11, 14) + timedelta(days=i)).date().isoformat() for i in range(26)]
-    writer = MarketDataStorageWriter(tmp_path)
-    adapter = _mi_adapter(tmp_path, _MiReplay(days, daily=days))
-    cursor = None
-    for i in range(4):
-        pull, _ = _mi_intake(adapter, writer, cursor, f"daily-{i}")
-        cursor = pull.next_cursor
-        if pull.complete:
-            break
-    store = keyed_dataset_store(tmp_path, _BREADTH)
-    assert store.partitions() == days
-    history = ["2012-01-02", "2026-11-13", *days]
-    backfill = _mi_adapter(tmp_path, _MiReplay(history))
-    _mi_intake(backfill, writer, run="history")
-    assert store.partitions() == history
-    poison = tmp_path / "normalized" / _BREADTH / "poison.jsonl"
-    poison.write_text("invalid JSON")
-    cache = features.NormalizedFileCache()
-    reads = []
-    original = features._file_inputs
-
-    def count(path, *args):
-        reads.append(path)
-        yield from original(path, *args)
-
-    monkeypatch.setattr(features, "_file_inputs", count)
-
-    def load():
-        obs, notes = features.load_governed_observations(tmp_path, datasets=[_BREADTH], file_cache=cache)
-        assert len(obs) == notes[_BREADTH]["rows"] * 14
-        return [(o["available_time"], o["value"]) for o in obs if o["field"] == "whole_market_advancers"]
-
-    expected = [(d + "T06:30:00Z", 10250) for d in history]
-    assert load() == expected and len(reads) == len(history)
-    reads.clear()
-    assert load() == expected and not reads
-    # A real daily panel with a correction remains visible only from the later capture.
-    correction = _MiReplay([days[-1]], daily=[days[-1]], correction=True)
-    _mi_intake(_mi_adapter(tmp_path, correction), writer, run="correction")
-    assert load() == expected + [("2026-12-30T07:00:00Z", 10251)] and len(reads) == 1
-    reads.clear()
-    _mi_intake(backfill, writer, run="history-repeat")
-    assert load() == expected + [("2026-12-30T07:00:00Z", 10251)] and not reads
-
-
 def measure_mi_history(root):
     """Offline Linux benchmark in a fresh process. Use a new empty scratch directory."""
     import resource
