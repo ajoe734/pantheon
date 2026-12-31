@@ -6,7 +6,7 @@
   "review_independence": "Antigravity2 (Antigravity family) -> Claude (Claude family)",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_commit": "995c15d752527910e0cdacc39667b0b537fbe19b",
+  "base_commit": "fe3405aa9623808b3645a8dff02313652d85e056",
   "problem_register_class": "RC2",
   "problem_register_ref": "docs/operations/problem-register.md:1557",
   "related_refs": [
@@ -74,9 +74,42 @@
     "invariants_preserved": [
       "Strictly exception-type based; no error-message substring matching or relaxation.",
       "No new same-run retries, queues, schedules, quotas, or cursor states.",
-      "Reuses existing _advance_finmind_gate_cursor skip logic (if info.get('skipped_reason'): continue): transient errors never add incomplete strikes, never clear pre-existing real incomplete strikes, never mark the symbol backfilled, and never advance maint_after past the skipped symbol.",
+      "Reuses existing _advance_finmind_gate_cursor skip logic (if info.get('skipped_reason'): continue): transient errors never add incomplete strikes, never clear pre-existing real incomplete strikes, never mark the symbol backfilled; in maintenance mode, preserves existing skip semantics (if a later symbol on the same page succeeds, maint_after advances to that later symbol and the skipped symbol is retried on the next full cycle; if no later symbol succeeds, maint_after does not advance).",
       "Pass A active symbols, FinMindCredentialError propagation, FinMindQuotaError peer halt, max_records budget checks, permanent HTTP 400 fetch_error strikes, empty no_rows strikes, missing companion dataset strikes, 3-strike 30-day deferral, write-before-cursor, and existing failed_symbols/missing_symbols observability are all unchanged."
     ]
+  },
+  "ci_and_base_refresh_receipt": {
+    "prior_head_sha": "b03285771862d6705ebafd9de20bda217442768c",
+    "prior_base_commit": "995c15d752527910e0cdacc39667b0b537fbe19b",
+    "prior_pr": 9613,
+    "prior_ci_run_id": 52955048773,
+    "attempt_1_outcome": "job 163955209417 Test sweep (shard 2) failed solely on unrelated .orchestrator/rewrite/test_worker_workspace.py TIMEOUT after 600s (shard 2/3: 323 passed, 1 failed, wall 944s); summary job 163962971066 failed; triggered auto-integrator return at 2026-12-31T12:01:15Z",
+    "attempt_2_receipt": {
+      "run_id": 52955048773,
+      "run_attempt": 2,
+      "status": "completed",
+      "conclusion": "success",
+      "updated_at": "2026-12-31T12:11:03Z",
+      "job_163972763834": {
+        "name": "Test sweep (shard 2)",
+        "conclusion": "success",
+        "started_at": "2026-12-31T12:00:43Z",
+        "completed_at": "2026-12-31T12:10:50Z",
+        "summary": "shard 2/3: 324 passed, 0 failed, wall 568s (81 batches); .orchestrator/rewrite/test_worker_workspace.py 266 passed, 785 subtests passed in 306.90s"
+      },
+      "commit_statuses": {
+        "Service suites": {"state": "success", "updated_at": "2026-12-31T12:11:00Z"},
+        "Smoke acceptance": {"state": "success", "updated_at": "2026-12-31T12:10:59Z"},
+        "Pantheon canonical review gate": {"state": "success", "updated_at": "2026-12-31T11:18:43Z"}
+      }
+    },
+    "refreshed_base_commit": "fe3405aa9623808b3645a8dff02313652d85e056",
+    "merged_origin_dev_commits": [
+      "aff15ee13bc313b75468a0adc5b3aa8e40905cac (merge c2dce34ec9)",
+      "fe3405aa9623808b3645a8dff02313652d85e056 (merge 2de9e4d720)"
+    ],
+    "code_and_test_files_unchanged_from_prior_head": true,
+    "prior_approval_reused": false
   },
   "runtime_budget": {
     "unchanged": true,
@@ -96,7 +129,11 @@
       {"command": "python3 -m py_compile services/source_ingestion/configured.py services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py", "exit_code": 0, "summary": "PY_COMPILE=OK"},
       {"command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py", "exit_code": 0, "summary": "48 passed, 3 warnings in 244.25s (0:04:04); GATE_COV=OK"},
       {"command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_finmind_fundamentals_history_page.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_fundamentals_readback_source_age.py services/source_ingestion/tests/test_active_universe.py", "exit_code": 0, "summary": "91 passed, 1 warning in 20.95s; RELATED=OK"},
-      {"command": "python3 scripts/check_test_wall_clock.py check && python3 scripts/ci_test_inventory.py check", "exit_code": 0, "summary": "test wall-clock check: ok; test inventory ok; CHECKS=OK"}
+      {"command": "python3 scripts/check_test_wall_clock.py check && python3 scripts/ci_test_inventory.py check", "exit_code": 0, "summary": "test wall-clock check: ok; test inventory ok; CHECKS=OK"},
+      {"command": "post-merge (c2dce34ec9 on aff15ee13b) python3 -m py_compile services/source_ingestion/configured.py services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py", "exit_code": 0, "summary": "PY_COMPILE=OK"},
+      {"command": "post-merge (c2dce34ec9 on aff15ee13b) .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_finmind_fundamentals_history_page.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_fundamentals_readback_source_age.py services/source_ingestion/tests/test_active_universe.py", "exit_code": 0, "summary": "91 passed, 1 warning in 27.42s; RELATED=OK"},
+      {"command": "post-merge (c2dce34ec9 on aff15ee13b) python3 scripts/check_test_wall_clock.py check && python3 scripts/ci_test_inventory.py check", "exit_code": 0, "summary": "test wall-clock check: ok; test inventory ok; CHECKS=OK"},
+      {"command": "post-merge (c2dce34ec9 on aff15ee13b) .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_fundamentals_gate_coverage.py", "exit_code": 0, "summary": "48 passed, 3 warnings in 258.68s (0:04:18); GATE_COV=OK"}
     ]
   },
   "residual_findings": [
