@@ -11,7 +11,7 @@
   "full_text_of_previous_version": {"git_blob": "1143e650daa24bd49ffd3143791a3b9f77246c49", "holds": "baseline reproduction, connector inventory, request-cap detail, rounds 1-11 narratives and their verification records"},
   "bases": {
     "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-    "frozen_review_base_dev_sha": "fcbd90f0ac876041cf980f246d74e87f981e6f92",
+    "frozen_review_base_dev_sha": "4d9779aeb1e994136167dc8d7ebf5e4597fe514b",
     "previous_tests_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
     "previous_tests_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc",
     "r13_tests": "refresh and source batches ran on merge of dcdb8cfc44 plus the r13 code; later dev syncs (to 26b7f3d6e8) changed only acceptance/, openclaw and docs, none of the files under test",
@@ -21,7 +21,7 @@
     "round_24_tests": "refresh and source batches ran at e8b7f138a14c97898ae4289ac431d2cd46e407c2; deploy, diagnostics and workflow tests ran on the same r24 code before the dev sync, which changed none of those files or what they test; they ran with dev 71c9118ce2 merged, and the later dev sync to the frozen base changed only research, template-search probe and another task's evidence files",
     "round_25_tests": "all round_25 verification ran on the merge of b4db13bc73 plus the round_25 code; the later dev sync to the frozen base changed no source or test file of this task (only problem-register.md overlaps, merged cleanly)",
     "round_26_tests": "refresh and source batches ran on the round_26 code before the last dev merge, which changed none of this task's files; deploy and workflow batches ran after it",
-    "round_27_tests": "round_27 tests ran at e5856e3fa0 (dev c52066d23f plus the r27 test); the later dev sync to the frozen base changed only trading-pulse files, none of this task's"
+    "round_27_tests": "round_27 tests ran at e5856e3fa0 (dev c52066d23f plus the r27 test); later dev syncs to the frozen base changed none of this task's files; the official refresh command was rerun at 165eb9e35a: 633 passed in 403.13s"
   },
   "parent_card_isolation": {
     "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
@@ -160,7 +160,7 @@
     "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
     "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
     "pr": 9453,
-    "base_dev_sha": "fcbd90f0ac876041cf980f246d74e87f981e6f92",
+    "base_dev_sha": "4d9779aeb1e994136167dc8d7ebf5e4597fe514b",
     "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
     "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
   },
@@ -248,9 +248,9 @@
     "reviewed_head": "8e0934fad94af18f742941b427322ec890e8b9e4",
     "ruling": "2026-12-31 clarification (chat 90e6558d): truncation blocks only when cut at the HTTP response; the three items of the 8e0934fad9 review are residuals",
     "change": "test only: test_r27_cut_http_response_stores_nothing_and_date_stays_due (chunked TAIFEX tx daily, Content-Length TPEx institutional flow); no new content checks, no production change",
-    "base_dev_sha": "fcbd90f0ac876041cf980f246d74e87f981e6f92",
+    "base_dev_sha": "4d9779aeb1e994136167dc8d7ebf5e4597fe514b",
     "tests_head": "e5856e3fa0da43d2ce599d62518a40e3454774bb",
-    "diff_budget_base_to_head_net": {"base": "fcbd90f0ac", "production": 2880, "test": 8696, "docs_evidence": 264, "method": "scripts/git/diff_budget.py --base <base_dev_sha>"},
+    "diff_budget_base_to_head_net": {"base": "4d9779aeb1", "production": 2880, "test": 8696, "docs_evidence": 264, "method": "scripts/git/diff_budget.py --base <base_dev_sha>"},
     "verification": [
       {"command": "timeout 595 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py", "result": "633 passed in 429.03s", "exit_code": 0, "log_sha256": "4a0b0208e3d06b48c1ff8f2768e054095e7e52751eaae48292c3e1ee5354e019"},
       {"command": "pytest, ten changed test files under services/source_ingestion/tests", "result": "1264 passed, 1 skipped in 370.39s", "exit_code": 0, "log_sha256": "7d0acd2cc9010e0c16b86166a0e14e0381ee59f1019057a0c82e7968722ddb8c"},
