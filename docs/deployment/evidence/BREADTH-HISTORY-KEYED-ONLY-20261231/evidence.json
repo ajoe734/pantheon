@@ -109,6 +109,22 @@
   },
   "manifest_sync_required": false,
   "residual_findings": [],
+  "ci_repair": {
+    "failure": "GitHub run 52985575290 job 164055691646 failed on 84cf110e8a. Reproduced on 46981b1d82 in a Python 3.12 venv with requirements.txt and services/source_ingestion/requirements.txt. The Source test imported regime.features at line 4789 and failed with ModuleNotFoundError for numpy. Confirmed both numpy and pandas absent.",
+    "change": "Moved test_mi_overlap_revision_and_registry_cache to services/research/regime/tests/test_features.py, covered by the Run research suite step in .github/workflows/branch-ci.yml. It imports the same Source _MiReplay, _mi_adapter, _mi_intake and _BREADTH. Compared the function AST with 46981b1d82 after excluding imports and normalizing the features alias to F. Every executable statement and assertion matched. No new skip, dependency, workflow or product change.",
+    "source": {
+      "collection": "timeout 210 python -m pytest -q -p no:cacheprovider --confcutdir=services/source_ingestion --import-mode=importlib --collect-only services/source_ingestion/tests services/source_ingestion/test_*.py",
+      "result": "7721 tests collected, including 14 test_mi_ cases in test_collector_bundle_connector.py and zero instances of the moved case. All 14 passed with timeout 100 python -m pytest -q -rs --tb=short services/source_ingestion/tests/test_collector_bundle_connector.py -k test_mi_.",
+      "connector_result": "197 passed including the 14 MI_INDEX cases. One existing skip for the private native RSS pack. Nine deselected locally.",
+      "connector": "timeout 480 python -m pytest -q -p no:cacheprovider --confcutdir=services/source_ingestion --import-mode=importlib -v -rs --tb=short services/source_ingestion/tests/test_collector_bundle_connector.py -k 'not production_pull_of_real_collector_bundles and not status_only_bundle_uses_normal_intake and not newest_price_precedes_recollection and not configured_provider_entry_accepts_status_bundle and not status_capture_keeps_capture_time and not index_rows_take_publication_time and not tpex_flow_history and not tpex_flow_intake and not readme_intake_script'"
+    },
+    "research": {
+      "command": "timeout 180 python -m pytest -v -n 4 --dist=loadfile --tb=short services/research/regime/tests/test_features.py",
+      "result": "30 passed with pytest-xdist 3.6.1. The worker reported PASSED for test_mi_overlap_revision_and_registry_cache.",
+      "minimal_environment": "Another fresh Python 3.12 venv with root requirements, numpy 2.4.6 and pandas 3.0.6, without google or pyarrow. timeout 100 python -m pytest -q --tb=short services/research/regime/tests/test_features.py::test_mi_overlap_revision_and_registry_cache passed."
+    },
+    "limits": "Local verification only. Earlier 120-second connector and 45-second collection attempts timed out and are excluded. Nine cases invoking collector code were excluded locally per the brief. No CI job was rerun or cancelled manually."
+  },
   "validation": {
     "environment": "Python 3.12 via scripts/dev/provision_python_distribution.py --venv-dir under mktemp -d. All commands run from checkout root.",
     "passed": [
