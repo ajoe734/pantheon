@@ -345,94 +345,94 @@ def test_macro_ndc_reads_only_three_ndc_series_from_tw_macro_series_pit(tmp_path
 def test_taifex_deduplicates_per_entity_by_newest_available_ingest_time_and_withholds_conflicts(tmp_path):
     root = tmp_path / "market_data_store"
 
-    # 2026-12-20: two versions of futures and options; newer ingest_time wins.
+    # 2026-12-15: two versions of futures and options; newer ingest_time wins.
     _write_jsonl(
-        root / "normalized" / "taifex_futures_chip" / "date=2026-12-20" / "run-1.jsonl",
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-15" / "run-1.jsonl",
         [_wrap("taifex_futures_chip", r) for r in _taifex_futures_session_rows(
-            "2026-12-20", ingest_time="2026-12-20T16:30:00Z", available_time="2026-12-20T16:30:00Z", net_offset=0)],
+            "2026-12-15", ingest_time="2026-12-15T16:30:00Z", available_time="2026-12-15T16:30:00Z", net_offset=0)],
     )
     _write_jsonl(
-        root / "normalized" / "taifex_futures_chip" / "date=2026-12-21" / "run-2.jsonl",
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-16" / "run-2.jsonl",
         [_wrap("taifex_futures_chip", r) for r in _taifex_futures_session_rows(
-            "2026-12-20", ingest_time="2026-12-21T08:00:00Z", available_time="2026-12-21T08:00:00Z", net_offset=50)],
+            "2026-12-15", ingest_time="2026-12-16T08:00:00Z", available_time="2026-12-16T08:00:00Z", net_offset=50)],
     )
     _write_jsonl(
-        root / "normalized" / "taifex_options_chip" / "date=2026-12-20" / "run-1.jsonl",
+        root / "normalized" / "taifex_options_chip" / "date=2026-12-15" / "run-1.jsonl",
         [_wrap("taifex_options_chip", _taifex_options_session_row(
-            "2026-12-20", ingest_time="2026-12-20T16:30:00Z", available_time="2026-12-20T16:30:00Z",
+            "2026-12-15", ingest_time="2026-12-15T16:30:00Z", available_time="2026-12-15T16:30:00Z",
             vol_ratio="90.00", oi_ratio="50.00"))],
     )
     _write_jsonl(
-        root / "normalized" / "taifex_options_chip" / "date=2026-12-21" / "run-2.jsonl",
+        root / "normalized" / "taifex_options_chip" / "date=2026-12-16" / "run-2.jsonl",
         [_wrap("taifex_options_chip", _taifex_options_session_row(
-            "2026-12-20", ingest_time="2026-12-21T08:00:00Z", available_time="2026-12-21T08:00:00Z",
+            "2026-12-15", ingest_time="2026-12-16T08:00:00Z", available_time="2026-12-16T08:00:00Z",
             vol_ratio="98.66", oi_ratio="57.75"))],
     )
 
-    # 2026-12-22: identical duplicate at same ingest_time collapses and completes.
+    # 2026-12-17: identical duplicate at same ingest_time collapses and completes.
     same_fut = _taifex_futures_session_rows(
-        "2026-12-22", ingest_time="2026-12-22T16:30:00Z", available_time="2026-12-22T16:30:00Z")
+        "2026-12-17", ingest_time="2026-12-17T16:30:00Z", available_time="2026-12-17T16:30:00Z")
     _write_jsonl(
-        root / "normalized" / "taifex_futures_chip" / "date=2026-12-22" / "run-1.jsonl",
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-17" / "run-1.jsonl",
         [_wrap("taifex_futures_chip", r) for r in same_fut + same_fut],
     )
     same_opt = _taifex_options_session_row(
-        "2026-12-22", ingest_time="2026-12-22T16:30:00Z", available_time="2026-12-22T16:30:00Z",
+        "2026-12-17", ingest_time="2026-12-17T16:30:00Z", available_time="2026-12-17T16:30:00Z",
         vol_ratio="101.00", oi_ratio="62.00")
     _write_jsonl(
-        root / "normalized" / "taifex_options_chip" / "date=2026-12-22" / "run-1.jsonl",
+        root / "normalized" / "taifex_options_chip" / "date=2026-12-17" / "run-1.jsonl",
         [_wrap("taifex_options_chip", same_opt), _wrap("taifex_options_chip", same_opt)],
     )
 
-    # 2026-12-23: conflicting values at the exact same ingest_time stay withheld.
+    # 2026-12-18: conflicting values at the exact same ingest_time stay withheld.
     fut_a = _taifex_futures_session_rows(
-        "2026-12-23", ingest_time="2026-12-23T16:30:00Z", available_time="2026-12-23T16:30:00Z", net_offset=0)
+        "2026-12-18", ingest_time="2026-12-18T16:30:00Z", available_time="2026-12-18T16:30:00Z", net_offset=0)
     fut_b = _taifex_futures_session_rows(
-        "2026-12-23", ingest_time="2026-12-23T16:30:00Z", available_time="2026-12-23T16:30:00Z", net_offset=9)
+        "2026-12-18", ingest_time="2026-12-18T16:30:00Z", available_time="2026-12-18T16:30:00Z", net_offset=9)
     _write_jsonl(
-        root / "normalized" / "taifex_futures_chip" / "date=2026-12-23" / "run-1.jsonl",
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-18" / "run-1.jsonl",
         [_wrap("taifex_futures_chip", r) for r in fut_a + fut_b[:1]],
     )
     opt_a = _taifex_options_session_row(
-        "2026-12-23", ingest_time="2026-12-23T16:30:00Z", available_time="2026-12-23T16:30:00Z",
+        "2026-12-18", ingest_time="2026-12-18T16:30:00Z", available_time="2026-12-18T16:30:00Z",
         vol_ratio="95.00", oi_ratio="55.00")
     opt_b = _taifex_options_session_row(
-        "2026-12-23", ingest_time="2026-12-23T16:30:00Z", available_time="2026-12-23T16:30:00Z",
+        "2026-12-18", ingest_time="2026-12-18T16:30:00Z", available_time="2026-12-18T16:30:00Z",
         vol_ratio="96.00", oi_ratio="55.00")
     _write_jsonl(
-        root / "normalized" / "taifex_options_chip" / "date=2026-12-23" / "run-1.jsonl",
+        root / "normalized" / "taifex_options_chip" / "date=2026-12-18" / "run-1.jsonl",
         [_wrap("taifex_options_chip", opt_a), _wrap("taifex_options_chip", opt_b)],
     )
 
-    # 2026-12-19: incomplete futures session (5 of 6 cells) stays withheld.
+    # 2026-12-14: incomplete futures session (5 of 6 cells) stays withheld.
     _write_jsonl(
-        root / "normalized" / "taifex_futures_chip" / "date=2026-12-19" / "run-1.jsonl",
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-14" / "run-1.jsonl",
         [_wrap("taifex_futures_chip", r) for r in _taifex_futures_session_rows(
-            "2026-12-19", ingest_time="2026-12-19T16:30:00Z", available_time="2026-12-19T16:30:00Z")[:-1]],
+            "2026-12-14", ingest_time="2026-12-14T16:30:00Z", available_time="2026-12-14T16:30:00Z")[:-1]],
     )
 
-    # At an earlier decision time (2026-12-20T20:00:00Z) the older version of 2026-12-20 is kept.
-    obs_early, _ = F.load_governed_observations(root, decision_time="2026-12-20T20:00:00Z")
+    # At an earlier decision time (2026-12-15T20:00:00Z) the older version of 2026-12-15 is kept.
+    obs_early, _ = F.load_governed_observations(root, decision_time="2026-12-15T20:00:00Z")
     early_fut = {o["field"]: o["value"] for o in obs_early
-                 if o["dataset"] == "taifex_market_positions" and o["event_time"] == "2026-12-20"}
+                 if o["dataset"] == "taifex_market_positions" and o["event_time"] == "2026-12-15"}
     early_opt = {o["field"]: o["value"] for o in obs_early
-                 if o["dataset"] == "taifex_market_put_call" and o["event_time"] == "2026-12-20"}
+                 if o["dataset"] == "taifex_market_put_call" and o["event_time"] == "2026-12-15"}
     assert early_fut["tx_foreign_net_open_interest"] == 1100.0
     assert early_opt == {"volume_ratio": 90.0, "open_interest_ratio": 50.0}
 
-    # At 2026-12-24 the corrected 2026-12-20 wins, 2026-12-22 collapses, 2026-12-23 conflicts and 2026-12-19 stay withheld.
-    obs_late, notes = F.load_governed_observations(root, decision_time="2026-12-24T00:00:00Z")
+    # At 2026-12-19 the corrected 2026-12-15 wins, 2026-12-17 collapses, 2026-12-18 conflicts and 2026-12-14 stay withheld.
+    obs_late, notes = F.load_governed_observations(root, decision_time="2026-12-19T00:00:00Z")
     late_fut_20 = {o["field"]: o["value"] for o in obs_late
-                   if o["dataset"] == "taifex_market_positions" and o["event_time"] == "2026-12-20"}
+                   if o["dataset"] == "taifex_market_positions" and o["event_time"] == "2026-12-15"}
     late_opt_20 = {o["field"]: o["value"] for o in obs_late
-                   if o["dataset"] == "taifex_market_put_call" and o["event_time"] == "2026-12-20"}
+                   if o["dataset"] == "taifex_market_put_call" and o["event_time"] == "2026-12-15"}
     assert late_fut_20["tx_foreign_net_open_interest"] == 1150.0
     assert late_opt_20 == {"volume_ratio": 98.66, "open_interest_ratio": 57.75}
-    assert any(o["dataset"] == "taifex_market_positions" and o["event_time"] == "2026-12-22" for o in obs_late)
-    assert any(o["dataset"] == "taifex_market_put_call" and o["event_time"] == "2026-12-22" for o in obs_late)
-    assert notes["taifex_market_positions"]["withheld"]["2026-12-23"] == "duplicate_entity_rows"
-    assert notes["taifex_market_positions"]["withheld"]["2026-12-19"] == "incomplete_governed_entity_set"
-    assert notes["taifex_market_put_call"]["withheld"]["2026-12-23"] == "incomplete_or_duplicate_txo_market_row"
+    assert any(o["dataset"] == "taifex_market_positions" and o["event_time"] == "2026-12-17" for o in obs_late)
+    assert any(o["dataset"] == "taifex_market_put_call" and o["event_time"] == "2026-12-17" for o in obs_late)
+    assert notes["taifex_market_positions"]["withheld"]["2026-12-18"] == "duplicate_entity_rows"
+    assert notes["taifex_market_positions"]["withheld"]["2026-12-14"] == "incomplete_governed_entity_set"
+    assert notes["taifex_market_put_call"]["withheld"]["2026-12-18"] == "incomplete_or_duplicate_txo_market_row"
 
 
 def test_taifex_digest_time_exposes_late_revision_while_preserving_session_eod(tmp_path):
@@ -440,61 +440,61 @@ def test_taifex_digest_time_exposes_late_revision_while_preserving_session_eod(t
     digest-visible versions while skipping unchanged re-fetches."""
     root = tmp_path / "market_data_store"
 
-    # 2026-12-20: initial version on 12-20, changed revision on 12-22.
+    # 2026-12-15: initial version on 12-15, changed revision on 12-17.
     _write_jsonl(
-        root / "normalized" / "taifex_futures_chip" / "date=2026-12-20" / "run-1.jsonl",
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-15" / "run-1.jsonl",
         [_wrap("taifex_futures_chip", r) for r in _taifex_futures_session_rows(
-            "2026-12-20", ingest_time="2026-12-20T16:30:00Z", available_time="2026-12-20T16:30:00Z", net_offset=0)],
+            "2026-12-15", ingest_time="2026-12-15T16:30:00Z", available_time="2026-12-15T16:30:00Z", net_offset=0)],
     )
     _write_jsonl(
-        root / "normalized" / "taifex_futures_chip" / "date=2026-12-22" / "run-2.jsonl",
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-17" / "run-2.jsonl",
         [_wrap("taifex_futures_chip", r) for r in _taifex_futures_session_rows(
-            "2026-12-20", ingest_time="2026-12-22T08:00:00Z", available_time="2026-12-22T08:00:00Z", net_offset=50)],
+            "2026-12-15", ingest_time="2026-12-17T08:00:00Z", available_time="2026-12-17T08:00:00Z", net_offset=50)],
     )
-    # Unchanged re-fetch of futures at 12-21 must not emit an extra observation.
+    # Unchanged re-fetch of futures at 12-16 must not emit an extra observation.
     _write_jsonl(
-        root / "normalized" / "taifex_futures_chip" / "date=2026-12-21" / "run-1b.jsonl",
+        root / "normalized" / "taifex_futures_chip" / "date=2026-12-16" / "run-1b.jsonl",
         [_wrap("taifex_futures_chip", r) for r in _taifex_futures_session_rows(
-            "2026-12-20", ingest_time="2026-12-21T08:00:00Z", available_time="2026-12-21T08:00:00Z", net_offset=0)],
+            "2026-12-15", ingest_time="2026-12-16T08:00:00Z", available_time="2026-12-16T08:00:00Z", net_offset=0)],
     )
-    # Options: initial on 12-20, unchanged re-fetch on 12-21, changed revision on 12-22.
+    # Options: initial on 12-15, unchanged re-fetch on 12-16, changed revision on 12-17.
     _write_jsonl(
-        root / "normalized" / "taifex_options_chip" / "date=2026-12-20" / "run-1.jsonl",
+        root / "normalized" / "taifex_options_chip" / "date=2026-12-15" / "run-1.jsonl",
         [_wrap("taifex_options_chip", _taifex_options_session_row(
-            "2026-12-20", ingest_time="2026-12-20T16:30:00Z", available_time="2026-12-20T16:30:00Z",
+            "2026-12-15", ingest_time="2026-12-15T16:30:00Z", available_time="2026-12-15T16:30:00Z",
             vol_ratio="90.00", oi_ratio="50.00"))],
     )
     _write_jsonl(
-        root / "normalized" / "taifex_options_chip" / "date=2026-12-21" / "run-1b.jsonl",
+        root / "normalized" / "taifex_options_chip" / "date=2026-12-16" / "run-1b.jsonl",
         [_wrap("taifex_options_chip", _taifex_options_session_row(
-            "2026-12-20", ingest_time="2026-12-21T08:00:00Z", available_time="2026-12-21T08:00:00Z",
+            "2026-12-15", ingest_time="2026-12-16T08:00:00Z", available_time="2026-12-16T08:00:00Z",
             vol_ratio="90.00", oi_ratio="50.00"))],
     )
     obs_unchanged, _ = F.load_governed_observations(
-        root, decision_time="2026-12-20", digest_time="2026-12-21T12:00:00Z",
+        root, decision_time="2026-12-15", digest_time="2026-12-16T12:00:00Z",
         datasets=("taifex_market_put_call",),
     )
-    assert len(obs_unchanged) == 2  # only volume_ratio + open_interest_ratio from 12-20 EOD
+    assert len(obs_unchanged) == 2  # only volume_ratio + open_interest_ratio from 12-15 EOD
 
     _write_jsonl(
-        root / "normalized" / "taifex_options_chip" / "date=2026-12-22" / "run-2.jsonl",
+        root / "normalized" / "taifex_options_chip" / "date=2026-12-17" / "run-2.jsonl",
         [_wrap("taifex_options_chip", _taifex_options_session_row(
-            "2026-12-20", ingest_time="2026-12-22T08:00:00Z", available_time="2026-12-22T08:00:00Z",
+            "2026-12-15", ingest_time="2026-12-17T08:00:00Z", available_time="2026-12-17T08:00:00Z",
             vol_ratio="98.66", oi_ratio="57.75"))],
     )
 
     obs, _ = F.load_governed_observations(
-        root, decision_time="2026-12-20", digest_time="2026-12-24T00:00:00Z",
+        root, decision_time="2026-12-15", digest_time="2026-12-19T00:00:00Z",
         datasets=("taifex_market_positions", "taifex_market_put_call"),
     )
     assert float(F.read_series(obs, "taifex_market_positions", "tx_foreign_net_open_interest",
-                               decision_time="2026-12-20", entity="TW").iloc[-1]) == 1100.0
+                               decision_time="2026-12-15", entity="TW").iloc[-1]) == 1100.0
     assert float(F.read_series(obs, "taifex_market_positions", "tx_foreign_net_open_interest",
-                               decision_time="2026-12-24", entity="TW").iloc[-1]) == 1150.0
+                               decision_time="2026-12-19", entity="TW").iloc[-1]) == 1150.0
     assert float(F.read_series(obs, "taifex_market_put_call", "open_interest_ratio",
-                               decision_time="2026-12-20", entity="TW").iloc[-1]) == 50.0
+                               decision_time="2026-12-15", entity="TW").iloc[-1]) == 50.0
     assert float(F.read_series(obs, "taifex_market_put_call", "open_interest_ratio",
-                               decision_time="2026-12-24", entity="TW").iloc[-1]) == 57.75
+                               decision_time="2026-12-19", entity="TW").iloc[-1]) == 57.75
 
 
 def test_flow_and_margin_files_are_never_opened_and_recorded_withheld(tmp_path, monkeypatch):
