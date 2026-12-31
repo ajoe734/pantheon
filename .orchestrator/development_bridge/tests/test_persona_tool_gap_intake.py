@@ -671,32 +671,203 @@ def test_tda03_service_bound_thin_wrapper_intake_supervisor_receipt_and_restart_
 
 
 def test_tda05_adapter_and_underlying_oss_gap_byte_preserving_retry_and_conflict(tmp_path, monkeypatch):
-    """TDA-05: underlying_oss_gap requires alternatives & positive/negative cases; retries replay exact signed bytes; conflicts fail closed."""
+    """TDA-05: new incompatible inputs fail at HTTP POST (0 stored/Governance rows), legacy incompatible
+    records remain rejected downstream, valid engineering combos queue once with byte-preserving retry."""
     env = _build_service_stack(tmp_path, monkeypatch)
 
-    # Missing alternatives -> rejected fail-closed before signing.
-    incomplete = _submit_via_http(
-        env,
-        idem_key="tda05-incomplete",
-        gap_type="underlying_oss_gap",
-        operation="regime.markov_copula",
-        alternatives=[],
-        acceptance_cases=["single case only"],
-    )
-    gov_inc = _approve_in_governance(env, incomplete, decision_kind="engineering_approval")
-    res_inc = intake.submit_persona_tool_gap_to_bridge(
-        incomplete,
-        governance_decision=gov_inc,
-        repo_root=env["repo_root"],
-        key_store=_KEY_STORE,
-        now_fn=lambda: _FIXED_NOW,
-    )
-    assert res_inc["status"] == "rejected"
-    assert res_inc["queued"] is False
-    assert "underlying_oss_gap_requires_evaluated_alternatives" in res_inc["errors"]
-    assert "underlying_oss_gap_requires_positive_and_negative_acceptance_cases" in res_inc["errors"]
+    def _raw_body(
+        *,
+        gap_type: str,
+        operation: str,
+        adapter_ref: str | None = None,
+        oss_candidate: str | None = None,
+        alternatives: list[str] | None = None,
+        acceptance_cases: list[str] | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {
+            "capability_gap_type": gap_type,
+            "research_question": "Verify cointegration stability across Taiwan semiconductor pairs",
+            "requested_operation": operation,
+            "capability_tags": ["econometrics", "diagnostics"],
+            "why_existing_insufficient": "Adapter gap cannot be served by currently offered tools",
+            "expected_input": "governed_snapshot_ref + pair_symbols + window_days",
+            "expected_output": "cointegration_pvalue + owner_research_artifact_ref",
+            "data_classes": ["market_ohlcv"],
+            "min_data_scope": "TWSE daily bars 252d read_only",
+            "read_write_behavior": "read_only",
+            "budget": {"max_calls_per_run": 4, "max_latency_seconds": 30, "cost_cap_note": "bounded local compute"},
+            "acceptance_cases": acceptance_cases if acceptance_cases is not None else [
+                "positive: valid governed snapshot returns statsmodels cointegration receipt",
+                "negative: unentitled tenant or stale snapshot fails closed",
+            ],
+            "alternatives": alternatives if alternatives is not None else [
+                "checked OpenClaw catalog: no MCP facade exposed",
+                "evaluated one-off sandbox compute: reusable across daily cycles",
+            ],
+            "expiry": "2026-12-20T00:00:00Z",
+        }
+        if adapter_ref is not None:
+            req["existing_adapter_ref"] = adapter_ref
+        if oss_candidate is not None:
+            req["underlying_oss_candidate"] = oss_candidate
+        return {
+            "run_purpose": "daily_cycle",
+            "session_ref": "sess-alpha-20261207",
+            "run_ref": "run-alpha-20261207-01",
+            "packet_id": "pkt-alpha-20261207-01",
+            "case_file_id": "cf-alpha-20261207-01",
+            "proposal_index": 0,
+            "evidence_refs": ["casefile:cf-alpha-20261207-01", "prototype:research-proto-001"],
+            "cited_case_file_item_ids": ["item-1"],
+            "reason": "Need bounded engineering capability intake",
+            "request": req,
+        }
 
-    # Valid approved underlying_oss_gap -> signed and queued once.
+    # 1. All new incompatible requests are rejected at HTTP POST before persistence or Governance submission.
+    for key, kwargs, expected_codes in (
+        (
+            "tda05-http-adapter-missing-both",
+            {"gap_type": "adapter_gap", "operation": "regime.adapter_missing_both"},
+            ["adapter_gap_requires_existing_adapter_or_oss_ref"],
+        ),
+        (
+            "tda05-http-mcp-missing-both",
+            {"gap_type": "missing_mcp_facade", "operation": "regime.mcp_missing_both"},
+            ["missing_mcp_facade_requires_existing_oss_or_adapter_ref"],
+        ),
+        (
+            "tda05-http-oss-no-alt",
+            {
+                "gap_type": "underlying_oss_gap",
+                "operation": "regime.oss_no_alt",
+                "alternatives": [],
+                "acceptance_cases": ["positive: ok", "negative: fail"],
+            },
+            ["underlying_oss_gap_requires_evaluated_alternatives"],
+        ),
+        (
+            "tda05-http-oss-one-case",
+            {
+                "gap_type": "underlying_oss_gap",
+                "operation": "regime.oss_one_case",
+                "alternatives": ["evaluated existing OSS"],
+                "acceptance_cases": ["single case only"],
+            },
+            ["underlying_oss_gap_requires_positive_and_negative_acceptance_cases"],
+        ),
+        (
+            "tda05-http-oss-missing-both",
+            {
+                "gap_type": "underlying_oss_gap",
+                "operation": "regime.oss_missing_both",
+                "alternatives": [],
+                "acceptance_cases": ["single case only"],
+            },
+            [
+                "underlying_oss_gap_requires_evaluated_alternatives",
+                "underlying_oss_gap_requires_positive_and_negative_acceptance_cases",
+            ],
+        ),
+    ):
+        resp = env["persona_client"].post(
+            "/api/personas/persona-alpha/tool-capability-requests",
+            json=_raw_body(**kwargs),
+            headers={
+                "Authorization": f"Bearer {env['admin_token']}",
+                "X-Tenant-Id": "tenant-alpha",
+                "Idempotency-Key": key,
+            },
+        )
+        assert resp.status_code == 422, (key, resp.status_code, resp.text)
+        for code in expected_codes:
+            assert code in resp.text, (key, code, resp.text)
+    assert env["req_owner"].list_for_persona(persona_id="persona-alpha", tenant_id="tenant-alpha") == []
+    assert env["gov_store"].rows == {}
+
+    # 2. Preserve downstream rejection coverage for legacy pre-stored incompatible records.
+    def _legacy_record_and_gov(req_id: str, **raw_kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        raw = _raw_body(**raw_kwargs)
+        rec = {
+            "request_id": req_id,
+            "version": 1,
+            "tenant_id": "tenant-alpha",
+            "persona_id": "persona-alpha",
+            "status": "approved",
+            "governance_decision_id": f"toolcap-{req_id}",
+            "profile_revision_at_submit": None,
+            "snapshot_id": None,
+            "profile_changed": False,
+            **raw,
+        }
+        rec["content_digest"] = intake.recompute_tool_capability_content_digest(rec)
+        gov = {
+            "decision_id": rec["governance_decision_id"],
+            "tenant_id": rec["tenant_id"],
+            "persona_id": rec["persona_id"],
+            "target_type": "tool_capability_request",
+            "target_id": rec["request_id"],
+            "target_version": "1",
+            "proposal_revision": 1,
+            "proposal_content_digest": rec["content_digest"],
+            "decision_state": "decided",
+            "decision": "approved",
+            "decided_by": "gov-reviewer-1",
+            "reviewer_id": "gov-reviewer-1",
+            "reviewed_at": "2026-12-07T10:00:00Z",
+            "expires_at": "2026-12-20T00:00:00Z",
+            "grant_scope": {
+                "decision_kind": "engineering_approval",
+                "tenant_id": rec["tenant_id"],
+                "persona_id": rec["persona_id"],
+                "request_id": rec["request_id"],
+                "request_version": "1",
+                "content_digest": rec["content_digest"],
+                "run_purpose": "daily_cycle",
+                "granted_tools": [],
+                "target_repo": "pantheon",
+            },
+        }
+        return rec, gov
+
+    for req_id, raw_kwargs, expected_errors in (
+        (
+            "tcr-legacy-oss-incomplete",
+            {
+                "gap_type": "underlying_oss_gap",
+                "operation": "regime.markov_copula",
+                "alternatives": [],
+                "acceptance_cases": ["single case only"],
+            },
+            [
+                "underlying_oss_gap_requires_evaluated_alternatives",
+                "underlying_oss_gap_requires_positive_and_negative_acceptance_cases",
+            ],
+        ),
+        (
+            "tcr-legacy-adapter-missing-refs",
+            {"gap_type": "adapter_gap", "operation": "regime.legacy_adapter"},
+            ["adapter_gap_requires_existing_adapter_or_oss_ref"],
+        ),
+        (
+            "tcr-legacy-mcp-missing-refs",
+            {"gap_type": "missing_mcp_facade", "operation": "regime.legacy_mcp"},
+            ["missing_mcp_facade_requires_existing_oss_or_adapter_ref"],
+        ),
+    ):
+        legacy_rec, legacy_gov = _legacy_record_and_gov(req_id, **raw_kwargs)
+        res_inc = intake.submit_persona_tool_gap_to_bridge(
+            legacy_rec,
+            governance_decision=legacy_gov,
+            repo_root=env["repo_root"],
+            key_store=_KEY_STORE,
+            now_fn=lambda: _FIXED_NOW,
+        )
+        assert res_inc["status"] == "rejected", (req_id, res_inc)
+        assert res_inc["queued"] is False
+        for code in expected_errors:
+            assert code in res_inc["errors"], (req_id, code, res_inc["errors"])
+
+    # 3. Valid approved underlying_oss_gap -> signed and queued once, with byte-preserving retry & conflict guard.
     valid = _submit_via_http(
         env,
         idem_key="tda05-valid-oss-gap",
@@ -753,6 +924,42 @@ def test_tda05_adapter_and_underlying_oss_gap_byte_preserving_retry_and_conflict
     # Original pending signed bytes remain completely untouched.
     pending_leaf = env["repo_root"] / ".orchestrator" / "assistant-dev-packets" / "pending" / f"{first['packet_id']}.json"
     assert hashlib.sha256(pending_leaf.read_bytes()).hexdigest() == first["signed_bytes_sha256"]
+
+    # 4. All 5 valid minimal engineering combinations queue once and replay identically.
+    for key, gap_type, operation, adapter_ref, oss_candidate in (
+        ("tda05-valid-mcp-adapter", "missing_mcp_facade", "regime.mcp_adapter_only", "services/research/adapters/statsmodels_adapter.py", None),
+        ("tda05-valid-mcp-oss", "missing_mcp_facade", "regime.mcp_oss_only", None, "statsmodels"),
+        ("tda05-valid-adapter-adapter", "adapter_gap", "regime.adapter_only", "services/research/adapters/statsmodels_adapter.py", None),
+        ("tda05-valid-adapter-oss", "adapter_gap", "regime.adapter_oss_only", None, "statsmodels"),
+        ("tda05-valid-oss-no-refs", "underlying_oss_gap", "regime.oss_complete_no_refs", None, None),
+    ):
+        rec = _submit_via_http(
+            env,
+            idem_key=key,
+            gap_type=gap_type,
+            operation=operation,
+            adapter_ref=adapter_ref,
+            oss_candidate=oss_candidate,
+        )
+        gov = _approve_in_governance(env, rec, decision_kind="engineering_approval")
+        q1 = intake.submit_persona_tool_gap_to_bridge(
+            rec,
+            governance_decision=gov,
+            repo_root=env["repo_root"],
+            key_store=_KEY_STORE,
+            now_fn=lambda: _FIXED_NOW,
+        )
+        q2 = intake.submit_persona_tool_gap_to_bridge(
+            rec,
+            governance_decision=gov,
+            repo_root=env["repo_root"],
+            key_store=_KEY_STORE,
+            now_fn=lambda: later_now,
+        )
+        assert q1["status"] == "queued", (key, q1)
+        assert q2["status"] == "duplicate_pending", (key, q2)
+        assert q2["signed_bytes_sha256"] == q1["signed_bytes_sha256"]
+        assert q2["task_id"] == q1["task_id"]
 
 
 def test_validation_failures_revision_digest_scope_expiry_tenant_provenance_and_review_independence(tmp_path, monkeypatch):
