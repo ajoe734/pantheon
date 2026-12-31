@@ -2983,6 +2983,10 @@ class ReviewIndexLockTests(unittest.TestCase):
                 with self.subTest(note_label):
                     note = other_repo / "note"
                     note.write_bytes(note_bytes)
+                    # unrelated_repo_control just touched other_repo/.git (HEAD.lock)
+                    # and writing note just touched other_repo; wait past the
+                    # SC_CLK_TCK start-floor margin so both stably predate git.
+                    time.sleep(0.03)
                     fd = os.open(note, os.O_RDONLY)
                     try:
                         fcntl.fcntl(fd, fcntl.F_SETSIG, signal.SIGURG)
@@ -3485,6 +3489,140 @@ class ReviewIndexLockTests(unittest.TestCase):
             ):
                 sym_wt.unlink()
                 assert_refused_clean("index_lock_process_view_unknown", info.st_ino, prior_lease)
+
+        # Stable unrelated-Git evidence regressions (PR #9602 @c1ac041082 review):
+        # parent fallback, speculative second -C masking missing ptr/dotgit,
+        # and post-start retargeting/replacement of gitfile/symlink/dir selectors.
+        outside_repo = self.root / "outside-stable"
+        outside_clean_sub = outside_repo / "clean-sub"
+        outside_clean_sub.mkdir(parents=True)
+        self.fixture._git(outside_repo, "init", "-q", "-b", "main")
+        outside_gitdir = outside_repo / ".git"
+        outside_ptr_bytes = f"gitdir: {outside_gitdir}\n".encode("utf-8")
+        target_ptr_bytes = (self.workspace / ".git").read_bytes()
+
+        def assert_live_target_prepare(proc):
+            proc.stdin.write(f"verify HEAD {self.head}\nprepare\n")
+            proc.stdin.flush()
+            self.assertEqual(proc.stdout.readline().strip(), "prepare: ok")
+            self.assertTrue((gitdir / "HEAD.lock").exists())
+
+        with self.subTest("parent_fallback_unlinked_sub_dotgit"):
+            info = self._setup_clean_zero_lock()
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            sub = outside_repo / "sub-fallback"
+            sub.mkdir()
+            (sub / ".git").write_bytes(target_ptr_bytes)
+            with self._git_update_ref_tx(["git", "update-ref", "--stdin"], cwd=sub) as proc:
+                (sub / ".git").unlink()
+                assert_refused_clean("index_lock_process_view_unknown", info.st_ino, prior_lease)
+                assert_live_target_prepare(proc)
+            self.assertFalse((gitdir / "HEAD.lock").exists())
+
+        with self.subTest("speculative_second_C_masks_unlinked_git_dir_ptr"):
+            info = self._setup_clean_zero_lock()
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            spec_outer = self.root / "spec-mask-ptr"
+            spec_inner = spec_outer / "sub"
+            spec_double = spec_inner / "sub"
+            spec_double.mkdir(parents=True)
+            (spec_inner / "ptr").write_bytes(target_ptr_bytes)
+            (spec_double / "ptr").write_bytes(outside_ptr_bytes)
+            with self._git_update_ref_tx(
+                ["git", "-C", "sub", "--git-dir=ptr", "update-ref", "--stdin"],
+                cwd=spec_outer,
+            ) as proc:
+                (spec_inner / "ptr").unlink()
+                assert_refused_clean("index_lock_process_view_unknown", info.st_ino, prior_lease)
+                assert_live_target_prepare(proc)
+            self.assertFalse((gitdir / "HEAD.lock").exists())
+
+        with self.subTest("speculative_second_C_masks_unlinked_dotgit_discovery"):
+            info = self._setup_clean_zero_lock()
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            spec_outer = self.root / "spec-mask-dotgit"
+            spec_inner = spec_outer / "sub"
+            spec_double = spec_inner / "sub"
+            spec_double.mkdir(parents=True)
+            (spec_inner / ".git").write_bytes(target_ptr_bytes)
+            (spec_double / ".git").write_bytes(outside_ptr_bytes)
+            with self._git_update_ref_tx(
+                ["git", "-C", "sub", "update-ref", "--stdin"],
+                cwd=spec_outer,
+            ) as proc:
+                (spec_inner / ".git").unlink()
+                assert_refused_clean("index_lock_process_view_unknown", info.st_ino, prior_lease)
+                assert_live_target_prepare(proc)
+            self.assertFalse((gitdir / "HEAD.lock").exists())
+
+        retarget_modes = (
+            "retargeted_git_dir_ptr_inplace",
+            "retargeted_git_dir_ptr_atomic_replace",
+            "retargeted_git_dir_env_ptr",
+            "retargeted_cwd_dotgit_ptr",
+            "retargeted_git_dir_symlink",
+            "retargeted_git_dir_ptr_replaced_with_dir",
+        )
+        for mode in retarget_modes:
+            with self.subTest(mode):
+                info = self._setup_clean_zero_lock()
+                aged = self._aged_time_ns(info, 4560)
+                prior_lease = dict(self.leases[self.task["id"]])
+                retarget_dir = self.root / f"rt-{mode}"
+                retarget_dir.mkdir()
+                if mode == "retargeted_cwd_dotgit_ptr":
+                    ptr = retarget_dir / ".git"
+                    ptr.write_bytes(target_ptr_bytes)
+                    cmd, cwd, env = ["git", "update-ref", "--stdin"], retarget_dir, None
+                elif mode == "retargeted_git_dir_env_ptr":
+                    ptr = retarget_dir / "ptr"
+                    ptr.write_bytes(target_ptr_bytes)
+                    cmd, cwd, env = ["git", "update-ref", "--stdin"], "/", dict(os.environ, GIT_DIR=str(ptr))
+                elif mode == "retargeted_git_dir_symlink":
+                    real_ptr = retarget_dir / "real-ptr"
+                    real_ptr.write_bytes(target_ptr_bytes)
+                    ptr = retarget_dir / "sym-ptr"
+                    ptr.symlink_to(real_ptr)
+                    cmd, cwd, env = ["git", f"--git-dir={ptr}", "update-ref", "--stdin"], "/", None
+                else:
+                    ptr = retarget_dir / "ptr"
+                    ptr.write_bytes(target_ptr_bytes)
+                    cmd, cwd, env = ["git", f"--git-dir={ptr}", "update-ref", "--stdin"], "/", None
+                dir_copy = None
+                if mode == "retargeted_git_dir_ptr_replaced_with_dir":
+                    dir_copy = retarget_dir / "gitdir-copy"
+                    shutil.copytree(outside_gitdir, dir_copy)
+                with self._git_update_ref_tx(cmd, cwd=cwd, env=env) as proc:
+                    if mode == "retargeted_git_dir_ptr_atomic_replace":
+                        repl = retarget_dir / "repl-ptr"
+                        repl.write_bytes(outside_ptr_bytes)
+                        os.replace(repl, ptr)
+                    elif mode == "retargeted_git_dir_symlink":
+                        tmp_sym = retarget_dir / "tmp-sym"
+                        tmp_sym.symlink_to(outside_gitdir)
+                        os.replace(tmp_sym, ptr)
+                    elif mode == "retargeted_git_dir_ptr_replaced_with_dir":
+                        ptr.unlink()
+                        os.rename(dir_copy, ptr)
+                    else:
+                        ptr.write_bytes(outside_ptr_bytes)
+                    assert_refused_clean("index_lock_process_view_unknown", info.st_ino, prior_lease)
+                    assert_live_target_prepare(proc)
+                self.assertFalse((gitdir / "HEAD.lock").exists())
+
+        with self.subTest("unrelated_parent_subdir_dotgit_control"):
+            # Ensure outside_repo and clean-sub stably predate git's SC_CLK_TCK start floor.
+            time.sleep(0.03)
+            info = self._setup_clean_zero_lock()
+            aged = self._aged_time_ns(info, 4560)
+            try:
+                with self._git_update_ref_tx(["git", "update-ref", "--stdin"], cwd=outside_clean_sub):
+                    assert_recovered_clean()
+            finally:
+                self.leases[self.task["id"]] = dict(initial_lease)
 
     def test_stale_zero_index_lock_refuses_live_git_started_during_private_index_status(self):
         real_index_git = self.module._index_git

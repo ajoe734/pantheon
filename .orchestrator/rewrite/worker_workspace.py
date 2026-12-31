@@ -1205,11 +1205,141 @@ def _is_valid_gitdir_dir(path: str) -> bool:
     return True
 
 
+_GIT_STABLE_TIME_MARGIN_NS = 10_000_000
+_SYMLINK_MAX_HOPS = 40
+
+
+def _combine_change_ns(a: int | None, b: int | None) -> int | None:
+    if a is None or b is None:
+        return None
+    return a if a >= b else b
+
+
+def _stat_stably_predates(st: os.stat_result, cutoff_ns: int) -> bool:
+    return (
+        st.st_ctime_ns > 0
+        and st.st_mtime_ns > 0
+        and st.st_ctime_ns < cutoff_ns
+        and st.st_mtime_ns < cutoff_ns
+    )
+
+
+def _process_stable_cutoff_ns(process: Path, *, tick_ns: int) -> int:
+    """Upper-bound timestamp guaranteed to predate the process's kernel start time."""
+    if tick_ns <= 0:
+        raise _UnresolvedGitCandidateError("invalid kernel tick duration")
+    try:
+        stat_bytes = (process / "stat").read_bytes()
+        fields = stat_bytes.rsplit(b")", 1)[1].split()
+        starttime_ticks = int(fields[19])
+        boot_now_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        real_now_ns = time.clock_gettime_ns(time.CLOCK_REALTIME)
+    except (FileNotFoundError, ProcessLookupError):
+        raise
+    except (IndexError, ValueError, OSError) as exc:
+        raise _UnresolvedGitCandidateError(f"cannot read process start time: {exc}") from exc
+    start_boot_ns = starttime_ticks * tick_ns
+    if starttime_ticks < 0 or start_boot_ns > boot_now_ns + tick_ns:
+        raise _UnresolvedGitCandidateError("invalid process start time")
+    elapsed_ns = boot_now_ns - start_boot_ns if boot_now_ns > start_boot_ns else 0
+    start_floor_ns = real_now_ns - elapsed_ns
+    cutoff_ns = start_floor_ns - max(_GIT_STABLE_TIME_MARGIN_NS, tick_ns)
+    if cutoff_ns <= 0:
+        raise _UnresolvedGitCandidateError("process stable cutoff unavailable")
+    return cutoff_ns
+
+
+def _path_symlink_max_change_ns(path: str) -> int | None:
+    """Max (ctime_ns, mtime_ns) of every symlink traversed to resolve `path`, or None if missing."""
+    if not path or not os.path.isabs(path):
+        return None
+    if "\0" in path or len(path) > 4096:
+        raise _UnresolvedGitCandidateError("path invalid or too long")
+    resolved = "/"
+    remaining = path.split("/")
+    max_change_ns = 0
+    hops = 0
+    while remaining:
+        comp = remaining.pop(0)
+        if not comp or comp == ".":
+            continue
+        if comp == "..":
+            resolved = os.path.dirname(resolved)
+            continue
+        next_path = os.path.join(resolved, comp)
+        try:
+            st = os.lstat(next_path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as exc:
+            raise _UnresolvedGitCandidateError(f"cannot lstat path component: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            if st.st_ctime_ns <= 0 or st.st_mtime_ns <= 0:
+                return None
+            max_change_ns = max(max_change_ns, st.st_ctime_ns, st.st_mtime_ns)
+            hops += 1
+            if hops > _SYMLINK_MAX_HOPS:
+                raise _UnresolvedGitCandidateError("symlink chain exceeded limit")
+            try:
+                link_target = os.readlink(next_path)
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+            except OSError as exc:
+                raise _UnresolvedGitCandidateError(f"cannot readlink path component: {exc}") from exc
+            if not link_target or "\0" in link_target:
+                return None
+            if os.path.isabs(link_target):
+                resolved = "/"
+            remaining = link_target.split("/") + remaining
+        else:
+            resolved = next_path
+    return max_change_ns
+
+
+def _is_stable_unrelated_dir(
+    path: str, cutoff_ns: int, *, require_valid_gitdir: bool = False,
+) -> bool:
+    """True only if `path` exists as a dir whose symlinks and dir/parent predate `cutoff_ns`."""
+    if require_valid_gitdir and not _is_valid_gitdir_dir(path):
+        return False
+    sym_ns = _path_symlink_max_change_ns(path)
+    if sym_ns is None or sym_ns >= cutoff_ns:
+        return False
+    try:
+        real_path = os.path.realpath(path)
+        dir_st = os.lstat(real_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise _UnresolvedGitCandidateError(f"cannot stat directory candidate: {exc}") from exc
+    if not stat.S_ISDIR(dir_st.st_mode):
+        return False
+    if _stat_stably_predates(dir_st, cutoff_ns):
+        return True
+    parent = os.path.dirname(real_path)
+    if parent and parent != real_path:
+        try:
+            parent_st = os.lstat(parent)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as exc:
+            raise _UnresolvedGitCandidateError(f"cannot stat parent directory candidate: {exc}") from exc
+        return _stat_stably_predates(parent_st, cutoff_ns)
+    return False
+
+
 def _extract_cmdline_path_candidates(
     args: Sequence[str], *, cwd: str | None = None, is_git_proc: bool = False,
-) -> tuple[list[tuple[str, bool]], list[tuple[str, ...]], list[tuple[str, ...]], str | None]:
-    """Extract (path, explicit) candidates, grouped gitdir/worktree options, and effective base."""
+) -> tuple[
+    list[tuple[str, bool]],
+    list[tuple[str, str | None]],
+    list[tuple[str, str | None]],
+    str | None,
+    str | None,
+]:
+    """Extract (path, explicit) candidates, raw gitdir/worktree items, effective and abs bases."""
     effective_base = cwd if (cwd and os.path.isabs(cwd)) else None
+    abs_base: str | None = None
     raw_items: list[tuple[str, bool, str | None]] = []
     raw_gitdir_items: list[tuple[str, str | None]] = []
     raw_worktree_items: list[tuple[str, str | None]] = []
@@ -1222,13 +1352,17 @@ def _extract_cmdline_path_candidates(
     after_ddash = False
 
     def advance_base(raw_base: str) -> None:
-        nonlocal effective_base
+        nonlocal effective_base, abs_base
         if not raw_base:
             return
         if os.path.isabs(raw_base):
             effective_base = raw_base
-        elif effective_base is not None:
-            effective_base = os.path.join(effective_base, raw_base)
+            abs_base = raw_base
+        else:
+            if effective_base is not None:
+                effective_base = os.path.join(effective_base, raw_base)
+            if abs_base is not None:
+                abs_base = os.path.join(abs_base, raw_base)
 
     start_index = 1 if is_git_proc else 0
     if is_git_proc and args:
@@ -1313,17 +1447,7 @@ def _extract_cmdline_path_candidates(
     for raw, explicit, base_for_item in raw_items:
         for resolved in resolve_one(raw, base_for_item):
             candidates.append((resolved, explicit))
-    gitdir_groups = [
-        group
-        for raw, base_for_item in raw_gitdir_items
-        if (group := resolve_one(raw, base_for_item))
-    ]
-    worktree_groups = [
-        group
-        for raw, base_for_item in raw_worktree_items
-        if (group := resolve_one(raw, base_for_item))
-    ]
-    return candidates, gitdir_groups, worktree_groups, effective_base
+    return candidates, raw_gitdir_items, raw_worktree_items, effective_base, abs_base
 
 
 _SCAN_PROCESS_USERS_MAX_PASSES = 8
@@ -1347,14 +1471,14 @@ def _parse_gitfile_target_bytes(raw: bytes) -> bytes | None:
     return target_bytes or None
 
 
-def _resolve_gitfile_targets(
+def _resolve_gitfile_targets_stamped(
     path: str,
     *,
-    cache: dict[str, tuple[str, ...]] | None = None,
-) -> tuple[str, ...]:
-    """Safely resolve a Git pointer file (`gitdir: ...`) without blocking or loops."""
+    cache: dict[str, tuple[tuple[str, ...], int | None]] | None = None,
+) -> tuple[tuple[str, ...], int | None]:
+    """Resolve a Git pointer chain and return (targets, max_change_ns across hops and symlinks)."""
     if not path or not os.path.isabs(path):
-        return ()
+        return (), 0
     if "\0" in path or len(path) > 4096:
         raise _UnresolvedGitCandidateError("gitfile path invalid or too long")
     if cache is not None and path in cache:
@@ -1363,6 +1487,7 @@ def _resolve_gitfile_targets(
     seen_targets: set[str] = set()
     seen_inodes: set[tuple[int, int]] = set()
     queue: list[tuple[str, int]] = [(path, 0)]
+    max_change_ns: int | None = 0
     while queue:
         current, hop = queue.pop(0)
         if not current or not os.path.isabs(current):
@@ -1405,6 +1530,15 @@ def _resolve_gitfile_targets(
                 raise _UnresolvedGitCandidateError(
                     f"gitfile exceeds {_GITFILE_MAX_BYTES} bytes ({st.st_size} bytes)"
                 )
+            cur_sym_ns = _path_symlink_max_change_ns(current)
+            file_ns = (
+                max(st.st_ctime_ns, st.st_mtime_ns)
+                if st.st_ctime_ns > 0 and st.st_mtime_ns > 0
+                else None
+            )
+            max_change_ns = _combine_change_ns(
+                max_change_ns, _combine_change_ns(cur_sym_ns, file_ns),
+            )
             seen_inodes.add(inode_key)
             chunks: list[bytes] = [header]
             total = header_total
@@ -1450,40 +1584,70 @@ def _resolve_gitfile_targets(
                 seen_targets.add(cand)
                 results.append(cand)
                 queue.append((cand, hop + 1))
-    resolved = tuple(results)
+    resolved = (tuple(results), max_change_ns)
     if cache is not None:
         cache[path] = resolved
     return resolved
 
 
-def _discover_git_dotgit_targets(
+def _resolve_gitfile_targets(
+    path: str,
+    *,
+    cache: dict[str, tuple[str, ...]] | None = None,
+) -> tuple[str, ...]:
+    """Safely resolve a Git pointer file (`gitdir: ...`) without blocking or loops."""
+    del cache
+    return _resolve_gitfile_targets_stamped(path)[0]
+
+
+def _discover_git_dotgit_targets_stamped(
     start_dir: str,
     *,
-    dir_cache: dict[str, tuple[str, ...]] | None = None,
-    gitfile_cache: dict[str, tuple[str, ...]] | None = None,
-) -> tuple[str, ...]:
-    """Discover `.git` upward from start_dir and resolve pointer files without blocking."""
+    dir_cache: dict[str, tuple[tuple[str, ...], int | None]] | None = None,
+    gitfile_cache: dict[str, tuple[tuple[str, ...], int | None]] | None = None,
+) -> tuple[tuple[str, ...], int | None]:
+    """Discover `.git` upward and return (targets, max_change_ns across skipped dirs/symlinks/hops)."""
     if not start_dir or not os.path.isabs(start_dir):
-        return ()
+        return (), 0
     if "\0" in start_dir or len(start_dir) > 4096:
         raise _UnresolvedGitCandidateError("git discovery start_dir invalid or too long")
+    start_sym_ns = _path_symlink_max_change_ns(start_dir)
     try:
         cur = os.path.realpath(start_dir)
     except OSError as exc:
         raise _UnresolvedGitCandidateError(f"cannot resolve git discovery start_dir: {exc}") from exc
-    visited: list[str] = []
+    visited_steps: list[tuple[str, int | None]] = []
     result: tuple[str, ...] = ()
+    acc_ns: int | None = 0
     completed = False
+
+    def _dir_change_ns(path: str) -> int | None:
+        try:
+            st_d = os.lstat(path)
+        except OSError as exc:
+            raise _UnresolvedGitCandidateError(f"cannot lstat skipped discovery dir: {exc}") from exc
+        if st_d.st_ctime_ns <= 0 or st_d.st_mtime_ns <= 0:
+            return None
+        return max(st_d.st_ctime_ns, st_d.st_mtime_ns)
+
     for _ in range(_GIT_DISCOVERY_MAX_DEPTH):
         if dir_cache is not None and cur in dir_cache:
-            result = dir_cache[cur]
+            result, acc_ns = dir_cache[cur]
             completed = True
             break
-        visited.append(cur)
         dot_git = os.path.join(cur, ".git")
         try:
             st = os.lstat(dot_git)
-        except (FileNotFoundError, NotADirectoryError):
+        except FileNotFoundError:
+            visited_steps.append((cur, _dir_change_ns(cur)))
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                completed = True
+                break
+            cur = parent
+            continue
+        except NotADirectoryError:
+            visited_steps.append((cur, None))
             parent = os.path.dirname(cur)
             if parent == cur:
                 completed = True
@@ -1493,13 +1657,23 @@ def _discover_git_dotgit_targets(
         except OSError as exc:
             raise _UnresolvedGitCandidateError(f"cannot lstat git discovery candidate: {exc}") from exc
         if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-            result = (dot_git, *_resolve_gitfile_targets(dot_git, cache=gitfile_cache))
+            dot_sym_ns = _path_symlink_max_change_ns(dot_git)
+            gf_targets, gf_ns = _resolve_gitfile_targets_stamped(dot_git, cache=gitfile_cache)
+            result = (dot_git, *gf_targets)
+            acc_ns = _combine_change_ns(dot_sym_ns, gf_ns)
+            visited_steps.append((cur, 0))
             completed = True
             break
         if stat.S_ISDIR(st.st_mode):
             try:
                 os.lstat(os.path.join(dot_git, "HEAD"))
             except (FileNotFoundError, NotADirectoryError):
+                dot_ns = (
+                    max(st.st_ctime_ns, st.st_mtime_ns)
+                    if st.st_ctime_ns > 0 and st.st_mtime_ns > 0
+                    else None
+                )
+                visited_steps.append((cur, _combine_change_ns(_dir_change_ns(cur), dot_ns)))
                 parent = os.path.dirname(cur)
                 if parent == cur:
                     completed = True
@@ -1509,10 +1683,14 @@ def _discover_git_dotgit_targets(
             except OSError as exc:
                 raise _UnresolvedGitCandidateError(f"cannot lstat gitdir HEAD candidate: {exc}") from exc
             result = (dot_git,)
+            acc_ns = 0
+            visited_steps.append((cur, 0))
             completed = True
             break
         # Non-regular, non-symlink, non-directory (FIFO/socket/device): never open it.
         result = (dot_git,)
+        acc_ns = None
+        visited_steps.append((cur, 0))
         completed = True
         break
     if not completed:
@@ -1520,9 +1698,24 @@ def _discover_git_dotgit_targets(
             f"git discovery exceeded {_GIT_DISCOVERY_MAX_DEPTH} levels"
         )
     if dir_cache is not None:
-        for d in visited:
-            dir_cache[d] = result
-    return result
+        for d, step_ns in reversed(visited_steps):
+            acc_ns = _combine_change_ns(acc_ns, step_ns)
+            dir_cache[d] = (result, acc_ns)
+    else:
+        for _, step_ns in reversed(visited_steps):
+            acc_ns = _combine_change_ns(acc_ns, step_ns)
+    return result, _combine_change_ns(acc_ns, start_sym_ns)
+
+
+def _discover_git_dotgit_targets(
+    start_dir: str,
+    *,
+    dir_cache: dict[str, tuple[str, ...]] | None = None,
+    gitfile_cache: dict[str, tuple[str, ...]] | None = None,
+) -> tuple[str, ...]:
+    """Discover `.git` upward from start_dir and resolve pointer files without blocking."""
+    del dir_cache, gitfile_cache
+    return _discover_git_dotgit_targets_stamped(start_dir)[0]
 
 
 def _scan_process_users(
@@ -1625,12 +1818,16 @@ def _scan_process_users(
     hidden = False
     scanned: dict[str, tuple[int, int, int, Any]] = {}
     known_git_inodes = _known_git_exe_inodes()
+    clk_tck = os.sysconf("SC_CLK_TCK")
+    if clk_tck <= 0:
+        raise RuntimeError(f"{prefix}_process_view_unknown: invalid SC_CLK_TCK")
+    tick_ns = 1_000_000_000 // clk_tck
     try:
         if (proc / "self").resolve(strict=True).name != own_pid:
             raise RuntimeError(f"{prefix}_process_view_unknown")
         for pass_idx in range(_SCAN_PROCESS_USERS_MAX_PASSES):
-            gitfile_cache: dict[str, tuple[str, ...]] = {}
-            dotgit_cache: dict[str, tuple[str, ...]] = {}
+            gitfile_cache: dict[str, tuple[tuple[str, ...], int | None]] = {}
+            dotgit_cache: dict[str, tuple[tuple[str, ...], int | None]] = {}
 
             current_entries = [
                 process for process in proc.iterdir() if process.name.isdigit()
@@ -1717,30 +1914,31 @@ def _scan_process_users(
                         cwd = os.readlink(process / "cwd")
                     except PermissionError as denied:
                         # Check absolute cmdline refs first so explicit users still report in_use.
-                        abs_candidates, abs_gitdir_groups, abs_worktree_groups, _ = (
+                        abs_candidates, abs_gitdir_items, abs_worktree_items, _, _ = (
                             _extract_cmdline_path_candidates(decoded_args, is_git_proc=is_git_proc)
                         )
                         for cand, explicit in abs_candidates:
                             if refers(cand, resolve_symlinks=explicit or "/" in cand):
                                 raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
                         if is_git_proc:
-                            for is_gitdir, groups in (
-                                (True, abs_gitdir_groups),
-                                (False, abs_worktree_groups),
+                            for is_gitdir, items in (
+                                (True, abs_gitdir_items),
+                                (False, abs_worktree_items),
                             ):
-                                for group in groups:
-                                    for cand in group:
-                                        if refers(cand, resolve_symlinks=True):
-                                            raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
-                                        if is_gitdir:
-                                            with suppress(_UnresolvedGitCandidateError):
-                                                if any(
-                                                    refers(target, resolve_symlinks=True)
-                                                    for target in _resolve_gitfile_targets(
-                                                        cand, cache=gitfile_cache,
-                                                    )
-                                                ):
-                                                    raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                                for raw_val, _base in items:
+                                    if not os.path.isabs(raw_val):
+                                        continue
+                                    if refers(raw_val, resolve_symlinks=True):
+                                        raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                                    if is_gitdir:
+                                        with suppress(_UnresolvedGitCandidateError):
+                                            if any(
+                                                refers(target, resolve_symlinks=True)
+                                                for target in _resolve_gitfile_targets_stamped(
+                                                    raw_val, cache=gitfile_cache,
+                                                )[0]
+                                            ):
+                                                raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
                         # Linux denies this for non-dumpable tasks (the link
                         # turns root-owned) and for tasks holding capabilities
                         # we lack. A generic EACCES isn't either proof.
@@ -1780,7 +1978,7 @@ def _scan_process_users(
                             clean_cwd = cwd.removesuffix(" (deleted)")
                         except OSError:
                             pass
-                    cmd_candidates, gitdir_groups, worktree_groups, effective_base = (
+                    cmd_candidates, raw_gitdir_items, raw_worktree_items, effective_base, abs_base = (
                         _extract_cmdline_path_candidates(
                             decoded_args, cwd=clean_cwd, is_git_proc=is_git_proc,
                         )
@@ -1802,7 +2000,44 @@ def _scan_process_users(
                         ):
                             raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
 
-                    def classify_gitdir_candidate(cand: str) -> str:
+                    stable_cutoff_ns: int | None = None
+                    authoritative_base: str | None = None
+                    if is_git_proc:
+                        stable_cutoff_ns = _process_stable_cutoff_ns(process, tick_ns=tick_ns)
+                        if not cwd_deleted and clean_cwd and os.path.isabs(clean_cwd):
+                            if abs_base is not None:
+                                abs_sym_ns = _path_symlink_max_change_ns(abs_base)
+                                if (
+                                    abs_sym_ns is not None
+                                    and abs_sym_ns < stable_cutoff_ns
+                                    and os.path.realpath(clean_cwd) == os.path.realpath(abs_base)
+                                ):
+                                    authoritative_base = clean_cwd
+                            else:
+                                authoritative_base = clean_cwd
+
+                    def resolve_target(
+                        raw: str, base_for_item: str | None = None,
+                    ) -> tuple[str | None, tuple[str, ...]]:
+                        if not raw:
+                            return None, ()
+                        if os.path.isabs(raw):
+                            return raw, (raw,)
+                        auth = (
+                            os.path.join(authoritative_base, raw)
+                            if authoritative_base
+                            else None
+                        )
+                        all_cands = tuple(
+                            dict.fromkeys(
+                                os.path.join(base, raw)
+                                for base in (authoritative_base, base_for_item, effective_base, clean_cwd)
+                                if base and os.path.isabs(base)
+                            )
+                        )
+                        return auth, all_cands
+
+                    def classify_gitdir_candidate(cand: str, *, cutoff_ns: int | None) -> str:
                         if refers(
                             cand,
                             resolve_symlinks=True,
@@ -1823,42 +2058,68 @@ def _scan_process_users(
                                 f"cannot stat gitdir candidate: {exc}"
                             ) from exc
                         if stat.S_ISDIR(st.st_mode):
-                            return "unrelated" if _is_valid_gitdir_dir(cand) else "unresolved"
-                        if stat.S_ISREG(st.st_mode):
-                            targets = _resolve_gitfile_targets(cand, cache=gitfile_cache)
-                            if not targets:
+                            if not _is_valid_gitdir_dir(cand):
                                 return "unresolved"
+                            if cutoff_ns is None:
+                                return "unrelated"
+                            return (
+                                "unrelated"
+                                if _is_stable_unrelated_dir(cand, cutoff_ns, require_valid_gitdir=False)
+                                else "unresolved"
+                            )
+                        if stat.S_ISREG(st.st_mode):
+                            targets, gf_ns = _resolve_gitfile_targets_stamped(
+                                cand, cache=gitfile_cache,
+                            )
                             if any(refers(t, resolve_symlinks=True) for t in targets):
                                 return "in_use"
-                            if any(_is_valid_gitdir_dir(t) for t in targets):
+                            if not targets:
+                                return "unresolved"
+                            if cutoff_ns is not None and (gf_ns is None or gf_ns >= cutoff_ns):
+                                return "unresolved"
+                            if any(
+                                (
+                                    _is_stable_unrelated_dir(t, cutoff_ns, require_valid_gitdir=True)
+                                    if cutoff_ns is not None
+                                    else _is_valid_gitdir_dir(t)
+                                )
+                                for t in targets
+                            ):
                                 return "unrelated"
                             return "unresolved"
                         return "unresolved"
 
-                    def check_gitdir_group(
-                        group: Sequence[str], *, require_resolved: bool, label: str,
+                    def check_gitdir_target(
+                        raw: str,
+                        base_for_item: str | None,
+                        *,
+                        require_resolved: bool,
+                        label: str,
                     ) -> None:
-                        resolved_unrelated = False
-                        for cand in group:
-                            status = classify_gitdir_candidate(cand)
-                            if status == "in_use":
+                        auth, all_cands = resolve_target(raw, base_for_item)
+                        for cand in all_cands:
+                            if classify_gitdir_candidate(cand, cutoff_ns=None) == "in_use":
                                 raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
-                            if status == "unrelated":
-                                resolved_unrelated = True
-                        if require_resolved and not resolved_unrelated:
-                            raise _UnresolvedGitCandidateError(
-                                f"unresolved active git {label} target"
-                            )
+                        if require_resolved:
+                            assert stable_cutoff_ns is not None
+                            if (
+                                auth is None
+                                or classify_gitdir_candidate(auth, cutoff_ns=stable_cutoff_ns) != "unrelated"
+                            ):
+                                raise _UnresolvedGitCandidateError(
+                                    f"unresolved active git {label} target"
+                                )
 
-                    def check_existing_path_group(
-                        group: Sequence[str],
+                    def check_existing_path_target(
+                        raw: str,
+                        base_for_item: str | None,
                         *,
                         require_resolved: bool,
                         expect_dir: bool,
                         label: str,
                     ) -> None:
-                        resolved_unrelated = False
-                        for cand in group:
+                        auth, all_cands = resolve_target(raw, base_for_item)
+                        for cand in all_cands:
                             if refers(
                                 cand,
                                 resolve_symlinks=True,
@@ -1866,34 +2127,44 @@ def _scan_process_users(
                                 known_bases=env_bases,
                             ):
                                 raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
-                            if not cand or not os.path.isabs(cand):
-                                continue
-                            if "\0" in cand or len(cand) > 4096:
-                                raise _UnresolvedGitCandidateError(
-                                    f"git {label} candidate path invalid or too long"
-                                )
-                            try:
-                                st = os.stat(cand)
-                            except (FileNotFoundError, NotADirectoryError):
-                                continue
-                            except OSError as exc:
-                                raise _UnresolvedGitCandidateError(
-                                    f"cannot stat git {label} candidate: {exc}"
-                                ) from exc
-                            if (
-                                (expect_dir and stat.S_ISDIR(st.st_mode))
-                                or (not expect_dir and stat.S_ISREG(st.st_mode))
-                            ):
-                                resolved_unrelated = True
-                        if require_resolved and not resolved_unrelated:
+                        if not require_resolved:
+                            return
+                        assert stable_cutoff_ns is not None
+                        if auth is None or not os.path.isabs(auth):
                             raise _UnresolvedGitCandidateError(
                                 f"unresolved active git {label} target"
                             )
-
-                    def env_group(raw_value: str) -> tuple[str, ...]:
-                        if os.path.isabs(raw_value):
-                            return (raw_value,)
-                        return tuple(os.path.join(base, raw_value) for base in env_bases)
+                        if expect_dir:
+                            if not _is_stable_unrelated_dir(
+                                auth, stable_cutoff_ns, require_valid_gitdir=False,
+                            ):
+                                raise _UnresolvedGitCandidateError(
+                                    f"unresolved active git {label} target"
+                                )
+                            return
+                        if "\0" in auth or len(auth) > 4096:
+                            raise _UnresolvedGitCandidateError(
+                                f"git {label} candidate path invalid or too long"
+                            )
+                        try:
+                            st = os.stat(auth)
+                        except (FileNotFoundError, NotADirectoryError):
+                            raise _UnresolvedGitCandidateError(
+                                f"unresolved active git {label} target"
+                            )
+                        except OSError as exc:
+                            raise _UnresolvedGitCandidateError(
+                                f"cannot stat git {label} candidate: {exc}"
+                            ) from exc
+                        sym_ns = _path_symlink_max_change_ns(auth)
+                        if (
+                            not stat.S_ISREG(st.st_mode)
+                            or sym_ns is None
+                            or sym_ns >= stable_cutoff_ns
+                        ):
+                            raise _UnresolvedGitCandidateError(
+                                f"unresolved active git {label} target"
+                            )
 
                     env_git_dir = ""
                     env_work_tree = ""
@@ -1909,33 +2180,43 @@ def _scan_process_users(
                         elif key == b"GIT_INDEX_FILE":
                             env_index_file = os.fsdecode(value)
 
-                    for group in gitdir_groups:
-                        check_gitdir_group(group, require_resolved=is_git_proc, label="--git-dir")
+                    for raw_val, base_for_item in raw_gitdir_items:
+                        check_gitdir_target(
+                            raw_val, base_for_item, require_resolved=is_git_proc, label="--git-dir",
+                        )
                     if env_git_dir:
-                        check_gitdir_group(
-                            env_group(env_git_dir),
-                            require_resolved=(is_git_proc and not gitdir_groups),
+                        check_gitdir_target(
+                            env_git_dir,
+                            None,
+                            require_resolved=(is_git_proc and not raw_gitdir_items),
                             label="GIT_DIR",
                         )
-                    for group in worktree_groups:
-                        check_existing_path_group(
-                            group, require_resolved=is_git_proc, expect_dir=True, label="--work-tree",
+                    for raw_val, base_for_item in raw_worktree_items:
+                        check_existing_path_target(
+                            raw_val,
+                            base_for_item,
+                            require_resolved=is_git_proc,
+                            expect_dir=True,
+                            label="--work-tree",
                         )
                     if env_work_tree:
-                        check_existing_path_group(
-                            env_group(env_work_tree),
-                            require_resolved=(is_git_proc and not worktree_groups),
+                        check_existing_path_target(
+                            env_work_tree,
+                            None,
+                            require_resolved=(is_git_proc and not raw_worktree_items),
                             expect_dir=True,
                             label="GIT_WORK_TREE",
                         )
                     if env_index_file:
-                        check_existing_path_group(
-                            env_group(env_index_file),
+                        check_existing_path_target(
+                            env_index_file,
+                            None,
                             require_resolved=is_git_proc,
                             expect_dir=False,
                             label="GIT_INDEX_FILE",
                         )
-                    if is_git_proc and not gitdir_groups and not env_git_dir:
+                    if is_git_proc and not raw_gitdir_items and not env_git_dir:
+                        assert stable_cutoff_ns is not None
                         discovery_bases = tuple(
                             dict.fromkeys(
                                 base
@@ -1943,20 +2224,34 @@ def _scan_process_users(
                                 if base and os.path.isabs(base)
                             )
                         )
-                        discovered_unrelated = False
                         for base in discovery_bases:
                             if not os.path.isdir(base):
                                 continue
-                            targets = _discover_git_dotgit_targets(
+                            targets, _ = _discover_git_dotgit_targets_stamped(
                                 base, dir_cache=dotgit_cache, gitfile_cache=gitfile_cache,
                             )
-                            if not targets:
-                                continue
                             if any(refers(target, resolve_symlinks=True) for target in targets):
                                 raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
-                            if any(_is_valid_gitdir_dir(target) for target in targets):
-                                discovered_unrelated = True
-                        if not discovered_unrelated:
+                        if authoritative_base is None or not os.path.isdir(authoritative_base):
+                            raise _UnresolvedGitCandidateError(
+                                "unresolved active git repository target"
+                            )
+                        auth_targets, auth_change_ns = _discover_git_dotgit_targets_stamped(
+                            authoritative_base, dir_cache=dotgit_cache, gitfile_cache=gitfile_cache,
+                        )
+                        if any(refers(target, resolve_symlinks=True) for target in auth_targets):
+                            raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                        if (
+                            not auth_targets
+                            or auth_change_ns is None
+                            or auth_change_ns >= stable_cutoff_ns
+                            or not any(
+                                _is_stable_unrelated_dir(
+                                    target, stable_cutoff_ns, require_valid_gitdir=True,
+                                )
+                                for target in auth_targets
+                            )
+                        ):
                             raise _UnresolvedGitCandidateError(
                                 "unresolved active git repository target"
                             )
