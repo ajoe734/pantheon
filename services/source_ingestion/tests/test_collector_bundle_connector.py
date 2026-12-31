@@ -4699,6 +4699,180 @@ def test_mi_daily_index_bytes_match_995c15d752(tmp_path, monkeypatch):
     assert (tmp_path / "normalized" / _BREADTH / "date=2026-11-10/intake.jsonl").is_file()
 
 
+def _run_real_mi_bundle(tmp_path: Path, replacements: list[list[str]] = (), *, fixed_manifest: bool = False):
+    import sys
+
+    repo = Path(__file__).resolve().parents[3]
+    fixture_bytes = (repo / "deploy/collector/tests/fixtures/twse_mi_index_full_20261110.json").read_bytes()
+    if replacements:
+        payload = json.loads(fixture_bytes)
+        by_name = {row[0]: list(row) for row in replacements}
+        for idx, row in enumerate(payload["tables"][0]["data"]):
+            if row[0] in by_name:
+                payload["tables"][0]["data"][idx] = by_name[row[0]]
+        fixture_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    sys.path.insert(0, str(repo / "deploy/collector"))
+    try:
+        from collector_stack.config import DEFAULT_POLICY_PATH, load_collector_config
+        from collector_stack.fetchers import FixtureTransport
+        from collector_stack.privacy import AuthorHasher
+        from collector_stack.runner import CollectorRunner
+        from collector_stack.spiders import TwseIndexBreadthSpider
+    finally:
+        sys.path.remove(str(repo / "deploy/collector"))
+
+    transport = FixtureTransport({TwseIndexBreadthSpider.build_date_url(_REPORT_DAY): fixture_bytes})
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    salt = tmp_path / "salt"
+    salt.write_bytes(b"baseline-digest-salt-0123456789abcdef-0123456789")
+    root = tmp_path / "collector_root"
+    runner = CollectorRunner(
+        load_collector_config(DEFAULT_POLICY_PATH, env={}),
+        root_dir=root,
+        hasher=AuthorHasher.from_file(salt),
+        transport=transport,
+    )
+    outcome = runner.run_source(
+        _MI,
+        run_id="close-2026-11-10",
+        started_at="2026-12-30T07:00:00Z",
+        finished_at="2026-12-30T07:00:00Z",
+        collect_kwargs={"dates": [_REPORT_DAY]},
+    )
+    assert outcome.status == "complete"
+    files = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    if fixed_manifest:
+        mkey = next(k for k in files if k.endswith("/manifest.json"))
+        manifest = json.loads(files[mkey])
+        manifest["fetch_policy_hash"] = "a" * 64
+        manifest["attribution"] = "TWSE"
+        manifest["terms_ref"] = "https://www.twse.com.tw/"
+        files[mkey] = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+        files["bundles/index.json"] = json.dumps(json.loads(files["bundles/index.json"])).encode("utf-8")
+    return outcome, files
+
+
+def test_mi_index_dash_change_bundle_ingests_stores_and_yields_catalogue_observations(tmp_path, monkeypatch):
+    from services.source_ingestion import feature_catalogue as fc
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    class _MemTransport(BundleTransport):
+        def __init__(self, files):
+            self.files = files
+
+        def read(self, relative_path: str, *, max_bytes: int) -> bytes:
+            data = self.files[relative_path]
+            assert len(data) <= max_bytes
+            return data
+
+    real_rows = [
+        ["運動休閒類指數", "99.44", "", "--", "--", ""],
+        ["通信網路類指數", "125.53", " ", "--", "--", ""],
+        ["臺灣50指數", "6,393.45", "<p style ='color:red'>+</p>", "0.28", "--", ""],
+        ["航運類指數", "208.87", "<p style ='color:green'>-</p>", "0.01", "--", ""],
+    ]
+
+    for case, extra_rows in (
+        ("real_four", real_rows),
+        ("taiex_unchanged", [["發行量加權股價指數", "21,000.00", "", "--", "--", ""]]),
+        ("taiex_tiny_negative", [["發行量加權股價指數", "21,000.01", "<p style ='color:green'>-</p>", "0.01", "--", ""]]),
+    ):
+        case_dir = tmp_path / case
+        _, files = _run_real_mi_bundle(case_dir / "collector", extra_rows)
+        store = case_dir / "store"
+        adapter = _mi_adapter(store, _MemTransport(files))
+        pull, _ = _mi_intake(adapter, MarketDataStorageWriter(store))
+        assert len(pull.records) == 57
+
+        norm_path = store / "normalized/tw_index_daily/date=2026-11-10/intake.jsonl"
+        assert norm_path.is_file()
+        assert (store / "normalized" / _BREADTH / "date=2026-11-10/intake.jsonl").is_file()
+        stored_lines = [json.loads(line) for line in norm_path.read_text(encoding="utf-8").splitlines()]
+        assert len(stored_lines) == 56
+        by_name = {rec["metadata"]["normalized_row"]["index_name"]: rec for rec in stored_lines}
+
+        obs: list[dict] = []
+        for rec in stored_lines:
+            row_with_times = {
+                **rec["metadata"]["normalized_row"],
+                "available_time": rec["metadata"]["available_time"],
+                "ingest_time": rec["metadata"]["ingest_time"],
+            }
+            obs.extend(fc.observations_from_row("tw_index_daily", row_with_times))
+
+        decision = "2026-12-31T23:59:59Z"
+
+        def obs_map(entity: str) -> dict[str, float]:
+            return {
+                field: fc.read_feature_series(obs, "tw_index_daily", field, decision_time=decision, entity=entity)[0]["value"]
+                for field in ("close", "change_points", "change_percent")
+                if fc.read_feature_series(obs, "tw_index_daily", field, decision_time=decision, entity=entity)
+            }
+
+        if case == "real_four":
+            for name, close_val in (("運動休閒類指數", 99.44), ("通信網路類指數", 125.53)):
+                rec = by_name[name]
+                norm = rec["metadata"]["normalized_row"]
+                assert norm["close"] == close_val
+                assert "change_points" not in norm and "change_percent" not in norm
+                assert "change_points" not in rec["metadata"] and "change_percent" not in rec["metadata"]
+                assert obs_map(name) == {"close": close_val}
+            for name, close_val, pts_val in (("臺灣50指數", 6393.45, 0.28), ("航運類指數", 208.87, -0.01)):
+                rec = by_name[name]
+                norm = rec["metadata"]["normalized_row"]
+                assert norm["close"] == close_val and norm["change_points"] == pts_val
+                assert "change_percent" not in norm and "change_percent" not in rec["metadata"]
+                assert obs_map(name) == {"close": close_val, "change_points": pts_val}
+            assert obs_map("食品類指數") == {"close": 1863.4, "change_points": -20.37, "change_percent": -1.08}
+        elif case == "taiex_unchanged":
+            norm = by_name["發行量加權股價指數"]["metadata"]["normalized_row"]
+            assert norm["close"] == 21000.0
+            assert "change_points" not in norm and "change_percent" not in norm
+            assert obs_map("發行量加權股價指數") == {"close": 21000.0}
+        else:
+            norm = by_name["發行量加權股價指數"]["metadata"]["normalized_row"]
+            assert norm["close"] == 21000.01 and norm["change_points"] == -0.01
+            assert "change_percent" not in norm
+            assert obs_map("發行量加權股價指數") == {"close": 21000.01, "change_points": -0.01}
+
+
+def test_mi_scheduled_bundle_without_dash_matches_d7c31611fd_bytes(tmp_path, monkeypatch):
+    from services.source_ingestion import connectors
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    class _MemTransport(BundleTransport):
+        def __init__(self, files):
+            self.files = files
+
+        def read(self, relative_path: str, *, max_bytes: int) -> bytes:
+            data = self.files[relative_path]
+            assert len(data) <= max_bytes
+            return data
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 31, 0, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(connectors.collector_bundle, "datetime", Frozen)
+
+    # Fixed manifest fields matching _MiReplay at d7c31611fd
+    outcome_fixed, files_fixed = _run_real_mi_bundle(tmp_path / "fixed", fixed_manifest=True)
+    index_lines = [l for l in outcome_fixed.bundle.items_path.read_bytes().splitlines(keepends=True)
+                   if json.loads(l)["dataset"] == "tw_index_daily"]
+    assert hashlib.sha256(b"".join(index_lines)).hexdigest() == (
+        "107316404becf936211638ed75987bd330bfd907e6ca4e3740114295a84eaf4a"
+    )
+    store_fixed = tmp_path / "store_fixed"
+    _mi_intake(_mi_adapter(store_fixed, _MemTransport(files_fixed)), MarketDataStorageWriter(store_fixed))
+    norm_fixed = (store_fixed / "normalized/tw_index_daily/date=2026-11-10/intake.jsonl").read_bytes()
+    assert len(norm_fixed.splitlines()) == 56
+    assert hashlib.sha256(norm_fixed).hexdigest() == (
+        "d7c09f2dc98edd723c42365bba4ea32c25ed2b2f92dd5d96bf486464edc90033"
+    )
+
+
 @pytest.mark.parametrize("mode", ["dual", "run_files", "keyed_only"])
 def test_mi_backfill_provenance_no_raw_or_run_files_and_no_rewrite(tmp_path, monkeypatch, mode):
     from services.source_ingestion.daily_bars_store import keyed_dataset_store

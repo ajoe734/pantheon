@@ -1059,6 +1059,242 @@ def test_regime_month_schema_failure_is_atomic(tmp_path, fixtures_dir, test_hash
     assert outcome.bundle.items_path.read_bytes() == b''
 
 
+# --- COLLECTOR-MI-INDEX-DASH-CHANGE-20261231: real TWSE '--' change rows ---
+_REAL_DASH_INDEX_ROWS = [
+    ["運動休閒類指數", "99.44", "", "--", "--", ""],
+    ["通信網路類指數", "125.53", " ", "--", "--", ""],
+    ["臺灣50指數", "6,393.45", "<p style ='color:red'>+</p>", "0.28", "--", ""],
+    ["航運類指數", "208.87", "<p style ='color:green'>-</p>", "0.01", "--", ""],
+]
+
+
+def _replace_index_rows(payload: dict, replacements: list[list[str]]) -> dict:
+    by_name = {row[0]: list(row) for row in replacements}
+    data = payload["tables"][0]["data"]
+    found = set()
+    for idx, row in enumerate(data):
+        if row[0] in by_name:
+            data[idx] = by_name[row[0]]
+            found.add(row[0])
+    assert found == set(by_name), f"missing rows in fixture: {set(by_name) - found}"
+    return payload
+
+
+def test_regime_index_real_dash_change_rows_emit_complete_bundle_and_keep_raw(
+    tmp_path, fixtures_dir, test_hasher
+):
+    from collector_stack.spiders import TwseIndexBreadthSpider
+
+    payload = _replace_index_rows(
+        json.loads((fixtures_dir / "twse_mi_index_full_20261110.json").read_bytes()),
+        _REAL_DASH_INDEX_ROWS,
+    )
+    url = TwseIndexBreadthSpider.build_date_url("2026-11-10")
+    runner = CollectorRunner(
+        load_collector_config(env={}),
+        root_dir=tmp_path,
+        hasher=test_hasher,
+        transport=FixtureTransport({url: json.dumps(payload, ensure_ascii=False)}),
+    )
+    outcome = runner.run_source(
+        TwseIndexBreadthSpider.source_id,
+        run_id="dash-change-real",
+        started_at="2026-12-30T07:00:00Z",
+        finished_at="2026-12-30T07:00:00Z",
+        collect_kwargs={"dates": ["2026-11-10"]},
+    )
+    assert outcome.status == "complete"
+    manifest = verify_bundle_directory(outcome.bundle.bundle_dir)
+    manifest_by_id = {m["item_id"]: m for m in manifest["items"]}
+    items = [
+        json.loads(line)
+        for line in outcome.bundle.items_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(items) == 57
+    by_name = {i["index_name"]: i for i in items if i["dataset"] == "tw_index_daily"}
+    assert len(by_name) == 56
+
+    expected = {
+        "運動休閒類指數": (99.44, None, None),
+        "通信網路類指數": (125.53, None, None),
+        "臺灣50指數": (6393.45, 0.28, None),
+        "航運類指數": (208.87, -0.01, None),
+    }
+    for row in _REAL_DASH_INDEX_ROWS:
+        name = row[0]
+        exp_close, exp_points, exp_percent = expected[name]
+        item = by_name[name]
+        assert item["close"] == exp_close
+        assert item["change_points"] is None if exp_points is None else item["change_points"] == exp_points
+        assert item["change_percent"] is None
+        assert item["raw_values"]["data"][0] == row
+        raw_file = outcome.bundle.bundle_dir / manifest_by_id[item["id"]]["raw_path"]
+        assert json.loads(raw_file.read_text(encoding="utf-8"))["data"][0] == row
+
+    # Unmodified index and breadth rows remain intact.
+    taiex = by_name["發行量加權股價指數"]
+    assert (taiex["close"], taiex["change_points"], taiex["change_percent"]) == (42711.92, 1050.22, 2.52)
+    food = by_name["食品類指數"]
+    assert (food["change_points"], food["change_percent"]) == (-20.37, -1.08)
+    breadth = next(i for i in items if i["dataset"] == "tw_market_breadth_daily")
+    assert breadth["whole_market"] == dict(
+        advancers=10250, limit_up=150, decliners=3702, limit_down=137, unchanged=694, untraded=22388, no_comparison=4701
+    )
+    assert breadth["stocks"] == dict(
+        advancers=526, limit_up=30, decliners=491, limit_down=2, unchanged=68, untraded=2, no_comparison=0
+    )
+
+
+@pytest.mark.parametrize(
+    ("close_cell", "sign_cell", "points_cell", "percent_cell", "exp_close", "exp_points"),
+    [
+        ("21,000.00", "", "--", "--", 21000.0, None),
+        ("21,000.00", " ", "--", "--", 21000.0, None),
+        ("21,000.28", "<p style ='color:red'>+</p>", "0.28", "--", 21000.28, 0.28),
+        ("21,000.01", "<p style ='color:green'>-</p>", "0.01", "--", 21000.01, -0.01),
+    ],
+)
+def test_regime_index_taiex_dash_change_shapes(
+    tmp_path, fixtures_dir, test_hasher, close_cell, sign_cell, points_cell, percent_cell, exp_close, exp_points
+):
+    from collector_stack.spiders import TwseIndexBreadthSpider
+
+    taiex_row = ["發行量加權股價指數", close_cell, sign_cell, points_cell, percent_cell, ""]
+    payload = _replace_index_rows(
+        json.loads((fixtures_dir / "twse_mi_index_full_20261110.json").read_bytes()),
+        [taiex_row],
+    )
+    url = TwseIndexBreadthSpider.build_date_url("2026-11-10")
+    runner = CollectorRunner(
+        load_collector_config(env={}),
+        root_dir=tmp_path,
+        hasher=test_hasher,
+        transport=FixtureTransport({url: json.dumps(payload, ensure_ascii=False)}),
+    )
+    outcome = runner.run_source(
+        TwseIndexBreadthSpider.source_id,
+        run_id="dash-change-taiex",
+        collect_kwargs={"dates": ["2026-11-10"]},
+    )
+    assert outcome.status == "complete"
+    manifest = verify_bundle_directory(outcome.bundle.bundle_dir)
+    manifest_by_id = {m["item_id"]: m for m in manifest["items"]}
+    items = [
+        json.loads(line)
+        for line in outcome.bundle.items_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(items) == 57
+    taiex = next(i for i in items if i["dataset"] == "tw_index_daily" and i["index_name"] == "發行量加權股價指數")
+    assert taiex["close"] == exp_close
+    assert taiex["change_points"] is None if exp_points is None else taiex["change_points"] == exp_points
+    assert taiex["change_percent"] is None
+    assert taiex["raw_values"]["data"][0] == taiex_row
+    raw_file = outcome.bundle.bundle_dir / manifest_by_id[taiex["id"]]["raw_path"]
+    assert json.loads(raw_file.read_text(encoding="utf-8"))["data"][0] == taiex_row
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "close_dash_sector",
+        "close_dash_taiex",
+        "plus_sign_both_dash",
+        "minus_sign_both_dash",
+        "plus_sign_points_dash_percent_num",
+        "blank_sign_points_dash_percent_num",
+        "blank_sign_points_num_percent_dash",
+        "blank_sign_points_zero_percent_dash",
+        "percent_single_dash",
+        "percent_triple_dash",
+        "percent_na",
+        "percent_empty",
+        "percent_padded_dash",
+        "points_na",
+        "points_triple_dash",
+        "breadth_dash",
+    ],
+)
+def test_regime_index_dash_change_fault_cases_fail_closed(tmp_path, fixtures_dir, test_hasher, fault):
+    from collector_stack.spiders import TwseIndexBreadthSpider
+
+    p = json.loads((fixtures_dir / "twse_mi_index_full_20261110.json").read_bytes())
+    target_name = "發行量加權股價指數" if fault == "close_dash_taiex" else "運動休閒類指數"
+    if fault in {"close_dash_sector", "close_dash_taiex"}:
+        _replace_index_rows(p, [[target_name, "--", "", "--", "--", ""]])
+    elif fault == "plus_sign_both_dash":
+        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:red'>+</p>", "--", "--", ""]])
+    elif fault == "minus_sign_both_dash":
+        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:green'>-</p>", "--", "--", ""]])
+    elif fault == "plus_sign_points_dash_percent_num":
+        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:red'>+</p>", "--", "0.50", ""]])
+    elif fault == "blank_sign_points_dash_percent_num":
+        _replace_index_rows(p, [[target_name, "99.44", "", "--", "0.00", ""]])
+    elif fault == "blank_sign_points_num_percent_dash":
+        _replace_index_rows(p, [[target_name, "99.44", "", "0.28", "--", ""]])
+    elif fault == "blank_sign_points_zero_percent_dash":
+        _replace_index_rows(p, [[target_name, "99.44", "", "0.00", "--", ""]])
+    elif fault == "percent_single_dash":
+        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:green'>-</p>", "0.01", "-", ""]])
+    elif fault == "percent_triple_dash":
+        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:green'>-</p>", "0.01", "---", ""]])
+    elif fault == "percent_na":
+        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:green'>-</p>", "0.01", "N/A", ""]])
+    elif fault == "percent_empty":
+        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:green'>-</p>", "0.01", "", ""]])
+    elif fault == "percent_padded_dash":
+        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:green'>-</p>", "0.01", " -- ", ""]])
+    elif fault == "points_na":
+        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:red'>+</p>", "N/A", "--", ""]])
+    elif fault == "points_triple_dash":
+        _replace_index_rows(p, [[target_name, "99.44", "<p style ='color:red'>+</p>", "---", "--", ""]])
+    elif fault == "breadth_dash":
+        p["tables"][7]["data"][-1][-1] = "--"
+
+    url = TwseIndexBreadthSpider.build_date_url("2026-11-10")
+    runner = CollectorRunner(
+        load_collector_config(env={}),
+        root_dir=tmp_path,
+        hasher=test_hasher,
+        transport=FixtureTransport({url: json.dumps(p, ensure_ascii=False)}),
+    )
+    outcome = runner.run_source(
+        TwseIndexBreadthSpider.source_id,
+        run_id=f"dash-fault-{fault}",
+        collect_kwargs={"dates": ["2026-11-10"]},
+    )
+    assert outcome.status == "partial"
+    assert outcome.bundle.manifest["reason"].startswith("parse_failed: ")
+    assert outcome.bundle.items_path.read_bytes() == b""
+
+
+@pytest.mark.parametrize("col", [1, 2, 3, 4])
+def test_regime_number_and_taiex_monthly_history_still_reject_dash(tmp_path, fixtures_dir, test_hasher, col):
+    from collector_stack.spiders import TwseRegimeParseError, TwseTaiexHistorySpider, _regime_number
+
+    with pytest.raises(TwseRegimeParseError, match="invalid numeric value '--'"):
+        _regime_number("--")
+
+    p = json.loads((fixtures_dir / "twse_mi_5mins_hist_201201.json").read_bytes())
+    p["data"][0][col] = "--"
+    url = TwseTaiexHistorySpider.build_date_url("2012-01")
+    runner = CollectorRunner(
+        load_collector_config(env={}),
+        root_dir=tmp_path,
+        hasher=test_hasher,
+        transport=FixtureTransport({url: json.dumps(p, ensure_ascii=False)}),
+    )
+    outcome = runner.run_source(
+        TwseTaiexHistorySpider.source_id,
+        run_id=f"monthly-dash-col-{col}",
+        collect_kwargs={"dates": ["2012-01"]},
+    )
+    assert outcome.status == "partial"
+    assert outcome.bundle.manifest["reason"].startswith("parse_failed: ")
+    assert outcome.bundle.items_path.read_bytes() == b""
+
+
 # --- TAIFEX Taiwan VIX (fixtures are real files recorded from taifex.com.tw on 2026-11-14) -------------
 _VIX_DAILY_PAGE = ("<input onClick=\"window.open('https://www.taifex.com.tw/file/taifex/Dailydownload/vix/log2data/"
                    "202611new.txt')\" value=\"下載\" title=\"202611new.txt\">")

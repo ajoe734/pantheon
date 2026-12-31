@@ -1,0 +1,267 @@
+{
+  "task_id": "COLLECTOR-MI-INDEX-DASH-CHANGE-20261231",
+  "register_class": "RC2 collector intake",
+  "residual_of": "COLLECTOR-HOST-PAUSED-SOURCES-NEVER-RESUME-20261128",
+  "hosted_behavior_claimed": false,
+  "manifest_sync_required": false,
+  "scope": "Collector MI_INDEX price-index parser update for TWSE '--' change cells, focused README update, and offline collector/intake/catalogue tests only. No _regime_number, intake, catalogue, fixture file, problem-register, or storage-manifest changes. No VM/SSH access, live collector run, or operator key access.",
+  "captured_at": "2026-12-31T19:04:30.338175+00:00",
+  "base_commit": "e387c315970987915491f88af45b5b666cd83233",
+  "baseline_reference_commit": "d7c31611fd499e1becdbeaa1a10e8529fda72825",
+  "real_exchange_rows_tested": [
+    {
+      "session": "2024-06-14",
+      "shape": "unchanged_empty_sign",
+      "row": [
+        "運動休閒類指數",
+        "99.44",
+        "",
+        "--",
+        "--",
+        ""
+      ],
+      "expected": {
+        "close": 99.44,
+        "change_points": null,
+        "change_percent": null
+      },
+      "catalogue_observations": [
+        "close"
+      ]
+    },
+    {
+      "session": "2018-06-15",
+      "shape": "unchanged_space_sign",
+      "row": [
+        "通信網路類指數",
+        "125.53",
+        " ",
+        "--",
+        "--",
+        ""
+      ],
+      "expected": {
+        "close": 125.53,
+        "change_points": null,
+        "change_percent": null
+      },
+      "catalogue_observations": [
+        "close"
+      ]
+    },
+    {
+      "session": "2014-06-16",
+      "shape": "tiny_positive_rounded_zero_percent",
+      "row": [
+        "臺灣50指數",
+        "6,393.45",
+        "<p style ='color:red'>+</p>",
+        "0.28",
+        "--",
+        ""
+      ],
+      "expected": {
+        "close": 6393.45,
+        "change_points": 0.28,
+        "change_percent": null
+      },
+      "catalogue_observations": [
+        "close",
+        "change_points"
+      ]
+    },
+    {
+      "session": "2026-12-24",
+      "shape": "tiny_negative_rounded_zero_percent",
+      "row": [
+        "航運類指數",
+        "208.87",
+        "<p style ='color:green'>-</p>",
+        "0.01",
+        "--",
+        ""
+      ],
+      "expected": {
+        "close": 208.87,
+        "change_points": -0.01,
+        "change_percent": null
+      },
+      "catalogue_observations": [
+        "close",
+        "change_points"
+      ]
+    }
+  ],
+  "taiex_shapes_tested": [
+    {
+      "row": [
+        "發行量加權股價指數",
+        "21,000.00",
+        "",
+        "--",
+        "--",
+        ""
+      ],
+      "expected": {
+        "close": 21000.0,
+        "change_points": null,
+        "change_percent": null
+      },
+      "catalogue_observations": [
+        "close"
+      ]
+    },
+    {
+      "row": [
+        "發行量加權股價指數",
+        "21,000.00",
+        " ",
+        "--",
+        "--",
+        ""
+      ],
+      "expected": {
+        "close": 21000.0,
+        "change_points": null,
+        "change_percent": null
+      }
+    },
+    {
+      "row": [
+        "發行量加權股價指數",
+        "21,000.28",
+        "<p style ='color:red'>+</p>",
+        "0.28",
+        "--",
+        ""
+      ],
+      "expected": {
+        "close": 21000.28,
+        "change_points": 0.28,
+        "change_percent": null
+      }
+    },
+    {
+      "row": [
+        "發行量加權股價指數",
+        "21,000.01",
+        "<p style ='color:green'>-</p>",
+        "0.01",
+        "--",
+        ""
+      ],
+      "expected": {
+        "close": 21000.01,
+        "change_points": -0.01,
+        "change_percent": null
+      },
+      "catalogue_observations": [
+        "close",
+        "change_points"
+      ]
+    }
+  ],
+  "byte_identity_vs_d7c31611fd": {
+    "diff_d7c31611fd_to_base_on_spiders_and_connector": "empty",
+    "baseline_before_edit": {
+      "default_policy": {
+        "fixed_manifest": false,
+        "items_jsonl_index_rows_count": 56,
+        "items_jsonl_index_rows_sha256": "107316404becf936211638ed75987bd330bfd907e6ca4e3740114295a84eaf4a",
+        "normalized_tw_index_daily_count": 56,
+        "normalized_tw_index_daily_bytes": 150985,
+        "normalized_tw_index_daily_sha256": "68f4d13487ff75980e5f55af92d43f37768bf48e68e46845b2d5e6f4645cb4c2",
+        "matches_mi_replay_hash": false,
+        "policy_hash": "09e72a5478b757360502052bd779d2835ca02b8297dc18a2de0078756f00530a"
+      },
+      "fixed_manifest": {
+        "fixed_manifest": true,
+        "items_jsonl_index_rows_count": 56,
+        "items_jsonl_index_rows_sha256": "107316404becf936211638ed75987bd330bfd907e6ca4e3740114295a84eaf4a",
+        "normalized_tw_index_daily_count": 56,
+        "normalized_tw_index_daily_bytes": 145609,
+        "normalized_tw_index_daily_sha256": "d7c09f2dc98edd723c42365bba4ea32c25ed2b2f92dd5d96bf486464edc90033",
+        "matches_mi_replay_hash": true,
+        "policy_hash": "09e72a5478b757360502052bd779d2835ca02b8297dc18a2de0078756f00530a"
+      }
+    },
+    "after_edit": {
+      "default_policy": {
+        "fixed_manifest": false,
+        "items_jsonl_index_rows_count": 56,
+        "items_jsonl_index_rows_sha256": "107316404becf936211638ed75987bd330bfd907e6ca4e3740114295a84eaf4a",
+        "normalized_tw_index_daily_count": 56,
+        "normalized_tw_index_daily_bytes": 150985,
+        "normalized_tw_index_daily_sha256": "68f4d13487ff75980e5f55af92d43f37768bf48e68e46845b2d5e6f4645cb4c2",
+        "matches_mi_replay_hash": false,
+        "policy_hash": "09e72a5478b757360502052bd779d2835ca02b8297dc18a2de0078756f00530a"
+      },
+      "fixed_manifest": {
+        "fixed_manifest": true,
+        "items_jsonl_index_rows_count": 56,
+        "items_jsonl_index_rows_sha256": "107316404becf936211638ed75987bd330bfd907e6ca4e3740114295a84eaf4a",
+        "normalized_tw_index_daily_count": 56,
+        "normalized_tw_index_daily_bytes": 145609,
+        "normalized_tw_index_daily_sha256": "d7c09f2dc98edd723c42365bba4ea32c25ed2b2f92dd5d96bf486464edc90033",
+        "matches_mi_replay_hash": true,
+        "policy_hash": "09e72a5478b757360502052bd779d2835ca02b8297dc18a2de0078756f00530a"
+      }
+    },
+    "identical": true,
+    "notes": "With fixed manifest fields (fetch_policy_hash='a'*64, attribution='TWSE', terms_ref='https://www.twse.com.tw/') matching _MiReplay, normalized/tw_index_daily/date=2026-11-10/intake.jsonl matches d7c09f2dc98edd723c42365bba4ea32c25ed2b2f92dd5d96bf486464edc90033 exactly (145609 bytes, 56 rows). With default fetch-policy.json, both items.jsonl index rows (107316404becf936211638ed75987bd330bfd907e6ca4e3740114295a84eaf4a) and normalized/tw_index_daily/date=2026-11-10/intake.jsonl (68f4d13487ff75980e5f55af92d43f37768bf48e68e46845b2d5e6f4645cb4c2, 150985 bytes) are byte-identical before and after the edit."
+  },
+  "acceptance_summary": {
+    "AC1": "Passed: MI_INDEX page with '--' in change_percent yields a complete 57-item bundle (56 indices + breadth); tested with real 臺灣50指數 and 航運類指數 rows.",
+    "AC2": "Passed: Blank sign (empty or single space) with '--' in both change cells preserves close and emits null for change_points and change_percent (never 0); tested with real 運動休閒類指數 and 通信網路類指數 rows.",
+    "AC3": "Passed: Same rule holds for 發行量加權股價指數 across unchanged ('', ' ') and tiny +/- moves rounding to 0.00%.",
+    "AC4": "Passed: Both item['raw_values']['data'][0] and the committed raw JSON file retain the exact original cells including '--', '', ' ', and HTML sign tags.",
+    "AC5": "Passed: All existing fault cases remain untouched; 16 new fault cases cover '--' in close (sector & TAIEX), +/- sign with '--' in both change cells, +/- or blank sign with '--' in points and numeric percent, blank sign with numeric/zero points and '--' in percent, other non-numeric strings ('-', '---', 'N/A', '', ' -- '), and '--' in breadth counts. Every fault produces partial bundle, parse_failed reason, and empty items.jsonl.",
+    "AC6": "Passed: _regime_number is untouched and raises TwseRegimeParseError on '--'; TwseTaiexHistorySpider refuses '--' in open/high/low/close columns of twse_mi_5mins_hist_201201.json.",
+    "AC7": "Passed: Without modifying intake or catalogue code, MarketDataStorageWriter stores close and drops null change fields from normalized_row and metadata; feature_catalogue.observations_from_row emits only close for unchanged rows and only close/change_points for tiny-move rows; unmodified scheduled bundle bytes match d7c31611fd identically.",
+    "AC8": "Passed: deploy/collector/README.md Regime inputs section replaces the old sentence with the new '--' rule and failure rules while keeping the backfill command block intact.",
+    "AC9": "Passed: Zero existing tests were weakened, modified, or deleted; zero assertions were changed."
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests",
+      "exit_status": 0,
+      "summary": "891 passed, 8 skipped in 182.09s (0:03:02)"
+    },
+    {
+      "command": "SOURCE_INGEST_DATA_DIR=<mktemp> .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_feature_catalogue.py",
+      "exit_status": 0,
+      "summary": "264 passed, 1 skipped, 1 warning in 146.07s (0:02:26)"
+    },
+    {
+      "command": "SOURCE_INGEST_DATA_DIR=<mktemp> .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_bundle_connector.py -k \"mi_daily_index_bytes or mi_index_dash_change or mi_scheduled_bundle_without_dash or regime\"",
+      "exit_status": 0,
+      "summary": "5 passed, 204 deselected, 1 warning in 6.96s (post-cleanup rerun after removing hardcoded default fetch-policy hash assertion)"
+    },
+    {
+      "command": "git diff --check",
+      "exit_status": 0,
+      "summary": "passed"
+    }
+  ],
+  "changed_files": [
+    "deploy/collector/collector_stack/spiders.py",
+    "deploy/collector/tests/test_spiders_and_pollers.py",
+    "deploy/collector/README.md",
+    "services/source_ingestion/tests/test_collector_bundle_connector.py",
+    "docs/deployment/evidence/COLLECTOR-MI-INDEX-DASH-CHANGE-20261231/evidence.json"
+  ],
+  "intake_and_catalogue_code_modified": false,
+  "new_fixture_files_added": false,
+  "hosted_follow_up": {
+    "performed_in_this_task": false,
+    "missed_sessions": [
+      "2026-11-18",
+      "2026-12-07",
+      "2026-12-21",
+      "2026-12-22",
+      "2026-12-24"
+    ],
+    "breadth_history": "Already covered by the operator-approved one-off history fetch on 2026-12-31; nothing further required for breadth history.",
+    "index_rows_hosted_step": "After the new collector version is installed on the collector host (scheduled by the market data coordinator together with other collector changes under one operator approval), run one bounded collector run for the five missed sessions (2026-11-18, 2026-12-07, 2026-12-21, 2026-12-22, 2026-12-24) to populate their tw_index_daily rows."
+  }
+}
