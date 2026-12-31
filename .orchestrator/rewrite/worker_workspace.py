@@ -1149,7 +1149,7 @@ def _capability_set(process: Path, name: str) -> int:
 
 def _extract_cmdline_path_candidates(
     args: Sequence[str], *, cwd: str | None = None,
-) -> list[tuple[str, bool]]:
+) -> tuple[list[tuple[str, bool]], str | None]:
     """Extract (path, explicit) candidates from Git option forms and raw args."""
     effective_base = cwd if (cwd and os.path.isabs(cwd)) else None
     raw_items: list[tuple[str, bool, str | None]] = []
@@ -1162,9 +1162,9 @@ def _extract_cmdline_path_candidates(
         if not raw_base:
             return
         if os.path.isabs(raw_base):
-            effective_base = os.path.normpath(raw_base)
+            effective_base = raw_base
         elif effective_base is not None:
-            effective_base = os.path.normpath(os.path.join(effective_base, raw_base))
+            effective_base = os.path.join(effective_base, raw_base)
 
     for arg in args:
         if not after_ddash and expect_path:
@@ -1205,16 +1205,13 @@ def _extract_cmdline_path_candidates(
             continue
         if os.path.isabs(raw):
             candidates.append((raw, explicit))
-            norm = os.path.normpath(raw)
-            if norm != raw:
-                candidates.append((norm, explicit))
-        elif cwd is not None:
+        else:
             seen_bases: list[str] = []
             for base in (base_for_item, cwd):
                 if base and os.path.isabs(base) and base not in seen_bases:
                     seen_bases.append(base)
-                    candidates.append((os.path.normpath(os.path.join(base, raw)), explicit))
-    return candidates
+                    candidates.append((os.path.join(base, raw), explicit))
+    return candidates, effective_base
 
 
 def _scan_process_users(
@@ -1277,9 +1274,10 @@ def _scan_process_users(
                 if not own:
                     args = (process / "cmdline").read_bytes().split(b"\0")
                     decoded_args = [os.fsdecode(arg) for arg in args if arg]
+                    abs_candidates, _ = _extract_cmdline_path_candidates(decoded_args)
                     if any(
                         refers(cand, resolve_symlinks=explicit or "/" in cand)
-                        for cand, explicit in _extract_cmdline_path_candidates(decoded_args)
+                        for cand, explicit in abs_candidates
                     ):
                         raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
                     try:
@@ -1312,18 +1310,33 @@ def _scan_process_users(
                     if refers(cwd, resolve_symlinks=True):
                         raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
                     clean_cwd = cwd.removesuffix(" (deleted)")
+                    cmd_candidates, effective_base = _extract_cmdline_path_candidates(
+                        decoded_args, cwd=clean_cwd,
+                    )
                     if any(
                         refers(cand, resolve_symlinks=explicit or "/" in cand)
-                        for cand, explicit in _extract_cmdline_path_candidates(decoded_args, cwd=clean_cwd)
+                        for cand, explicit in cmd_candidates
                     ):
                         raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
+                    env_bases = tuple(
+                        dict.fromkeys(
+                            base
+                            for base in (effective_base, clean_cwd)
+                            if base and os.path.isabs(base)
+                        )
+                    )
                     for entry in (process / "environ").read_bytes().split(b"\0"):
                         key, sep, value = entry.partition(b"=")
                         if sep and key in (b"GIT_DIR", b"GIT_WORK_TREE", b"GIT_INDEX_FILE") and value:
                             env_path = os.fsdecode(value)
-                            if not os.path.isabs(env_path) and os.path.isabs(clean_cwd):
-                                env_path = os.path.normpath(os.path.join(clean_cwd, env_path))
-                            if refers(env_path, resolve_symlinks=True):
+                            if os.path.isabs(env_path):
+                                matched = refers(env_path, resolve_symlinks=True)
+                            else:
+                                matched = any(
+                                    refers(os.path.join(base, env_path), resolve_symlinks=True)
+                                    for base in env_bases
+                                )
+                            if matched:
                                 raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
                 for fd in (process / "fd").iterdir():
                     try:
@@ -1363,40 +1376,87 @@ def _take_write_lease(path: Path, guards: ExitStack, *, prefix: str) -> int:
     return fd
 
 
-def _lease_every_file(
-    top: Path, *, prefix: str, skip: Collection[Path] = (),
-) -> None:
-    """Raise if any process has a file under top open in a conflicting way.
+def _walk_and_stamp_tree(
+    top: Path, *, lease_prefix: str | None = None, skip: Collection[Path] = (),
+) -> tuple[Any, ...]:
+    """Walk top once without following symlinks, recording lstat stamps and optional leases.
 
-    Paths alone miss hard links from outside and shared mappings whose
-    descriptor is closed; a lease is per inode and sees both.
+    When ``lease_prefix`` is set, take and release a write lease on every
+    non-skipped regular file we own or can write, matching ``_lease_every_file``.
     """
     skipped_inodes: set[tuple[int, int]] = set()
-    for item in skip:
-        try:
-            info = item.lstat()
-        except FileNotFoundError:
-            continue
-        skipped_inodes.add((info.st_dev, info.st_ino))
+    if lease_prefix is not None:
+        for item in skip:
+            try:
+                info = item.lstat()
+            except FileNotFoundError:
+                continue
+            skipped_inodes.add((info.st_dev, info.st_ino))
 
     def unlisted(error: OSError) -> None:
         raise error
 
-    for directory, _, names in os.walk(top, onerror=unlisted):
-        for name in names:
+    stamps: list[tuple[Any, ...]] = [_path_stamp(top)]
+    for directory, dirs, names in os.walk(top, onerror=unlisted):
+        dirs.sort()
+        for sub in dirs:
+            stamps.append(_path_stamp(Path(directory, sub)))
+        for name in sorted(names):
             path = Path(directory, name)
             info = path.lstat()
-            if (info.st_dev, info.st_ino) in skipped_inodes:
+            stamps.append((
+                str(path), info.st_dev, info.st_ino, info.st_mode,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            ))
+            if lease_prefix is None or (info.st_dev, info.st_ino) in skipped_inodes:
                 continue
             # Another user's read-only file cannot be leased or written.
             if stat.S_ISREG(info.st_mode) and (
                 info.st_uid == os.geteuid() or os.access(path, os.W_OK)
             ):
                 with ExitStack() as guards:
-                    _take_write_lease(path, guards, prefix=prefix)
+                    _take_write_lease(path, guards, prefix=lease_prefix)
+    return tuple(stamps)
 
 
-def _check_index_users(worktree: Path, index: Path, guards: ExitStack) -> list[int]:
+def _lease_every_file(
+    top: Path, *, prefix: str, skip: Collection[Path] = (),
+) -> tuple[Any, ...]:
+    """Raise if any process has a file under top open in a conflicting way.
+
+    Paths alone miss hard links from outside and shared mappings whose
+    descriptor is closed; a lease is per inode and sees both.
+    """
+    return _walk_and_stamp_tree(top, lease_prefix=prefix, skip=skip)
+
+
+def _gitdir_ref_stamp(gitdir: Path) -> tuple[Any, ...]:
+    """Stamp HEAD, packed-refs, and the resolved symbolic ref without running Git."""
+    head_path = gitdir / "HEAD"
+    head_bytes = read_regular_file_bytes(head_path, source="review HEAD")
+    entries: list[Any] = [_path_stamp(head_path), head_bytes]
+    commondir_path = gitdir / "commondir"
+    if os.path.lexists(commondir_path):
+        rel = read_regular_file_bytes(commondir_path, source="review commondir").decode("utf-8").strip()
+        common_dir = (gitdir / rel).resolve()
+    else:
+        common_dir = gitdir.resolve()
+    entries.append(_path_stamp(commondir_path))
+    entries.append(_path_stamp(common_dir / "packed-refs"))
+    head_text = head_bytes.decode("utf-8", "surrogateescape").strip()
+    if head_text.startswith("ref: "):
+        ref_name = head_text[5:].strip()
+        if ref_name and not os.path.isabs(ref_name) and ".." not in Path(ref_name).parts:
+            entries.append(_path_stamp(common_dir / ref_name))
+    return tuple(entries)
+
+
+def _check_index_users(
+    worktree: Path,
+    index: Path,
+    guards: ExitStack,
+    stamps: dict[str, tuple[Any, ...]] | None = None,
+) -> list[int]:
     """Scan visible users and exclude hidden open files with kernel leases."""
     lock = index.with_name("index.lock")
     lock_stat = lock.lstat()
@@ -1405,8 +1465,13 @@ def _check_index_users(worktree: Path, index: Path, guards: ExitStack) -> list[i
     )
     # Exclude open checkout inodes (including external hardlinks and mappings)
     # before taking the persistent lock/index leases held through publication.
-    _lease_every_file(worktree, prefix="index_lock")
-    _lease_every_file(index.parent, prefix="index_lock", skip=(lock, index))
+    worktree_stamp = _lease_every_file(worktree, prefix="index_lock")
+    gitdir_stamp = _lease_every_file(index.parent, prefix="index_lock", skip=(lock, index))
+    if stamps is not None:
+        if isinstance(worktree_stamp, tuple):
+            stamps["worktree"] = worktree_stamp
+        if isinstance(gitdir_stamp, tuple):
+            stamps["gitdir"] = gitdir_stamp
     return [_take_write_lease(path, guards, prefix="index_lock") for path in (lock, index)]
 
 
@@ -1483,6 +1548,7 @@ def _review_index_authority(
     config: dict[str, Any], state: dict[str, Any], request: DeliveryRequest, *,
     task_id: str, repository_id: str, source_root: Path, branch: str, worktree: Path,
     base_ref: str, queue_event_id: str | None, target_agent: str | None, head: str,
+    verify_git: bool = True,
 ) -> str:
     """Re-read canonical review authority and the supervisor's guarded lease state."""
     from rewrite.task_machine import delivery_binding_digest
@@ -1509,7 +1575,7 @@ def _review_index_authority(
         or task.get("review_decision_intent")
         or task["delivery_binding"].get("head_sha") != head
         or task["delivery_binding"].get("head_branch") != branch
-        or _index_git(worktree, "symbolic-ref", "HEAD").strip() != f"refs/heads/{branch}"
+        or (verify_git and _index_git(worktree, "symbolic-ref", "HEAD").strip() != f"refs/heads/{branch}")
         or validate_task_repository_scope(config, task) != repository_id
         or not actor or supervisor.canonical_agent_name(config, task["reviewer"]) != actor
         or supervisor.canonical_agent_name(config, task["owner"]) == actor
@@ -1519,7 +1585,8 @@ def _review_index_authority(
         or digest != delivery_binding_digest(request.metadata.get("task") or {})
     ):
         raise RuntimeError("index_lock_review_binding_mismatch")
-    validate_worker_workspace_binding(source_root, worktree, expected_branch=branch)
+    if verify_git:
+        validate_worker_workspace_binding(source_root, worktree, expected_branch=branch)
     leases = state["worker_worktrees"]["leases"]
     lease = leases.get(task_id) or {}
     prior_agent = supervisor.canonical_agent_name(config, lease.get("last_target_agent"))
@@ -1612,6 +1679,14 @@ def _is_stale_zero_index_lock(
     return now_ns >= latest_ns and (now_ns - latest_ns) >= min_age_ns
 
 
+def _authorize_state_only(authorize: Callable[..., str], head: str) -> str:
+    """Re-check canonical authority and leases without spawning Git subprocesses."""
+    try:
+        return authorize(head, verify_git=False)
+    except TypeError:
+        return authorize(head)
+
+
 def _release_verified_stale_lock(
     *,
     lock: Path,
@@ -1620,6 +1695,7 @@ def _release_verified_stale_lock(
     lock_id: tuple[int, ...],
     index_id: tuple[int, ...],
     min_age_seconds: float,
+    verify_authority: Callable[[], bool] | None = None,
 ) -> None:
     """Move `lock` into a private hold, re-verify identity/leases, and unlink only our stale inode."""
     hold_dir = Path(tempfile.mkdtemp(prefix="stale-lock-", dir=index.parent))
@@ -1649,6 +1725,8 @@ def _release_verified_stale_lock(
             raise RuntimeError("index_lock_identity_changed")
         if not _is_stale_zero_index_lock(lock_id, min_age_seconds=min_age_seconds):
             raise RuntimeError("index_lock_not_stale")
+        if verify_authority is not None and not verify_authority():
+            raise RuntimeError("index_lock_authority_changed")
         _check_index_operation(index.parent)
         if any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leases):
             raise RuntimeError("index_lock_in_use: lease break requested")
@@ -1736,39 +1814,54 @@ def _recover_stale_zero_index_lock(
         durable_write_bytes(private_index, original, mode=stat.S_IMODE(index_id[-1]))
         private_index_id = _index_identity(private_index)
         with ExitStack() as guards:
-            _check_stale_lock_clean_state(worktree_path, index=index, head=head)
             if authorize(head) != authority:
                 raise RuntimeError("index_lock_authority_changed")
-            leases = _check_index_users(worktree_path, index, guards)
+            before_stamps: dict[str, tuple[Any, ...]] = {}
+            leases = _check_index_users(worktree_path, index, guards, before_stamps)
+            if "worktree" not in before_stamps or "gitdir" not in before_stamps:
+                raise RuntimeError("index_lock_identity_changed")
+            before_ref_stamp = _gitdir_ref_stamp(index.parent)
             if authorize(head) != authority:
                 raise RuntimeError("index_lock_authority_changed")
-            _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
-            # Revalidate strict clean state on private_index across the second user scan,
-            # final authorize, and final process scan so tracked edits, untracked files,
-            # mode changes (even with core.filemode=false), HEAD/gitdir changes, hidden
-            # index flags, dirty submodules, or git ops fail closed before touching `lock`.
+            # Revalidate strict clean state on private_index so tracked edits, untracked
+            # files, mode changes (even with core.filemode=false), HEAD/gitdir changes,
+            # hidden index flags, dirty submodules, or git ops fail closed before release.
             _check_stale_lock_clean_state(
                 worktree_path, index=index, head=head, index_copy=private_index,
             )
             if _index_identity(private_index) != private_index_id:
                 raise RuntimeError("index_lock_identity_changed")
-            _lease_every_file(worktree_path, prefix="index_lock")
-            _lease_every_file(index.parent, prefix="index_lock", skip=(lock, index))
-            _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
+            hidden = _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
+            # Zero-subprocess authority and tree/ref stability gate after the final
+            # live-process scan and strictly before moving `lock`.
+            if _authorize_state_only(authorize, head) != authority:
+                raise RuntimeError("index_lock_authority_changed")
             _check_index_operation(index.parent)
-            if _index_identity(index) != index_id or _index_identity(lock) != lock_id:
-                raise RuntimeError("index_lock_identity_changed")
             if (
-                not os.path.samestat(os.fstat(leases[0]), lock.lstat())
+                _index_identity(index) != index_id
+                or _index_identity(lock) != lock_id
+                or not os.path.samestat(os.fstat(leases[0]), lock.lstat())
                 or not os.path.samestat(os.fstat(leases[1]), index.lstat())
             ):
                 raise RuntimeError("index_lock_identity_changed")
             if not _is_stale_zero_index_lock(lock_id, min_age_seconds=min_age_seconds):
                 raise RuntimeError("index_lock_not_stale")
+            lease_prefix = "index_lock" if hidden else None
+            if _walk_and_stamp_tree(worktree_path, lease_prefix=lease_prefix) != before_stamps["worktree"]:
+                raise RuntimeError("index_lock_worktree_changed")
+            if (
+                _walk_and_stamp_tree(
+                    index.parent, lease_prefix=lease_prefix, skip=(lock, index),
+                ) != before_stamps["gitdir"]
+                or _gitdir_ref_stamp(index.parent) != before_ref_stamp
+            ):
+                raise RuntimeError("index_lock_candidate_changed")
             if any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leases):
                 raise RuntimeError("index_lock_in_use: lease break requested")
-            # Re-verify identity immediately after F_GETLEASE before moving the path so
-            # a replacement arriving before F_GETLEASE is rejected without touching `lock`.
+            # Re-verify authority and identity immediately after F_GETLEASE before moving
+            # the path so a replacement or authority drift is rejected without touching `lock`.
+            if _authorize_state_only(authorize, head) != authority:
+                raise RuntimeError("index_lock_authority_changed")
             if (
                 _index_identity(index) != index_id
                 or _index_identity(lock) != lock_id
@@ -1783,6 +1876,7 @@ def _recover_stale_zero_index_lock(
                 lock_id=lock_id,
                 index_id=index_id,
                 min_age_seconds=min_age_seconds,
+                verify_authority=lambda: _authorize_state_only(authorize, head) == authority,
             )
     _fsync_directory(index.parent)
     return "stale_zero_index_lock_removed"
@@ -5969,11 +6063,12 @@ def prepare_worker_workspace(
         elif request.metadata.pop("owner_wip_resume_applies", False):
             refresh_ok, refresh_status = False, "skipped_dirty_worktree"
         else:
-            def authorize_index_lock(head: str) -> str:
+            def authorize_index_lock(head: str, *, verify_git: bool = True) -> str:
                 return _review_index_authority(
                     config, state, request, task_id=workspace_task_id, repository_id=repository_id,
                     source_root=repo_root, branch=branch, worktree=worktree_path, base_ref=base_ref,
                     queue_event_id=queue_event_id, target_agent=target_agent, head=head,
+                    verify_git=verify_git,
                 )
 
             def check_unlocked_review_split() -> None:

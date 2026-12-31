@@ -3011,6 +3011,175 @@ class ReviewIndexLockTests(unittest.TestCase):
                             proc.communicate(timeout=5)
                             raise
 
+    def test_stale_zero_index_lock_refuses_symlink_dotdot_git_dir_and_env(self):
+        gitdir = self.index.parent
+        current = self.root / "current"
+        other_repo = self.root / "unrelated-symlink-repo"
+        other_link = self.root / "other_link"
+        other_repo.mkdir()
+        self.fixture._git(other_repo, "init", "-b", "main")
+        (other_repo / "file.txt").write_text("unrelated\n", encoding="utf-8")
+        self.fixture._git(other_repo, "add", "file.txt")
+        self.fixture._git(
+            other_repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "-m", "unrelated initial",
+        )
+        current.symlink_to(gitdir)
+        other_link.symlink_to(other_repo / ".git")
+        try:
+            p = f"current/../{gitdir.name}"
+            resolved = self.fixture._git(self.root, f"--git-dir={p}", "rev-parse", "--absolute-git-dir")
+            self.assertTrue(os.path.samefile(resolved, gitdir))
+            for label, cmd, env in (
+                ("symlink_dotdot_git_dir_eq", ["git", f"--git-dir={p}", "update-ref", "--stdin"], None),
+                (
+                    "symlink_dotdot_git_dir_env",
+                    ["git", "update-ref", "--stdin"],
+                    dict(os.environ, GIT_DIR=p),
+                ),
+                (
+                    "symlink_dotdot_cumulative_C",
+                    ["git", "-C", "current", "-C", f"../{gitdir.name}", "update-ref", "--stdin"],
+                    None,
+                ),
+                (
+                    "symlink_dotdot_C_plus_env",
+                    ["git", "-C", "current", "update-ref", "--stdin"],
+                    dict(os.environ, GIT_DIR=f"../{gitdir.name}"),
+                ),
+                (
+                    "symlink_dotdot_C_plus_git_dir_eq",
+                    ["git", "-C", "current", f"--git-dir=../{gitdir.name}", "update-ref", "--stdin"],
+                    None,
+                ),
+            ):
+                with self.subTest(label):
+                    info = self._setup_clean_zero_lock()
+                    aged = self._aged_time_ns(info, 4560)
+                    prior_lease = dict(self.leases[self.task["id"]])
+                    with self._git_update_ref_tx(cmd, cwd=self.root, env=env):
+                        self.assertFalse((gitdir / "HEAD.lock").exists())
+                        with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                            ok, error, request = self.prepare()
+                        self.assertFalse(ok, error)
+                        self.assertIn("index_lock_in_use", error)
+                        self.assertNotIn("workspace_path", request.metadata)
+                        self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                        self.assertTrue(self.lock.exists())
+                        self.assertEqual(self.lock.lstat().st_ino, info.st_ino)
+                        self.assertEqual(self.lock.read_bytes(), b"")
+                        self.assertEqual(self.index.read_bytes(), self.original)
+
+            with self.subTest("unrelated_symlink_dotdot_control"):
+                info = self._setup_clean_zero_lock()
+                aged = self._aged_time_ns(info, 4560)
+                other_p = "other_link/../.git"
+                other_resolved = self.fixture._git(
+                    self.root, f"--git-dir={other_p}", "rev-parse", "--absolute-git-dir",
+                )
+                self.assertTrue(os.path.samefile(other_resolved, other_repo / ".git"))
+                with self._git_update_ref_tx(
+                    ["git", f"--git-dir={other_p}", "update-ref", "--stdin"],
+                    cwd=self.root,
+                ):
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                        ok, error, request = self.prepare()
+                    self.assertTrue(ok, error)
+                    self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+                    self.assertFalse(self.lock.exists())
+                    self.assertEqual(self.index.read_bytes(), self.original)
+                    self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+        finally:
+            current.unlink(missing_ok=True)
+            other_link.unlink(missing_ok=True)
+
+    def test_stale_zero_index_lock_preserves_lock_on_late_authority_or_worktree_mutation(self):
+        real_index_git = self.module._index_git
+        real_scan = self.module._scan_process_users
+        real_rename = os.rename
+        orig_source = self.source.read_bytes()
+
+        cases = (
+            ("after_private_index_status", "lease_active"),
+            ("after_private_index_status", "tracked_edit"),
+            ("final_index_lock_scan", "lease_active"),
+            ("final_index_lock_scan", "tracked_edit"),
+            ("before_release_rename", "lease_active"),
+        )
+        for hook, mutation in cases:
+            with self.subTest(hook=hook, mutation=mutation):
+                info = self._setup_clean_zero_lock()
+                orig_lock_ino = info.st_ino
+                aged = self._aged_time_ns(info, 4560)
+                prior_event = self.leases[self.task["id"]]["last_queue_event_id"]
+                state = {"fired": 0}
+                edited_bytes = f"post-{hook} tracked edit\n".encode()
+
+                def apply_mutation():
+                    state["fired"] += 1
+                    if mutation == "lease_active":
+                        self.leases[self.task["id"]]["active"] = True
+                    else:
+                        self.source.write_bytes(edited_bytes)
+
+                def wrapped_index_git(worktree, *args, **kwargs):
+                    result = real_index_git(worktree, *args, **kwargs)
+                    if (
+                        hook == "after_private_index_status"
+                        and kwargs.get("index") is not None
+                        and "status" in args
+                        and state["fired"] == 0
+                    ):
+                        self.assertEqual(result, "")
+                        apply_mutation()
+                    return result
+
+                def wrapped_scan(*args, **kwargs):
+                    result = real_scan(*args, **kwargs)
+                    if (
+                        hook == "final_index_lock_scan"
+                        and kwargs.get("prefix") == "index_lock"
+                        and kwargs.get("lock_stat") is None
+                        and state["fired"] == 0
+                    ):
+                        apply_mutation()
+                    return result
+
+                def wrapped_rename(src, dst, *args, **kwargs):
+                    if (
+                        hook == "before_release_rename"
+                        and Path(src) == self.lock
+                        and state["fired"] == 0
+                    ):
+                        apply_mutation()
+                    return real_rename(src, dst, *args, **kwargs)
+
+                try:
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                            mock.patch.object(self.module, "_index_git", wrapped_index_git), \
+                            mock.patch.object(self.module, "_scan_process_users", wrapped_scan), \
+                            mock.patch.object(self.module.os, "rename", wrapped_rename):
+                        ok, error, request = self.prepare()
+                    self.assertEqual(state["fired"], 1)
+                    self.assertFalse(ok, error)
+                    self.assertNotIn("lease_changed_before_handover", error)
+                    self.assertNotIn("index_lock_postcondition_failed", error)
+                    if mutation == "tracked_edit":
+                        self.assertIn("index_lock_worktree_changed", error)
+                        self.assertEqual(self.source.read_bytes(), edited_bytes)
+                    else:
+                        self.assertIn("index_lock_", error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    self.assertTrue(self.lock.exists())
+                    self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                    self.assertEqual(self.lock.read_bytes(), b"")
+                    self.assertEqual(self.index.read_bytes(), self.original)
+                    self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], prior_event)
+                    self.assertEqual(list(self.index.parent.glob("stale-lock-*")), [])
+                finally:
+                    self.leases[self.task["id"]].pop("active", None)
+                    self.source.write_bytes(orig_source)
+
 
 class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
     """Exercise archive revalidation through the real canonical handoff."""
