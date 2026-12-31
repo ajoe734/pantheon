@@ -1,0 +1,44 @@
+{
+  "task_id": "TRADE-JOURNEY-PARKED-RELEASE-FIXTURE-CLOCK-20261231",
+  "owner": "Codex",
+  "reviewer": "Antigravity",
+  "scope": "RC6 WP6.1/6.3 historical replay in test_park_then_runtime_release_preserves_park_in_same_journey",
+  "base": "dd55414ccf9d05d96759ad11942f0981b4de2371",
+  "test_commit": "2b0df092aa07045c5b17da971dbfbf1291c46e0b",
+  "reproduction": {
+    "parked_at": "2026-11-26T14:44:38+08:00",
+    "release_signal_timestamp": "2026-11-27T16:30:00+08:00",
+    "retention_boundary": "2026-12-31T06:44:38Z",
+    "host_time_before_run": "2026-12-31T07:02:50Z",
+    "command": "python3 -m pytest -q services/control-plane/bff/tests/test_trade_journey_parked_expired.py --tb=short",
+    "exit_code": 1,
+    "result": "13 passed, 1 failed at line 104. The host clock put the park beyond the 35-day window, so the outbox removed its acknowledged checkpoint and the sequence was [1, 1, 2]."
+  },
+  "change": "After settlement, monkeypatch only paper_runtime.datetime using the actual signal timestamp. Keep the recorded producer, outbox, acknowledgment, retention, deduplication and all journey, event, causal, projection and page assertions unchanged.",
+  "verification": [
+    {
+      "command": "python3 -m pytest -q services/control-plane/bff/tests/test_trade_journey_parked_expired.py --tb=short",
+      "host_time_before_run": "2026-12-31T07:03:43Z",
+      "exit_code": 0,
+      "result": "14 passed, including [1, 2, 3] and the original parked parent."
+    },
+    {
+      "command": "python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py::PaperRuntimeServiceTest::test_lifecycle_outbox_prunes_only_idle_chains_without_pending services/execution/lean_runtime/test_paper_runtime.py::PaperRuntimeServiceTest::test_lifecycle_outbox_growth_bound_on_hosted_shape services/execution/lean_runtime/test_paper_signal_producer.py::test_recorded_legacy_pending_retries_original_park_then_releases_one_journey --tb=short",
+      "exit_code": 0,
+      "result": "3 passed"
+    },
+    {
+      "command": "python3 -m pytest -q scripts/test_check_test_wall_clock.py",
+      "exit_code": 0,
+      "result": "24 passed"
+    },
+    {
+      "command": "python3 scripts/check_test_wall_clock.py check",
+      "exit_code": 0,
+      "result": "test wall-clock check: ok"
+    }
+  ],
+  "additional_observation": "A local sys.setprofile observer recorded all six _prune_expired_chains returns during a replay inside pytest.MonkeyPatch.context(). Three calls came from acknowledge_many. Each used 2026-11-27T08:30:00+00:00 and removed zero chains. After context exit paper_runtime.datetime was the original datetime class.",
+  "ci": "Local checks used the provisioned Python environment. GitHub checks and independent review are tracked on the PR after publication.",
+  "residuals": "The fixture logs a member baseline registry read warning. The suite also reports existing jsonschema and Starlette deprecations. No product or hosted changes."
+}

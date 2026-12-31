@@ -28,7 +28,11 @@ from services.registry.storage import get_store, reset_store
 from services.registry.strategy_artifact import strategy_artifact_checksum, strategy_spec_payload_checksum
 from services.research.alpha_replication import admission as adm
 from services.research.alpha_replication.admission import CardAdmissionError, register_card_pass
-from services.research.strategy_spec.conversion import card_rule_artifact_id, card_rule_identity
+from services.research.strategy_spec.conversion import (
+    build_card_strategy_artifact,
+    card_rule_artifact_id,
+    card_rule_identity,
+)
 from services.research.tests import test_hypothesis_card_gate_candidate as formal
 
 
@@ -208,6 +212,20 @@ def test_forged_cards_with_gate_evaluations_rejected_and_old_entry_approves(
     real_env = formal.OwnerEnvironment
     real_distill = formal._distill
     real_register = register_card_pass
+    real_admit = adm.CardSpecAdmissionOwner.admit
+
+    def admit_as_before_the_hold(owner, entry, demands):
+        """Admission now holds the forged card before any write. Assert that, then admit it the old way so the
+        registration boundary is still exercised against a card admitted before the hold existed."""
+        env = captured["env"]
+        before = _counts(env)
+        held = owner.admit_unpatched(entry, demands)
+        assert held["status"] == "held" and held["reason"].startswith("card_identity"), (case_name, held)
+        assert _counts(env) == before, case_name
+        report["held"] = True
+        with monkeypatch.context() as m:
+            m.setattr(adm, "verify_card_artifact_identity", lambda e, a: None)
+            return real_admit(owner, entry, demands)
 
     def make_env(*a, **kw):
         captured["env"] = real_env(*a, **kw)
@@ -249,8 +267,10 @@ def test_forged_cards_with_gate_evaluations_rejected_and_old_entry_approves(
     monkeypatch.setattr(formal, "OwnerEnvironment", make_env)
     monkeypatch.setattr(formal, "_distill", tampered_distill)
     monkeypatch.setattr(formal, "register_card_pass", probe)
+    monkeypatch.setattr(adm.CardSpecAdmissionOwner, "admit_unpatched", real_admit, raising=False)
+    monkeypatch.setattr(adm.CardSpecAdmissionOwner, "admit", admit_as_before_the_hold)
     formal.test_stored_text_to_registered_candidate_end_to_end(tmp_path, monkeypatch)
-    assert report["done"] and report["legacy_reg"]["status"] == "approved"
+    assert report["held"] and report["done"] and report["legacy_reg"]["status"] == "approved"
 
 
 def test_forged_matrix_rejected_before_registrar_and_legit_registers_with_retry(tmp_path, monkeypatch):
@@ -288,3 +308,83 @@ def test_forged_matrix_rejected_before_registrar_and_legit_registers_with_retry(
     formal.test_stored_text_to_registered_candidate_end_to_end(tmp_path, monkeypatch)
     assert report["done"] and report["first"]["status"] == "approved"
     assert report["retry"]["status"] == "approved"
+
+
+# The two hosted drafts read on 2026-12-31 share this legacy shape: an old pin, a full artifact symbol list and
+# a binding of only {dataset_id, source_dataset_refs, binding}.
+_HOSTED_LEGACY_DRAFTS = [
+    ("reg-strategy-spec-collector:collector-news-rss:news-udn-9912724:93baeb882ddf-382faad49864",
+     "gmd-2026-11-30-faf548338afb8462c2ed0b9ecb1c03dd22e7e59d"),
+    ("reg-strategy-spec-collector:collector-paper-openalex:openalex-w3124049593:452a60a7ad06-30683ef67ed9",
+     "gmd-2026-11-27-6801659829132c51a4dce9e2cd27d47ff3f73115"),
+]
+
+
+@pytest.mark.parametrize(("legacy_id", "old_pin"), _HOSTED_LEGACY_DRAFTS, ids=["news", "paper"])
+def test_legacy_draft_is_held_unchanged_and_a_parent_revision_is_admitted(tmp_path, monkeypatch, legacy_id, old_pin):
+    env = formal.OwnerEnvironment(tmp_path, monkeypatch)
+    (tmp_path / "d").mkdir()
+    (payload,) = formal._distill(tmp_path / "d", monkeypatch, predictions=True)
+    payload["metadata"]["tenant_id"] = formal.TENANT
+    spec = payload["strategy_spec"]
+    meta = spec["metadata"]
+    source_binding = copy.deepcopy(meta["backtest_dataset"])  # the Source-resolved binding of the recompile
+    rule, source_ids = meta["factor_rule_v1"], spec["provenance"]["source_refs"]
+
+    def compile_into(target: dict[str, Any], binding: dict[str, Any]) -> None:
+        target_meta = target["metadata"]
+        artifact = build_card_strategy_artifact(
+            rule, strategy_id=target["strategy_id"], dataset_binding=binding, source_ids=source_ids)
+        target_meta["strategy_artifact"] = artifact
+        target_meta["strategy_artifact_checksum"] = strategy_artifact_checksum(artifact)
+        target["data_dependencies"] = [{"ref": binding["dataset_id"], "kind": "dataset"}] + [
+            d for d in target["data_dependencies"] if d["kind"] != "dataset"]
+
+    compile_into(spec, {**source_binding, "dataset_id": old_pin, "source_dataset_refs": [old_pin]})
+    meta["backtest_dataset"] = {"dataset_id": old_pin, "source_dataset_refs": [old_pin],
+                                "binding": "governed_reference"}
+    payload.update(registry_id=legacy_id, checksum=strategy_spec_payload_checksum(spec))
+
+    headers = env.registry_headers(formal.TENANT)
+    posted = env.registry_client.post("/api/registry/strategy-specs", json=payload, headers=headers)
+    assert posted.status_code in (200, 201), posted.text
+
+    def read(registry_id: str) -> dict[str, Any]:
+        return env.registry_client.get(f"/api/registry/strategy-specs/{registry_id}", headers=headers).json()["entry"]
+
+    demand = env.research.research_demand_store.open(formal.TENANT, {
+        "persona_id": "persona-alpha", "mandate": "TW equity", "missing_datasets": [],
+        "tried_families": [], "short_measure": "effective_bets", "pool_version": 0})
+    registrar = formal.TemplateCandidateRegistrar(
+        data_dir=env.data_dir, owner_call=env.owner_call,
+        proposer_id="research-orchestrator", gate_id="automated-replication-gate",
+        admission_store=env.research.alpha_replication_admission_store,
+        queue_store=env.research.alpha_replication_queue)
+    owner = adm.CardSpecAdmissionOwner(
+        registrar=registrar, store=env.research.alpha_replication_admission_store, matcher=lambda e, d: True)
+
+    legacy, before = read(legacy_id), _counts(env)
+    for _ in range(2):
+        assert owner.admit(legacy, [demand]) == {
+            "status": "held", "reason": "card_identity_binding_symbols_missing", "registry_id": legacy_id}
+    assert _counts(env) == before and read(legacy_id) == legacy
+
+    # Recovery: the stored rule, the same compiler and an independent Source binding, registered as a child
+    # revision through the Registry's existing StrategySpec route.
+    revision = copy.deepcopy(payload)
+    child = revision["strategy_spec"]
+    compile_into(child, source_binding)
+    child["metadata"]["backtest_dataset"] = source_binding
+    revision.update(
+        registry_id=f"{legacy_id}-rebind", version="1.0.1", base_checksum=legacy["checksum"],
+        checksum=strategy_spec_payload_checksum(child),
+        lineage={**payload["lineage"], "parent_registry_ids": [legacy_id]})
+    first = env.registry_client.post("/api/registry/strategy-specs", json=revision, headers=headers)
+    replay = env.registry_client.post("/api/registry/strategy-specs", json=revision, headers=headers)
+    assert first.status_code in (200, 201) and replay.status_code == 200, (first.text, replay.text)
+    assert replay.json()["entry"] == first.json()["entry"]
+    assert _counts(env) == (before[0], before[1], before[2], before[3] + 1)
+
+    outcome = owner.admit(read(f"{legacy_id}-rebind"), [demand])
+    assert outcome["status"] == "admitted", outcome
+    assert read(legacy_id) == legacy

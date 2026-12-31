@@ -1985,11 +1985,42 @@ def _run_pinned_taiwan_preflight(
     shared_helpers = _shared_tw_refresh_helpers_py(script)
     requested: list[str] = []
     requested_paths: list[str] = []
+    from scripts.test_dev_tw_market_refresh import _ssf_readback_evidence
+
+    evidence, stored_receipts = _ssf_readback_evidence({"connectors": readback_connectors or []})
+    readback_connectors = evidence["connectors"]
+    if connector_id == "tw-finmind-broker-daily-report" and source_records:
+        from scripts.test_dev_tw_market_refresh import _finmind_batch_evidence
+
+        source_records = [
+            {**record, "provenance": {"source_ingest_run_id": f"run-fm-{index}"}}
+            for index, record in enumerate(source_records)
+        ]
+        stored_receipts = _finmind_batch_evidence([
+            {"connector_id": connector_id, "ingest_run_id": f"run-fm-{index}", "status": "completed",
+             "typed_failure": None, "finished_at": now_utc} for index in range(len(source_records))
+        ], source_records)
+        # The real readback names the latest batch: its receipt, run and source record.
+        latest = {"ingest_run_id": "run-fm-0", "normalized_count": 1}
+        readback_connectors = [{
+            **item,
+            "freshness": {**item["freshness"], "source_timestamp_status": "valid", "latest_receipt": latest,
+                          "latest_run": {**latest, "status": "completed"}},
+            "latest_source_record": {**item["latest_source_record"], "provenance": {
+                **item["latest_source_record"]["provenance"], "source_ingest_run_id": "run-fm-0"}},
+        } for item in readback_connectors]
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             requested_paths.append(self.path)
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/source-ingest/receipts":
+                payload = json.dumps({"receipts": stored_receipts}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             if parsed.path == "/api/source-ingest/controller/readback":
                 payload = json.dumps({"connectors": readback_connectors or []}).encode()
                 self.send_response(200)
@@ -2019,6 +2050,10 @@ def _run_pinned_taiwan_preflight(
         "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers,
     }
     import tempfile
+
+    from scripts.test_dev_tw_market_refresh import _child_store_env
+
+    env.update(_child_store_env(Path(tempfile.mkdtemp())))
 
     records_file = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     records_file.write(json.dumps({"source_records": source_records or []}))
@@ -2561,12 +2596,27 @@ def test_taiwan_preflight_taifex_ssf_does_not_skip_when_twse_is_fresh() -> None:
     # preflight returns noop/already_fresh
     fresh_ssf = {
         "connector_id": "tw-taifex-futures-options-chip",
-        "freshness": {"last_success_at": "2026-11-06T00:10:00Z"},
+        "freshness": {
+            "last_success_at": "2026-11-06T00:10:00Z",
+            "latest_receipt": {"ingest_run_id": "run-ssf-fresh", "normalized_count": 1},
+            "source_timestamp_status": "valid",
+        },
         "latest_source_record": {
             "source_id": "tw-taifex:taifex_ssf_contracts:QFF:202611:abc",
             "status": "normalized",
-            "metadata": {"date": "2026-11-05", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
-            "provenance": {"dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
+            "metadata": {
+                "underlying_code": "2330", "date": "2026-11-05",
+                "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1",
+                "normalized_row": {
+                    "date": "2026-11-05", "underlying_code": "2330",
+                    "snapshot_scope_mode": "scoped", "snapshot_scope": ["2330"],
+                    "snapshot_observed_underlyings": ["2330"], "snapshot_empty_underlyings": [],
+                    "snapshot_contract_ids": ["ssf:QFF:202611"], "snapshot_contracts": ["QFF"],
+                    "snapshot_contract_underlyings": {"QFF": "2330"}, "snapshot_record_count": 1,
+                    "snapshot_market_date": "2026-11-05",
+                },
+            },
+            "provenance": {"source_ingest_run_id": "run-ssf-fresh", "dataset": "taifex_ssf_contracts", "schema_hash": "tw_taifex_ssf_contracts.v1"},
         },
     }
     fresh_res = _run_pinned_taiwan_preflight(
@@ -2582,10 +2632,12 @@ def test_taiwan_preflight_taifex_ssf_does_not_skip_when_twse_is_fresh() -> None:
 
 
 def _finmind_batch_record(covered: list[str], missing: list[str], trade_date: str = "2026-11-06") -> dict[str, Any]:
+    sym = covered[0] if covered else "2330"
     return {
         "connector_id": "tw-finmind-broker-daily-report",
-        "source_id": "finmind-broker-top:2330:x",
+        "source_id": f"finmind-broker-top:{sym}:{trade_date}:buy:x",
         "metadata": {
+            "symbol": sym,
             "trade_date": trade_date,
             "refresh_coverage": {
                 "status": "partial" if missing else "complete",
@@ -2604,9 +2656,10 @@ def test_finmind_preflight_partial_coverage_is_not_already_fresh_and_retries_mis
         "connector_id": "tw-finmind-broker-daily-report",
         "freshness": {"last_success_at": "2026-11-06T10:20:00Z"},
         "latest_source_record": {
-            "source_id": "finmind-broker-top:2330:x",
+            "source_id": "finmind-broker-top:2330:2026-11-06:buy:x",
             "status": "normalized",
-            "metadata": {"date": "2026-11-06", "trade_date": "2026-11-06", "dataset": "tw_broker_top"},
+            "metadata": {"date": "2026-11-06", "trade_date": "2026-11-06", "dataset": "tw_broker_top",
+                         "symbol": "2330"},
             "provenance": {"dataset": "tw_broker_top"},
         },
     }
@@ -2630,7 +2683,7 @@ def test_finmind_preflight_partial_coverage_is_not_already_fresh_and_retries_mis
     assert (split_batches["status"], split_batches["reason"]) == ("noop", "already_fresh")
     stale_session = _run_pinned_taiwan_preflight(
         "2026-11-06T12:30:00Z",
-        source_records=[_finmind_batch_record(["2330", "2317"], [], trade_date="2026-11-05")],
+        source_records=[_finmind_batch_record(["2330"], [], trade_date="2026-11-05"), _finmind_batch_record(["2317"], [], trade_date="2026-11-05")],
         **kwargs,
     )
     assert stale_session["status"] == "proceed"
@@ -2657,18 +2710,26 @@ def _run_finmind_verifier(covered_batches: list[tuple[list[str], list[str]]], tm
         rec = _finmind_batch_record(cov, miss)
         rec["provenance"] = {"source_ingest_run_id": "run-1", "dataset": "tw_broker_top"}
         records.append(rec)
+    from scripts.test_dev_tw_market_refresh import _finmind_batch_evidence
+
+    receipts = _finmind_batch_evidence(receipts, records)
+    batch = {"ingest_run_id": "run-1", "normalized_count": len(records)}
     (tmp_path / "receipts.json").write_text(json.dumps({"receipts": receipts}))
     (tmp_path / "readback.json").write_text(json.dumps({"connectors": [{
         "connector_id": connector,
-        "freshness": {"latest_receipt": {"ingest_run_id": "run-1"}, "source_timestamp_status": "valid", "status": "fresh"},
-        "latest_source_record": {"source_id": "s1", "provenance": {"source_ingest_run_id": "run-1", "dataset": "tw_broker_top"},
-                                  "metadata": {"dataset": "tw_broker_top"}},
+        "freshness": {"latest_receipt": batch, "latest_run": {**batch, "status": "completed"}, "source_timestamp_status": "valid", "status": "fresh"},
+        "latest_source_record": {"source_id": "finmind-broker-top:2330:2026-11-06:buy:x", "provenance": {"source_ingest_run_id": "run-1", "dataset": "tw_broker_top"},
+                                  "metadata": {"dataset": "tw_broker_top", "symbol": "2330",
+                                               "trade_date": "2026-11-06"}},
     }]}))
     (tmp_path / "agora.json").write_text("{}")
 
     (tmp_path / "records.json").write_text(json.dumps({"source_records": records}))
     env = {**os.environ, "PYTHONPATH": str(ROOT), "TW_REFRESH_SHARED_HELPERS_PY": _shared_tw_refresh_helpers_py(script)}
     env.pop("FINMIND_SOURCE_RECORDS_PATH", None)
+    from scripts.test_dev_tw_market_refresh import _child_store_env
+
+    env.update(_child_store_env(tmp_path))
     if with_records:
         env["FINMIND_SOURCE_RECORDS_PATH"] = str(tmp_path / "records.json")
     return subprocess.run(
@@ -2708,14 +2769,19 @@ def _prepare_finmind_dataset(
     fixed_now = env_in.pop("_FIXED_NOW", "")
     # Isolated-test clock: patch datetime.now inside the child process only; production has no override.
     clock = (
-        "import datetime as _dt\n"
-        "_REAL = _dt.datetime\n"
-        f"_FIX = _dt.datetime.fromisoformat({fixed_now!r}.replace('Z', '+00:00')) if {fixed_now!r} else None\n"
-        "class _D(_dt.datetime):\n"
-        "    @classmethod\n"
-        "    def now(cls, tz=None):\n"
-        "        return (_FIX.astimezone(tz) if tz else _FIX.replace(tzinfo=None)) if _FIX else _REAL.now(tz)\n"
-        "_dt.datetime = _D\n"
+        ""
+        if not fixed_now
+        else (
+            "import datetime as _dt\n"
+            "_REAL = _dt.datetime\n"
+            f"_FIX = _REAL.fromisoformat({fixed_now!r}.replace('Z', '+00:00'))\n"
+            "class _D(_REAL):\n"
+            "    @classmethod\n"
+            "    def now(cls, tz=None):\n"
+            "        v = _FIX.astimezone(tz) if tz else _FIX.replace(tzinfo=None)\n"
+            "        return cls(v.year, v.month, v.day, v.hour, v.minute, v.second, v.microsecond, v.tzinfo)\n"
+            "_dt.datetime = _D\n"
+        )
     )
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -2734,11 +2800,15 @@ def _prepare_finmind_dataset(
 
                 rules = [r for r in data["rules"]]
                 fanout = build_active_universe_job_fanout(data["members"], rules=rules, run_date=data["run_date"])
-                self._reply({**fanout, "enqueued": [{"connector_id": j["connector_id"], "job_parameters": j} for j in fanout["jobs"]]})
+                self._reply({**fanout, "enqueued": [{"frontier_id": f"fr-{idx}", "connector_id": j["connector_id"], "job_parameters": j} for idx, j in enumerate(fanout["jobs"])]})
                 return
             self._reply({})
 
         do_PUT = do_POST
+
+        def do_GET(self) -> None:
+            assert self.path == "/api/source-ingest/frontier", self.path
+            self._reply({"frontier": []})
 
         def log_message(self, *args: Any) -> None:
             pass
@@ -3668,6 +3738,10 @@ def test_finmind_prepare_explicit_historical_date_preserved_and_future_rejected(
         1, {"_FIXED_NOW": "2026-11-12T01:32:00Z", "SOURCE_INGEST_BOUNDED_TRADE_DATE": "2026-11-12", "_EXPECT_FAIL": "1"}
     )
     assert result["returncode"] != 0 and "not yet published" in result["stderr"]
+    result, _ = _prepare_finmind_dataset(
+        1, {"_FIXED_NOW": "2026-11-12T01:32:00Z", "SOURCE_INGEST_BOUNDED_TRADE_DATE": "2026-11-07", "_EXPECT_FAIL": "1"}
+    )
+    assert result["returncode"] != 0 and "not a trading session" in result["stderr"]
 
 
 def test_finmind_empty_published_session_stays_truthful_failure(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5477,6 +5551,23 @@ def _chip_readback_entry(
     dataset = profile["dataset"]
     prefix = "tw-taifex" if profile["base"] == "tw-taifex-futures-options-chip" else "tw-official"
     venue = (profile.get("venues") or ["TAIFEX"])[0]
+    norm_row: dict[str, Any] = {"date": session_date, "venue": venue, "underlying_code": underlying_code}
+    if connector_id == "tw-taifex-futures-options-chip":
+        norm_row.update({
+            "contract_id": "ssf:QFF:202611",
+            "snapshot_scope_mode": "scoped",
+            "snapshot_scope": [underlying_code],
+            "snapshot_observed_underlyings": [underlying_code],
+            "snapshot_empty_underlyings": [],
+            "snapshot_contract_ids": ["ssf:QFF:202611"],
+            "snapshot_contracts": ["QFF"],
+            "snapshot_contract_underlyings": {"QFF": underlying_code},
+            "snapshot_record_count": 1,
+            "snapshot_market_date": session_date,
+        })
+    if dataset == "tw_margin_short_balance":  # a chain claim needs balances it could have compared
+        norm_row.update({"margin_previous_balance": 9, "margin_balance": 10,
+                         "short_previous_balance": 1, "short_balance": 1})
     metadata: dict[str, Any] = {
         "dataset": dataset,
         "schema_hash": profile["schema_hash"],
@@ -5484,7 +5575,8 @@ def _chip_readback_entry(
         "date": session_date,
         "underlying_code": underlying_code,
         "available_time": event_time or last_success_at,
-        "normalized_row": {"date": session_date, "venue": venue, "underlying_code": underlying_code},
+        "provider_listed_count": 1,
+        "normalized_row": norm_row,
     }
     provenance: dict[str, Any] = {
         "dataset": dataset,
@@ -5497,13 +5589,21 @@ def _chip_readback_entry(
         "connector_id": connector_id,
         "freshness": {
             "last_success_at": last_success_at,
-            "latest_receipt": {"ingest_run_id": run_id, "source_timestamp": event_time or last_success_at},
+            "latest_receipt": {"ingest_run_id": run_id, "source_timestamp": event_time or last_success_at, "normalized_count": 1},
             "source_timestamp": event_time or last_success_at,
             "source_timestamp_status": "valid",
             "status": "fresh",
         },
         "latest_source_record": {
-            "source_id": f"{prefix}:{dataset}:{venue}:2330:hash1",
+            "source_id": (
+                f"{prefix}:{dataset}:QFF:202611:hash1"
+                if connector_id == "tw-taifex-futures-options-chip"
+                else f"{prefix}:{dataset}:TX:202612:regular:hash1"
+                if dataset == "taifex_tx_daily"
+                else f"{prefix}:{dataset}:TX:ALL:hash1"
+                if prefix == "tw-taifex"
+                else f"{prefix}:{dataset}:{venue}:2330:hash1"
+            ),
             "status": "normalized",
             "metadata": metadata,
             "provenance": provenance,
@@ -5602,6 +5702,17 @@ def _run_chip_entrypoint_harness(
 
     fresh_twse = _stored_tw_snapshot("2026-11-18", "2026-11-18T06:35:00Z")
     phase = {"mutated": False}
+    from scripts.test_dev_tw_market_refresh import _child_store_env, _stub_state_with_ssf_evidence
+
+    state = _stub_state_with_ssf_evidence({
+        "readback_connectors": preflight_readback,
+        "post_run_readback_connectors": post_refresh_readback,
+        "post_run_receipts": post_refresh_receipts,
+    })
+    preflight_readback = state["readback_connectors"]
+    post_refresh_readback = state["post_run_readback_connectors"]
+    preflight_receipts = state.get("receipts") or []
+    post_refresh_receipts = state["post_run_receipts"]
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def _send(self, payload: dict[str, Any], code: int = 200) -> None:
@@ -5625,7 +5736,7 @@ def _run_chip_entrypoint_harness(
                 )
                 self._send({"connectors": connectors})
             elif parsed.path == "/api/source-ingest/receipts":
-                self._send({"receipts": post_refresh_receipts or []})
+                self._send({"receipts": post_refresh_receipts or [] if phase["mutated"] else preflight_receipts})
             else:
                 self._send({}, 404)
 
@@ -5655,7 +5766,7 @@ def _run_chip_entrypoint_harness(
     )
     harness = f"""
 set -euo pipefail
-export PATH="{os.environ['PATH']}"
+export PATH="{_child_store_env(tmp_path)['PATH']}"
 export PYTHONPATH="{ROOT}"
 export SOURCE_INGEST_API_URL="http://127.0.0.1:{server.server_port}"
 export PANTHEON_REFRESH_PREFLIGHT_NOW="{now_utc}"
@@ -5713,8 +5824,10 @@ execute_bounded_source_refresh_entrypoint "{'true' if force else 'false'}" "{out
     try:
         if post_refresh_readback is not None:
             phase["mutated"] = True
+        script = tmp_path / "harness.sh"  # too large for one argv entry (E2BIG)
+        script.write_text(harness, encoding="utf-8")
         proc = subprocess.run(
-            ["bash", "-c", harness],
+            ["bash", str(script)],
             cwd=ROOT,
             capture_output=True,
             text=True,
@@ -5885,6 +5998,7 @@ def test_taifex_ssf_contract_entrypoint_published_session_completes_and_enforces
             "source_timestamp_status": "valid",
             "finished_at": "2026-11-18T23:31:00Z",
             "ingest_run_id": "run-ssf-ok",
+            "normalized_count": 1,
         }
     ]
     ok_dir = tmp_path / "ok"
@@ -6223,8 +6337,9 @@ def test_twse_margin_stored_empty_date_shape_shared_helper_and_missing_fields_er
     """
     script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     assert script.count("def derive_chip_record_provider_session(") == 1
-    assert script.count("def finmind_record_run_id(") == 1
-    assert script.count("def finmind_coverage(") == 1
+    finmind = (DEPLOY_SCRIPT.parents[1] / "services/source_ingestion/connectors/finmind_taiwan.py").read_text(encoding="utf-8")
+    for name in ("finmind_record_run_id", "finmind_coverage"):
+        assert (script + finmind).count(f"def {name}(") == 1
     assert script.count("# --- BEGIN_SHARED_TW_REFRESH_HELPERS ---") == 1
     assert "_deploy_script_path" not in script
     assert "co_filename" not in script
@@ -6238,6 +6353,7 @@ def test_twse_margin_stored_empty_date_shape_shared_helper_and_missing_fields_er
             "source_timestamp_status": "valid",
             "status": "fresh",
             "latest_receipt": {
+                "normalized_count": 1310,
                 "ingest_run_id": "ingest-2f56b4efe47f",
                 "connector_id": "tw-official-twse-margin-balances",
                 "status": "completed",
@@ -6382,6 +6498,8 @@ def test_finmind_broker_stored_shape_without_top_level_provenance_and_bounded_pe
     passes coverage check when complete, fails as status=partial when a symbol is missing, and FINMIND_RECORDS_PY performs a bounded
     per-run read via receipts -> bundle -> source-records/{id} without calling unbounded /api/source-ingest/source-records.
     """
+    from scripts.test_dev_tw_market_refresh import _child_store_env
+
     import http.server
     import threading
     import urllib.parse
@@ -6501,6 +6619,10 @@ def test_finmind_broker_stored_shape_without_top_level_provenance_and_bounded_pe
             "evidence_refs": {"evidence_bundle_id": bundle_id, "source_id_count": 120},
         },
     ]
+    # A real stored batch receipt carries its record count and the write of its session.
+    from scripts.test_dev_tw_market_refresh import _storage_refs as _batch_refs
+
+    receipts_list[1].update(normalized_count=4, storage_refs=_batch_refs("tw_broker_top", run_id, 4, "2026-11-18"))
     requested_paths: list[str] = []
 
     class BoundedHandler(http.server.BaseHTTPRequestHandler):
@@ -6566,7 +6688,8 @@ def test_finmind_broker_stored_shape_without_top_level_provenance_and_bounded_pe
                             "source_timestamp": "2026-11-18T23:41:43Z",
                             "source_timestamp_status": "valid",
                             "status": "fresh",
-                            "latest_receipt": {"ingest_run_id": run_id},
+                            "latest_receipt": {"ingest_run_id": run_id, "normalized_count": 4},
+                            "latest_run": {"ingest_run_id": run_id, "normalized_count": 4, "status": "completed"},
                         },
                         "latest_source_record": {
                             "source_id": "finmind-broker-top:0050:2026-11-18:sell:f2fb94ce10285c6c",
@@ -6600,6 +6723,7 @@ def test_finmind_broker_stored_shape_without_top_level_provenance_and_bounded_pe
         cwd=ROOT,
         env={
             **os.environ,
+            **_child_store_env(tmp_path),
             "PYTHONPATH": str(ROOT),
             "FINMIND_SOURCE_RECORDS_PATH": str(tmp_path / "records.json"),
             "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers,
@@ -6612,10 +6736,11 @@ def test_finmind_broker_stored_shape_without_top_level_provenance_and_bounded_pe
     assert "bounded source refresh accepted" in verify_ok.stdout
 
     # A stored record shape that truly lacks coverage of an active symbol (0050 missing) still fails as partial.
-    partial_record = _hosted_broker_record(
-        "2330", "buy", "e9aa0f42481f8696", run_id=run_id, covered=["2330", "2317"], missing=["0050"]
-    )
-    (tmp_path / "partial_records.json").write_text(json.dumps({"source_records": [partial_record]}), encoding="utf-8")
+    partial_records = [
+        _hosted_broker_record("2330", "buy", "e9aa0f42481f8696", run_id=run_id, covered=["2330", "2317"], missing=["0050"]),
+        _hosted_broker_record("2317", "buy", "a1b2c3d4e5f60708", run_id=run_id, covered=["2330", "2317"], missing=["0050"]),
+    ]
+    (tmp_path / "partial_records.json").write_text(json.dumps({"source_records": partial_records}), encoding="utf-8")
     verify_partial = subprocess.run(
         [
             "python3",
@@ -6632,6 +6757,7 @@ def test_finmind_broker_stored_shape_without_top_level_provenance_and_bounded_pe
         cwd=ROOT,
         env={
             **os.environ,
+            **_child_store_env(tmp_path),
             "PYTHONPATH": str(ROOT),
             "FINMIND_SOURCE_RECORDS_PATH": str(tmp_path / "partial_records.json"),
             "TW_REFRESH_SHARED_HELPERS_PY": shared_helpers,
@@ -6655,6 +6781,8 @@ def test_preflight_and_readback_take_shared_helpers_from_running_script_not_host
     import shutil
     import threading
     import urllib.parse
+
+    from scripts.test_dev_tw_market_refresh import _child_store_env
 
     from services.source_ingestion.routers.ingest_operations import _source_read_tenant
 
@@ -6706,6 +6834,7 @@ def test_preflight_and_readback_take_shared_helpers_from_running_script_not_host
             "source_timestamp_status": "valid",
             "status": "fresh",
             "latest_receipt": {
+                "normalized_count": 1310,
                 "ingest_run_id": twse_margin_run_id,
                 "connector_id": "tw-official-twse-margin-balances",
                 "status": "completed",
@@ -6762,6 +6891,13 @@ def test_preflight_and_readback_take_shared_helpers_from_running_script_not_host
         "normalized_count": 1310,
     }
 
+    # A real stored run always carries its storage manifest and latest_run.
+    from scripts.test_dev_tw_market_refresh import _storage_refs
+
+    twse_margin_receipt["storage_refs"] = _storage_refs("tw_margin_short_balance", twse_margin_run_id, 1310, "2026-11-18")
+    twse_margin_entry["freshness"]["latest_run"] = {
+        "ingest_run_id": twse_margin_run_id, "normalized_count": 1310, "status": "completed"}
+
     fm_run_id = "ingest-78b81ff0f04d"
     fm_bundle_id = "evbundle-ingest-78b81ff0f04d-12ab07c7cc5f"
     fm_records_by_id = {
@@ -6799,7 +6935,9 @@ def test_preflight_and_readback_take_shared_helpers_from_running_script_not_host
             "source_timestamp": "2026-11-18T23:41:43Z",
             "source_timestamp_status": "valid",
             "status": "fresh",
+            "latest_run": {"ingest_run_id": fm_run_id, "normalized_count": 3, "status": "completed"},
             "latest_receipt": {
+                "normalized_count": 3,
                 "ingest_run_id": fm_run_id,
                 "finished_at": "2026-11-18T23:41:43Z",
                 "source_timestamp": "2026-11-18T23:41:43Z",
@@ -6836,6 +6974,7 @@ def test_preflight_and_readback_take_shared_helpers_from_running_script_not_host
         "ingest_run_id": fm_run_id,
         "evidence_refs": {"evidence_bundle_id": fm_bundle_id, "source_id_count": 3},
     }
+    fm_receipt.update(normalized_count=3, storage_refs=_storage_refs("tw_broker_top", fm_run_id, 3, "2026-11-18"))
     all_receipts = [twse_margin_receipt, fm_receipt]
 
     class HostedSimHandler(http.server.BaseHTTPRequestHandler):
@@ -6893,6 +7032,7 @@ def test_preflight_and_readback_take_shared_helpers_from_running_script_not_host
                 bash_driver = f"""
 set -euo pipefail
 export PYTHONPATH="{workdir}"
+export PATH="{_child_store_env(tmp_path)['PATH']}"
 export PANTHEON_DEV_COMPOSE_PROFILES="source-ingest-scheduler"
 export SOURCE_INGEST_API_URL="http://127.0.0.1:{server.server_port}"
 export PORT="{server.server_port}"
@@ -8669,3 +8809,378 @@ def test_steady_posture_reports_a_bounded_posture_left_on_source_ingest(tmp_path
     )
     proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
     assert proc.stdout.strip() == "bounded_posture_present", proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# DEV-ROOT-BFF-SEARCH-START-ORDER-20261231 regression suite
+# ---------------------------------------------------------------------------
+
+def _search_start_order_compose_deps(services: dict[str, object], name: str) -> dict[str, dict[str, object]]:
+    svc = services.get(name)
+    if not isinstance(svc, dict):
+        return {}
+    raw = svc.get("depends_on") or {}
+    if isinstance(raw, list):
+        return {item: {"condition": "service_started"} for item in raw}
+    if isinstance(raw, dict):
+        return {k: (v if isinstance(v, dict) else {}) for k, v in raw.items()}
+    return {}
+
+
+def _search_start_order_transitive_deps(services: dict[str, object], root: str) -> set[str]:
+    visited: set[str] = set()
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        for dep in _search_start_order_compose_deps(services, cur):
+            if dep not in visited:
+                visited.add(dep)
+                stack.append(dep)
+    return visited
+
+
+def _extract_deploy_shell_fn(source: str, name: str) -> str:
+    start = source.index(f"\n{name}() {{\n") + 1
+    end = source.index("\n}\n", start) + 3
+    return source[start:end]
+
+
+def _run_search_prestart_harness(
+    tmp_path: Path,
+    compose_payload: dict[str, object],
+    *,
+    acked: bool = True,
+    wait_fail: bool = False,
+    wait_timeout: str | None = None,
+) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
+    source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    root_case = source.split("\n  root)\n", 1)[1].split("\n  bff)\n", 1)[0]
+    snippet_start = root_case.index("    # Phase 3: Rollout persistent root runtime.\n")
+    snippet_end = root_case.index('      || rollback_dev_bff_on_failure "docker_compose_up"\n') + len(
+        '      || rollback_dev_bff_on_failure "docker_compose_up"\n'
+    )
+    snippet = root_case[snippet_start:snippet_end]
+
+    events_file = tmp_path / "compose_events.jsonl"
+    compose_json_file = tmp_path / "compose_config.json"
+    override_file = tmp_path / "candidate-images.override.json"
+    compose_json_file.write_text(json.dumps(compose_payload), encoding="utf-8")
+    override_file.write_text("{}", encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    docker_stub = bin_dir / "docker"
+    docker_stub.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+events_path = Path({str(events_file)!r})
+compose_path = Path({str(compose_json_file)!r})
+wait_fail = {wait_fail!r}
+
+with events_path.open("a", encoding="utf-8") as handle:
+    handle.write(json.dumps({{"argv": args, "env": dict(os.environ)}}) + "\\n")
+
+if "config" in args and "--format" in args and "json" in args:
+    sys.stdout.write(compose_path.read_text(encoding="utf-8"))
+    sys.exit(0)
+if "up" in args and "--wait" in args and wait_fail:
+    sys.exit(1)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    docker_stub.chmod(0o755)
+
+    helpers = "\n".join(
+        _extract_deploy_shell_fn(source, fn)
+        for fn in (
+            "memory_llm_bridge_env",
+            "with_dev_bff_runtime_env",
+            "run_dev_candidate_compose",
+            "prepare_dev_root_search_dependency",
+        )
+    )
+    harness = f"""set -euo pipefail
+info() {{ echo "[info] $*"; }}
+error() {{ echo "[error] $*" >&2; exit 1; }}
+cleanup_stale_compose_replacement_containers() {{ echo "[cleanup]"; }}
+validate_dev_candidate_override() {{ return 0; }}
+rollback_dev_bff_on_failure() {{ echo "ROLLBACK:$1" >&2; exit 42; }}
+{helpers}
+{snippet}
+echo "[root-rollout-complete]"
+"""
+    env: dict[str, str] = {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(tmp_path),
+        "PANTHEON_DEPLOY_SHA": "a" * 40,
+        "PANTHEON_DEV_PPL_ALLOC_009_DEV_PROOF_ENABLED": "false",
+        "PANTHEON_DEV_MEMORY_LLM_BRIDGE_ENABLED": "false",
+        "DEV_CANDIDATE_RECEIPT_ACKED": "true" if acked else "false",
+        "PANTHEON_DEV_ARTIFACT_CANDIDATE_IMAGE_OVERRIDE_PATH": str(override_file),
+        "PANTHEON_DEV_COMPOSE_PROFILES": "root,dev-paper-principals",
+        "PANTHEON_EXTERNAL_EGRESS": "allowlist",
+        "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS": "collector.invalid",
+        "SOURCE_INGEST_CONTROLLER_MODE": "reconcile_only",
+        "SOURCE_INGEST_CONTROLLER_TRUTH_LEVEL": "scheduled_tick",
+        "SOURCE_INGEST_CONTROLLER_MAX_TICKS": "0",
+        "SOURCE_INGEST_CONTROLLER_RESTART_POLICY": "unless-stopped",
+        "SOURCE_INGEST_CONTROLLER_FORCE_CONNECTOR_IDS": "",
+        "SOURCE_INGEST_CONTROLLER_EXCLUSIVE_CONNECTOR_IDS": "",
+        "SOURCE_INGEST_SCHEDULER_MAX_CONCURRENCY": "1",
+        "SOURCE_INGEST_MAX_RECORDS": "100",
+        "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS": "2330.TW",
+        "PANTHEON_DEV_LIFECYCLE_PROJECTOR_HEALTH_MAX_AGE_SECONDS": "300",
+        "PANTHEON_DEV_BFF_CORS_ORIGINS": "https://app.synthetic.invalid",
+        "PANTHEON_DEV_PAPER_EXPRESSION_LAYER": "off",
+        "PANTHEON_DEV_BFF_AUTH_STUB": "false",
+        "PANTHEON_DEV_BFF_AUTH_MODE": "strict",
+        "PANTHEON_DEV_BFF_JWT_SECRET": "synthetic-jwt-secret",
+        "PANTHEON_DEV_CAPITAL_JWT_SECRET": "synthetic-capital-secret",
+        "PANTHEON_DEV_BFF_JWT_ISSUER": "pantheon-dev",
+        "PANTHEON_DEV_BFF_JWT_AUDIENCE": "bff-operators",
+        "PANTHEON_DEV_BFF_JWKS_URI": "",
+        "PANTHEON_DEV_BFF_OIDC_DISCOVERY_URL": "",
+        "PANTHEON_DEV_BFF_OIDC_ISSUER": "",
+        "PANTHEON_DEV_BFF_OIDC_AUDIENCE": "",
+        "PANTHEON_DEV_BFF_OIDC_CLIENT_ID": "",
+        "PANTHEON_DEV_BFF_OIDC_CLIENT_SECRET": "",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_ID": "viewer",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET": "viewer-secret",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_APPROVER_CLIENT_ID": "approver",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_APPROVER_CLIENT_SECRET": "approver-secret",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_RISK_OWNER_CLIENT_ID": "risk",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_RISK_OWNER_CLIENT_SECRET": "risk-secret",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_OPERATOR_A_CLIENT_ID": "op-a",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_OPERATOR_A_CLIENT_SECRET": "op-a-secret",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_OPERATOR_B_CLIENT_ID": "op-b",
+        "PANTHEON_DEV_BFF_DEV_LOGIN_OPERATOR_B_CLIENT_SECRET": "op-b-secret",
+        "PANTHEON_DEV_BFF_MFA_REQUIRED": "false",
+        "PANTHEON_DEV_BFF_MFA_CLAIMS": "roles",
+        "PANTHEON_DEV_BFF_MFA_VALUES": "true",
+        "PANTHEON_DEV_BFF_REQUIRE_EMAIL_VERIFIED": "true",
+        "PANTHEON_DEV_BFF_ROLE_CLAIMS": "roles",
+        "PANTHEON_DEV_BFF_ROLE_MAP": "",
+        "PANTHEON_DEV_BFF_ROLE_MAP_MODE": "passthrough",
+        "PANTHEON_DEV_BFF_DEFAULT_ROLE": "viewer",
+        "PANTHEON_DEV_BFF_TENANT_ID": "tenant-dev",
+        "PANTHEON_DEV_BFF_ALLOWED_TENANTS": "tenant-dev,pantheon-dev",
+        "PANTHEON_ASSISTANT_KERNEL_ENABLED": "true",
+        "PANTHEON_ASSISTANT_CONTROL_MODE_STORE_PATH": "/data/bff/mode.json",
+        "PANTHEON_ASSISTANT_CONTROL_PASSPHRASE_HASH": "",
+        "PANTHEON_ASSISTANT_CONTROL_IDLE_TTL_SECONDS": "300",
+        "PANTHEON_BFF_STUB_CAPABILITIES": "assistant.kernel.debug",
+        "PANTHEON_OPENCLAW_ADAPTER_SERVICE_TOKEN": "adapter-token",
+        "PANTHEON_OPENCLAW_ADAPTER_SERVICE_AUTH_REQUIRED": "true",
+        "PANTHEON_OPENCLAW_CLAUDE_CODE_OAUTH_TOKEN": "",
+        "PANTHEON_OPENCLAW_ANTHROPIC_API_KEY": "",
+        "PANTHEON_OPENCLAW_ANTHROPIC_WORKSPACE_ID": "",
+        "MANAGEMENT_AI_STORE_BACKEND": "postgres",
+        "MANAGEMENT_AI_STORE_SCHEMA": "management_ai",
+        "MANAGEMENT_AI_DATABASE_URL": "postgresql://localhost/test",
+        "PANTHEON_MGMT_AI_ATTACH_BUCKET": "",
+        "PANTHEON_MGMT_AI_ATTACH_LOCATION": "asia-east1",
+        "RECONCILIATION_DRIFT_STORE_BACKEND": "postgres",
+        "RECONCILIATION_DRIFT_STORE_DSN": "postgresql://pantheon_app:pantheon_app@postgres:5432/pantheon",
+    }
+    if wait_timeout is not None:
+        env["PANTHEON_DEV_SEARCH_PRESTART_WAIT_TIMEOUT_SECONDS"] = wait_timeout
+
+    proc = subprocess.run(["bash", "-c", harness], env=env, capture_output=True, text=True, check=False, timeout=20)
+    events: list[dict[str, object]] = []
+    if events_file.exists():
+        events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return proc, events
+
+
+def test_compose_search_dependency_tree_and_remaining_bff_dependencies() -> None:
+    """Reproduce the early operator-bff replacement condition from real docker-compose.yml."""
+    compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    services = compose_data["services"]
+
+    bff_direct = _search_start_order_compose_deps(services, "operator-bff")
+    bff_transitive = _search_start_order_transitive_deps(services, "operator-bff")
+    assert len(bff_direct) == 25
+    assert sum(1 for cfg in bff_direct.values() if cfg.get("condition") == "service_healthy") == 24
+    assert sum(1 for cfg in bff_direct.values() if cfg.get("condition") == "service_started") == 1
+    assert len(bff_transitive) == 29
+    assert bff_direct["search-svc"].get("condition") == "service_healthy"
+
+    search_transitive = _search_start_order_transitive_deps(services, "search-svc")
+    assert search_transitive == {"postgres", "retrieval-postgres", "source-ingest"}
+    assert "operator-bff" not in search_transitive
+
+    # Document the remaining 22 direct BFF dependencies (outside search-svc tree)
+    # that still run in the subsequent full `up -d` (including reconciliation-drift-svc).
+    remaining_direct = set(bff_direct) - ({"search-svc"} | search_transitive)
+    assert len(remaining_direct) == 22
+    assert "reconciliation-drift-svc" in remaining_direct
+    assert "operator-bff" not in _search_start_order_transitive_deps(services, "reconciliation-drift-svc")
+
+
+def test_root_search_dependency_prestart_order_and_env_parity(tmp_path: Path) -> None:
+    """Root pre-starts candidate search-svc with identical runtime env before full Compose up."""
+    source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    root_case = source.split("\n  root)\n", 1)[1].split("\n  bff)\n", 1)[0]
+    order_markers = [
+        "seal_dev_candidate_images",
+        "bootstrap_dev_lifecycle_projection",
+        "start_dev_paper_principal_issuer",
+        "resolve_bounded_source_refresh_active_symbols",
+        "DEV_PRE_DEPLOY_BFF_SHA=",
+        "# Phase 3: Rollout persistent root runtime.",
+        "with_dev_root_compose_env() {",
+        "cleanup_stale_compose_replacement_containers",
+        "prepare_dev_root_search_dependency",
+        "run_dev_candidate_compose up -d \\\n",
+        "run_dev_candidate_compose up -d --force-recreate --no-deps loop-run-projector-scheduler",
+        "verify_steady_stack_complete",
+    ]
+    positions = [root_case.index(marker) for marker in order_markers]
+    assert positions == sorted(positions), f"Root ordering mismatch: {list(zip(order_markers, positions))}"
+
+    prestart_fn = _extract_deploy_shell_fn(source, "prepare_dev_root_search_dependency")
+    assert "_rsc" not in prestart_fn
+    assert "with_dev_bff_runtime_env" not in prestart_fn
+    assert "with_dev_root_compose_env run_dev_candidate_compose config --format json 2>/dev/null" in prestart_fn
+    assert 'with_dev_root_compose_env run_dev_candidate_compose up -d --wait --wait-timeout "${wt}" search-svc' in prestart_fn
+
+    compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    proc, events = _run_search_prestart_harness(tmp_path, compose_data)
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert "[cleanup]" in proc.stdout
+    assert "[root-rollout-complete]" in proc.stdout
+    assert "pre-starting candidate search-svc and dependencies (postgres,retrieval-postgres,source-ingest)" in proc.stdout
+
+    override_path = str(tmp_path / "candidate-images.override.json")
+    up_events = [ev for ev in events if "up" in ev["argv"]]
+    assert len(up_events) == 2, f"Expected pre-start + full up, got: {[e['argv'] for e in up_events]}"
+    pre_up, full_up = up_events
+    assert pre_up["argv"] == [
+        "compose", "-p", "pantheon", "-f", "docker-compose.yml", "-f", override_path,
+        "up", "-d", "--wait", "--wait-timeout", "660", "search-svc",
+    ]
+    assert "operator-bff" not in pre_up["argv"]
+    assert "--no-deps" not in pre_up["argv"]
+    assert "--force-recreate" not in pre_up["argv"]
+    assert full_up["argv"] == [
+        "compose", "-p", "pantheon", "-f", "docker-compose.yml", "-f", override_path,
+        "up", "-d",
+    ]
+
+    parity_keys = (
+        "COMPOSE_PROFILES",
+        "GIT_SHA",
+        "PANTHEON_ENV",
+        "PANTHEON_EXTERNAL_EGRESS",
+        "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS",
+        "SOURCE_INGEST_CONTROLLER_MODE",
+        "SOURCE_INGEST_CONTROLLER_TRUTH_LEVEL",
+        "SOURCE_INGEST_CONTROLLER_MAX_TICKS",
+        "SOURCE_INGEST_CONTROLLER_RESTART_POLICY",
+        "SOURCE_INGEST_SCHEDULER_MAX_CONCURRENCY",
+        "SOURCE_INGEST_MAX_RECORDS",
+        "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS",
+        "PANTHEON_BFF_JWT_SECRET",
+        "PANTHEON_BFF_JWT_ISSUER",
+        "PANTHEON_BFF_JWT_AUDIENCE",
+        "PANTHEON_PPL_ALLOC_009_DEV_PROOF_ENABLED",
+        "PANTHEON_TJ_E2E_FIXTURE_INGEST_ENABLED",
+    )
+    pre_env = pre_up["env"]
+    full_env = full_up["env"]
+    for key in parity_keys:
+        assert pre_env.get(key) == full_env.get(key), f"Env drift for {key}: {pre_env.get(key)!r} != {full_env.get(key)!r}"
+
+
+def test_root_search_dependency_prestart_failure_rolls_back_without_removing_bff(tmp_path: Path) -> None:
+    """If search-svc fails to reach healthy, fail into original rollback before full up."""
+    compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    proc, events = _run_search_prestart_harness(tmp_path, compose_data, wait_fail=True)
+    assert proc.returncode == 42
+    assert "ROLLBACK:search_dependency_prestart" in proc.stderr
+    assert "[root-rollout-complete]" not in proc.stdout
+    up_events = [ev for ev in events if "up" in ev["argv"]]
+    assert len(up_events) == 1
+    assert up_events[0]["argv"][-1] == "search-svc"
+    assert "operator-bff" not in up_events[0]["argv"]
+
+
+def test_root_search_dependency_prestart_refuses_cycle_to_operator_bff(tmp_path: Path) -> None:
+    """Refuse pre-start before any compose up if search-svc indirectly depends on operator-bff."""
+    cyclic_compose = {
+        "services": {
+            "operator-bff": {"depends_on": {"search-svc": {"condition": "service_healthy"}}},
+            "search-svc": {"depends_on": {"source-ingest": {"condition": "service_healthy"}}},
+            "source-ingest": {"depends_on": {"operator-bff": {"condition": "service_healthy"}}},
+        }
+    }
+    proc, events = _run_search_prestart_harness(tmp_path, cyclic_compose)
+    assert proc.returncode == 42
+    assert "search-svc transitively depends on operator-bff; refusing pre-start" in proc.stderr
+    assert "ROLLBACK:search_dependency_prestart" in proc.stderr
+    assert not any("up" in ev["argv"] for ev in events)
+
+
+def test_root_search_dependency_prestart_requires_candidate_receipt_ack(tmp_path: Path) -> None:
+    """Unacknowledged candidate images fail closed before any docker compose call."""
+    compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    proc, events = _run_search_prestart_harness(tmp_path, compose_data, acked=False)
+    assert proc.returncode == 42
+    assert "ROLLBACK:search_dependency_prestart" in proc.stderr
+    assert events == []
+
+
+@pytest.mark.parametrize("bad_timeout", ["0", "-5", "abc", "1801"])
+def test_root_search_dependency_prestart_rejects_invalid_wait_timeout(tmp_path: Path, bad_timeout: str) -> None:
+    """Invalid wait timeout fails closed before any docker compose call."""
+    compose_data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    proc, events = _run_search_prestart_harness(tmp_path, compose_data, wait_timeout=bad_timeout)
+    assert proc.returncode == 42
+    assert "invalid PANTHEON_DEV_SEARCH_PRESTART_WAIT_TIMEOUT_SECONDS" in proc.stderr
+    assert "ROLLBACK:search_dependency_prestart" in proc.stderr
+    assert events == []
+
+
+@pytest.mark.parametrize("missing_service", ["search-svc", "operator-bff"])
+def test_root_search_dependency_prestart_skips_when_service_absent(tmp_path: Path, missing_service: str) -> None:
+    """If selected profile omits search-svc or operator-bff, skip pre-start and run full up."""
+    reduced = {
+        "services": {
+            "operator-bff": {"depends_on": {"search-svc": {"condition": "service_healthy"}}},
+            "search-svc": {"depends_on": {"postgres": {"condition": "service_healthy"}}},
+            "postgres": {},
+        }
+    }
+    del reduced["services"][missing_service]
+    proc, events = _run_search_prestart_harness(tmp_path, reduced)
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert "search-svc pre-start skipped (service_absent)" in proc.stdout
+    up_events = [ev for ev in events if "up" in ev["argv"]]
+    assert len(up_events) == 1
+    assert up_events[0]["argv"][-2:] == ["up", "-d"]
+
+
+def test_root_search_dependency_stage_map_and_non_root_isolation() -> None:
+    """Stage map names search-svc and non-root modes do not invoke pre-start."""
+    source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    stage_script = (
+        "set -euo pipefail\n"
+        + _extract_deploy_shell_fn(source, "post_up_stage_services")
+        + '\npost_up_stage_services "search_dependency_prestart"\n'
+    )
+    stage_proc = subprocess.run(["bash", "-c", stage_script], capture_output=True, text=True, check=False)
+    assert stage_proc.returncode == 0, stage_proc.stderr
+    assert stage_proc.stdout.strip() == "search-svc"
+
+    bff_case = source.split("\n  bff)\n", 1)[1].split("\n  refresh-only)\n", 1)[0]
+    refresh_case = source.split("\n  refresh-only)\n", 1)[1].split("\n  *)\n", 1)[0]
+    restore_block = source.split(
+        'if [[ "${PANTHEON_DEV_ARTIFACT_RESTORE:-false}" == true || "${PANTHEON_DEV_ARTIFACT_VERIFY:-false}" == true ]]; then',
+        1,
+    )[1].split("\nif [[ \"${PANTHEON_DEPLOY_COMPONENT}\" == refresh-only ]]; then", 1)[0]
+    for name, block in (("bff", bff_case), ("refresh-only", refresh_case), ("artifact-restore/verify", restore_block)):
+        assert "prepare_dev_root_search_dependency" not in block, f"{name} must not call pre-start"

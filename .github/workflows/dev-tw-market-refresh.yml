@@ -88,7 +88,15 @@ jobs:
           wait_seconds=1800
           poll_seconds=60
           lease_window_rc=0
-          lease_window_out="$(python3 scripts/tw_refresh_outcome_summary.py --broker-lease-window "${SCHEDULE:-}" --print-wait-seconds)" || lease_window_rc=$?
+          lease_window_out="$(python3 scripts/tw_refresh_outcome_summary.py \
+            --broker-lease-window "${SCHEDULE:-}" \
+            --print-wait-seconds \
+            --outcome-out "${RUNNER_TEMP}/tw-refresh-outcome.json" \
+            --run-id "${GITHUB_RUN_ID:-}" \
+            --run-attempt "${GITHUB_RUN_ATTEMPT:-}" \
+            --repository "${GITHUB_REPOSITORY:-}" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --lease-owner "pantheon:${GITHUB_REPOSITORY}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}")" || lease_window_rc=$?
           if (( lease_window_rc != 0 )); then
             printf '%s\n' "${lease_window_out}"
             if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
@@ -122,7 +130,10 @@ jobs:
             --lease-run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             --deploy-repository "${GITHUB_REPOSITORY}" \
             --deploy-workflow nonprod-deploy.yml \
-            --summary-out "${summary_out}" || acquire_rc=$?
+            --summary-out "${summary_out}" \
+            --outcome-out "${RUNNER_TEMP}/tw-refresh-outcome.json" \
+            --run-id "${GITHUB_RUN_ID:-}" \
+            --run-attempt "${GITHUB_RUN_ATTEMPT:-}" || acquire_rc=$?
           if (( acquire_rc != 0 )); then
             if [[ -s "${summary_out}" ]]; then
               cat "${summary_out}"
@@ -791,7 +802,7 @@ jobs:
           PY
 
       - name: Upload refresh outcome artifact
-        if: ${{ always() && steps.lease.outcome == 'success' }}
+        if: ${{ always() && (steps.lease.outcome == 'success' || steps.lease.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
         with:
           name: tw-refresh-outcome
@@ -842,9 +853,10 @@ jobs:
 
       - name: Summarize refresh outcomes and fail on any failed step
         # Reads only local step outcomes and the uploaded outcome files; no SSH, no hosted change.
-        if: ${{ always() && steps.lease.outcome == 'success' }}
+        if: ${{ always() && (steps.lease.outcome == 'success' || steps.lease.outcome == 'failure') }}
         env:
           OUTCOMES_DIR: ${{ runner.temp }}
+          LEASE_OUTCOME: ${{ steps.lease.outcome }}
           TAIFEX_REFRESH_OUTCOME: ${{ steps.taifex_refresh.outcome }}
           FINMIND_REFRESH_OUTCOME: ${{ steps.finmind_refresh.outcome }}
           REFRESH_OUTCOME: ${{ steps.refresh.outcome }}
@@ -856,6 +868,9 @@ jobs:
           SCHEDULE: ${{ env.REFRESH_SLOT }}
         run: |
           extra_args=()
+          if [[ -n "${LEASE_OUTCOME:-}" ]]; then
+            extra_args+=(--step "lease=${LEASE_OUTCOME}")
+          fi
           if [[ "${FINMIND_REFRESH_OUTCOME:-}" == "skipped" && "${BROKER_PREFLIGHT_COMPLETE:-}" != "true" && "${BROKER_WINDOW_OPEN:-}" == "false" && ( -z "${SCHEDULE:-}" || "${SCHEDULE:-}" == "broker_window" ) ]]; then
             extra_args+=(--step-reason "finmind_refresh=broker window closed: quiet or market window")
           fi

@@ -2969,3 +2969,30 @@ def test_controller_reserves_time_for_skip_blocks_and_their_expiry(tmp_path, mon
     assert not controller._prune_due(queue, config)
     assert queue.source_for_job(job) is None
     assert queue.enqueue_source_record(src).status == "skipped"
+
+
+def test_replay_of_a_daily_card_draft_written_without_bar_frequency_is_already_terminal(tmp_path, monkeypatch):
+    """The daily writer stored symbols but no bar_frequency; a write-then-lost-ack retry must still match it."""
+    from services.research.strategy_spec.test_conversion import _CARD, _rule
+    from services.source_ingestion import distillation_controller as controller
+
+    request, config = _replay_fixture(tmp_path)
+    seed = request.seed
+    request = replace(request, seed=replace(
+        seed, metadata={**seed.metadata, "hypothesis_card": {**_CARD, "factor_rule_v1": _rule()}}))
+    binding = {
+        "dataset_id": "gmd-2026-11-12-aaaaaaaaaaaa", "source_dataset_refs": ["daily_bars:2026-11-12"],
+        "symbols": ["2330.TW", "2317.TW"], "scope": "all_governed_tw", "bar_frequency": "1d",
+        "market_boundary": {"bound_symbols": 2}, "price_adjustment": {"status": "adjusted"},
+    }
+    monkeypatch.setattr(controller, "card_dataset_binding_from_env", lambda **kw: copy.deepcopy(binding))
+    stored = _stored_draft(controller._build_registry_payload(
+        request=request, registry_id=controller._versioned_registry_id(request.source, request.job)))
+    metadata = stored["entry"]["metadata"]["strategy_spec"]["metadata"]
+    assert metadata["card_wiring"]["status"] == "gate_ready"
+    # Exactly the keys the previous daily writer stored.
+    assert set(metadata["backtest_dataset"]) == {
+        "dataset_id", "source_dataset_refs", "binding", "symbols", "scope", "market_boundary", "price_adjustment"}
+    monkeypatch.setattr(controller, "_get_registry_entry", lambda *a: stored)
+    monkeypatch.setattr(controller, "_register_strategy_spec_if_absent", lambda *a: pytest.fail("no write"))
+    assert controller._make_registry_sync(config)(request).status == "already_terminal"

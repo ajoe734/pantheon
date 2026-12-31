@@ -1947,7 +1947,7 @@ def _close_emitted_valuation(name, pnl):
 
 
 def _close_summary(name, pnl, *, positions=(), book_initial_cash=1_000_000.0, alive_at="2026-12-29T05:30:00Z",
-                   prior_at=None):
+                   prior_at=None, tenant_id="pantheon-dev"):
     from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
     from services.telemetry.test_runtime_summary_ledger_book import facts, heartbeat
 
@@ -1957,7 +1957,7 @@ def _close_summary(name, pnl, *, positions=(), book_initial_cash=1_000_000.0, al
     published.update(fill_count=2, initial_cash=book_initial_cash, total_costs=0.0,
                      realized_pnl=0.0 if positions else cash - (book_initial_cash or 1_000_000.0))
     beat = heartbeat(published, binding=binding_id, at="2026-12-29T05:30:00Z")
-    beat.update(runtime_id=f"rt-{name}", capital_pool_id=f"pool-{name}", tenant_id="pantheon-dev")
+    beat.update(runtime_id=f"rt-{name}", capital_pool_id=f"pool-{name}", tenant_id=tenant_id)
     if not positions:
         sample = {key: value for key, value in _close_emitted_valuation(name, pnl).items()
                   if key in ("pnl_as_of", "metrics", "metadata")}
@@ -1980,32 +1980,37 @@ def _close_summary(name, pnl, *, positions=(), book_initial_cash=1_000_000.0, al
 
 
 class _ClosePauseStore(_Pm12LeagueTestStore):
-    def __init__(self):
+    def __init__(self, *, tenant_id="pantheon-dev", alive_at="2026-12-29T05:30:00Z"):
         super().__init__(fallback=False)
-        self.summaries = {f"rt-{n}": _close_summary(n, pnl) for n, pnl in _CLOSE_PNL.items()}
+        self.tenant_id = tenant_id
+        self.summaries = {
+            f"rt-{n}": _close_summary(n, pnl, tenant_id=tenant_id, alive_at=alive_at)
+            for n, pnl in _CLOSE_PNL.items()
+        }
         admission = {"reason_code": "market_input_stale", "resumed_at": None}
         self.runtime_bindings = [
             {"id": f"rb-{n}", "binding_id": f"rb-{n}", "runtime_id": f"rt-{n}", "persona_id": n,
-             "tenant_id": "pantheon-dev", "capital_pool_id": f"pool-{n}", "strategy_id": f"s-{n}",
+             "tenant_id": self.tenant_id, "capital_pool_id": f"pool-{n}", "strategy_id": f"s-{n}",
              "persona_capital_binding_id": f"pcb-{n}",
              "deployment_stage": "paper", "deployment_mode": "paper", "status": "paused",
              "metadata": {"session_admission": dict(admission)}}
             for n in _CLOSE_PNL
         ]
         for n in _CLOSE_PNL:
-            self.create_persona(persona_id=n, name=n, state="paper_running", lifecycle_state="paper_running")
+            self.create_persona(persona_id=n, name=n, tenant_id=tenant_id,
+                                state="paper_running", lifecycle_state="paper_running")
 
     def list_runtime_bindings(self, **kwargs):
         return json.loads(json.dumps(self.runtime_bindings))
 
     def list_bindings(self, **kwargs):
         return [{"id": f"pcb-{n}", "binding_id": f"pcb-{n}", "persona_id": n, "capital_pool_id": f"pool-{n}",
-                 "status": "active", "validity": "active", "role": "primary", "tenant_id": "pantheon-dev"}
+                 "status": "active", "validity": "active", "role": "primary", "tenant_id": self.tenant_id}
                 for n in _CLOSE_PNL]
 
     def list_capital_pools(self, **kwargs):
         return [{"id": f"pool-{n}", "pool_id": f"pool-{n}", "status": "active", "mode": "paper",
-                 "tenant_id": "pantheon-dev"} for n in _CLOSE_PNL]
+                 "tenant_id": self.tenant_id} for n in _CLOSE_PNL]
 
     def get_telemetry_summary(self, runtime_id):
         return json.loads(json.dumps(self.summaries.get(runtime_id)))
@@ -2016,7 +2021,7 @@ class _ClosePauseStore(_Pm12LeagueTestStore):
     def list_authoritative_paper_runtime_monitoring_sessions(self):
         return [{"session_id": f"session-{b['id']}", "runtime_id": b["runtime_id"],
                  "runtime_binding_id": b["id"], "binding_id": b["id"], "persona_id": b["persona_id"],
-                 "tenant_id": "pantheon-dev", "status": "ended", "ended_at": "2026-12-29T05:30:03Z",
+                 "tenant_id": self.tenant_id, "status": "ended", "ended_at": "2026-12-29T05:30:03Z",
                  "session_type": "paper_runtime_monitoring", "deployment_stage": "paper"}
                 for b in self.runtime_bindings]
 
@@ -2034,19 +2039,57 @@ def _close_pulse(store):
         selected_tenant.reset(token)
 
 
-def _close_ranking(store, tmp_path, headers=HEADERS):
-    from services.control_plane.bff.core.owner_reads import selected_tenant
+def _close_ranking(store, tmp_path, headers=None):
+    from services.control_plane.bff.core.owner_reads import OwnerReadContextMiddleware
 
     personas_service._pm12_league_rows_cache_clear()
-    token = selected_tenant.set("pantheon-dev")
-    try:
-        with _fresh_client(str(tmp_path), store=store) as client:
-            response = client.get("/bff/management/quarterly-ranking", headers=headers,
-                                  params={"quarter": "2026-Q4", "page_size": 200})
-    finally:
-        selected_tenant.reset(token)
+    if headers is None:
+        headers = {"Authorization": f"Bearer op-pm12:operator,reviewer:{store.tenant_id}"}
+    client = _fresh_client(str(tmp_path), store=store)
+    client.app.add_middleware(OwnerReadContextMiddleware)
+    with client:
+        response = client.get("/bff/management/quarterly-ranking", headers=headers,
+                              params={"quarter": "2026-Q4", "page_size": 200})
     assert response.status_code == 200, response.text
     return response.json()["data"]
+
+
+def test_close_pause_ranking_with_and_without_tenant_header(tmp_path):
+    from scripts.probe_management_cross_page_invariants import ranking_evidence
+
+    beat = "2026-12-29T05:29:46Z"
+    store = _ClosePauseStore(tenant_id="tenant-dev", alive_at=beat)
+    for summary in store.summaries.values():
+        assert summary["staleness"]["last_known_at"] == beat
+        assert summary["staleness"]["threshold_seconds"] == 90
+    auth = {"Authorization": "Bearer op-pm12:operator:tenant-dev"}
+    explicit = _close_ranking(store, tmp_path, {**auth, "X-Tenant-Id": "tenant-dev"})
+    implicit = _close_ranking(store, tmp_path, auth)
+    for ranking in (explicit, implicit):
+        ranking_evidence({"ranking": {"data": ranking}})
+        assert {item["persona_id"] for item in ranking["items"]} == set(_CLOSE_PNL)
+        for item in ranking["items"]:
+            persona = item["persona_id"]
+            assert item["pnl"] == pytest.approx(_CLOSE_PNL[persona], abs=1e-6)
+            ref, = item["evidence_refs"]
+            assert ref["ref_id"] == f"telemetry-summary:rt-{persona}"
+            assert {"ended_session", "degraded_telemetry"} <= set(item["exclusion_codes"])
+    assert implicit["items"] == explicit["items"]
+
+
+def test_close_pause_ranking_rejects_unverified_tenant(tmp_path):
+    store = _ClosePauseStore()
+    other = {"Authorization": "Bearer op-pm12:operator:other"}
+    assert _close_ranking(store, tmp_path, other)["items"] == []
+    for headers in (
+        {"Authorization": "Bearer op-pm12:operator:pantheon-dev", "X-Tenant-Id": "other"},
+        # Stub authentication accepts the role, but the token proves no tenant.
+        {**HEADERS, "X-Tenant-Id": "pantheon-dev"},
+    ):
+        items = _close_ranking(store, tmp_path, headers)["items"]
+        assert {item["persona_id"] for item in items} == set(_CLOSE_PNL)
+        for item in items:
+            assert item["pnl"] is None and item["evidence_refs"] == []
 
 
 def _close_history_only(store, *names):

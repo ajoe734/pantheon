@@ -929,22 +929,17 @@ def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_
     floor = render(required, cycle, proposals)
     size = len(floor.encode())
     shown = required
-    # Before losing the last experience, try sharing repeated fields. Keep
-    # the original floor and cut order if even one complete row cannot fit.
+    # Keep the existing layout if a complete experience already fits. Otherwise
+    # carry shared fields through all remaining cuts, even without experiences.
     experiences = required.get("tool_experiences")
-    if (size > budget and isinstance(experiences, list) and experiences
-            and "tool_experiences" in _ADVISORY_OBSERVE_SECTIONS
-            and len(render({**required, "tool_experiences": experiences[:1]}, cycle, proposals).encode()) > budget):
-        compact = _share_observation_keys(required)
-        anchors = _meeting_anchor_paths(required)
-        zero = previews(0, anchors)
-        first = {**compact, "tool_experiences": experiences[:1]}
-        if len(render(first, *zero).encode()) <= budget:
-            paths = anchors
-            cycle, proposals = zero
-            shown = compact
-            floor = render(shown, cycle, proposals)
-            size = len(floor.encode())
+    if (size > budget and "tool_experiences" in _ADVISORY_OBSERVE_SECTIONS
+            and (not isinstance(experiences, list) or not experiences
+                 or len(render({**required, "tool_experiences": experiences[:1]}, cycle, proposals).encode()) > budget)):
+        shown = _share_observation_keys(required)
+        paths = _meeting_anchor_paths(required)
+        cycle, proposals = previews(0, paths)
+        floor = render(shown, cycle, proposals)
+        size = len(floor.encode())
     if size > budget:
         for shown in _shortened_advisory(shown):
             floor = render(shown, cycle, proposals)
@@ -1850,7 +1845,11 @@ class RegimeOriginals:
             total -= sizes[day]
 
 
-def http_transport(base_url: str, token: str, tenant: str, *, timeout: float = 20) -> Transport:
+_REGIME_EVALUATE_PATH = "/api/registry/regime/evaluate"
+
+
+def http_transport(base_url: str, token: str, tenant: str, *, timeout: float = 20,
+                   evaluate_timeout: float | None = None) -> Transport:
     def call(method: str, path: str, body: dict | None = None) -> tuple[int, Any]:
         data = json.dumps(body).encode() if body is not None else None
         headers = {"Authorization": f"Bearer {token}", "X-Tenant-Id": tenant}
@@ -1859,9 +1858,12 @@ def http_transport(base_url: str, token: str, tenant: str, *, timeout: float = 2
         if method == "POST":
             # The id this request really carries; a saved evaluate receipt quotes it.
             call.last_request_id = headers["X-Request-Id"] = str(uuid.uuid4())
+        budget = timeout
+        if method == "POST" and path == _REGIME_EVALUATE_PATH and evaluate_timeout is not None:
+            budget = evaluate_timeout
         try:
             with urlopen(Request(base_url.rstrip("/") + path, data=data, headers=headers, method=method),
-                         timeout=timeout) as response:
+                         timeout=budget) as response:
                 return response.status, json.load(response)
         except HTTPError as exc:
             try:
@@ -1874,7 +1876,8 @@ def http_transport(base_url: str, token: str, tenant: str, *, timeout: float = 2
 def transport_from_env(env: Mapping[str, str], tenant: str) -> Transport | None:
     base = next((env[k] for k in ("PANTHEON_REGISTRY_API_URL", "REGISTRY_URL") if env.get(k)), "")
     token = next((env[k] for k in ("PANTHEON_REGISTRY_SERVICE_TOKEN", "PERSONA_REGISTRY_SERVICE_TOKEN") if env.get(k)), "")
-    return http_transport(base, token, tenant) if base and token else None
+    # The first evaluation after a Registry restart must read the full governed history.
+    return http_transport(base, token, tenant, evaluate_timeout=90) if base and token else None
 
 
 def _unavailable(reason: str, session: str, requested: str | None = None) -> dict[str, Any]:
@@ -2068,7 +2071,7 @@ def observe_regime(transport: Transport | None, *, session: str, strategy_ids: S
     requested = session
     try:
         try:
-            status, body = transport("POST", "/api/registry/regime/evaluate",
+            status, body = transport("POST", _REGIME_EVALUATE_PATH,
                                      {"session": requested, "market": MARKET, "latest_complete_session": True})
         except TimeoutError:
             return _unavailable("registry_unavailable:TimeoutError:evaluate", session)

@@ -529,13 +529,13 @@ def test_taifex_and_broker_recover_from_hosted_retired_config_across_two_nightly
         assert bounded_rt.manager.get_connector(connector_id) is None
 
         desired_out, calls = _run_real_prepare_against_runtime(bounded_rt, connector_id, dataset)
-        assert [c[1] for c in calls] == [
-            "/api/source-ingest/persona-source-provisioning/reconcile",
-            "/api/source-ingest/connectors",
-            f"/api/source-ingest/connectors/{connector_id}/schedule",
-            "/api/source-ingest/active-universe/schedule",
+        assert calls == [
+            ("POST", "/api/source-ingest/persona-source-provisioning/reconcile", 200),
+            ("POST", "/api/source-ingest/connectors", 201),
+            ("PUT", f"/api/source-ingest/connectors/{connector_id}/schedule", 200),
+            ("GET", "/api/source-ingest/frontier", 200),
+            ("POST", "/api/source-ingest/active-universe/schedule", 200),
         ], (night, calls)
-        assert [c[2] for c in calls] == [200, 201, 200, 200], (night, calls)
 
         stored = _stored(bounded_rt, connector_id)
         assert stored["status"] == ConnectorStatus.ENABLED.value
