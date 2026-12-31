@@ -150,6 +150,14 @@ def _write_observations_store(root: Path, observations) -> None:
         else:
             raise ValueError(f"unsupported dataset in fixture writer: {dataset}")
     for (dataset, day), rows in sorted(by_dataset_day.items()):
+        if dataset == "tw_market_breadth_daily":
+            from services.source_ingestion.daily_bars_store import keyed_dataset_store
+
+            keyed_dataset_store(root, dataset).write_records([
+                {"source_id": "tw-twse-mi-index", "dataset": dataset,
+                 "metadata": {"normalized_row": dict(row, market="TW")}} for row in rows.values()
+            ])
+            continue
         part = root / "normalized" / dataset / f"date={day}"
         part.mkdir(parents=True, exist_ok=True)
         lines = [

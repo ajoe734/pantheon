@@ -5497,47 +5497,52 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         ):
             with self.subTest(label):
                 # A shell blocked on stdin keeps whatever extra argv it is given.
-                child = subprocess.Popen(
-                    [argv[0], "-c", "read line", *argv[1:]],
-                    executable="/bin/sh", stdin=subprocess.PIPE,
-                )
-                self.addCleanup(child.communicate)
-                self.addCleanup(child.kill)
-                denied = f"/proc/{child.pid}/cwd"
+                with subprocess.Popen(
+                    [argv[0], "-c", "printf 'ready\\n'; read line", *argv[1:]],
+                    executable="/bin/sh",
+                    cwd="/",
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                ) as child:
+                    try:
+                        self.assertEqual(child.stdout.readline().strip(), "ready")
+                        denied = f"/proc/{child.pid}/cwd"
 
-                def readlink(path, *args, **kwargs):
-                    if str(path) == denied:
-                        raise PermissionError(13, "Permission denied", denied)
-                    return read_link(path, *args, **kwargs)
+                        def readlink(path, *args, **kwargs):
+                            if str(path) == denied:
+                                raise PermissionError(13, "Permission denied", denied)
+                            return read_link(path, *args, **kwargs)
 
-                def capabilities(process, name):
-                    if process.name == str(child.pid):
-                        return theirs
-                    return ours if process.name == "self" else read_caps(process, name)
+                        def capabilities(process, name):
+                            if process.name == str(child.pid):
+                                return theirs
+                            return ours if process.name == "self" else read_caps(process, name)
 
-                def iterdir(path):
-                    # The mocked reader rights would otherwise apply to the host's
-                    # own processes, and one of those may be refused first.
-                    if str(path) == "/proc":
-                        return iter([path / str(child.pid)])
-                    return read_dir(path)
+                        def iterdir(path):
+                            # The mocked reader rights would otherwise apply to the host's
+                            # own processes, and one of those may be refused first.
+                            if str(path) == "/proc":
+                                return iter([path / str(child.pid)])
+                            return read_dir(path)
 
-                with mock.patch.object(worker_workspace.os, "readlink", readlink), \
-                        mock.patch.object(worker_workspace, "_capability_set", capabilities), \
-                        mock.patch.object(Path, "iterdir", iterdir):
-                    scan = lambda: worker_workspace._scan_process_users(
-                        (checkout,), prefix="checkout")
-                    if hidden:
-                        self.assertTrue(scan())
-                    else:
-                        with self.assertRaisesRegex(
-                            RuntimeError, "checkout_(process_view_unknown|in_use)",
-                        ) as refused:
-                            scan()
-                        if label.startswith(("no", "reader")):
-                            self.assertIn("CapPrm 400", str(refused.exception))
-                child.kill()
-                child.communicate()
+                        with mock.patch.object(worker_workspace.os, "readlink", readlink), \
+                                mock.patch.object(worker_workspace, "_capability_set", capabilities), \
+                                mock.patch.object(Path, "iterdir", iterdir):
+                            scan = lambda: worker_workspace._scan_process_users(
+                                (checkout,), prefix="checkout")
+                            if hidden:
+                                self.assertTrue(scan())
+                            else:
+                                with self.assertRaisesRegex(
+                                    RuntimeError, "checkout_(process_view_unknown|in_use)",
+                                ) as refused:
+                                    scan()
+                                if label.startswith(("no", "reader")):
+                                    self.assertIn("CapPrm 400", str(refused.exception))
+                    finally:
+                        child.kill()
+                        child.communicate(timeout=5)
 
     def _leased_paths(self, state):
         return state["worker_worktrees"]["leases"][self.task_id]["path"]

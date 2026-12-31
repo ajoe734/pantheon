@@ -2561,8 +2561,8 @@ def test_daily_cycle_distinguishes_missing_datasets_from_invisible_close_over_re
     real_loader = regime_routes._observations_loader
     transport, calls, session, _ = _registry_transport(monkeypatch, observations="empty")
     store_root = tmp_path / "market_data_store"
-    for present in ("tw_index_daily", "tw_market_breadth_daily"):
-        (store_root / "normalized" / present).mkdir(parents=True)
+    (store_root / "normalized" / "tw_index_daily").mkdir(parents=True)
+    (store_root / "keyed" / "tw_market_breadth_daily").mkdir(parents=True)
     monkeypatch.delenv("PANTHEON_KEYED_DATASET_READER", raising=False)
     monkeypatch.setenv("REGISTRY_REGIME_STORE_ROOT", str(store_root))
     monkeypatch.setattr(regime_routes, "_observations_loader", real_loader)

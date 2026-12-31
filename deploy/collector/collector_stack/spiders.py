@@ -1678,6 +1678,7 @@ class TwseIndexBreadthSpider(TwseDailyPriceHistorySpider):
     INDEX_FIELDS = ["指數", "收盤指數", "漲跌(+/-)", "漲跌點數", "漲跌百分比(%)", "特殊處理註記"]
     BREADTH_FIELDS = ["類型", "整體市場", "股票"]
     BREADTH_LABELS = ["上漲(漲停)", "下跌(跌停)", "持平", "未成交", "無比價"]
+    EMPTY_CHANGE_CELLS = frozenset({"--", "---"})
 
     def __init__(self, policy: SourceFetchPolicy, **kwargs: Any) -> None:
         # These new sources enforce website spacing before issuing any request.
@@ -1730,13 +1731,19 @@ class TwseIndexBreadthSpider(TwseDailyPriceHistorySpider):
                 sign = re.sub(r"<[^>]*>", "", sign_raw).strip()
                 if sign not in {"+", "-", ""}:
                     raise TwseRegimeParseError(f"MI_INDEX: unexpected change sign {sign_raw!r}")
-                points_value = _regime_number(points)
-                percent_value = _regime_number(percent)
-                if points_value < 0 or (sign == "" and (points_value != 0 or percent_value != 0)):
-                    raise TwseRegimeParseError("MI_INDEX: inconsistent change sign/points")
-                change = -points_value if sign == "-" else points_value
-                if (change < 0 < percent_value) or (percent_value < 0 < change):
-                    raise TwseRegimeParseError("MI_INDEX: inconsistent change percent")
+                if points in self.EMPTY_CHANGE_CELLS and percent in self.EMPTY_CHANGE_CELLS:
+                    if sign != "":
+                        raise TwseRegimeParseError("MI_INDEX: inconsistent change sign/points")
+                    change: float | None = None
+                    percent_value: float | None = None
+                else:
+                    points_value = _regime_number(points)
+                    percent_value = None if percent in self.EMPTY_CHANGE_CELLS else _regime_number(percent)
+                    if points_value < 0 or (sign == "" and (points_value != 0 or percent_value != 0)):
+                        raise TwseRegimeParseError("MI_INDEX: inconsistent change sign/points")
+                    change = -points_value if sign == "-" else points_value
+                    if percent_value is not None and ((change < 0 < percent_value) or (percent_value < 0 < change)):
+                        raise TwseRegimeParseError("MI_INDEX: inconsistent change percent")
                 record = {**base, "dataset": "tw_index_daily", "index_name": name,
                           "close": _regime_number(close), "change_points": change,
                           "change_percent": percent_value}

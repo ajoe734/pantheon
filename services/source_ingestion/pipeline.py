@@ -50,7 +50,7 @@ from .connectors import (
     SourceRecord,
     SourceRecordStatus,
 )
-from .connectors.collector_bundle import CollectorDelivery
+from .connectors.collector_bundle import CollectorDelivery, TW_MARKET_BREADTH_DATASET
 from .configured import ConfiguredConnectorFetcher, JsonlConfiguredConnectorStore, JsonlConnectorScheduleStore
 from .controller_state import read_controller_state
 from .distillation_worker import DistillationJobQueue
@@ -341,6 +341,37 @@ class _CollectorMarketRefs(dict):
         self.pages: dict[tuple[str, ...], set[str]] = {}
 
 
+def _breadth_backfill(record: SourceRecord) -> bool:
+    collector = record.metadata.get("collector") or {}
+    return (record.metadata.get("dataset") == TW_MARKET_BREADTH_DATASET
+            and collector.get("source_id") == "collector-tw-twse-index-breadth"
+            and "skipped_index_rows" in collector)
+
+
+def _verified_breadth_directory(record: SourceRecord, refs: Mapping[str, Any]) -> str:
+    """Check the committed publication, including an earlier version after a correction.
+
+    The journal can truncate per-day keyed receipts. One base path suffices to
+    check every day without manufacturing raw or normalized run-file references.
+    """
+    from .daily_bars_store import keyed_dataset_store
+
+    base = refs.get("breadth_keyed_base")
+    day = _collector_market_group(record)[-1]
+    store = keyed_dataset_store(Path(base).parents[1], TW_MARKET_BREADTH_DATASET) if base else None
+    if store is None or store.base != Path(base) or not store.verify_partition(day)["verified"]:
+        raise SourceEvidenceError("Collector missing committed breadth partition")
+    expected = _compact_keyed_record(record, TW_MARKET_BREADTH_DATASET)
+    for held in store.records(day):
+        for version in (held, *held.get("breadth_versions", ())):
+            if (version["connector_id"] == expected["connector_id"] and version["source_id"] == expected["source_id"]
+                    and all(version["metadata"].get(k) == expected["metadata"].get(k) for k in (
+                        "tenant_id", "collector", "source_uri", "content_hash", "event_time",
+                        "available_time", "normalized_row"))):
+                return str(store.base / f"date={day}")
+    raise SourceEvidenceError("Collector missing committed breadth publication")
+
+
 def collector_market_bundle_records(result: Any, storage_refs: Mapping[str, Any]) -> list[SourceRecord]:
     """Bound evidence by verified bundle/dataset/session, including capped deliveries.
 
@@ -354,7 +385,7 @@ def collector_market_bundle_records(result: Any, storage_refs: Mapping[str, Any]
         if record.is_rejected:
             continue
         group = _collector_market_group(record)
-        if group[-2] not in SURVIVORSHIP_AUX_KEYED_DATASETS:
+        if group[-2] not in SURVIVORSHIP_AUX_KEYED_DATASETS and not _breadth_backfill(record):
             identity = _collector_row_identity(record)
             uri = None
             if isinstance(storage_refs, _CollectorMarketRefs):
@@ -369,10 +400,21 @@ def collector_market_bundle_records(result: Any, storage_refs: Mapping[str, Any]
         refs = [ref for ref in storage_refs.get("normalized_refs", ())
                 if ref.get("dataset") == dataset and ref.get("date") == day]
         directories = sorted({str(Path(ref["uri"]).parent) for ref in refs})
+        historical = [r for r in records if _breadth_backfill(r)]
+        if historical:
+            keyed_dirs = {_verified_breadth_directory(r, storage_refs) for r in historical}
+            # A scheduled report can have the same bundle digest and day. Its
+            # run file must still pass the normal independent proof below.
+            if len(historical) == len(records):
+                directories = sorted(keyed_dirs)
+            else:
+                first = next(r for r in records if not _breadth_backfill(r))
         if len(directories) != 1:
             raise SourceEvidenceError("Collector market provenance requires one normalized date partition")
         rows_by_id: dict[str, SourceRecord] = {}
-        if any(ref.get("storage_mode") == "keyed" for ref in refs):
+        if _breadth_backfill(first):
+            rows_by_id = {r.source_id: r for r in historical}
+        elif any(ref.get("storage_mode") == "keyed" for ref in refs):
             from .daily_bars_store import KEYED_DATASETS, KeyedDatasetStore
 
             decl = KEYED_DATASETS.get(dataset)
@@ -443,7 +485,8 @@ def collector_market_bundle_records(result: Any, storage_refs: Mapping[str, Any]
             "available_time": max(available_times), "content_hash": "sha256:" + group[3],
             # Identical bundles can resume from a later Collector run directory.
             # The exact per-row raw URI stays in the selected normalized rows.
-            "raw_uri": str(Path(str(meta["raw_uri"])).parents[2]),
+            **({"source_uri": meta["source_uri"]} if _breadth_backfill(first) else
+               {"raw_uri": str(Path(str(meta["raw_uri"])).parents[2])}),
             "normalized_partition_refs": [{"uri": directories[0], "dataset": dataset, "date": day,
                 "selector": {"connector_id": group[0], "tenant_id": first.tenant_id,
                              "collector_source_id": group[2], "bundle_sha256": group[3]}}],
@@ -1163,7 +1206,8 @@ def persist_ingest_receipt(
     run = result.run.to_dict()
     storage_refs = evidence_refs.get("storage_refs")
     ids = evidence_refs.get("evidence_bundle_ids")
-    if (isinstance(storage_refs, _CollectorMarketRefs) and storage_refs.origins
+    if (isinstance(storage_refs, _CollectorMarketRefs)
+            and (storage_refs.origins or storage_refs.get("breadth_keyed_base"))
             and storage_refs.written_ids and ids):
         if not storage_refs.written_ids.issubset(ids):
             raise SourceEvidenceError("Collector written groups missing from bundle evidence")
@@ -1949,7 +1993,8 @@ class IngestPipelineService:
         reused_files: dict[str, set[tuple[str, str, str]]] = {}
         reused_receipts: dict[str, IngestReceipt] = {}
         requested = {_collector_market_group(r)[-2:] for r in result.records
-                     if not r.is_rejected and r.metadata.get("dataset") not in SURVIVORSHIP_AUX_KEYED_DATASETS}
+                     if not r.is_rejected and not _breadth_backfill(r)
+                     and r.metadata.get("dataset") not in SURVIVORSHIP_AUX_KEYED_DATASETS}
         owners: dict[tuple[str, str, str], tuple[Path, str, list[IngestReceipt]]] = {}
         for receipt in self.store.read_freshness_snapshot()["receipts"]:
             if receipt.status != "completed" or receipt.connector_id != connector.connector_id:
@@ -2007,7 +2052,7 @@ class IngestPipelineService:
         for record in result.records:
             group = _collector_market_group(record)
             key = group[-2:]
-            if record.is_rejected or key[0] in SURVIVORSHIP_AUX_KEYED_DATASETS:
+            if record.is_rejected or _breadth_backfill(record) or key[0] in SURVIVORSHIP_AUX_KEYED_DATASETS:
                 # Keyed auxiliary partitions deduplicate unchanged records and preserve coverage idempotently.
                 fresh.append(record)
                 continue
@@ -2037,7 +2082,7 @@ class IngestPipelineService:
         new_paths = {(r["dataset"], r["date"]): r["uri"] for r in refs["normalized_refs"]}
         for record in fresh:
             group = _collector_market_group(record)
-            if not record.is_rejected and group[-2:] in new_paths:
+            if not record.is_rejected and not _breadth_backfill(record) and group[-2:] in new_paths:
                 refs.pages.setdefault(group, set()).add(new_paths[group[-2:]])
                 refs.written_ids.add(_collector_evidence_id(group))
         new_count = refs["summary"]["normalized_row_count"]
@@ -2049,6 +2094,8 @@ class IngestPipelineService:
                         by_uri.setdefault(ref["uri"], ref)
             refs[key] = list(by_uri.values())
         refs["summary"] = {
+            **({"skipped_index_rows": refs["summary"]["skipped_index_rows"]}
+               if "skipped_index_rows" in refs["summary"] else {}),
             "raw_ref_count": len(refs["raw_refs"]), "normalized_ref_count": len(refs["normalized_refs"]),
             "feature_ref_count": len(refs["feature_refs"]),
             "normalized_row_count": sum(r["row_count"] for r in refs["normalized_refs"]),

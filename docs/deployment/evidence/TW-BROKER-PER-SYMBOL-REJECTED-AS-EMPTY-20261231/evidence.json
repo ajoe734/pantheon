@@ -1,0 +1,56 @@
+{
+  "task": "TW-BROKER-PER-SYMBOL-REJECTED-AS-EMPTY-20261231",
+  "base": "19c134af93",
+  "change": "run_whole_market_session judges each answered request once (broker_payload_rows, broker_envelope_conflicts, validate_broker_row_identity, top_rows_from_payload, all unchanged). Only an explicit, non-conflicting empty list writes last_empty_at and last_empty_unix_by_symbol. Refused answers stay pending and leave earlier timestamps alone.",
+  "receipt_field": {
+    "name": "response_outcomes",
+    "scope": "this window's answered requests; transient and raised refusals are not in it (see transient_failures, provider_reason_code)",
+    "stored": "rows ranked and handed to a keyed write that returned without preserving the partition; counted at the checkpoint, once",
+    "not_written": "rows ranked but not known to be written: the write raised on every attempt, or the partition was preserved under another key_version",
+    "empty": "explicit legitimate empty list",
+    "unreadable": "no container, error status/msg/field, unknown filled field, two filled containers",
+    "identity_rejected": "wrong or missing date or stock code, including a partly invalid batch",
+    "unranked": "identity valid but no rankable row (missing broker name, or every broker nets to zero)"
+  },
+  "reading_exhaustion": "stopped_reason keeps its values. window_exhausted alone does not separate refusal from time: read response_outcomes, requests_made/requests_limit and elapsed_seconds/max_wall_seconds.",
+  "review_correction": {
+    "reviewed_head": "d1c981e043",
+    "defect": "stored was counted before the batch was written: it reported 2 with 0 rows when both writes raised, 101 with 200 rows when the last of 101 failed, and 2 for a preserved old-key partition.",
+    "fix": "Ranked answers start as not_written and move to stored after write_records returns. A failed batch keeps its count for the retry; a later cursor failure does not count it again. Admission, coverage and retry are unchanged."
+  },
+  "false_rejection_review": "No retained de-identified hosted sample of the per-symbol response was found in the searched evidence and tests; the success fixtures are synthetic {status, msg, data}. No legitimate refusal is proven, so finmind_taiwan.py is unchanged.",
+  "reproduction": {
+    "method": "local test Fetcher and Clock, 1959 symbols, max_requests=1210, max_wall_seconds=2400",
+    "all_five_before": {"requests_made": 1210, "empty_observations": 1210, "stopped_reason": "window_exhausted"},
+    "symbols_pending_before_and_after": {"explicit_empty": 749, "wrong_date": 1959, "no_symbol": 1959, "error_field": 1959, "extra_field": 1959},
+    "empty_observations_after": {"explicit_empty": 1210, "wrong_date": 0, "no_symbol": 0, "error_field": 0, "extra_field": 0},
+    "outcomes_after": {"explicit_empty": "empty=1210", "wrong_date": "identity_rejected=1210", "no_symbol": "identity_rejected=1210", "error_field": "unreadable=1210", "extra_field": "unreadable=1210"}
+  },
+  "runtime_budget": {
+    "writer": "existing receipt writer only; no new file, writer or schema id",
+    "frequency": "once per collection window, overwriting the session's receipt",
+    "receipt_bytes_in_reproduction": {"before": "1788-1789", "after_at_d1c981e043": "1866-1895"},
+    "increment": "about 107 bytes at most in the reproduction, plus under 25 bytes for not_written (not re-measured); one receipt per session, so the same per day of new sessions",
+    "cap": "16384 bytes per receipt; 750 retained sessions, about 80 KB added in total",
+    "cleanup": "existing pruning of receipts past 750 sessions",
+    "cursor": "no new field; refused answers no longer add last_empty_unix_by_symbol entries",
+    "manifest_sync_required": false
+  },
+  "tests": {
+    "per_symbol_file": "164 passed",
+    "new_tests_on_origin_dev_source": "measured at d1c981e043: 13 failed (the response_outcomes field is absent there; the behaviour difference is shown by the reproduction)",
+    "adjacent": "166 passed: test_finmind_broker_whole_market.py, test_finmind_broker_backfill.py, test_finmind_taiwan_connectors.py",
+    "refresh_script_subset": "scripts/test_dev_tw_market_refresh.py -k 'broker or per_symbol': 158 passed, 538 deselected; the full file was not rerun for this head",
+    "deploy_script_broker_subset": "scripts/test_deploy_nonprod_vm.py -k broker: 7 passed, 370 deselected"
+  },
+  "not_run": "Local simulation only: no provider request, VM, SSH, credential, hosted write, deploy or schedule rerun.",
+  "hosted_acceptance": "pending with the original MARKET-DATA-ONE-WRITE-HOSTED-ACCEPTANCE-20261117 owner",
+  "residual_findings": [
+    "Which answer the 2026-12-31 hosted window received is unknown. Read response_outcomes on the next per_symbol receipt after this change is deployed: empty, unreadable, identity_rejected and unranked point to different causes.",
+    "The strict envelope reader broker_payload_rows first appears in 512187008f (2026-12-29T21:14Z). Which source the 12/30 and 12/31 hosted windows ran was not checked, so no link to the drop from 1946/1951 to 0/1959 is established. If the next receipt shows unreadable or identity_rejected, a de-identified key-only shape from the hosted owner is needed before any field is relaxed.",
+    "Existing cursors keep the empty timestamps written for refused answers; they are not rewritten, and the receipt's last_empty_at repeats such a value for that session. Use response_outcomes, not last_empty_at, for those sessions.",
+    "Present on the base and not changed: a partition preserved under an older key_version can end with symbols_pending=0 while its symbols are still requested again, because no rows are written. For the original MARKET-DATA owner.",
+    "Unchanged: a non-object row in data raises SourceEvidenceError from broker_envelope_conflicts and ends the window with status failed; the symbol stays pending and the answer is not counted.",
+    "scripts/tw_refresh_outcome_summary.py (outside this task's artifacts) does not print response_outcomes; read the receipt file."
+  ]
+}
