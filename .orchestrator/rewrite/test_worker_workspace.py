@@ -3849,11 +3849,12 @@ class ReviewIndexLockTests(unittest.TestCase):
 
     def test_stale_zero_index_lock_refuses_new_external_hardlink_created_after_private_status(self):
         real_index_git = self.module._index_git
+        real_pinned = self.module._ScopedTreeWatch.assert_pinned_files_unchanged
         real_rename = os.rename
         orig_source = self.source.read_bytes()
         gitdir = self.index.parent
 
-        for hook in ("after_private_status", "before_release_rename"):
+        for hook in ("after_private_status", "before_pinned_lstat"):
             with self.subTest(hook=hook):
                 info = self._setup_clean_zero_lock()
                 orig_lock_ino = info.st_ino
@@ -3861,7 +3862,7 @@ class ReviewIndexLockTests(unittest.TestCase):
                 prior_lease = dict(self.leases[self.task["id"]])
                 ext_link = self.root / f"ext-{hook}"
                 payload = f"written-via-{hook}\n".encode()
-                fired = {"count": 0}
+                fired = {"count": 0, "renamed": 0}
 
                 def link_and_write():
                     fired["count"] += 1
@@ -3880,21 +3881,24 @@ class ReviewIndexLockTests(unittest.TestCase):
                         link_and_write()
                     return result
 
-                def wrapped_rename(src, dst, *args, **kwargs):
-                    if (
-                        hook == "before_release_rename"
-                        and Path(src) == self.lock
-                        and fired["count"] == 0
-                    ):
+                def wrapped_pinned(self_watch):
+                    if hook == "before_pinned_lstat" and fired["count"] == 0:
                         link_and_write()
+                    return real_pinned(self_watch)
+
+                def wrapped_rename(src, dst, *args, **kwargs):
+                    if Path(src) == self.lock:
+                        fired["renamed"] += 1
                     return real_rename(src, dst, *args, **kwargs)
 
                 try:
                     with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
                             mock.patch.object(self.module, "_index_git", wrapped_index_git), \
+                            mock.patch.object(self.module._ScopedTreeWatch, "assert_pinned_files_unchanged", wrapped_pinned), \
                             mock.patch.object(self.module.os, "rename", wrapped_rename):
                         ok, error, request = self.prepare()
                     self.assertEqual(fired["count"], 1)
+                    self.assertEqual(fired["renamed"], 0)
                     self.assertFalse(ok, error)
                     self.assertIn("index_lock_worktree_changed", error)
                     self.assertNotIn("index_lock_postcondition_failed", error)
@@ -3909,6 +3913,42 @@ class ReviewIndexLockTests(unittest.TestCase):
                 finally:
                     ext_link.unlink(missing_ok=True)
                     self.source.write_bytes(orig_source)
+
+        with self.subTest(hook="preexisting_hardlink_before_release_rename"):
+            ext_link = self.root / "ext-preexisting-before-rename"
+            os.link(self.source, ext_link)
+            payload = b"written-via-preexisting-before-rename\n"
+            info = self._setup_clean_zero_lock()
+            orig_lock_ino = info.st_ino
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            fired = {"count": 0}
+
+            def wrapped_rename(src, dst, *args, **kwargs):
+                if Path(src) == self.lock and fired["count"] == 0:
+                    fired["count"] += 1
+                    ext_link.write_bytes(payload)
+                return real_rename(src, dst, *args, **kwargs)
+
+            try:
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                        mock.patch.object(self.module.os, "rename", wrapped_rename):
+                    ok, error, request = self.prepare()
+                self.assertEqual(fired["count"], 1)
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_worktree_changed", error)
+                self.assertNotIn("index_lock_postcondition_failed", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                self.assertTrue(self.lock.exists())
+                self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                self.assertEqual(self.lock.read_bytes(), b"")
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(self.source.read_bytes(), payload)
+                self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+            finally:
+                ext_link.unlink(missing_ok=True)
+                self.source.write_bytes(orig_source)
 
     def test_stale_zero_index_lock_post_rename_competing_lock_preserves_new_writer_and_cleans_hold(self):
         real_rename = os.rename
@@ -4030,6 +4070,453 @@ class ReviewIndexLockTests(unittest.TestCase):
             finally:
                 for leftover in gitdir.glob("stale-lock-*"):
                     shutil.rmtree(leftover, ignore_errors=True)
+
+    def test_stale_zero_index_lock_catches_activity_during_pinned_lstat_pass(self):
+        real_pinned = self.module._ScopedTreeWatch.assert_pinned_files_unchanged
+        real_events = self.module._ScopedTreeWatch.assert_events_unchanged
+        real_lstat = os.lstat
+        real_rename = os.rename
+        orig_source = self.source.read_bytes()
+        new_file_str = str(self.workspace / "new file")
+        guide_str = str(self.source)
+        extra_py = self.workspace / "extra.py"
+        gitdir = self.index.parent
+        common_dir = Path(self.fixture._git(self.repo, "rev-parse", "--absolute-git-dir"))
+        branch_ref = self.git("symbolic-ref", "HEAD")
+        parent_sha = self.git("rev-parse", "HEAD^")
+        ref_lock = common_dir / f"{branch_ref}.lock"
+
+        def cleanup_action_state(ctx):
+            if "tx_cm" in ctx:
+                ctx["tx_cm"].__exit__(None, None, None)
+            self.leases[self.task["id"]].pop("active", None)
+            extra_py.unlink(missing_ok=True)
+            self.source.write_bytes(orig_source)
+
+        def run_action(action, ctx):
+            if action == "edit_already_statted_guide" or action == "edit_guide":
+                self.source.write_bytes(b"concurrent guide rewrite\n")
+            elif action == "create_untracked_extra_py" or action == "create_extra_py":
+                extra_py.write_bytes(b"# concurrent extra\n")
+            elif action == "external_git_update_ref_start":
+                cm = self._git_update_ref_tx(
+                    ["git", f"--git-dir={gitdir}", "update-ref", "--stdin"], cwd="/",
+                )
+                ctx["tx_cm"] = cm
+                cm.__enter__()
+            elif action == "lease_active_true":
+                self.leases[self.task["id"]]["active"] = True
+            elif action == "same_branch_ref_prepare":
+                cm = self._git_ref_update_tx(branch_ref, parent_sha, self.head)
+                ctx["tx_cm"] = cm
+                cm.__enter__()
+            elif action == "competing_replacement_lock":
+                repl = self.root / "pinned-competing-lock"
+                repl.write_bytes(b"competing replacement")
+                repl.replace(self.lock)
+                ctx["competing_ino"] = self.lock.lstat().st_ino
+                ctx["competing_bytes"] = b"competing replacement"
+            elif action == "competing_xb_lock":
+                fd = os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                try:
+                    os.write(fd, b"competing xb")
+                    ctx["competing_ino"] = os.fstat(fd).st_ino
+                    ctx["competing_bytes"] = b"competing xb"
+                finally:
+                    os.close(fd)
+
+        expected_errors = {
+            "edit_already_statted_guide": "index_lock_worktree_changed",
+            "edit_guide": "index_lock_worktree_changed",
+            "create_untracked_extra_py": "index_lock_worktree_changed",
+            "create_extra_py": "index_lock_worktree_changed",
+            "external_git_update_ref_start": "index_lock_in_use",
+            "lease_active_true": "index_lock_conflicting_lease",
+            "same_branch_ref_prepare": "index_lock_git_operation_in_progress",
+            "competing_replacement_lock": "index_lock_identity_changed",
+            "competing_xb_lock": "index_lock_candidate_changed",
+        }
+
+        for action in (
+            "edit_already_statted_guide",
+            "create_untracked_extra_py",
+            "external_git_update_ref_start",
+            "lease_active_true",
+            "same_branch_ref_prepare",
+            "competing_replacement_lock",
+        ):
+            with self.subTest(phase="during_pinned_lstat", action=action):
+                info = self._setup_clean_zero_lock()
+                orig_lock_ino = info.st_ino
+                aged = self._aged_time_ns(info, 4560)
+                prior_lease = dict(self.leases[self.task["id"]])
+                ctx = {"in_pinned": False, "fired": 0, "renamed": 0}
+
+                def wrapped_lstat(path, *args, **kwargs):
+                    result = real_lstat(path, *args, **kwargs)
+                    if (
+                        ctx["in_pinned"]
+                        and ctx["fired"] == 0
+                        and os.fsdecode(path) == new_file_str
+                    ):
+                        ctx["fired"] += 1
+                        run_action(action, ctx)
+                    return result
+
+                def wrapped_pinned(self_watch):
+                    ctx["in_pinned"] = True
+                    try:
+                        return real_pinned(self_watch)
+                    finally:
+                        ctx["in_pinned"] = False
+
+                def wrapped_rename(src, dst, *args, **kwargs):
+                    if Path(src) == self.lock:
+                        ctx["renamed"] += 1
+                    return real_rename(src, dst, *args, **kwargs)
+
+                try:
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                            mock.patch.object(self.module._ScopedTreeWatch, "assert_pinned_files_unchanged", wrapped_pinned), \
+                            mock.patch.object(self.module.os, "lstat", wrapped_lstat), \
+                            mock.patch.object(self.module.os, "rename", wrapped_rename):
+                        ok, error, request = self.prepare()
+                    self.assertEqual(ctx["fired"], 1)
+                    self.assertEqual(ctx["renamed"], 0)
+                    self.assertFalse(ok, error)
+                    self.assertIn(expected_errors[action], error)
+                    self.assertNotIn("index_lock_postcondition_failed", error)
+                    self.assertNotIn("live_process", error)
+                    self.assertNotIn("lease_changed_before_handover", error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    if action == "lease_active_true":
+                        self.assertEqual(
+                            {k: v for k, v in self.leases[self.task["id"]].items() if k != "active"},
+                            prior_lease,
+                        )
+                    else:
+                        self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                    self.assertEqual(self.index.read_bytes(), self.original)
+                    self.assertTrue(self.lock.exists())
+                    if "competing_ino" in ctx:
+                        self.assertEqual(self.lock.lstat().st_ino, ctx["competing_ino"])
+                        self.assertEqual(self.lock.read_bytes(), ctx["competing_bytes"])
+                    else:
+                        self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                        self.assertEqual(self.lock.read_bytes(), b"")
+                    self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+                finally:
+                    cleanup_action_state(ctx)
+                self.assertFalse(ref_lock.exists())
+
+        for action in (
+            "edit_guide",
+            "create_extra_py",
+            "external_git_update_ref_start",
+            "lease_active_true",
+            "same_branch_ref_prepare",
+            "competing_xb_lock",
+        ):
+            with self.subTest(phase="post_rename", action=action):
+                info = self._setup_clean_zero_lock()
+                orig_lock_ino = info.st_ino
+                aged = self._aged_time_ns(info, 4560)
+                prior_lease = dict(self.leases[self.task["id"]])
+                ctx = {"fired": 0}
+
+                def wrapped_rename_post(src, dst, *args, **kwargs):
+                    result = real_rename(src, dst, *args, **kwargs)
+                    if Path(src) == self.lock and ctx["fired"] == 0:
+                        ctx["fired"] += 1
+                        run_action(action, ctx)
+                    return result
+
+                try:
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                            mock.patch.object(self.module.os, "rename", wrapped_rename_post):
+                        ok, error, request = self.prepare()
+                    self.assertEqual(ctx["fired"], 1)
+                    self.assertFalse(ok, error)
+                    self.assertIn(expected_errors[action], error)
+                    self.assertNotIn("index_lock_postcondition_failed", error)
+                    self.assertNotIn("live_process", error)
+                    self.assertNotIn("lease_changed_before_handover", error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    if action == "lease_active_true":
+                        self.assertEqual(
+                            {k: v for k, v in self.leases[self.task["id"]].items() if k != "active"},
+                            prior_lease,
+                        )
+                    else:
+                        self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                    self.assertEqual(self.index.read_bytes(), self.original)
+                    self.assertTrue(self.lock.exists())
+                    if "competing_ino" in ctx:
+                        self.assertEqual(self.lock.lstat().st_ino, ctx["competing_ino"])
+                        self.assertEqual(self.lock.read_bytes(), ctx["competing_bytes"])
+                    else:
+                        self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                        self.assertEqual(self.lock.read_bytes(), b"")
+                    self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+                finally:
+                    cleanup_action_state(ctx)
+                self.assertFalse(ref_lock.exists())
+
+        with self.subTest(phase="positive_control_zero_lstat_in_release_watch"):
+            info = self._setup_clean_zero_lock()
+            aged = self._aged_time_ns(info, 4560)
+            trace = {
+                "order": [],
+                "pinned_calls": 0,
+                "in_release_events": False,
+                "release_file_lstats": [],
+            }
+
+            def wrapped_pinned_ok(self_watch):
+                trace["pinned_calls"] += 1
+                trace["order"].append("pinned")
+                return real_pinned(self_watch)
+
+            def wrapped_rename_ok(src, dst, *args, **kwargs):
+                if Path(src) == self.lock:
+                    trace["order"].append("rename")
+                return real_rename(src, dst, *args, **kwargs)
+
+            def wrapped_events_ok(self_watch, *, allowed_release_events=None):
+                if allowed_release_events is not None:
+                    trace["order"].append("release_events")
+                    trace["in_release_events"] = True
+                try:
+                    return real_events(self_watch, allowed_release_events=allowed_release_events)
+                finally:
+                    if allowed_release_events is not None:
+                        trace["in_release_events"] = False
+
+            def wrapped_lstat_ok(path, *args, **kwargs):
+                if trace["in_release_events"]:
+                    p = os.fsdecode(path)
+                    if p in (new_file_str, guide_str):
+                        trace["release_file_lstats"].append(p)
+                return real_lstat(path, *args, **kwargs)
+
+            with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                    mock.patch.object(self.module._ScopedTreeWatch, "assert_pinned_files_unchanged", wrapped_pinned_ok), \
+                    mock.patch.object(self.module._ScopedTreeWatch, "assert_events_unchanged", wrapped_events_ok), \
+                    mock.patch.object(self.module.os, "lstat", wrapped_lstat_ok), \
+                    mock.patch.object(self.module.os, "rename", wrapped_rename_ok):
+                ok, error, request = self.prepare()
+            self.assertTrue(ok, error)
+            self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+            self.assertEqual(trace["pinned_calls"], 1)
+            self.assertEqual(trace["order"], ["pinned", "rename", "release_events"])
+            self.assertEqual(trace["release_file_lstats"], [])
+            self.assertFalse(self.lock.exists())
+            self.assertEqual(self.index.read_bytes(), self.original)
+            self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+
+    def test_stale_zero_index_lock_12500_tracked_files_bounded_release_tail(self):
+        import threading
+
+        if os.path.lexists(self.lock):
+            self.lock.unlink()
+        self.git("read-tree", "HEAD")
+        bulk_dir = self.workspace / "zzbulk"
+        bulk_dir.mkdir(exist_ok=True)
+        for i in range(12500):
+            (bulk_dir / f"f{i:05d}").write_bytes(b"x")
+        self.git("add", "zzbulk")
+        self.git("commit", "-qm", "bulk 12500 tracked files")
+        self.head = self.git("rev-parse", "HEAD")
+        self.task["delivery_binding"]["head_sha"] = self.head
+        self.fixture._seed_status(self.config, self.task)
+        self.state["queue"]["events"][self.event]["intent"]["metadata"]["task"] = self.task
+
+        gitdir = self.index.parent
+        orig_source = self.source.read_bytes()
+        extra_py = self.workspace / "extra.py"
+        real_walk = self.module._walk_and_stamp_tree
+        real_recover = self.module._recover_stale_zero_index_lock
+        real_pinned = self.module._ScopedTreeWatch.assert_pinned_files_unchanged
+        real_rename = os.rename
+        real_unlink = Path.unlink
+
+        with self.subTest("positive_control_and_bounded_tail"):
+            initial_lease = dict(self.leases[self.task["id"]])
+            info = self._setup_clean_zero_lock()
+            aged = self._aged_time_ns(info, 4560)
+            fd_before = self._fd_count()
+            metrics = {
+                "in_recover": False,
+                "worktree_walks": 0,
+                "gitdir_walks": 0,
+                "pinned_calls": 0,
+                "pinned_done_ns": 0,
+                "rename_ns": 0,
+                "unlink_ns": 0,
+            }
+            wt_resolved = self.workspace.resolve()
+            gd_resolved = gitdir.resolve()
+
+            def wrapped_recover(*args, **kwargs):
+                metrics["in_recover"] = True
+                try:
+                    return real_recover(*args, **kwargs)
+                finally:
+                    metrics["in_recover"] = False
+
+            def wrapped_walk(top, *args, **kwargs):
+                if metrics["in_recover"]:
+                    resolved = Path(top).resolve()
+                    if resolved == wt_resolved:
+                        metrics["worktree_walks"] += 1
+                    elif resolved == gd_resolved:
+                        metrics["gitdir_walks"] += 1
+                return real_walk(top, *args, **kwargs)
+
+            def wrapped_pinned(self_watch):
+                metrics["pinned_calls"] += 1
+                result = real_pinned(self_watch)
+                metrics["pinned_done_ns"] = time.monotonic_ns()
+                return result
+
+            def wrapped_rename(src, dst, *args, **kwargs):
+                if Path(src) == self.lock:
+                    metrics["rename_ns"] = time.monotonic_ns()
+                return real_rename(src, dst, *args, **kwargs)
+
+            def wrapped_unlink(path, *args, **kwargs):
+                if path.name == "index.lock" and path.parent != gitdir:
+                    metrics["unlink_ns"] = time.monotonic_ns()
+                return real_unlink(path, *args, **kwargs)
+
+            with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                    mock.patch.object(self.module, "_recover_stale_zero_index_lock", wrapped_recover), \
+                    mock.patch.object(self.module, "_walk_and_stamp_tree", wrapped_walk), \
+                    mock.patch.object(self.module._ScopedTreeWatch, "assert_pinned_files_unchanged", wrapped_pinned), \
+                    mock.patch.object(self.module.os, "rename", wrapped_rename), \
+                    mock.patch.object(Path, "unlink", wrapped_unlink):
+                ok, error, request = self.prepare()
+            fd_after = self._fd_count()
+            self.assertTrue(ok, error)
+            self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+            self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+            self.assertFalse(self.lock.exists())
+            self.assertEqual(self.index.read_bytes(), self.original)
+            self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+            self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+            self.assertEqual(fd_after, fd_before)
+            self.assertEqual(metrics["worktree_walks"], 2)
+            self.assertEqual(metrics["gitdir_walks"], 2)
+            self.assertEqual(metrics["pinned_calls"], 1)
+            self.assertGreater(metrics["rename_ns"], metrics["pinned_done_ns"])
+            self.assertGreater(metrics["unlink_ns"], metrics["rename_ns"])
+            tail_ms = (metrics["unlink_ns"] - metrics["rename_ns"]) / 1e6
+            self.assertLess(tail_ms, 50.0, f"release tail too slow: {tail_ms:.2f}ms")
+            self.leases[self.task["id"]] = initial_lease
+
+        real_iterdir = Path.iterdir
+        for action in ("edit_guide", "create_extra_py", "external_git_update_ref_start"):
+            with self.subTest(phase="real_thread_during_pinned_lstat", action=action):
+                info = self._setup_clean_zero_lock()
+                orig_lock_ino = info.st_ino
+                aged = self._aged_time_ns(info, 4560)
+                prior_lease = dict(self.leases[self.task["id"]])
+                wake = threading.Event()
+                holder = {"proc": None, "renamed": 0, "error": None, "extra_pids": set()}
+
+                def worker():
+                    try:
+                        wake.wait(timeout=5)
+                        if action == "edit_guide":
+                            self.source.write_bytes(b"thread rewrite during pinned lstat\n")
+                        elif action == "create_extra_py":
+                            extra_py.write_bytes(b"# thread extra during pinned lstat\n")
+                        else:
+                            proc = subprocess.Popen(
+                                ["git", f"--git-dir={gitdir}", "update-ref", "--stdin"],
+                                cwd="/",
+                                stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                text=True,
+                            )
+                            holder["proc"] = proc
+                            holder["extra_pids"].add(proc.pid)
+                            proc.stdin.write("start\n")
+                            proc.stdin.flush()
+                            line = proc.stdout.readline().strip()
+                            if line != "start: ok":
+                                holder["error"] = f"unexpected start response: {line!r}"
+                    except BaseException as exc:
+                        holder["error"] = exc
+
+                def iterdir_with_thread_child(path):
+                    result = real_iterdir(path)
+                    if path != Path("/proc") or not holder["extra_pids"]:
+                        return result
+                    entries = list(result)
+                    seen = {p.name for p in entries}
+                    for pid in list(holder["extra_pids"]):
+                        if str(pid) not in seen:
+                            entries.append(path / str(pid))
+                    return iter(entries)
+
+                def wrapped_pinned_wake(self_watch):
+                    wake.set()
+                    return real_pinned(self_watch)
+
+                def wrapped_rename_count(src, dst, *args, **kwargs):
+                    if Path(src) == self.lock:
+                        holder["renamed"] += 1
+                    return real_rename(src, dst, *args, **kwargs)
+
+                t = threading.Thread(target=worker, daemon=True)
+                t.start()
+                try:
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                            mock.patch.object(self.module._ScopedTreeWatch, "assert_pinned_files_unchanged", wrapped_pinned_wake), \
+                            mock.patch.object(self.module.os, "rename", wrapped_rename_count), \
+                            mock.patch.object(Path, "iterdir", iterdir_with_thread_child):
+                        ok, error, request = self.prepare()
+                    t.join(timeout=5)
+                    self.assertFalse(t.is_alive())
+                    self.assertIsNone(holder["error"])
+                    self.assertEqual(holder["renamed"], 0)
+                    self.assertFalse(ok, error)
+                    self.assertNotIn("index_lock_postcondition_failed", error)
+                    self.assertNotIn("live_process", error)
+                    if action == "external_git_update_ref_start":
+                        self.assertIn("index_lock_in_use", error)
+                    else:
+                        self.assertIn("index_lock_worktree_changed", error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                    self.assertTrue(self.lock.exists())
+                    self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                    self.assertEqual(self.lock.read_bytes(), b"")
+                    self.assertEqual(self.index.read_bytes(), self.original)
+                    self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+                finally:
+                    wake.set()
+                    t.join(timeout=5)
+                    proc = holder["proc"]
+                    if proc is not None:
+                        try:
+                            if proc.poll() is None:
+                                proc.stdin.write("abort\n")
+                                proc.stdin.flush()
+                                abort_line = proc.stdout.readline().strip()
+                                _, stderr = proc.communicate(timeout=5)
+                                self.assertEqual(abort_line, "abort: ok", stderr)
+                                self.assertEqual(proc.returncode, 0, stderr)
+                            else:
+                                proc.communicate(timeout=5)
+                        except Exception:
+                            proc.kill()
+                            proc.communicate(timeout=5)
+                            raise
+                    extra_py.unlink(missing_ok=True)
+                    self.source.write_bytes(orig_source)
 
 
 class RecoveryWorktreeCleanRetryTests(unittest.TestCase):

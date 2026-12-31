@@ -1566,7 +1566,31 @@ class _ScopedTreeWatch:
                 events.append((wd, mask, raw_name))
         return events
 
-    def assert_unchanged(
+    def assert_pinned_files_unchanged(self) -> None:
+        if self._fd < 0 or "worktree" not in self._roots or "gitdir" not in self._roots:
+            raise RuntimeError("index_lock_watch_unavailable: watcher incomplete")
+        for path_str, expected in self._tracked_stamps:
+            try:
+                info = os.lstat(path_str)
+            except OSError as exc:
+                raise RuntimeError("index_lock_worktree_changed") from exc
+            if (
+                info.st_dev, info.st_ino, info.st_mode,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink,
+            ) != expected:
+                raise RuntimeError("index_lock_worktree_changed")
+        for path_str, expected in self._gitdir_file_stamps:
+            try:
+                info = os.lstat(path_str)
+            except OSError as exc:
+                raise RuntimeError("index_lock_candidate_changed") from exc
+            if (
+                info.st_dev, info.st_ino, info.st_mode,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink,
+            ) != expected:
+                raise RuntimeError("index_lock_candidate_changed")
+
+    def assert_events_unchanged(
         self, *, allowed_release_events: tuple[str, str] | None = None,
     ) -> None:
         if self._fd < 0 or "worktree" not in self._roots or "gitdir" not in self._roots:
@@ -1611,26 +1635,16 @@ class _ScopedTreeWatch:
             if (mask & (_IN_Q_OVERFLOW | _IN_UNMOUNT)) or wd in self._worktree_wds:
                 raise RuntimeError("index_lock_worktree_changed")
             raise RuntimeError("index_lock_candidate_changed")
-        for path_str, expected in self._tracked_stamps:
-            try:
-                info = os.lstat(path_str)
-            except OSError as exc:
-                raise RuntimeError("index_lock_worktree_changed") from exc
-            if (
-                info.st_dev, info.st_ino, info.st_mode,
-                info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink,
-            ) != expected:
-                raise RuntimeError("index_lock_worktree_changed")
-        for path_str, expected in self._gitdir_file_stamps:
-            try:
-                info = os.lstat(path_str)
-            except OSError as exc:
-                raise RuntimeError("index_lock_candidate_changed") from exc
-            if (
-                info.st_dev, info.st_ino, info.st_mode,
-                info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink,
-            ) != expected:
-                raise RuntimeError("index_lock_candidate_changed")
+
+    def assert_unchanged(
+        self,
+        *,
+        allowed_release_events: tuple[str, str] | None = None,
+        check_pinned: bool = True,
+    ) -> None:
+        if check_pinned:
+            self.assert_pinned_files_unchanged()
+        self.assert_events_unchanged(allowed_release_events=allowed_release_events)
 
     def close(self) -> None:
         fd = self._fd
@@ -2087,22 +2101,25 @@ def _release_verified_stale_lock(
         except OSError as exc:
             raise RuntimeError(f"index_lock_release_failed: {exc}") from exc
 
-        moved_id = _index_identity(moved)
-        moved_stat = moved.lstat()
-        # os.rename() updates st_ctime_ns on Linux (ext4/tmpfs), so compare
-        # (dev, ino, size, mtime_ns, mode) for exact equality and require ctime_ns >= lock_id[4],
-        # plus os.path.samestat against our open F_WRLCK-leased fd `leases[0]`.
-        if (
-            (moved_id[0], moved_id[1], moved_id[2], moved_id[3], moved_id[5])
-            != (lock_id[0], lock_id[1], lock_id[2], lock_id[3], lock_id[5])
-            or moved_id[4] < lock_id[4]
-            or not os.path.samestat(os.fstat(leases[0]), moved_stat)
-            or _index_identity(index) != index_id
-            or not os.path.samestat(os.fstat(leases[1]), index.lstat())
-        ):
-            raise RuntimeError("index_lock_identity_changed")
-        if not _is_stale_zero_index_lock(lock_id, min_age_seconds=min_age_seconds):
-            raise RuntimeError("index_lock_not_stale")
+        def _verify_moved_and_index_identity() -> None:
+            moved_id = _index_identity(moved)
+            moved_stat = moved.lstat()
+            # os.rename() updates st_ctime_ns on Linux (ext4/tmpfs), so compare
+            # (dev, ino, size, mtime_ns, mode) for exact equality and require ctime_ns >= lock_id[4],
+            # plus os.path.samestat against our open F_WRLCK-leased fd `leases[0]`.
+            if (
+                (moved_id[0], moved_id[1], moved_id[2], moved_id[3], moved_id[5])
+                != (lock_id[0], lock_id[1], lock_id[2], lock_id[3], lock_id[5])
+                or moved_id[4] < lock_id[4]
+                or not os.path.samestat(os.fstat(leases[0]), moved_stat)
+                or _index_identity(index) != index_id
+                or not os.path.samestat(os.fstat(leases[1]), index.lstat())
+            ):
+                raise RuntimeError("index_lock_identity_changed")
+            if not _is_stale_zero_index_lock(lock_id, min_age_seconds=min_age_seconds):
+                raise RuntimeError("index_lock_not_stale")
+
+        _verify_moved_and_index_identity()
         if verify_authority is not None and not verify_authority():
             raise RuntimeError("index_lock_authority_changed")
         _check_index_operation(index.parent)
@@ -2111,6 +2128,11 @@ def _release_verified_stale_lock(
             raise RuntimeError("index_lock_in_use: lease break requested")
         if verify_processes is not None:
             verify_processes()
+        _verify_moved_and_index_identity()
+        _check_index_operation(index.parent)
+        _check_head_ref_lock(index.parent)
+        if any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leases):
+            raise RuntimeError("index_lock_in_use: lease break requested")
         if verify_watch is not None:
             verify_watch(hold_dir.name, lock.name)
         if os.path.lexists(lock):
@@ -2231,6 +2253,10 @@ def _recover_stale_zero_index_lock(
             tree_watch.pin_tracked_files(worktree_path, tracked_regular_paths)
             if _index_identity(private_index) != private_index_id:
                 raise RuntimeError("index_lock_identity_changed")
+            # Run the O(N_tracked + N_gitdir) per-file lstat pass BEFORE the bounded
+            # pre-rename checks and os.rename(lock, moved). Inotify events remain
+            # undrained so activity during this pass is caught by assert_events_unchanged().
+            tree_watch.assert_pinned_files_unchanged()
             # Zero-subprocess, zero-walk authority, identity, and lease checks; then run
             # the final live-process scan strictly after the last pre-rename authority read
             # (which may block on the TaskStore flock).
@@ -2265,13 +2291,13 @@ def _recover_stale_zero_index_lock(
                 _lease_every_file(worktree_path, prefix="index_lock")
                 _lease_every_file(index.parent, prefix="index_lock", skip=(lock, index))
                 _scan_process_users((str(worktree_path), str(index.parent)), prefix="index_lock")
-            tree_watch.assert_unchanged()
+            tree_watch.assert_events_unchanged()
             _check_head_ref_lock(index.parent)
             if _gitdir_ref_stamp(index.parent) != before_ref_stamp:
                 raise RuntimeError("index_lock_candidate_changed")
 
             def verify_release_watch(hold_dir_name: str, lock_name: str) -> None:
-                tree_watch.assert_unchanged(allowed_release_events=(hold_dir_name, lock_name))
+                tree_watch.assert_events_unchanged(allowed_release_events=(hold_dir_name, lock_name))
                 _check_head_ref_lock(index.parent)
                 if _gitdir_ref_stamp(index.parent) != before_ref_stamp:
                     raise RuntimeError("index_lock_candidate_changed")
