@@ -2,7 +2,15 @@
   "task_id": "SUP-WORKER-STORAGE-MANIFEST-SYNC-20261230",
   "owner": "Codex",
   "reviewer": "Antigravity",
-  "base": "0f32facd0d94f86f5f57798e4e12985802f43192",
+  "base": "383dc342a2ad7a8c5c97fb21ac96dae60b440e2b",
+  "ci_recheck": {
+    "pr": 9601,
+    "returned_head": "e570e5e807a9db2243c4897619a983f09a892ab5",
+    "failure": "Shard 0 job 163832411522 and dev job 163843384168 produced [1, 1, 2] after the parked checkpoint aged out of the historical fixture.",
+    "resolution": "Merged dev containing #9604 (155c7a5021aa214f811c4f8a9241dbc562d56cc9, Branch CI Gate 52922278740). The shared test fix pins the replay clock. No task edits to trading code or tests.",
+    "validated_commit": "56a5074d0c0251f3f70aa156df19b3bec990ce1a",
+    "manifest_unchanged_from_returned_head": true
+  },
   "manifest": "docs/operations/storage-manifest.json",
   "manifest_blob": "1cad97f3c5b06adef62ffa22785ef7b64ad09a4b",
   "manifest_sync_required": false,
@@ -99,6 +107,12 @@
   ],
   "validation": [
     {
+      "command": "python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_trade_journey_parked_expired.py --tb=short",
+      "exit": 0,
+      "passed": 14,
+      "warnings": "Three existing jsonschema and Starlette deprecation warnings."
+    },
+    {
       "command": "python3 scripts/check_storage_manifest.py",
       "exit": 0,
       "entries": 408,
@@ -123,9 +137,15 @@
     {
       "command": "git diff --check origin/dev",
       "exit": 0
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit": 0,
+      "production_net": 0,
+      "test_net": 0
     }
   ],
-  "validation_note": "The initial combined 90 s batch timed out (124). Results above are full reruns in separate batches. Run python3 scripts/git/diff_budget.py --base origin/dev --head HEAD on the committed pair.",
+  "validation_note": "Reran each suite separately on the refreshed branch with the worker-provisioned Python environment. Only this evidence changed afterward. The earlier 90 s timeout is excluded.",
   "residual_findings": [
     "RC3 WP3.1 retains recovery receipts and their archive bindings. No aggregate quarantine cap or verified recovery ref expiry. Interrupted review scratch may persist. Unresolved holds block their checkout and may contain the only draft. No global hold count or byte ceiling.",
     "RC3 WP3.1 delivery_health follows topology without a byte cap. #9574 separately reported that an exception in prune_orphan_worktrees can skip inactive cleanup and disk refresh.",
