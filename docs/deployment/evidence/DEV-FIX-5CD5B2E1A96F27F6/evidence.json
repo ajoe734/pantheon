@@ -23,7 +23,8 @@
   ],
   "verification": {
     "reproduction_before_fix": "the history_depth tests against the 9b54035a14 market_data_storage.py: 23 failed, 12 passed (fixtures as first written)",
-    "test_market_data_storage": "48 passed",
+    "test_market_data_storage": "49 passed with numpy and pandas installed; 48 passed, 1 skipped with only services/source_ingestion/requirements.txt and pytest (as Smoke acceptance installs)",
+    "ci_red_repair": "head 1db7ed2981 failed Smoke acceptance: 3 tests imported the breadth reader, which needs numpy. The comparison with load_governed_observations is now its own test and is skipped in Smoke acceptance, so CI does not check that comparison; the depth assertions for every keyed dataset still run there. Test-only change.",
     "related_suites": {
       "paths": [
         "services/source_ingestion/tests/test_feature_catalogue.py",
@@ -35,7 +36,7 @@
         "scripts/test_backfill_daily_bars.py",
         "services/registry/regime/tests"
       ],
-      "result": "476 passed, 4 skipped"
+      "result": "476 passed, 4 skipped (run at 1db7ed2981; production code unchanged since)"
     }
   }
 }

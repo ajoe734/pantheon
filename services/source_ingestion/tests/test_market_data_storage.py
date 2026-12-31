@@ -468,7 +468,8 @@ def test_history_depth_reads_every_keyed_dataset_as_its_reader_does_and_writes_n
     assert (entry["distinct_event_dates"], entry["first_event_date"], entry["last_event_date"]) == (2, *_DEPTH_DAYS)
     assert entry["entity_count"] == 1 and entry["rows_without_entity_or_event_time"] == 0
     (part / "part-g1.jsonl.gz").unlink()  # the generic readers glob parts; the depth above ignored it
-    assert _reader_dates(tmp_path, dataset) == set(_DEPTH_DAYS)
+    if dataset != "tw_market_breadth_daily":  # its reader needs numpy; compared in its own test below
+        assert _reader_dates(tmp_path, dataset) == set(_DEPTH_DAYS)
 
 
 @pytest.mark.parametrize("dataset", sorted(_KEYED))
@@ -483,24 +484,38 @@ def test_history_depth_with_the_default_reader_setting_follows_the_reader(tmp_pa
     row["metadata"]["normalized_row"].setdefault("symbol", "X1")
     _run_file(tmp_path, dataset, "2026-11-13", [row])
     entry = measure_stored_history_depth(tmp_path)["datasets"][dataset]
-    assert entry["distinct_event_dates"] == len(_reader_dates(tmp_path, dataset))
+    expected = len(_DEPTH_DAYS) if dataset == "tw_market_breadth_daily" else len(_reader_dates(tmp_path, dataset))
+    assert entry["distinct_event_dates"] == expected
 
 
-def test_history_depth_counts_backfilled_breadth_once_per_date(tmp_path, monkeypatch):
-    """The reported gap: two keyed days, one run file row, and the old measure reported 0 days."""
-    from services.source_ingestion.market_data_storage import measure_stored_history_depth
-
-    monkeypatch.delenv("PANTHEON_KEYED_DATASET_READER", raising=False)
+def _backfilled_breadth(root):
+    """Two keyed days, the first published twice, and one run file row."""
     dataset = "tw_market_breadth_daily"
-    store = _KeyedStore(tmp_path, _KEYED[dataset])
+    store = _KeyedStore(root, _KEYED[dataset])
     store.write_records([_keyed_row(dataset, d) for d in _DEPTH_DAYS])
     revised = _keyed_row(dataset, _DEPTH_DAYS[0])  # a later publication of a stored date
     revised["metadata"]["normalized_row"].update(market_advancers=2, available_time=f"{_DEPTH_DAYS[0]}T11:00:00Z")
     store.write_records([revised])
-    _run_file(tmp_path, dataset, "2026-11-13", [_keyed_row(dataset, "2026-11-13")])
+    _run_file(root, dataset, "2026-11-13", [_keyed_row(dataset, "2026-11-13")])
+    return dataset
+
+
+def test_history_depth_counts_backfilled_breadth_once_per_date(tmp_path, monkeypatch):
+    """The reported gap: the old measure reported 0 days."""
+    from services.source_ingestion.market_data_storage import measure_stored_history_depth
+
+    monkeypatch.delenv("PANTHEON_KEYED_DATASET_READER", raising=False)
+    dataset = _backfilled_breadth(tmp_path)
     entry = measure_stored_history_depth(tmp_path)["datasets"][dataset]
     assert (entry["row_count"], entry["distinct_event_dates"]) == (2, 2)
-    assert _reader_dates(tmp_path, dataset) == set(_DEPTH_DAYS)
+    assert (entry["first_event_date"], entry["last_event_date"]) == _DEPTH_DAYS
+
+
+def test_history_depth_breadth_dates_are_those_load_governed_observations_reads(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")  # the regime reader's dependency; source ingestion does not install it
+    pytest.importorskip("pandas")
+    monkeypatch.delenv("PANTHEON_KEYED_DATASET_READER", raising=False)
+    assert _reader_dates(tmp_path, _backfilled_breadth(tmp_path)) == set(_DEPTH_DAYS)
 
 
 def test_history_depth_ignores_the_date_of_a_suspension_fetch_coverage_row(tmp_path):
