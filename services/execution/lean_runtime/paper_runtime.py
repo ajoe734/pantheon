@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import stat
 import threading
 import sys
 import tempfile
@@ -46,7 +47,12 @@ if str(_RUNTIME_MANAGER_DIR) not in sys.path:
 
 from runtime_manager_client import RuntimeManagerClient
 from services.foundation.reliable_delivery import (
+    _is_stale_temp_candidate,
+    atomic_temp_path,
+    atomic_write_guard,
     atomic_write_text,
+    classify_json_object_file,
+    files_byte_identical,
     sweep_stale_temp_siblings,
 )
 from services.execution.lean_runtime.taiwan_cash_costs import (
@@ -9549,12 +9555,154 @@ class LifecycleTelemetryOutbox:
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self._path = Path(path)
-        sweep_stale_temp_siblings(self._path)
         self._lock = threading.RLock()
+        self._preserved_temp_paths: tuple[str, ...] = ()
+        self._sweep_startup_temps()
         self._state = self._empty_state()
         self._load_error: str | None = None
         self._last_error: str | None = None
         self._load()
+
+    def _temp_safe_to_remove(self, temp_path: Path) -> bool:
+        status = classify_json_object_file(temp_path)
+        if status == "invalid":
+            return True
+        if status == "valid" and files_byte_identical(temp_path, self._path):
+            return True
+        return False
+
+    def _preserve_existing_temp(self, temp_path: Path) -> bool:
+        return not self._temp_safe_to_remove(temp_path)
+
+    def _sweep_startup_temps(self) -> None:
+        try:
+            with os.scandir(self._path.parent) as entries:
+                has_candidate = any(
+                    _is_stale_temp_candidate(self._path.name, entry.name)
+                    for entry in entries
+                )
+        except OSError:
+            return
+        if not has_candidate:
+            return
+
+        preserved: list[str] = []
+        try:
+            with atomic_write_guard(self._path, blocking=True) as acquired:
+                try:
+                    with os.scandir(self._path.parent) as entries:
+                        candidates = sorted(
+                            Path(entry.path)
+                            for entry in entries
+                            if _is_stale_temp_candidate(self._path.name, entry.name)
+                        )
+                except OSError as exc:
+                    log.warning(
+                        "failed to scan lifecycle outbox temps for %s: %s",
+                        self._path,
+                        exc,
+                    )
+                    return
+                if not acquired:
+                    for candidate in candidates:
+                        preserved.append(str(candidate))
+                        log.warning(
+                            "kept lifecycle outbox temp file for %s (guard unavailable): %s",
+                            self._path,
+                            candidate,
+                        )
+                    self._preserved_temp_paths = tuple(preserved)
+                    return
+                for candidate in candidates:
+                    try:
+                        info = os.lstat(candidate)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        preserved.append(str(candidate))
+                        log.warning(
+                            "kept unreadable lifecycle outbox temp file for %s: %s (%s)",
+                            self._path,
+                            candidate,
+                            exc,
+                        )
+                        continue
+                    if not stat.S_ISREG(info.st_mode):
+                        preserved.append(str(candidate))
+                        log.warning(
+                            "kept non-regular lifecycle outbox temp file for %s: %s",
+                            self._path,
+                            candidate,
+                        )
+                        continue
+                    if self._temp_safe_to_remove(candidate):
+                        try:
+                            current = os.lstat(candidate)
+                        except FileNotFoundError:
+                            continue
+                        except OSError as exc:
+                            preserved.append(str(candidate))
+                            log.warning(
+                                "kept lifecycle outbox temp file for %s: %s (%d bytes, %s)",
+                                self._path,
+                                candidate,
+                                info.st_size,
+                                exc,
+                            )
+                            continue
+                        if (
+                            stat.S_ISREG(current.st_mode)
+                            and current.st_dev == info.st_dev
+                            and current.st_ino == info.st_ino
+                            and current.st_mode == info.st_mode
+                            and current.st_mtime_ns == info.st_mtime_ns
+                            and current.st_ctime_ns == info.st_ctime_ns
+                            and current.st_size == info.st_size
+                        ):
+                            try:
+                                os.unlink(candidate)
+                                log.warning(
+                                    "removed stale temp file for %s: %s (%d bytes)",
+                                    self._path,
+                                    candidate,
+                                    info.st_size,
+                                )
+                                continue
+                            except FileNotFoundError:
+                                continue
+                            except OSError as exc:
+                                preserved.append(str(candidate))
+                                log.warning(
+                                    "kept lifecycle outbox temp file for %s: %s (%d bytes, %s)",
+                                    self._path,
+                                    candidate,
+                                    info.st_size,
+                                    exc,
+                                )
+                                continue
+                    preserved.append(str(candidate))
+                    log.warning(
+                        "kept lifecycle outbox temp file for %s: %s (%d bytes)",
+                        self._path,
+                        candidate,
+                        info.st_size,
+                    )
+        except OSError as exc:
+            log.warning(
+                "kept lifecycle outbox temp files for %s (guard error): %s",
+                self._path,
+                exc,
+            )
+            try:
+                with os.scandir(self._path.parent) as entries:
+                    preserved = sorted(
+                        entry.path
+                        for entry in entries
+                        if _is_stale_temp_candidate(self._path.name, entry.name)
+                    )
+            except OSError:
+                pass
+        self._preserved_temp_paths = tuple(preserved)
 
     @classmethod
     def _empty_state(cls) -> dict[str, Any]:
@@ -9741,9 +9889,25 @@ class LifecycleTelemetryOutbox:
         self._require_healthy()
         try:
             serialized = json.dumps(state, sort_keys=True, allow_nan=False)
-            atomic_write_text(self._path, serialized)
+            atomic_write_text(
+                self._path,
+                serialized,
+                preserve_existing_temp=self._preserve_existing_temp,
+            )
+            fixed_temp = str(atomic_temp_path(self._path))
+            if fixed_temp in self._preserved_temp_paths:
+                self._preserved_temp_paths = tuple(
+                    p for p in self._preserved_temp_paths if p != fixed_temp
+                )
             self._last_error = None
         except (OSError, TypeError, ValueError) as exc:
+            if isinstance(exc, FileExistsError) and exc.filename:
+                preserved_path = str(exc.filename)
+                if preserved_path not in self._preserved_temp_paths:
+                    self._preserved_temp_paths = (
+                        *self._preserved_temp_paths,
+                        preserved_path,
+                    )
             self._last_error = f"{type(exc).__name__}: {exc}"
             raise LifecycleTelemetryOutboxError(
                 f"lifecycle telemetry outbox persistence failed: {self._last_error}"
@@ -9956,6 +10120,8 @@ class LifecycleTelemetryOutbox:
                     pending[0]["admission_no"] if pending else None
                 ),
                 "last_error": self._last_error,
+                "preserved_temp_count": len(self._preserved_temp_paths),
+                "preserved_temp_paths": list(self._preserved_temp_paths),
             }
 
 
