@@ -1,0 +1,96 @@
+{
+  "task_id": "CARD-GOVERNED-BINDING-LEGACY-DRAFT-20261231",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "scope": "source and focused tests; no hosted write, no draft recovery, no W3 claim",
+  "hosted_observation": {
+    "source": "task brief, read-only 2026-12-31 10:45-10:53Z, BFF 383dc342a2ad7a8c5c97fb21ac96dae60b440e2b; not re-read by the owner in this run",
+    "gate_ready_drafts": 106,
+    "missing_binding_symbols": 54,
+    "passing_verifier": 52,
+    "drafts": [
+      {
+        "registry_id": "reg-strategy-spec-collector:collector-news-rss:news-udn-9912724:93baeb882ddf-382faad49864",
+        "matching_personas": 3
+      },
+      {
+        "registry_id": "reg-strategy-spec-collector:collector-paper-openalex:openalex-w3124049593:452a60a7ad06-30683ef67ed9",
+        "matching_personas": 2
+      }
+    ],
+    "old_pins_not_reproducible": [
+      "gmd-2026-11-30-faf548338afb8462c2ed0b9ecb1c03dd22e7e59d",
+      "gmd-2026-11-27-6801659829132c51a4dce9e2cd27d47ff3f73115"
+    ]
+  },
+  "changes": [
+    "conversion: the Source binding's symbols are always stored; bar_frequency only when not the 1d default, so existing daily drafts replay unchanged",
+    "admission: verify_card_artifact_identity runs after the demand match and before any Governance or queue write; failure returns held with the reason; a non-mapping artifact is refused with card_identity_inputs_missing",
+    "no change to registration verification, gate thresholds, source-card admission switch, or stored history"
+  ],
+  "verification": {
+    "environment": "python 3.12 venv with requirements.txt, services/research, services/source_ingestion and services/research/vectorbt requirements",
+    "passed_after_merge_of_origin_dev": [
+      {
+        "files": [
+          "strategy_spec/test_conversion.py",
+          "alpha_replication/test_card_registration_identity.py",
+          "alpha_replication/test_admission.py",
+          "source_ingestion/tests/test_distillation_controller.py"
+        ],
+        "passed": 102
+      },
+      {
+        "files": [
+          "tests/test_card_admission_unserved_inputs.py",
+          "tests/test_gate_market_fundamentals.py"
+        ],
+        "passed": 89
+      },
+      {
+        "files": [
+          "tests/test_card_gate_evaluation_ready.py",
+          "tests/test_hypothesis_card_gate_candidate.py"
+        ],
+        "passed": 63
+      },
+      {
+        "files": [
+          "tests/test_card_admission_production_integration.py",
+          "alpha_replication/test_card_production_wiring.py",
+          "alpha_replication/test_revalidation_worker.py"
+        ],
+        "passed": 102
+      }
+    ],
+    "pre_existing_failure_attribution": "test_gate_market_fundamentals.py fails 8 tests on origin/dev fe3405aa96 only when numpy/vectorbt are not installed; with the vectorbt requirements it passes 75/75 there. No residual failure.",
+    "before_fix_write_boundary": "test_legacy_draft_is_held_unchanged_and_a_parent_revision_is_admitted run against origin/dev fe3405aa96 returns admitted (approval and admission written) for both legacy shapes",
+    "replay_compatibility": "the same daily card seed and binding built by origin/dev fe3405aa96 and by this branch give the identical payload checksum sha256:2a732113681ba860d19b4457e8a689aab3b251dedcf30081fc2e9a24d37dcc26"
+  },
+  "fixture_changes": {
+    "reason": "hand-written card artifacts had no rule or binding symbols, so the new hold refused them",
+    "detail": "unserved-inputs, fundamentals and evaluation-ready drafts are now compiled by build_card_strategy_artifact from a symbol list the fixture declares. The forged-card end-to-end tests first assert the hold with zero writes, then admit with the check disabled to keep exercising the registration boundary. No assertion removed."
+  },
+  "recovery_next_step": {
+    "status": "not performed",
+    "owner": "discovery owner 2dc972b7, after deploy",
+    "entry_point": "POST /api/registry/strategy-specs (the source writer's existing route and DISTILLATION_REGISTRY_SERVICE_TOKEN)",
+    "scope": "first the two drafts above",
+    "preconditions": [
+      "old draft is still the latest version of its strategy_id",
+      "Source card binding status is bound (resolve_card_dataset_binding) with the settled 480-bar policy",
+      "stored factor_rule_v1 and provenance.source_refs are reused; no paid extraction"
+    ],
+    "steps": [
+      "read the old entry",
+      "compile with build_card_strategy_artifact(rule, strategy_id, dataset_binding=new binding, source_ids=provenance.source_refs)",
+      "copy the StrategySpec, replace strategy_artifact, strategy_artifact_checksum, backtest_dataset and the dataset data_dependency",
+      "register with a new registry_id, next version, lineage.parent_registry_ids=[old id], base_checksum=old checksum"
+    ],
+    "idempotency": "resubmitting the identical body returns the existing child (HTTP 200); keep registry_id and content fixed",
+    "history": "the old draft is not modified and stays held"
+  },
+  "tooling_note": "no script automates the revision; the path is proven by the focused test only",
+  "writers_added": "none (no new job, schedule, service or persistent writer)",
+  "manifest_sync_required": false
+}
