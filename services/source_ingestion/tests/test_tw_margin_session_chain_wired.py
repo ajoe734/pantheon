@@ -183,3 +183,54 @@ def test_fresh_store_is_first_load_but_missing_partition_in_populated_store_is_g
     _write(tmp_path, "2026-11-16", TWSE, _rows(2, "2026-11-16"))
     with pytest.raises(ChipSessionUndecidable, match="gap"):
         lookup(TWSE, date(2026, 11, 18))
+
+
+def test_twse_quota_rows_do_not_mask_one_sided_mismatches_or_thin_overlap() -> None:
+    rows = _payload(1254)
+    for row in rows[:518]:
+        row["short_previous_balance"] = None
+    rows.extend({"symbol": f"009{i:03}", "margin_previous_balance": None, "short_previous_balance": None}
+                for i in range(66))
+    stored = {r["symbol"]: {"margin_balance": r["margin_previous_balance"],
+                            "short_balance": r["short_previous_balance"]} for r in rows}
+    assert _check(rows, stored)["matched_count"] == 1254
+    rows[0]["margin_previous_balance"] = None
+    stored["1001"]["margin_balance"] = None
+    result = _check(rows, stored)
+    assert (result["matched_count"], result["mismatched_count"]) == (1252, 2)
+    assert result["mismatched_symbols"] == ["1000", "1001"]
+    for row in rows[2:126]:
+        row["margin_previous_balance"] = None
+    with pytest.raises(ChipSessionUndecidable, match="matched 1128, mismatched 126"):
+        _check(rows, stored)
+    # Even counting all 66 shared quota-only symbols, this overlap is below half.
+    assert cps.MARGIN_CHAIN_MIN_OVERLAP_RATIO == 0.50
+    with pytest.raises(ChipSessionUndecidable, match="shares only 584"):
+        _check(rows, {**{r["symbol"]: stored[r["symbol"]] for r in rows[:518] + rows[-66:]},
+                      **{f"X{i}": {"margin_balance": i} for i in range(736)}})
+
+
+@pytest.mark.parametrize("matched,mismatched,refused", [
+    (1220, 100, False),  # legacy 12/21, 1154/1254 after subtracting quota-only matches
+    (1154, 100, False),  # new writer already excluded the 66 blanks
+    (1195, 125, False),  # 1129/1254
+    (1194, 126, True),   # 1128/1254, despite the apparent 1194/1320
+    (1320, 1, True),     # more comparisons than rows
+])
+def test_twse_legacy_claim_uses_only_numbered_matches(matched, mismatched, refused) -> None:
+    chain = {"connector_id": TWSE, "status": "chain_verified", "matched_count": matched,
+             "mismatched_count": mismatched}
+    assert bool(cps.margin_chain_claim_error(chain, 1320, 66, 66)) is refused
+    assert cps.margin_chain_claim_error({**chain, "connector_id": TPEX}, 1320, 66, 66)
+
+
+def test_twse_readback_counts_unshared_blank_rows_against_the_ratio() -> None:
+    rows = _payload(1254, mismatches=124)
+    stored = {f"{1000 + i}": {"margin_balance": 100 + i, "short_balance": 50 + i} for i in range(1254)}
+    rows.extend({"symbol": f"009{i:03}"} for i in range(66))
+    stored.update({row["symbol"]: {} for row in rows[-65:]})
+    chain = _check(rows, stored)
+    assert chain["uncomparable_count"] == 1
+    assert cps.margin_chain_claim_error(chain, 1320, 66, 66) is None
+    for invalid in (2, -1, True, None, "1", 67):
+        assert cps.margin_chain_claim_error({**chain, "uncomparable_count": invalid}, 1320, 66, 66)
