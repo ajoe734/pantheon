@@ -1428,13 +1428,17 @@ def margin_chain_claim_error(chain: Mapping[str, Any], rows: int, without_previo
     if chain.get("status") != "first_load_accepted":
         uncomparable = without_previous
         if chain.get("connector_id") == "tw-official-twse-margin-balances":
-            # Older TWSE chains counted equal empty pairs as matches. Remove only the excess
-            # over numbered rows. New chains already exclude shared quota-only symbols.
-            blank = max(0, compared - (rows - without_previous))
-            matched -= blank
-            compared -= blank
-            # Uncounted rows missing only their previous balance still cost a comparison.
-            uncomparable = max(0, without_previous - blank - without_current)
+            if "uncomparable_count" in chain:
+                # Today's balances cannot tell us which pairs were blank against yesterday's anchor.
+                uncomparable = chain["uncomparable_count"]
+                if type(uncomparable) is not int or not 0 <= uncomparable <= rows - compared:
+                    return f"invalid session_chain uncomparable_count: {uncomparable!r}"
+            else:
+                # Legacy TWSE chains counted equal empty pairs as matches.
+                blank = max(0, compared - (rows - without_previous))
+                matched -= blank
+                compared -= blank
+                uncomparable = max(0, without_previous - blank - without_current)
         elif compared > rows - without_previous:
             return f"session_chain compares {compared} rows but only {rows - without_previous} carry a previous balance"
         if matched <= 0 or matched < MARGIN_CHAIN_MIN_MATCH_RATIO * (compared + uncomparable):
@@ -2270,9 +2274,12 @@ def verify_margin_session_chain(
         )
     for anchor in (stored_previous, *(stored for _, stored in earlier_sessions)):
         _refuse_replayed_batch(connector_id, inferred_session, rows, anchor)
-    return {"connector_id": connector_id, "session": inferred_session.isoformat(), "status": "chain_verified",
-            "matched_count": matched, "mismatched_count": mismatched, "first_load_accepted": False,
-            "mismatched_symbols": mismatched_symbols}
+    chain = {"connector_id": connector_id, "session": inferred_session.isoformat(), "status": "chain_verified",
+             "matched_count": matched, "mismatched_count": mismatched, "first_load_accepted": False,
+             "mismatched_symbols": mismatched_symbols}
+    if connector_id == "tw-official-twse-margin-balances":
+        chain["uncomparable_count"] = uncomparable
+    return chain
 
 
 def refuse_unbalanced_margin_batch(

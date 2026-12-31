@@ -222,3 +222,15 @@ def test_twse_legacy_claim_uses_only_numbered_matches(matched, mismatched, refus
              "mismatched_count": mismatched}
     assert bool(cps.margin_chain_claim_error(chain, 1320, 66, 66)) is refused
     assert cps.margin_chain_claim_error({**chain, "connector_id": TPEX}, 1320, 66, 66)
+
+
+def test_twse_readback_counts_unshared_blank_rows_against_the_ratio() -> None:
+    rows = _payload(1254, mismatches=124)
+    stored = {f"{1000 + i}": {"margin_balance": 100 + i, "short_balance": 50 + i} for i in range(1254)}
+    rows.extend({"symbol": f"009{i:03}"} for i in range(66))
+    stored.update({row["symbol"]: {} for row in rows[-65:]})
+    chain = _check(rows, stored)
+    assert chain["uncomparable_count"] == 1
+    assert cps.margin_chain_claim_error(chain, 1320, 66, 66) is None
+    for invalid in (2, -1, True, None, "1", 67):
+        assert cps.margin_chain_claim_error({**chain, "uncomparable_count": invalid}, 1320, 66, 66)
