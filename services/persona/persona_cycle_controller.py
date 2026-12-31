@@ -929,22 +929,17 @@ def _fit_prompt_within_budget(persona, observe, case, output, cases, *, failure_
     floor = render(required, cycle, proposals)
     size = len(floor.encode())
     shown = required
-    # Before losing the last experience, try sharing repeated fields. Keep
-    # the original floor and cut order if even one complete row cannot fit.
+    # Keep the existing layout if a complete experience already fits. Otherwise
+    # carry shared fields through all remaining cuts, even without experiences.
     experiences = required.get("tool_experiences")
-    if (size > budget and isinstance(experiences, list) and experiences
-            and "tool_experiences" in _ADVISORY_OBSERVE_SECTIONS
-            and len(render({**required, "tool_experiences": experiences[:1]}, cycle, proposals).encode()) > budget):
-        compact = _share_observation_keys(required)
-        anchors = _meeting_anchor_paths(required)
-        zero = previews(0, anchors)
-        first = {**compact, "tool_experiences": experiences[:1]}
-        if len(render(first, *zero).encode()) <= budget:
-            paths = anchors
-            cycle, proposals = zero
-            shown = compact
-            floor = render(shown, cycle, proposals)
-            size = len(floor.encode())
+    if (size > budget and "tool_experiences" in _ADVISORY_OBSERVE_SECTIONS
+            and (not isinstance(experiences, list) or not experiences
+                 or len(render({**required, "tool_experiences": experiences[:1]}, cycle, proposals).encode()) > budget)):
+        shown = _share_observation_keys(required)
+        paths = _meeting_anchor_paths(required)
+        cycle, proposals = previews(0, paths)
+        floor = render(shown, cycle, proposals)
+        size = len(floor.encode())
     if size > budget:
         for shown in _shortened_advisory(shown):
             floor = render(shown, cycle, proposals)
