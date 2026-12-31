@@ -285,7 +285,8 @@ class MarketDataStorageManifest:
     created_at: str = field(default_factory=utc_now_iso)
     schema_version: str = "market_data_storage_manifest.v1"
     skipped_not_listed_count: int = 0
-    skipped_index_rows: int = 0
+    skipped_index_rows: int | None = None
+    breadth_keyed_base: str | None = None
     unchanged_company_profile_venues: tuple[str, ...] = ()
     skipped_unchanged_fundamentals_count: int = 0
     # Keyed partitions of this run refused by their section 6A day budget (dual mode: the run files were written).
@@ -330,6 +331,7 @@ class MarketDataStorageManifest:
             if self.skipped_unchanged_fundamentals_count else {}
         refused = {"keyed_rejections": [dict(r) for r in self.keyed_rejections]} if self.keyed_rejections else {}
         out = {
+            **({"breadth_keyed_base": self.breadth_keyed_base} if self.breadth_keyed_base else {}),
             **refused,  # top level: a receipt compacts the ref lists and replaces no other key
             "schema_version": self.schema_version,
             "ingest_run_id": self.ingest_run_id,
@@ -343,7 +345,7 @@ class MarketDataStorageManifest:
                 "feature_ref_count": len(self.feature_refs),
                 "normalized_row_count": sum(int(ref.get("row_count") or 0) for ref in self.normalized_refs),
                 "skipped_not_listed_count": self.skipped_not_listed_count,
-                **({"skipped_index_rows": self.skipped_index_rows} if self.skipped_index_rows else {}),
+                **({"skipped_index_rows": self.skipped_index_rows} if self.skipped_index_rows is not None else {}),
                 **unchanged,
                 **skipped_fund,
             },
@@ -1189,7 +1191,7 @@ class MarketDataStorageWriter:
                             )
                     aux_handled_slugs.add(dataset_slug)
 
-            skipped_index_rows = 0
+            skipped_index_rows = None
             for (dataset, run_date), dataset_records in sorted(grouped.items()):
                 dataset_slug = _slug(dataset)
                 if dataset_slug in aux_handled_slugs:
@@ -1209,7 +1211,7 @@ class MarketDataStorageWriter:
                     for record in dataset_records:
                         collector = record.metadata.get("collector") or {}
                         if "skipped_index_rows" in collector:
-                            skipped_index_rows += collector["skipped_index_rows"]
+                            skipped_index_rows = (skipped_index_rows or 0) + collector["skipped_index_rows"]
                         else:
                             scheduled.append(record)
                     dataset_records = scheduled
@@ -1329,6 +1331,8 @@ class MarketDataStorageWriter:
             unchanged_company_profile_venues=unchanged_venues,
             skipped_unchanged_fundamentals_count=skipped_fundamentals,
             skipped_index_rows=skipped_index_rows,
+            breadth_keyed_base=(str(normalized_dataset_base(self.root, "tw_market_breadth_daily"))
+                                if skipped_index_rows is not None else None),
             keyed_rejections=tuple(keyed_rejections),
             keyed_receipts=tuple({k: v for k, v in r.items() if k != "_keys"} for r in keyed_receipts.values()),
         )

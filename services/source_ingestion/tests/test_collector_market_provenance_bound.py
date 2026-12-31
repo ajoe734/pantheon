@@ -891,3 +891,36 @@ def test_partial_replay_after_producing_receipt_expires(tmp_path, both_survive):
     else:
         with pytest.raises(SourceEvidenceError, match="completed bundle receipt"):
             save(b)
+
+
+def test_breadth_scheduled_proof_and_mixed_receipt_replay(tmp_path):
+    from services.source_ingestion.tests.test_collector_bundle_connector import _mi_adapter, _MiReplay, _BREADTH
+    from services.source_ingestion.scheduler import RECEIPT_LINE_BUDGET_BYTES
+
+    daily = "2026-12-30"
+    history = [(datetime(2012, 1, 2) + timedelta(days=i)).date().isoformat() for i in range(200)]
+    adapter = _mi_adapter(tmp_path / "store", _MiReplay([*history, daily], daily=[daily]))
+    save, journal, repo, queue = _receipt_stack(tmp_path, adapter)
+    records = adapter.pull().records
+    assert len(records) == 257
+    receipt = save(records)
+    assert receipt.status == "completed" and receipt.normalized_count == 257
+    assert receipt.storage_refs["summary"]["skipped_index_rows"] == 200 * 56
+    assert len(repo.list_source_records()) == 202 and queue.count() == 0
+    for summary in repo.list_source_records():
+        meta = summary.metadata
+        if meta["trade_date"] != daily:
+            assert meta["dataset"] == _BREADTH and "raw_uri" not in meta
+            assert meta["source_uri"] == next(r.content_ref for r in records if r.metadata["trade_date"] == meta["trade_date"])
+            assert meta["available_time"] == meta["trade_date"] + "T06:30:00Z"
+            assert Path(meta["normalized_partition_refs"][0]["uri"]).parent.name == _BREADTH
+    journal.reload()
+    saved = journal.get_receipt(receipt.ingest_run_id)
+    assert saved.storage_refs["summary"]["skipped_index_rows"] == 11200
+    assert max(map(len, (tmp_path / "schedule.jsonl").read_bytes().splitlines())) <= RECEIPT_LINE_BUDGET_BYTES
+    again = save(tuple(r for r in records if r.metadata["trade_date"] == daily))
+    assert again.storage_refs["summary"]["reused_record_count"] == 57
+    replay = save(records[:1])
+    assert replay.storage_refs["keyed_receipts"][0]["status"] == "unchanged"
+    assert replay.storage_refs["summary"]["skipped_index_rows"] == 56
+    assert len(repo.list_source_records()) == 202
