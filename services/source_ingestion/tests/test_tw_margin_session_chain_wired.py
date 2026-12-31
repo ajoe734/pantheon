@@ -27,6 +27,8 @@ def _write(root: Path, session: str, connector: str, rows: list[dict], name: str
     part.mkdir(parents=True, exist_ok=True)
     with (part / name).open("a", encoding="utf-8") as fh:
         for r in rows:
+            if r.get("date"):  # a dated stored row carries the provider's raw date
+                r = {"raw_row": {"Date": r["date"]}, **r}
             fh.write(json.dumps({"connector_id": connector, "metadata": {"date": r.get("date", session), "normalized_row": r}}) + "\n")
 
 
@@ -60,12 +62,12 @@ def test_tolerance_shapes_from_hosted_measurement() -> None:
 
 
 def test_stored_earlier_lookup_is_bounded_and_newest_first(tmp_path: Path) -> None:
-    earlier = cps.stored_margin_earlier_session_lookup(tmp_path)
+    earlier = cps.stored_margin_earlier_sessions_lookup(tmp_path)
     for day in ("2026-11-12", "2026-11-05"):
         _write(tmp_path, day, TWSE, _rows(3, day))
-    assert earlier(TWSE, date(2026, 11, 17))[0] == date(2026, 11, 12)
-    assert earlier(TWSE, date(2026, 11, 17), max_sessions=2) is None  # 11/17 and 11/16 only (weekday calendar)
-    assert earlier(TPEX, date(2026, 11, 17)) is None  # other connector's rows are not used
+    assert [s for s, _ in earlier(TWSE, date(2026, 11, 17))] == [date(2026, 11, 12), date(2026, 11, 5)]
+    assert earlier(TWSE, date(2026, 11, 17), max_sessions=2) == ()  # 11/17 and 11/16 only (weekday calendar)
+    assert earlier(TPEX, date(2026, 11, 17)) == ()  # other connector's rows are not used
     assert cps.MARGIN_CHAIN_MAX_MISMATCH_SYMBOLS == 10 and cps.MARGIN_CHAIN_GAP_LOOKBACK_SESSIONS == 10
 
 
@@ -80,29 +82,34 @@ def test_gap_bridge_through_adapter_path(tmp_path: Path, connector: str, venue: 
     from services.source_ingestion.connectors import SourceEvidenceError
 
     fetch = datetime(2026, 11, 19, 10, 50, tzinfo=timezone.utc)  # inferred session 2026-11-18, previous 11/17
-    _write(tmp_path, "2026-11-12", connector, [{"symbol": f"{1000 + i}", "date": "2026-11-12", "margin_balance": 100 + i,
-                                               "short_balance": 50 + i} for i in range(20)])
+    stored = [{"symbol": f"{1000 + i}", "date": "2026-11-16", "margin_balance": 100 + i,
+               "short_balance": 50 + i} for i in range(20)]
+    _write(tmp_path, "2026-11-16", connector, stored)  # only 11/17 is missing
     adapter = TaiwanOfficialMarketDatasetAdapter(connector_id=connector, **margin_chain_wiring(connector, root=tmp_path))
 
     def run(payload):
         return adapter.records_from_payload("tw_margin_short_balance", venue, payload, fetch_time=fetch, trace_id="t")
 
-    recs = run(_margin_payload(900, 950))  # unrelated to the compared session: bridged, nothing invented
-    chain = recs[0].metadata["normalized_row"]["session_chain"]
-    assert chain["status"] == "gap_bridged" and chain["compared_session"] == "2026-11-12"
-    assert chain["missing_sessions"] == ["2026-11-13", "2026-11-16", "2026-11-17"]
-    assert {r.metadata["date"] for r in recs} == {"2026-11-18"}
-    with pytest.raises(SourceEvidenceError, match="earlier session"):  # payload previous == compared session
-        run(_margin_payload(100, 950))
-    with pytest.raises(SourceEvidenceError, match="repeats"):  # payload own balances == compared session
-        run(_margin_payload(900, 100))
-    # nothing stored within 10 sessions: fails closed as before
-    far = TaiwanOfficialMarketDatasetAdapter(connector_id=connector, **margin_chain_wiring(connector, root=tmp_path))
-    _write(tmp_path, "2026-10-01", TPEX if connector == TWSE else TWSE, _rows(2, "2026-10-01"))
-    import shutil
-    shutil.rmtree(tmp_path / "normalized" / "tw_margin_short_balance" / "date=2026-11-12")
-    with pytest.raises(SourceEvidenceError, match="gap"):
-        far.records_from_payload("tw_margin_short_balance", venue, _margin_payload(900, 950), fetch_time=fetch, trace_id="t")
+    # Balances differing from 11/16 exclude only 11/16: nothing proves the batch is 11/18, so nothing is dated.
+    for previous, own in ((900, 950), (100, 950), (900, 100)):
+        with pytest.raises(SourceEvidenceError, match="without provider date evidence"):
+            run(_margin_payload(previous, own))
+    assert not (tmp_path / "normalized" / "tw_margin_short_balance" / "date=2026-11-18").exists()
+    # With 11/17 stored, the same adapter dates the batch from the provider's previous balances.
+    _write(tmp_path, "2026-11-17", connector, [{**row, "date": "2026-11-17"} for row in stored])
+    chain = run(_margin_payload(100, 950))[0].metadata["normalized_row"]["session_chain"]
+    assert chain["status"] == "chain_verified" and chain["matched_count"] == 20
+
+
+@pytest.mark.parametrize("chain", [
+    {"compared_session": "2026-11-16", "missing_sessions": ["2026-11-17"]},
+    {"compared_session": "2026-11-16"},
+    {"compared_session": "2026-11-16", "missing_sessions": ["2026-11-13"]},
+])
+def test_stored_gap_bridged_chain_never_proves_a_session(chain) -> None:
+    evidence = {"connector_id": TWSE, "session": "2026-11-18", "status": "gap_bridged",
+                "matched_count": 0, "mismatched_count": 0, **chain}
+    assert "invalid session_chain" in cps.margin_session_chain_error(evidence, TWSE, "2026-11-18")
 
 
 def test_lookup_reads_one_session_one_connector_placeholder() -> None:
@@ -123,7 +130,8 @@ def test_first_load_only_when_previous_holds_legacy_rows_and_gap_fails_closed(tm
     _write(tmp_path, "2026-11-18", TWSE, _rows(3, None))  # stored before PR 7655: fetch-date partition, date ''
     assert lookup(TWSE, date(2026, 11, 18)) is None
     adapter_kwargs = margin_chain_wiring(TWSE, root=tmp_path)
-    assert verify_margin_session_chain(TWSE, date(2026, 11, 19), _payload(3), lookup(TWSE, date(2026, 11, 18)),
+    first_load = [{**row, "margin_balance": 100, "short_balance": 50} for row in _payload(3)]
+    assert verify_margin_session_chain(TWSE, date(2026, 11, 19), first_load, lookup(TWSE, date(2026, 11, 18)),
                                        accept_first_load=adapter_kwargs["accept_first_load"])["first_load_accepted"] is True
     with pytest.raises(ChipSessionUndecidable, match="gap"):  # later missing previous session
         lookup(TWSE, date(2026, 11, 17))
