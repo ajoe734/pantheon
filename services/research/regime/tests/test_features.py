@@ -263,7 +263,7 @@ def test_hosted_physical_directories_resolve_through_catalogue_mapping(tmp_path)
 
     root = tmp_path / "market_data_store"
     for d in HOSTED_PHYSICAL_DIRS:
-        (root / "normalized" / d).mkdir(parents=True)
+        (root / ("keyed" if d == "tw_market_breadth_daily" else "normalized") / d).mkdir(parents=True)
 
     # Passing catalogue names directly misses the exact five aliased inputs.
     direct_missing = [d for d in F.REGIME_INPUT_DATASETS if not normalized_dataset_base(root, d).is_dir()]
@@ -279,7 +279,7 @@ def test_hosted_physical_directories_resolve_through_catalogue_mapping(tmp_path)
 
     # Removing any physical directory still reports the corresponding catalogue name as missing.
     for dataset in F.REGIME_INPUT_DATASETS:
-        physical = root / "normalized" / normalized_dataset_for(dataset)
+        physical = normalized_dataset_base(root, normalized_dataset_for(dataset))
         physical.rmdir()
         assert F.missing_input_datasets(root) == [dataset]
         physical.mkdir()
@@ -500,7 +500,7 @@ def test_taifex_digest_time_exposes_late_revision_while_preserving_session_eod(t
 def test_flow_and_margin_files_are_never_opened_and_recorded_withheld(tmp_path, monkeypatch):
     root = tmp_path / "market_data_store"
     for d in HOSTED_PHYSICAL_DIRS:
-        (root / "normalized" / d).mkdir(parents=True)
+        (root / ("keyed" if d == "tw_market_breadth_daily" else "normalized") / d).mkdir(parents=True)
     for tree in ("normalized", "keyed"):
         for physical in ("tw_institutional_flow", "tw_margin_short_balance"):
             poison = root / tree / physical / "date=2026-12-23" / "poison.jsonl"
@@ -617,12 +617,14 @@ def test_series_folding_is_read_order_independent_for_reverting_corrections(tmp_
 
     def _breadth(adv: float, ts: str) -> list[dict]:
         return [_wrap("tw_market_breadth_daily", {
-            "dataset": "tw_market_breadth_daily", "date": "2026-09-30",
+            "dataset": "tw_market_breadth_daily", "market": "TW", "date": "2026-09-30",
             "whole_market_advancers": adv, "available_time": ts, "ingest_time": ts,
         })]
 
     macro_versions = [_macro_pair(33.0, t1), _macro_pair(35.0, t2), _macro_pair(33.0, t3)]
     idx_versions = [_idx(23000.0, t1), _idx(23100.0, t2), _idx(23000.0, t3)]
+    from services.source_ingestion.daily_bars_store import keyed_dataset_store
+
     breadth_versions = [_breadth(500.0, t1), _breadth(520.0, t2), _breadth(500.0, t3)]
 
     baseline_obs = None
@@ -632,10 +634,7 @@ def test_series_folding_is_read_order_independent_for_reverting_corrections(tmp_
             fname = f"ingest-{f_idx:03d}.jsonl"
             _write_jsonl(root / "normalized" / "tw_macro_series" / "date=2026-11-01" / fname, macro_versions[v_idx])
             _write_jsonl(root / "normalized" / "tw_index_daily" / "date=2026-11-01" / fname, idx_versions[v_idx])
-            _write_jsonl(
-                root / "normalized" / "tw_market_breadth_daily" / "date=2026-11-01" / fname,
-                breadth_versions[v_idx],
-            )
+            keyed_dataset_store(root, "tw_market_breadth_daily").write_records(breadth_versions[v_idx])
         obs, _ = F.load_governed_observations(root)
         if baseline_obs is None:
             baseline_obs = obs

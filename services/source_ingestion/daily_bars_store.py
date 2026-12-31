@@ -2410,7 +2410,47 @@ class KeyedDatasetStore:
                     except ValueError:
                         pass
                 cleaned["_status_provenance"] = prov
+        if dataset == "tw_market_breadth_daily":
+            # Preserve the digest of existing, unversioned daily partitions. A
+            # historical publication can supersede an identical capture-time copy.
+            collector = meta.get("collector") or {}
+            if "skipped_index_rows" in collector:
+                cleaned["_backfill_manifest"] = collector["manifest_sha256"]
+            if record.get("breadth_versions"):
+                cleaned["_available"] = nrow.get("available_time") or meta.get("available_time")
+                cleaned["_prior"] = record["breadth_versions"]
         return _sha(cleaned)
+
+    def _merge_breadth(self, old: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+        """One market/date key, with older publications in the same bounded gzip row.
+
+        Fold both within a pull and against the committed partition. A replay of
+        the initial publication must not replace a later correction or restamp
+        any version with a new ingest_time.
+        """
+        versions = {}
+        for item in (old, incoming):
+            for record in (*item.get("breadth_versions", ()), item):
+                stamp = _available_time(self._sources(record))
+                if stamp is None:
+                    return incoming
+                copy = {k: v for k, v in record.items() if k not in ("_hash", "breadth_versions")}
+                previous = versions.get(stamp)
+                if previous is None or self.content_hash(previous) != self.content_hash(copy):
+                    versions[stamp] = copy
+        ordered = [versions[t] for t in sorted(versions)]
+        # Same MI_INDEX values already captured on hosted: retain the original
+        # publication once. A changed value (including a reversion) is a revision.
+        if len(ordered) == 2:
+            first, last = (v["metadata"] for v in ordered)
+            if (first.get("collector", {}).get("skipped_index_rows") is not None
+                    and first["normalized_row"] == last["normalized_row"]):
+                ordered.pop()
+        latest = ordered.pop()
+        if ordered:
+            latest["breadth_versions"] = ordered
+        latest["_hash"] = self.content_hash(latest)
+        return latest
 
     # -- files -------------------------------------------------------------------------------
     def _manifest_path(self, partition: str) -> Path:
@@ -2526,7 +2566,11 @@ class KeyedDatasetStore:
                 rejected += 1
                 continue
             key, partition = keyed
-            by_part.setdefault(partition, {})[key] = {"_hash": self.content_hash(record), **dict(record)}
+            part = by_part.setdefault(partition, {})
+            item = {"_hash": self.content_hash(record), **dict(record)}
+            if self.declaration.dataset == "tw_market_breadth_daily" and key in part:
+                item = self._merge_breadth(part[key], item)
+            part[key] = item
         if self.declaration.dataset == "tw_trading_suspension" and coverage_seen:
             for (venue, first, last, endpoint), connector_id in sorted(coverage_seen.items()):
                 cov = _suspension_coverage_record(venue, first, last, endpoint, connector_id=connector_id)
@@ -2591,6 +2635,8 @@ class KeyedDatasetStore:
                 merged = self._read_partition(manifest) if manifest else {}
                 for key, item in incoming.items():
                     old = merged.get(key)
+                    if decl.dataset == "tw_market_breadth_daily" and old is not None:
+                        item = self._merge_breadth(old, item)
                     if old is None or old["_hash"] != item["_hash"]:
                         merged[key] = item
                 digest = _sha(sorted([list(k), v["_hash"]] for k, v in merged.items()))
