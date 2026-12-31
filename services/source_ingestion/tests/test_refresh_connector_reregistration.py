@@ -532,7 +532,7 @@ def test_taifex_and_broker_recover_from_hosted_retired_config_across_two_nightly
         assert calls == [
             ("POST", "/api/source-ingest/persona-source-provisioning/reconcile", 200),
             ("POST", "/api/source-ingest/connectors", 201),
-            ("POST", f"/api/source-ingest/connectors/{connector_id}/schedule", 200),
+            ("PUT", f"/api/source-ingest/connectors/{connector_id}/schedule", 200),
             ("GET", "/api/source-ingest/frontier", 200),
             ("POST", "/api/source-ingest/active-universe/schedule", 200),
         ], (night, calls)
