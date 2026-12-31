@@ -14,7 +14,7 @@
  },
  "bases": {
   "initial_base_dev_sha": "88068e44c0b008a0d7529c2b1f92ab56ff2c3e61",
-  "frozen_review_base_dev_sha": "db030ad81dacfd9b81ec4aec5fefd8c1ae0c955e",
+  "frozen_review_base_dev_sha": "c52066d23f063e638de230d4493efb54966d20d5",
   "previous_tests_base_dev_sha": "d83aedd8762efd718092ba28e702d84e04286efe",
   "previous_tests_head": "fa0ce42012b514aaae18dfb7838039800dd5e1bc",
   "r13_tests": "refresh and source batches ran on merge of dcdb8cfc44 plus the r13 code; later dev syncs (to 26b7f3d6e8) changed only acceptance/, openclaw and docs, none of the files under test",
@@ -23,7 +23,8 @@
   "round_23_tests": "the verification entries ran at 8e5424251ad329f156a355f2259f991c21d274e0 (dev 856db3f157 merged); the later dev sync to the frozen base changed only docs, openclaw, BFF persona, lean_runtime, persona, research and trade_journey files, none of the files under test",
   "round_24_tests": "refresh and source batches ran at e8b7f138a14c97898ae4289ac431d2cd46e407c2; deploy, diagnostics and workflow tests ran on the same r24 code before the dev sync, which changed none of those files or what they test; they ran with dev 71c9118ce2 merged, and the later dev sync to the frozen base changed only research, template-search probe and another task's evidence files",
   "round_25_tests": "all round_25 verification ran on the merge of b4db13bc73 plus the round_25 code; the later dev sync to the frozen base changed no source or test file of this task (only problem-register.md overlaps, merged cleanly)",
-  "round_26_tests": "refresh and source batches ran on the round_26 code before the last dev merge, which changed none of this task's files; deploy and workflow batches ran after it"
+  "round_26_tests": "refresh and source batches ran on the round_26 code before the last dev merge, which changed none of this task's files; deploy and workflow batches ran after it",
+  "round_27_tests": "all round_27 verification ran at e5856e3fa0 (dev c52066d23f merged plus the r27 test); only this evidence file changed afterwards"
  },
  "parent_card_isolation": {
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
@@ -203,7 +204,7 @@
   "parent_task_id": "TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227",
   "integration_branch": "task/TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227-DEV-2",
   "pr": 9453,
-  "base_dev_sha": "db030ad81dacfd9b81ec4aec5fefd8c1ae0c955e",
+  "base_dev_sha": "c52066d23f063e638de230d4493efb54966d20d5",
   "pr_9449_merge_sha": "8c9d1d71505ebd3d2b32a6928bc2d95b0627b8b7",
   "note": "Exact PR head SHA and merge SHA are recorded in the PR and governed handoff message upon merge. Parent card TW-CHIP-REFRESH-NONTRADING-DAY-CATCHUP-20261227 and PR #9427 remain untouched for separate handoff/acceptance."
  },
@@ -273,6 +274,36 @@
    "id": "RESIDUAL-REWRITTEN-PARTITION-CONTRACT-SWAP",
    "summary": "A/B/C (3f2150e4): a partition rewritten by hand with ssf_call(23) contracts replacing listed ones passes; non-blocking by the 2026-12-30 operator decision, no guard added.",
    "disposition": "for_coordinator"
+  },
+  {
+   "id": "RESIDUAL-SSF-SHORT-PUBLISHED",
+   "summary": "A short but well-formed SSF file (93 or 84 of 105 rows, 64 or 67 CSV lines) passes; no recorded official response shows one.",
+   "disposition": "non_blocking_2026-12-31_clarification"
+  },
+  {
+   "id": "RESIDUAL-TAIFEX-CONTRACT-COVERAGE",
+   "summary": "A short but well-formed TX or institutional file cut by line can lack MTX or some institutions and still pass; no recorded official response shows one.",
+   "disposition": "non_blocking_2026-12-31_clarification"
+  },
+  {
+   "id": "RESIDUAL-SHORT-MARKET-BATCH",
+   "summary": "A short but well-formed one-row MI_MARGN or TPEx batch passes as the whole market and can refuse the next full session on low overlap; no recorded official response shows one.",
+   "disposition": "non_blocking_2026-12-31_clarification"
+  },
+  {
+   "id": "RESIDUAL-WRAPPED-RESPONSE-LAST-MODIFIED",
+   "summary": "taiwan_official.py carries Last-Modified only for a bare array: a {\"data\":[...]} margin response is dated without it; MI_MARGN is not shown to serve that form.",
+   "disposition": "for_coordinator"
+  },
+  {
+   "id": "RESIDUAL-BROKER-DAMAGED-COPY-CLEANUP",
+   "summary": "A tw_broker_top _damaged copy of a session never completed needs coordinator cleanup.",
+   "disposition": "for_coordinator"
+  },
+  {
+   "id": "RESIDUAL-MANIFEST-SYNC",
+   "summary": "manifest_sync_required=true: docs/operations/storage-manifest.json is not edited here; see writer_runtime_budget.",
+   "disposition": "for_coordinator"
   }
  ],
  "behaviour_notes": "A session stored before keyed_receipts existed has no proof, so the next preflight fetches it again; the identical rewrite records 'unchanged'. The preflight reads PANTHEON_KEYED_DATASETS_WRITE from its own process (default dual); compose sets no override. SSF snapshots and broker batches stored without the contract mapping or write evidence are judged incomplete, so the next preflight collects them once more. Test fixtures gained the fields a stored run carries (receipt timestamp, raw row date, contract mapping, broker batch manifest). One assertion in test_taiwan_official_connectors.py that required the mapping to be absent now requires it.",
@@ -288,7 +319,7 @@
   "behaviour_change": "a broker fetch config or job whose declared dates differ now fails the run, also where the job previously overrode a same-named static value",
   "changed_existing_tests": "no assertion changed against the reviewed head; fixtures in test_deploy_nonprod_vm.py and one margin fixture now carry writer-format source ids and the balances their chain claims"
  },
- "verification_head": "the commit that adds round_26 (bound by the review handoff)",
+ "verification_head": "round_27.tests_head; the later commit changes only this evidence file (exact head bound by the review handoff)",
  "round_24": {
   "reviewed_head": "99d237c2d7d476b9591384350e2facae52f11804",
   "fixes": {
@@ -358,6 +389,54 @@
    }
   ],
   "not_counted": "one combined deploy/diagnostics/workflow batch ended at the 595s timeout (exit 124)",
+  "external_requests": "0 added"
+ },
+ "round_27": {
+  "reviewed_head": "8e0934fad94af18f742941b427322ec890e8b9e4",
+  "ruling": "2026-12-31 clarification (chat 90e6558d): truncation blocks only when cut at the HTTP response; the three items of the 8e0934fad9 review are residuals",
+  "change": "test only: test_r27_cut_http_response_stores_nothing_and_date_stays_due (chunked TAIFEX tx daily, Content-Length TPEx institutional flow); no new content checks, no production change",
+  "base_dev_sha": "c52066d23f063e638de230d4493efb54966d20d5",
+  "tests_head": "e5856e3fa0da43d2ce599d62518a40e3454774bb",
+  "diff_budget_base_to_tests_head_net": {
+   "production": 2827,
+   "test": 8516,
+   "docs_evidence": 283,
+   "note": "docs_evidence is before this round_27 evidence commit"
+  },
+  "verification": [
+   {
+    "command": "timeout 595 $PANTHEON_DEPENDENCY_PYTHON -m pytest -q -p no:cacheprovider scripts/test_dev_tw_market_refresh.py",
+    "result": "633 passed in 429.03s",
+    "exit_code": 0,
+    "log_sha256": "4a0b0208e3d06b48c1ff8f2768e054095e7e52751eaae48292c3e1ee5354e019"
+   },
+   {
+    "command": "pytest, ten changed test files under services/source_ingestion/tests",
+    "result": "1264 passed, 1 skipped in 370.39s",
+    "exit_code": 0,
+    "log_sha256": "7d0acd2cc9010e0c16b86166a0e14e0381ee59f1019057a0c82e7968722ddb8c"
+   },
+   {
+    "command": "pytest scripts/test_deploy_nonprod_vm.py -k 'finmind or chip or preflight or transport or size or diagnostic'",
+    "result": "83 passed, 1 skipped, 281 deselected",
+    "exit_code": 0
+   },
+   {
+    "command": "pytest scripts/test_source_ingest_deploy_diagnostics_contract.py",
+    "result": "56 passed",
+    "exit_code": 0
+   },
+   {
+    "command": "pytest scripts/test_dev_tw_market_refresh_workflow.py",
+    "result": "110 passed",
+    "exit_code": 0
+   },
+   {
+    "command": "bash -n scripts/deploy_nonprod_vm.sh; git diff --check origin/dev...HEAD; scripts/git/diff_budget.py --base origin/dev",
+    "result": "exit 0",
+    "exit_code": 0
+   }
+  ],
   "external_requests": "0 added"
  }
 }
