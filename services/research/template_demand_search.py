@@ -345,6 +345,8 @@ PROVIDER_LATEST_VALUE_REVISION = "provider_latest_revision_not_first_release"
 
 # These are field-specific companions of fundamental cards, never standalone
 # additions to GATE_MARKET_SERVED_DATASETS.
+# TWSE 產業別 / TPEx SecuritiesIndustryCode of finance and insurance in the stored official classification.
+_FINANCE_INDUSTRY_CODE = "17"
 _INDEX = "tw_index_daily"
 # Collector series_id. Test against regime.features without loading pandas in admission.
 _TAIEX_ENTITY = "發行量加權股價指數"
@@ -472,10 +474,36 @@ def unserved_gate_market_datasets(
     return tuple(sorted({ds for ds, _ in pairs if ds and ds not in available}))
 
 
+def _finance_symbols(symbols: Sequence[str], registry: Mapping[str, Mapping[str, str]],
+                     store_path: Path) -> list[str]:
+    """Filers the newest stored official list of their venue marks as finance and insurance.
+
+    A company without a readable classification is not in the result, so it stays required.
+    """
+    from services.source_ingestion.market_data_storage import latest_stored_industry_codes
+    from services.source_ingestion.security_listing import bare_symbol
+
+    codes: dict[str, Mapping[str, str]] = {}
+    finance = []
+    for symbol in symbols:
+        code = bare_symbol(symbol)
+        venue = registry[code]["venue"]
+        if venue not in codes:
+            try:
+                codes[venue] = latest_stored_industry_codes(store_path, venue) or {}
+            except (OSError, ValueError) as exc:
+                _LOGGER.warning("Industry classification unavailable for %s (%s)", venue, type(exc).__name__)
+                codes[venue] = {}
+        if codes[venue].get(code) == _FINANCE_INDUSTRY_CODE:
+            finance.append(symbol)
+    return finance
+
+
 def _fundamental_universe(symbols: Collection[str], store_path: Path) -> dict[str, Any]:
     """Project the source owner's listing once, before reading any filings.
 
-    The listing is a sibling of market_data_store. Only boundary names and
+    The listing is a sibling of market_data_store; it carries no industry, so the
+    stored official classification is read for the filers. Only boundary names and
     the successful listing day survive this call, never the exchange tables.
     """
     from services.source_ingestion.security_listing import (
@@ -490,7 +518,7 @@ def _fundamental_universe(symbols: Collection[str], store_path: Path) -> dict[st
         _LOGGER.warning("Security listing unavailable for card fundamentals (%s)", type(exc).__name__)
         fresh = False
     if not fresh:
-        return {"listing_date": None, "filers": [], "non_filers": [], "unknown_symbols": ordered}
+        return {"listing_date": None, "filers": [], "non_filers": [], "unknown_symbols": ordered, "finance": []}
 
     filers, non_filers, unknown = [], [], []
     for symbol in ordered:
@@ -502,7 +530,8 @@ def _fundamental_universe(symbols: Collection[str], store_path: Path) -> dict[st
         else:
             unknown.append(symbol)
     return {"listing_date": state.last_success_date, "filers": filers,
-            "non_filers": non_filers, "unknown_symbols": unknown}
+            "non_filers": non_filers, "unknown_symbols": unknown,
+            "finance": _finance_symbols(filers, state.ordinary_share_registry, store_path)}
 
 
 def _attach_market_fundamentals(
@@ -510,9 +539,10 @@ def _attach_market_fundamentals(
     ordered_sessions: list[str],
     store_path: Path,
     filers: Collection[str],
+    finance: Collection[str] = (),
 ) -> tuple[dict[str, Any], list[str]]:
     """Attach stored point-in-time monthly revenue & quarterly statements via the shared feed reader."""
-    from services.registry.candidate_pool import _cutoff
+    from services.registry.candidate_pool import FINANCE_NOT_APPLICABLE_FIELDS, _cutoff
     from services.registry.factor_rule import (
         FactorRuleValidationError,
         _parse_timestamp_utc,
@@ -614,7 +644,9 @@ def _attach_market_fundamentals(
             stored_covered: list[str] = []
             in_sample_covered: set[str] = set()
             field_first_avail: tuple[datetime, str] | None = None
-            for symbol in sorted(sym_entries):
+            not_applicable = (eligible.intersection(finance)
+                              if (dataset, field) in FINANCE_NOT_APPLICABLE_FIELDS else set())
+            for symbol in sorted(sym_entries.keys() - not_applicable):
                 items = sym_entries[symbol]
                 # Deduplicate identical (event_dt, avail_dt) alias copies while keeping
                 # distinct available_time restatements so later revisions never overwrite earlier PIT releases.
@@ -636,13 +668,15 @@ def _attach_market_fundamentals(
                     if avail_dt <= in_sample_cutoff and event_dt + cat_lag_delta <= in_sample_cutoff:
                         in_sample_covered.add(symbol)
                         ds_in_sample_covered.add(symbol)
-            uncovered = [s for s in boundary_symbols if s not in in_sample_covered]
+            field_boundary = [s for s in boundary_symbols if s not in not_applicable]
+            uncovered = [s for s in field_boundary if s not in in_sample_covered]
             fields_meta[field] = {
                 "stored_covered_symbols": len(stored_covered),
                 "covered_symbols": len(in_sample_covered),
-                "boundary_symbols": boundary_count,
-                "coverage": f"{len(in_sample_covered)}/{boundary_count}",
+                "boundary_symbols": len(field_boundary),
+                "coverage": f"{len(in_sample_covered)}/{len(field_boundary)}",
                 "uncovered_symbols": uncovered,
+                "not_applicable_symbols": sorted(not_applicable),
                 "first_available_time": field_first_avail[1] if field_first_avail else None,
             }
 
@@ -835,7 +869,7 @@ def gate_market_fundamental_coverage_gaps(
     before_mixed_read: Callable[[], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Check filings on filers and mixed daily inputs on the full PIT history boundary."""
-    from services.registry.candidate_pool import _cutoff
+    from services.registry.candidate_pool import FINANCE_NOT_APPLICABLE_FIELDS, _cutoff
 
     mixed = _mixed_inputs(_input_fields(inputs))
     requested_lags: dict[tuple[str, str], tuple[str, int | None]] = {}
@@ -886,6 +920,7 @@ def gate_market_fundamental_coverage_gaps(
 
     full_boundary = sorted(record_symbols | set(market_by_sym))
     boundary = full_boundary
+    finance: set[str] = set()
     if boundary:
         universe = market.get("fundamental_universe") if isinstance(market, Mapping) else None
         if not isinstance(universe, Mapping) or not universe.get("listing_date"):
@@ -900,16 +935,26 @@ def gate_market_fundamental_coverage_gaps(
             return [{"dataset": "instrument_type", "reason": f"needs_data:instrument_type:{symbol}"}
                     for symbol in unknown]
         boundary = [symbol for symbol in boundary if symbol in filers]
+        finance = set(universe.get("finance") or ()).intersection(boundary)
     records_ok = (not has_records) or (bool(record_symbols) and record_first_day is not None)
     market_ok = bool(market_by_sym) and (market_first_day is not None)
     fund_meta = market.get("fundamentals") if isinstance(market, Mapping) else None
 
+    def required_for(key: tuple[str, str]) -> tuple[list[str], dict[str, list[str]]]:
+        # The non-filer and not-applicable exemptions belong only to disclosures, never to daily inputs.
+        if key in mixed:
+            return full_boundary, {}
+        if key in FINANCE_NOT_APPLICABLE_FIELDS and finance:
+            return [s for s in boundary if s not in finance], {"not_applicable": sorted(finance)}
+        return boundary, {}
+
     if not boundary or not records_ok or not market_ok:
         fail_gaps: list[dict[str, Any]] = []
         for (ds, fld), _ in requested:
-            required = full_boundary if (ds, fld) in mixed else boundary
+            required, exempt = required_for((ds, fld))
             boundary_count = len(required)
             gap_entry: dict[str, Any] = {
+                **exempt,
                 "dataset": ds,
                 "field": fld,
                 "covered": 0,
@@ -931,9 +976,8 @@ def gate_market_fundamental_coverage_gaps(
         is_mixed = (ds, fld) in mixed
         if is_mixed and any(gap["dataset"] in GATE_MARKET_FUNDAMENTAL_DATASETS for gap in gaps):
             break
-        # Match vectorbt._measure_pit_history. The non-filer exemption
-        # belongs only to disclosures, never to daily inputs.
-        required = full_boundary if is_mixed else boundary
+        # Match vectorbt._measure_pit_history.
+        required, exempt = required_for((ds, fld))
         boundary_count = len(required)
         read_error = None
         if is_mixed:
@@ -967,8 +1011,10 @@ def gate_market_fundamental_coverage_gaps(
                 covered += 1
             else:
                 uncovered.append(sym)
-        if covered < boundary_count:
+        # A boundary emptied by the exemption has nothing to evaluate, so it stays held.
+        if covered < boundary_count or not required:
             gap_entry = {
+                **exempt,
                 "dataset": ds,
                 "field": fld,
                 "covered": covered,
@@ -997,6 +1043,8 @@ def format_fundamental_coverage_reason(gaps: Sequence[Mapping[str, Any]]) -> str
             parts.append(f"{base}:uncovered={','.join(str(s) for s in uncovered)}")
         else:
             parts.append(base)
+        if gap.get("not_applicable"):
+            parts[-1] += f":not_applicable={','.join(str(s) for s in gap['not_applicable'])}"
     return "; ".join(parts)
 
 
@@ -1068,7 +1116,8 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
         symbols=sorted(symbols) if project_non_traded else None)
     universe = _fundamental_universe(symbols.keys() | skipped_symbols, store_path) if classify_filers else None
     fundamentals_meta, extra_source_refs = _attach_market_fundamentals(
-        symbols, ordered, store_path, universe["filers"] if universe is not None else symbols)
+        symbols, ordered, store_path, universe["filers"] if universe is not None else symbols,
+        universe["finance"] if universe is not None else ())
     source_refs = list(dataset["source_dataset_refs"])
     for ref in extra_source_refs:
         if ref not in source_refs:

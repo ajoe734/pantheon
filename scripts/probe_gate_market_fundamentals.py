@@ -313,8 +313,11 @@ def run_probe(
 
         has_genuine_coverage_gap = bool(gaps) and all(
             isinstance(g, Mapping)
-            and int(g.get("boundary") or 0) > 0
-            and int(g.get("covered") or 0) < int(g.get("boundary") or 0)
+            and (
+                int(g.get("covered") or 0) < int(g.get("boundary") or 0)
+                # Every filer in the boundary is exempt for this field: a real hold, not a read fault.
+                or (int(g.get("boundary") or 0) == 0 and bool(g.get("not_applicable")))
+            )
             for g in gaps
         )
         if verdict == "served" and not gaps and not other_unserved and len(symbols) > 0:
