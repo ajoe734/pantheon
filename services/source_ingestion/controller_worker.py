@@ -1076,9 +1076,15 @@ def _validate_expected_frontier_queue_head(
         if scope and cid not in scope:
             continue
         status = str(item.get("status") or "").strip()
+        jp = item.get("job_parameters") if isinstance(item.get("job_parameters"), Mapping) else {}
+        # The scheduler's own job carries no run_date. Unless it was selected, the tick may finish or fail it
+        # and leave the dated job queued; only a live running one keeps its exclusion (checked below).
+        undated = not str(jp.get("run_date") or "").strip() and str(item.get("frontier_id") or "").strip() not in exp_fids
         if status == "running":
             updated = parse_utc(str(item.get("updated_at") or ""))
             if updated is not None and (now_dt - updated).total_seconds() >= stale_after:
+                if undated:
+                    continue
                 attempts_left = int(item.get("attempts") or 0) < int(item.get("max_attempts") or 0)
                 # An exhausted item reaches the tick only when it is the prepared one, so the tick can fail it.
                 if attempts_left or str(item.get("frontier_id") or "").strip() in exp_fids:
@@ -1087,7 +1093,7 @@ def _validate_expected_frontier_queue_head(
             err = _matches(item)
             if err:
                 raise ControllerTickError("pre_schedule_frontier", f"running {err}")
-        elif status in {"queued", "retry"}:
+        elif status in {"queued", "retry"} and not undated:
             av_raw = str(item.get("available_at") or "").strip()
             if av_raw:
                 av_dt = parse_utc(av_raw)
