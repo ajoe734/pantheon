@@ -183,6 +183,17 @@ _LEASE_REASON_TO_BLOCKER_KIND: dict[str, str] = {
 }
 _LEASE_BUSY_RE = re.compile(r"dev environment is leased by\s+(\S+)\s+\(([^)]+)\)\s+until\s+(\S+)")
 _LEASE_CAS_OWNER_RE = re.compile(r"dev environment lease CAS remained contended(?:;\s*last owner=(\S+))?")
+LEASE_CLI_RATE_LIMIT_EXIT_CODE = 79
+_LEASE_ACQUIRE_RATE_LIMIT_RE = re.compile(
+    r"^environment lease rate_limited_rollback_pending:\s+"
+    r"rate_limited_rollback_pending:\s+"
+    r"GitHub API rate limit reset \((?P<reset_desc>[^,()]+),\s*wait (?P<wait_seconds>\d+(?:\.\d+)?)s\)\s+"
+    r"exceeds remaining lease budget \((?P<remaining_budget>\d+(?:\.\d+)?)s\)\s+"
+    r"during acquire for (?P<owner>\S+):\s+"
+    r"GitHub API (?P<http_status>403|429):(?:\s|$)"
+)
+_RATE_LIMIT_DURATION_RE = re.compile(r"^(?P<seconds>\d+(?:\.\d+)?)s$")
+_RATE_LIMIT_RESET_UTC_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _SAFE_RUN_ID_RE = re.compile(r"^[1-9]\d{0,19}$")
 _SAFE_ATTEMPT_RE = re.compile(r"^[1-9]\d{0,5}$")
 _SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -578,11 +589,12 @@ def _sanitize_utc_iso(raw: str) -> str | None:
         return None
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
+        if parsed.tzinfo is None:
+            return None
+        parsed_utc = parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return parsed_utc.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def _sanitize_run_url(
@@ -681,6 +693,99 @@ def _parse_lease_busy_holder(
             return holder
         return {"kind": "lease_holder", "cas_contended": True, "holder_verified": False}
     return {"kind": "lease_holder", "holder_verified": False}
+
+
+def _lease_state_file_is_absent(path: str | Path | None) -> bool:
+    """Return True only when ``path`` is confirmed absent (ENOENT) via ``os.lstat``."""
+    if path is None:
+        return False
+    try:
+        raw = os.fspath(path)
+    except TypeError:
+        return False
+    if isinstance(raw, bytes):
+        if not raw.strip():
+            return False
+    elif not str(raw).strip():
+        return False
+    try:
+        os.lstat(raw)
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _parse_pinned_acquire_rate_limit(
+    stderr_text: str,
+    *,
+    expected_owner: str,
+    now_utc: datetime,
+) -> dict[str, Any] | None:
+    """Strictly parse pinned zero-wait ``dev_environment_lease.py acquire`` exit-79 rate-limit stderr.
+
+    Returns closed-schema wait metadata only when the output is a single unambiguous diagnostic line
+    identifying a recoverable HTTP 403/429 rate limit during ``acquire`` for ``expected_owner`` with
+    a ``0.0s`` inner budget. Never echoes or scans untrusted trailing text.
+    """
+    owner_expected = str(expected_owner or "").strip()
+    if not owner_expected:
+        return None
+    lines = [line.strip() for line in str(stderr_text or "").splitlines() if line.strip()]
+    if len(lines) != 1:
+        return None
+    match = _LEASE_ACQUIRE_RATE_LIMIT_RE.match(lines[0])
+    if not match:
+        return None
+    if match.group("owner").strip() != owner_expected:
+        return None
+    try:
+        remaining_budget = float(match.group("remaining_budget"))
+        reported_wait = float(match.group("wait_seconds"))
+        http_status = int(match.group("http_status"))
+    except ValueError:
+        return None
+    if not math.isfinite(remaining_budget) or remaining_budget != 0.0:
+        return None
+    if not math.isfinite(reported_wait) or reported_wait < 0.0:
+        return None
+    try:
+        now_utc_aware = (
+            now_utc.replace(tzinfo=timezone.utc)
+            if now_utc.tzinfo is None
+            else now_utc.astimezone(timezone.utc)
+        )
+    except (ValueError, OverflowError):
+        return None
+    reset_desc = match.group("reset_desc").strip()
+    reset_at: datetime | None = None
+    if _RATE_LIMIT_RESET_UTC_ISO_RE.fullmatch(reset_desc):
+        try:
+            reset_at = datetime.fromisoformat(f"{reset_desc[:-1]}+00:00")
+            reset_delta = (reset_at - now_utc_aware).total_seconds()
+        except (ValueError, OverflowError):
+            return None
+        if not math.isfinite(reset_delta) or reset_delta < -300.0 or (reset_delta - reported_wait) > 300.0:
+            return None
+        required_wait = max(reported_wait, max(0.0, reset_delta))
+    else:
+        dur_match = _RATE_LIMIT_DURATION_RE.fullmatch(reset_desc)
+        if not dur_match:
+            return None
+        try:
+            desc_seconds = float(dur_match.group("seconds"))
+        except ValueError:
+            return None
+        if not math.isfinite(desc_seconds) or abs(desc_seconds - reported_wait) > 0.11:
+            return None
+        required_wait = max(reported_wait, desc_seconds)
+    return {
+        "http_status": http_status,
+        "reported_wait_seconds": reported_wait,
+        "required_wait_seconds": required_wait,
+        "reset_at": reset_at,
+    }
 
 
 def _build_active_deploy_blocker(
@@ -1454,9 +1559,25 @@ def acquire_refresh_lease(
     last_deploy_blocker: dict[str, Any] | None = None
     last_holder_blocker: dict[str, Any] | None = None
     wait_budget_exceeded = False
+    pending_rate_limit_retry = False
     log_prefix = "Broker lease waiting" if dedicated else "Taiwan refresh lease waiting"
 
+    def _finalize_lease_cli_error(exit_code: int) -> tuple[int, str]:
+        code = int(exit_code)
+        print(f"{log_prefix}: lease CLI failed (exit {code})", file=sys.stderr)
+        return _finalize_non_acquisition(
+            status="failed",
+            reason="lease_cli_error",
+            exit_code=code,
+            wait_seconds_budget=wait_seconds,
+            eff_poll_seconds=effective_poll,
+            blocker={"kind": "lease_cli_error", "cli_exit_code": code},
+        )
+
     while True:
+        next_sleep_seconds = float(effective_poll)
+        if pending_rate_limit_retry and not _lease_state_file_is_absent(lease_state_file):
+            return _finalize_lease_cli_error(LEASE_CLI_RATE_LIMIT_EXIT_CODE)
         if dedicated and not _broker_collection_window_open(get_now(), DEDICATED_BROKER_LEASE_BUDGET_SECONDS):
             break
         if wait_seconds > 0 and float(get_mono()) > deadline_mono:
@@ -1502,6 +1623,8 @@ def acquire_refresh_lease(
                 file=sys.stderr,
             )
         else:
+            if pending_rate_limit_retry and not _lease_state_file_is_absent(lease_state_file):
+                return _finalize_lease_cli_error(LEASE_CLI_RATE_LIMIT_EXIT_CODE)
             if dedicated and not _broker_collection_window_open(get_now(), DEDICATED_BROKER_LEASE_BUDGET_SECONDS):
                 break
             if wait_seconds > 0 and float(get_mono()) > deadline_mono:
@@ -1511,51 +1634,69 @@ def acquire_refresh_lease(
             rc, stderr_text = run_acquire(cli_cmd)
             if rc == 0:
                 return 0, ""
-            if rc != 75:
-                cli_blocker: dict[str, Any] = {"kind": "lease_cli_error", "cli_exit_code": int(rc)}
-                print(f"{log_prefix}: lease CLI failed (exit {int(rc)})", file=sys.stderr)
-                return _finalize_non_acquisition(
-                    status="failed",
-                    reason="lease_cli_error",
-                    exit_code=rc,
-                    wait_seconds_budget=wait_seconds,
-                    eff_poll_seconds=effective_poll,
-                    blocker=cli_blocker,
-                )
-            last_blocker_kind = "lease_busy"
-            last_holder_blocker = _parse_lease_busy_holder(
-                stderr_text,
-                allowed_repositories=allowed_repos,
-            )
-            elapsed = max(0, int(float(get_mono()) - start_mono))
-            if last_holder_blocker.get("holder_verified"):
-                holder_desc = str(last_holder_blocker["holder_owner"])
-                if last_holder_blocker.get("cas_contended"):
-                    holder_desc = f"{holder_desc} (cas_contended)"
+            if rc == LEASE_CLI_RATE_LIMIT_EXIT_CODE:
+                if not _lease_state_file_is_absent(lease_state_file):
+                    rate_limit_info = None
                 else:
-                    holder_desc = (
-                        f"{holder_desc} ({last_holder_blocker['holder_mode']}) "
-                        f"until {last_holder_blocker['holder_expires_at']}"
+                    rate_limit_info = _parse_pinned_acquire_rate_limit(
+                        stderr_text,
+                        expected_owner=lease_owner,
+                        now_utc=get_now(),
                     )
-            elif last_holder_blocker.get("cas_contended"):
-                holder_desc = "holder unverified (cas_contended)"
+                if rate_limit_info is None:
+                    return _finalize_lease_cli_error(rc)
+                pending_rate_limit_retry = True
+                next_sleep_seconds = max(float(effective_poll), float(rate_limit_info["required_wait_seconds"]))
+                last_blocker_kind = "lease_cli_rate_limit"
+                elapsed = max(0, int(float(get_mono()) - start_mono))
+                print(
+                    f"{log_prefix}: lease CLI rate-limited (HTTP {rate_limit_info['http_status']}, "
+                    f"reset wait {rate_limit_info['required_wait_seconds']:.1f}s, "
+                    f"next poll {next_sleep_seconds:.1f}s; elapsed {elapsed}s/{wait_seconds}s)",
+                    file=sys.stderr,
+                )
+            elif rc != 75:
+                return _finalize_lease_cli_error(rc)
             else:
-                holder_desc = "holder unverified"
-            print(
-                f"{log_prefix}: environment lease busy ({holder_desc}) (elapsed {elapsed}s/{wait_seconds}s)",
-                file=sys.stderr,
-            )
+                pending_rate_limit_retry = False
+                last_blocker_kind = "lease_busy"
+                last_holder_blocker = _parse_lease_busy_holder(
+                    stderr_text,
+                    allowed_repositories=allowed_repos,
+                )
+                elapsed = max(0, int(float(get_mono()) - start_mono))
+                if last_holder_blocker.get("holder_verified"):
+                    holder_desc = str(last_holder_blocker["holder_owner"])
+                    if last_holder_blocker.get("cas_contended"):
+                        holder_desc = f"{holder_desc} (cas_contended)"
+                    else:
+                        holder_desc = (
+                            f"{holder_desc} ({last_holder_blocker['holder_mode']}) "
+                            f"until {last_holder_blocker['holder_expires_at']}"
+                        )
+                elif last_holder_blocker.get("cas_contended"):
+                    holder_desc = "holder unverified (cas_contended)"
+                else:
+                    holder_desc = "holder unverified"
+                print(
+                    f"{log_prefix}: environment lease busy ({holder_desc}) (elapsed {elapsed}s/{wait_seconds}s)",
+                    file=sys.stderr,
+                )
         now_mono = float(get_mono())
-        if wait_seconds <= 0 or (now_mono + float(effective_poll)) > deadline_mono:
+        if wait_seconds <= 0 or (now_mono + next_sleep_seconds) > deadline_mono:
             break
         if dedicated and not _broker_collection_window_open(
-            get_now() + timedelta(seconds=effective_poll),
+            get_now() + timedelta(seconds=next_sleep_seconds),
             DEDICATED_BROKER_LEASE_BUDGET_SECONDS,
         ):
             break
         sleep_count += 1
-        do_sleep(float(effective_poll))
+        do_sleep(next_sleep_seconds)
 
+    if pending_rate_limit_retry and not _lease_state_file_is_absent(lease_state_file):
+        return _finalize_lease_cli_error(LEASE_CLI_RATE_LIMIT_EXIT_CODE)
+    if last_blocker_kind == "lease_cli_rate_limit":
+        return _finalize_lease_cli_error(LEASE_CLI_RATE_LIMIT_EXIT_CODE)
     if last_blocker_kind == "deploy_run" and last_deploy_blocker is not None:
         return _finalize_non_acquisition(
             status="not_run",
