@@ -1223,6 +1223,10 @@ def _extract_cmdline_path_candidates(
     return candidates, effective_base
 
 
+_SCAN_PROCESS_USERS_MAX_PASSES = 8
+_SCAN_PROC_EXITING = object()
+
+
 def _scan_process_users(
     roots: tuple[str, ...], *, prefix: str, lock_stat: os.stat_result | None = None,
 ) -> bool:
@@ -1232,6 +1236,8 @@ def _scan_process_users(
     is returned as hidden only when it is a bystander candidate that is
     non-dumpable or holds capabilities we lack,
     and the caller must then exclude its open files with kernel leases.
+    Re-scans boundedly until no new or cmdline-changed same-UID process appears
+    between enumeration and inspection.
     """
     resolved_roots = tuple(
         dict.fromkeys(
@@ -1240,8 +1246,16 @@ def _scan_process_users(
             for path in (os.path.normpath(root), os.path.realpath(root))
         )
     )
+    euid = os.geteuid()
+    own_pid = str(os.getpid())
 
-    def refers(value: str, *, resolve_symlinks: bool = False) -> bool:
+    def refers(
+        value: str,
+        *,
+        resolve_symlinks: bool = False,
+        real_bases: dict[str, str] | None = None,
+        known_bases: tuple[str, ...] = (),
+    ) -> bool:
         value = value.removesuffix(" (deleted)")
         if not value:
             return False
@@ -1257,7 +1271,31 @@ def _scan_process_users(
                 and len(value) <= 4096
             ):
                 with suppress(OSError):
-                    real = os.path.realpath(value)
+                    real: str | None = None
+                    if real_bases is not None and known_bases:
+                        for base in known_bases:
+                            prefix_slash = base if base.endswith("/") else base + "/"
+                            if value.startswith(prefix_slash):
+                                tail = value[len(prefix_slash):]
+                                if tail and "/" not in tail and tail not in (".", ".."):
+                                    real_base = real_bases.get(base)
+                                    if real_base is None:
+                                        real_base = os.path.realpath(base)
+                                        real_bases[base] = real_base
+                                    real_cand = os.path.join(real_base, tail)
+                                    try:
+                                        st = os.lstat(real_cand)
+                                    except FileNotFoundError:
+                                        real = real_cand
+                                    else:
+                                        real = (
+                                            os.path.realpath(real_cand)
+                                            if stat.S_ISLNK(st.st_mode)
+                                            else real_cand
+                                        )
+                                    break
+                    if real is None:
+                        real = os.path.realpath(value)
                     if real not in candidates:
                         candidates.append(real)
         return any(
@@ -1266,29 +1304,84 @@ def _scan_process_users(
             for root in resolved_roots
         )
 
+    def inspect_fds(process: Path) -> None:
+        fd_dir = os.path.join(str(process), "fd")
+        for name in os.listdir(fd_dir):
+            fd_path = os.path.join(fd_dir, name)
+            try:
+                if refers(os.readlink(fd_path)) or (
+                    lock_stat is not None and os.path.samestat(os.stat(fd_path), lock_stat)
+                ):
+                    raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
+            except FileNotFoundError:
+                continue  # descriptor closed
+
     proc = Path("/proc")
     hidden = False
+    scanned: dict[str, tuple[int, int, int, Any]] = {}
     try:
-        if (proc / "self").resolve(strict=True).name != str(os.getpid()):
+        if (proc / "self").resolve(strict=True).name != own_pid:
             raise RuntimeError(f"{prefix}_process_view_unknown")
-        for process in proc.iterdir():
-            if not process.name.isdigit():
-                continue
-            own = process.name == str(os.getpid())
-            if own and lock_stat is None:
-                continue
-            try:
-                if process.stat().st_uid != os.geteuid():
+        for pass_idx in range(_SCAN_PROCESS_USERS_MAX_PASSES):
+            current_entries = [
+                process for process in proc.iterdir() if process.name.isdigit()
+            ]
+            live_pids = {process.name for process in current_entries}
+            for gone in list(scanned):
+                if gone not in live_pids:
+                    del scanned[gone]
+
+            pending: list[tuple[Path, tuple[int, int, int, bytes], bytes]] = []
+            for process in current_entries:
+                pid_name = process.name
+                if pid_name == own_pid:
                     continue
-                if not own:
-                    args = (process / "cmdline").read_bytes().split(b"\0")
+                pstat = None
+                try:
+                    pstat = process.stat()
+                    if pstat.st_uid != euid:
+                        scanned[pid_name] = (pstat.st_uid, pstat.st_ino, pstat.st_ctime_ns, None)
+                        continue
+                    exiting_id = (pstat.st_uid, pstat.st_ino, pstat.st_ctime_ns, _SCAN_PROC_EXITING)
+                    if scanned.get(pid_name) == exiting_id:
+                        continue
+                    raw_cmdline = (process / "cmdline").read_bytes()
+                    identity = (pstat.st_uid, pstat.st_ino, pstat.st_ctime_ns, raw_cmdline)
+                    if scanned.get(pid_name) == identity:
+                        continue
+                    pending.append((process, identity, raw_cmdline))
+                except (ProcessLookupError, FileNotFoundError):
+                    if pstat is not None and _process_is_exiting(process):
+                        scanned[pid_name] = (pstat.st_uid, pstat.st_ino, pstat.st_ctime_ns, _SCAN_PROC_EXITING)
+                    else:
+                        scanned.pop(pid_name, None)
+                    continue
+                except PermissionError:
+                    if not _process_is_exiting(process):
+                        raise
+                    if pstat is not None:
+                        scanned[pid_name] = (pstat.st_uid, pstat.st_ino, pstat.st_ctime_ns, _SCAN_PROC_EXITING)
+
+            if pass_idx > 0 and not pending:
+                if lock_stat is not None:
+                    inspect_fds(proc / own_pid)
+                break
+
+            if lock_stat is not None:
+                inspect_fds(proc / own_pid)
+
+            for process, identity, raw_cmdline in pending:
+                pid_name = process.name
+                try:
+                    args = raw_cmdline.split(b"\0")
                     decoded_args = [os.fsdecode(arg) for arg in args if arg]
                     abs_candidates, _ = _extract_cmdline_path_candidates(decoded_args)
-                    if any(
-                        refers(cand, resolve_symlinks=explicit or "/" in cand)
-                        for cand, explicit in abs_candidates
-                    ):
-                        raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
+                    checked_abs: dict[str, bool] = {}
+                    for cand, explicit in abs_candidates:
+                        resolve_symlinks = explicit or "/" in cand
+                        if refers(cand, resolve_symlinks=resolve_symlinks):
+                            raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                        checked_abs[cand] = checked_abs.get(cand, False) or resolve_symlinks
                     try:
                         cwd = os.readlink(process / "cwd")
                     except PermissionError as denied:
@@ -1304,7 +1397,7 @@ def _scan_process_users(
                         # CAP_SYS_PTRACE (bit 19) would override the subset rule.
                         lacks = bool(permitted & ~held) and not held & (1 << 19)
                         if (
-                            (link_uid == os.geteuid() and not lacks)
+                            (link_uid == euid and not lacks)
                             or any(not name or name == b"git" or name.startswith(b"git-") for name in names)
                             or any(os.fsencode(root) in arg for root in roots for arg in args)
                         ):
@@ -1315,18 +1408,14 @@ def _scan_process_users(
                                 denied.filename,
                             ) from denied
                         hidden = True
+                        scanned[pid_name] = identity
                         continue
                     if refers(cwd, resolve_symlinks=True):
-                        raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
+                        raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
                     clean_cwd = cwd.removesuffix(" (deleted)")
                     cmd_candidates, effective_base = _extract_cmdline_path_candidates(
                         decoded_args, cwd=clean_cwd,
                     )
-                    if any(
-                        refers(cand, resolve_symlinks=explicit or "/" in cand)
-                        for cand, explicit in cmd_candidates
-                    ):
-                        raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
                     env_bases = tuple(
                         dict.fromkeys(
                             base
@@ -1334,6 +1423,19 @@ def _scan_process_users(
                             if base and os.path.isabs(base)
                         )
                     )
+                    real_bases: dict[str, str] = {}
+                    for cand, explicit in cmd_candidates:
+                        resolve_symlinks = explicit or "/" in cand
+                        prev = checked_abs.get(cand)
+                        if prev is not None and (prev or not resolve_symlinks):
+                            continue
+                        if refers(
+                            cand,
+                            resolve_symlinks=resolve_symlinks,
+                            real_bases=real_bases,
+                            known_bases=env_bases,
+                        ):
+                            raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
                     for entry in (process / "environ").read_bytes().split(b"\0"):
                         key, sep, value = entry.partition(b"=")
                         if sep and key in (b"GIT_DIR", b"GIT_WORK_TREE", b"GIT_INDEX_FILE") and value:
@@ -1342,24 +1444,30 @@ def _scan_process_users(
                                 matched = refers(env_path, resolve_symlinks=True)
                             else:
                                 matched = any(
-                                    refers(os.path.join(base, env_path), resolve_symlinks=True)
+                                    refers(
+                                        os.path.join(base, env_path),
+                                        resolve_symlinks=True,
+                                        real_bases=real_bases,
+                                        known_bases=env_bases,
+                                    )
                                     for base in env_bases
                                 )
                             if matched:
-                                raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
-                for fd in (process / "fd").iterdir():
-                    try:
-                        if refers(os.readlink(fd)) or (
-                            lock_stat is not None and os.path.samestat(fd.stat(), lock_stat)
-                        ):
-                            raise RuntimeError(f"{prefix}_in_use: pid {process.name}")
-                    except FileNotFoundError:
-                        continue  # descriptor closed
-            except (ProcessLookupError, FileNotFoundError):
-                continue  # exited
-            except PermissionError:
-                if not _process_is_exiting(process):
-                    raise
+                                raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                    inspect_fds(process)
+                    scanned[pid_name] = identity
+                except (ProcessLookupError, FileNotFoundError):
+                    if _process_is_exiting(process):
+                        scanned[pid_name] = (identity[0], identity[1], identity[2], _SCAN_PROC_EXITING)
+                    else:
+                        scanned.pop(pid_name, None)
+                    continue
+                except PermissionError:
+                    if not _process_is_exiting(process):
+                        raise
+                    scanned[pid_name] = (identity[0], identity[1], identity[2], _SCAN_PROC_EXITING)
+        else:
+            raise RuntimeError(f"{prefix}_process_view_unknown: process churn during scan")
     except OSError as exc:
         raise RuntimeError(f"{prefix}_process_view_unknown: {exc}") from exc
     return hidden
@@ -1447,6 +1555,7 @@ class _ScopedTreeWatch:
         self._worktree_wds: set[int] = set()
         self._gitdir_wds: set[int] = set()
         self._ref_parent_wds: dict[int, set[bytes]] = {}
+        self._all_wds: set[int] = set()
         self._gitdir_root_wd: int | None = None
         self._roots: dict[str, tuple[Path, os.stat_result]] = {}
         self._file_stamps: dict[str, dict[str, tuple[int, ...]]] = {
@@ -1459,7 +1568,7 @@ class _ScopedTreeWatch:
     def _changed_error(self, bucket: str) -> str:
         return "index_lock_worktree_changed" if bucket == "worktree" else "index_lock_candidate_changed"
 
-    def _add_watch(self, path: Path, *, mask: int, bucket: str) -> int:
+    def _add_watch(self, path: Path | str, *, mask: int, bucket: str) -> int:
         if self._fd < 0:
             raise RuntimeError("index_lock_watch_unavailable: closed")
         wd = self._libc.inotify_add_watch(self._fd, os.fsencode(path), mask)
@@ -1472,7 +1581,8 @@ class _ScopedTreeWatch:
             self._worktree_wds.add(wd)
         else:
             self._gitdir_wds.add(wd)
-        self.watch_count = len(self._worktree_wds | self._gitdir_wds | self._ref_parent_wds.keys())
+        self._all_wds.add(wd)
+        self.watch_count = len(self._all_wds)
         return wd
 
     def watch_root(self, path: Path, *, bucket: str, root_stat: os.stat_result) -> int:
@@ -1518,7 +1628,8 @@ class _ScopedTreeWatch:
             names = self._ref_parent_wds.setdefault(wd, set())
             names.add(os.fsencode(ref_path.name))
             names.add(os.fsencode(ref_path.name + ".lock"))
-        self.watch_count = len(self._worktree_wds | self._gitdir_wds | self._ref_parent_wds.keys())
+        self._all_wds.add(wd)
+        self.watch_count = len(self._all_wds)
 
     def record_file_stamp(self, path: Path, info: os.stat_result, *, bucket: str) -> None:
         self._file_stamps[bucket][str(path)] = (
@@ -1570,6 +1681,7 @@ class _ScopedTreeWatch:
         if self._fd < 0 or "worktree" not in self._roots or "gitdir" not in self._roots:
             raise RuntimeError("index_lock_watch_unavailable: watcher incomplete")
         for path_str, expected in self._tracked_stamps:
+            self._add_watch(path_str, mask=_IN_WATCH_MUTATIONS, bucket="worktree")
             try:
                 info = os.lstat(path_str)
             except OSError as exc:
@@ -1580,6 +1692,7 @@ class _ScopedTreeWatch:
             ) != expected:
                 raise RuntimeError("index_lock_worktree_changed")
         for path_str, expected in self._gitdir_file_stamps:
+            self._add_watch(path_str, mask=_IN_WATCH_MUTATIONS, bucket="gitdir")
             try:
                 info = os.lstat(path_str)
             except OSError as exc:

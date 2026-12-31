@@ -41,7 +41,8 @@
     "Unexpired 0-byte locks fail closed with 'index_lock_no_parent_split: lock_not_stale' (preserving the existing index_lock_no_parent_split prefix).",
     "Before unlinking, _recover_stale_zero_index_lock enforces existing _review_index_authority (canonical review state, delivery binding, lease match / failed identical reviewer retry, and _review_competing_writer_refusal), _check_index_users (process scan plus persistent F_WRLCK kernel leases on worktree/gitdir/lock/index), _check_visible_index (env overrides, hidden flags, submodules), no unmerged entries, _index_matches_parent(HEAD), core.filemode=true clean porcelain status, and _check_index_operation.",
     "Inside the final ExitStack, _ScopedTreeWatch installs an ExitStack-scoped Linux inotify watcher (IN_NONBLOCK | IN_CLOEXEC, IN_ONLYDIR | IN_DONT_FOLLOW mutation mask excluding IN_OPEN/IN_ACCESS/IN_CLOSE_NOWRITE, plus file watches on st_nlink > 1 regular files) inside _check_index_users (Walk #2) strictly before os.scandir reads each directory, while taking persistent F_WRLCK leases on lock/index, followed by _gitdir_ref_stamp, the 4th authorize(head), strict _check_stale_lock_clean_state(worktree_path, index=index, head=head, index_copy=private_index), pin_tracked_files, private_index identity, and tree_watch.assert_pinned_files_unchanged() (the single O(N_tracked + N_gitdir_reg) per-file os.lstat pass, run strictly BEFORE the bounded pre-rename checks and os.rename(lock, moved) with inotify events left undrained). Walk #3 is eliminated completely (3 -> 2 full-tree walks inside _recover_stale_zero_index_lock; 0 full-tree walks after the final _scan_process_users when hidden=False). If hidden=True (non-dumpable/extra-cap bystander), _recover_stale_zero_index_lock re-leases and immediately re-runs _scan_process_users before the zero-walk checks.",
-    "P1 fix (per-file lstat moved pre-rename; bounded, zero-walk, zero-subprocess authority and event-watch barrier through release): _review_index_authority and authorize_index_lock accept verify_git: bool = True (called via _authorize_state_only with verify_git=False after assert_pinned_files_unchanged(), skipping only git subprocesses while keeping all canonical task/binding/lease/event/worker/_review_competing_writer_refusal checks). After the O(N_tracked + N_gitdir_reg) assert_pinned_files_unchanged() pass completes while index.lock is still in place, the pre-rename barrier performs zero full-tree walks, zero tracked-file os.lstat loops, and zero Git subprocesses (O(1) in repository tracked file count): _authorize_state_only #1, _check_index_operation, _check_head_ref_lock, index/lock identity + samestat, staleness, F_GETLEASE break check, _authorize_state_only #2 + identity/samestat recheck, final _scan_process_users(prefix='index_lock') (with re-lease+rescan only if hidden=True), tree_watch.assert_events_unchanged() (draining all inotify events accumulated during assert_pinned_files_unchanged() and the pre-rename checks), _check_head_ref_lock, and _gitdir_ref_stamp. Inside _release_verified_stale_lock, verify_watch runs only tree_watch.assert_events_unchanged(allowed_release_events=(hold_dir_name, lock_name)) + _check_head_ref_lock + _gitdir_ref_stamp (O(1) in repository tracked file count; zero tracked-file os.lstat calls).",
+    "P1 fix (per-file lstat + transient inode watches moved pre-rename; bounded, zero-walk, zero-subprocess authority and event-watch barrier through release): _review_index_authority and authorize_index_lock accept verify_git: bool = True (called via _authorize_state_only with verify_git=False after assert_pinned_files_unchanged(), skipping only git subprocesses while keeping all canonical task/binding/lease/event/worker/_review_competing_writer_refusal checks). Inside assert_pinned_files_unchanged(), _ScopedTreeWatch arms a transient IN_WATCH_MUTATIONS inotify watch (O(1) watch_count tracking via _all_wds) on each tracked regular file (100644/100755) and each gitdir regular file (excluding lock/index) strictly BEFORE calling os.lstat on that path, so creating a new external hardlink (IN_ATTRIB) and writing through it (IN_MODIFY/IN_CLOSE_WRITE) even after that file was already statted or after os.rename(lock, moved) is caught by assert_events_unchanged() before unlink. Inotify events remain undrained across assert_pinned_files_unchanged() and the bounded pre-rename checks (zero full-tree walks, zero tracked-file os.lstat/inotify_add_watch calls, zero Git subprocesses; O(1) in repo tracked file count): _authorize_state_only #1, _check_index_operation, _check_head_ref_lock, index/lock identity + samestat, staleness, F_GETLEASE break check, _authorize_state_only #2 + identity/samestat recheck, final _scan_process_users(prefix='index_lock') (with re-lease+rescan only if hidden=True), tree_watch.assert_events_unchanged(), _check_head_ref_lock, and _gitdir_ref_stamp. Inside _release_verified_stale_lock, verify_watch runs only assert_events_unchanged(allowed_release_events=(hold_dir_name, lock_name)) + _check_head_ref_lock + _gitdir_ref_stamp (O(1) in repo tracked file count; zero tracked-file os.lstat or inotify_add_watch calls).",
+    "P1 fix (convergent bounded /proc delta-rescan in _scan_process_users): _scan_process_users now loops up to _SCAN_PROCESS_USERS_MAX_PASSES (8) passes, re-enumerating /proc PIDs via Path('/proc').iterdir(), pruning exited PIDs, and tracking each seen PID by (st_uid, st_ino, st_ctime_ns, raw_cmdline_or_sentinel). Each pass skips unchanged non-euid PIDs, previously verified exiting/zombie PIDs (_SCAN_PROC_EXITING, cached on PermissionError or FileNotFoundError when _process_is_exiting is True), and same-identity same-cmdline PIDs, while inspecting newly spawned PIDs and existing PIDs whose raw cmdline changed (e.g., exec into git mid-scan) until a pass finds zero pending entries. Pass 0 deduplicates absolute cmdline candidates from cmd_candidates, caches os.path.realpath(base) for single-component relative paths (preserving full symlink+.. resolution and FileNotFoundError fallback for symlinked bases), and scans fds via os.listdir/os.readlink. Unbounded churn across all 8 passes fails closed with index_lock_process_view_unknown: process churn during scan.",
     "P1 fix (_release_verified_stale_lock): atomically renames lock into a private mkdtemp hold dir (stale-lock-* inside index.parent), then runs only bounded checks (O(1) in repository tracked file count): (1) _verify_moved_and_index_identity() checking (dev, ino, size, mtime_ns, mode) with moved_id[4] >= lock_id[4] (accounting for Linux rename ctime update), os.path.samestat(os.fstat(leases[0]), moved_stat), index identity/samestat, and staleness; (2) verify_authority() (_authorize_state_only #3); (3) _check_index_operation and _check_head_ref_lock; (4) F_GETLEASE == F_WRLCK on leases; (5) verify_processes() (_scan_process_users); (6) post-verify_processes recheck of _verify_moved_and_index_identity(), _check_index_operation, _check_head_ref_lock, and F_GETLEASE == F_WRLCK; (7) verify_watch(hold_dir.name, lock.name) calling assert_events_unchanged(allowed_release_events=...) + _check_head_ref_lock + _gitdir_ref_stamp; (8) os.path.lexists(lock) check; and (9) moved.unlink(). In finally, restores moved via os.link(moved, lock, follow_symlinks=False) + os.unlink(moved) (or os.rename for directories) before rmdir(hold_dir), catching FileExistsError to preserve competing writers' locks and dropping moved only when _is_verified_unused_stale_moved() holds.",
     "P1/P2 clean-state & postcondition hardening: snapshots index bytes into a temporary private_index outside worktree_path/index.parent before the second ExitStack and calls shared helper _check_stale_lock_clean_state(..., index_copy=private_index) (passing optional index= to _check_visible_index, _check_submodules non-recursively, _index_matches_parent, ls-files -u, and core.filemode=true status --porcelain --ignore-submodules=none --untracked-files=all) after the second _check_index_users, 4th _review_index_authority, and final _scan_process_users so worktree edits, untracked files, or mode changes (even with core.filemode=false) introduced at any of those hooks fail closed with index_lock_worktree_changed while the stale lock and lease stay intact. After release, _refresh_reused_worker_worktree enforces an equally strict postcondition checking lock absence, index identity, clean status, branch symbolic-ref, and _check_stale_lock_clean_state(worktree_path, index=index, head=head).",
     "RC4 test fixture fix: RecoveryCurrentbaseDeliveryTests.test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities now runs the shell child with cwd='/' and waits for user-space 'ready' output before scanning /proc (Actions job 163819389576 root cause: O_CLOEXEC errpipe closes before Linux create_elf_tables populates /proc/<pid>/cmdline, leaving args == [b'']). _scan_process_users production guards and all 5 subtests/refusal assertions remain unchanged.",
@@ -49,7 +50,7 @@
     "P1 fix (Git external-path, symlink+.. resolution, and HEAD.lock detection): _extract_cmdline_path_candidates returns (candidates, effective_base) without collapsing '..' via os.path.normpath before physical symlink resolution (including cumulative -C bases and absolute -C bases in pass 1), and parses --git-dir=<path>, --work-tree=<path>, separate --git-dir/--work-tree, -C<path> / -C <path>, and raw args; _scan_process_users normalizes/realpath-resolves roots and joins relative GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE against both effective_base and cwd without pre-normalizing so symlink+.. forms (e.g. current/../<gitdir.name>) resolve physically via refers(..., resolve_symlinks=True), while preserving the non-dumpable capability-proof guard and allowing unrelated symlink+.. repos; _check_index_operation also refuses HEAD.lock as index_lock_git_operation_in_progress.",
     "P1 fix (current-branch ref transaction lock in common gitdir): added _resolve_gitdir_head_refs and _check_head_ref_lock alongside _gitdir_ref_stamp (following symbolic-ref chains up to 8 hops with cycle/traversal fail-closed checks) and checking <common_dir>/<ref>.lock (and <gitdir>/<ref>.lock when linked) without rejecting packed-refs.lock globally. _ScopedTreeWatch.watch_ref_parent adds 1 non-recursive filtered inotify watch on each ref parent directory, rejecting only {ref_name, ref_name + '.lock'} events while ignoring unrelated sibling branch locks. Enforced at recovery entry, after Walk #2, inside _check_stale_lock_clean_state, before release rename, and inside _release_verified_stale_lock (with watch recheck).",
     "Timing risk 1 fix (process scan moved close to release): moved the final _scan_process_users(prefix='index_lock') strictly after both pre-rename _authorize_state_only calls (which may block on TaskStore shared flock) and added verify_processes inside _release_verified_stale_lock before unlinking moved (ignoring benign hidden=True after the pre-rename re-lease while still rejecting any visible or non-dumpable git user).",
-    "Timing risk 2 fix (new external hardlinks without extra walks or watches): _index_matches_parent(..., regular_paths=...) collects tracked regular file paths (100644/100755) while already iterating ls-tree -rz, _walk_and_stamp_tree records lstat stamps (including st_nlink and st_ctime_ns) for non-skipped regular files, and _ScopedTreeWatch.pin_tracked_files freezes tracked regular files and gitdir regular files. assert_pinned_files_unchanged() re-stats those pinned files via os.lstat (O(N_tracked + N_gitdir_reg)) strictly BEFORE the bounded pre-rename barrier and os.rename(lock, moved), catching new external hardlinks created and written after Walk #2 or private-index status while leaving inotify events undrained for assert_events_unchanged(). Pre-existing external hardlinks (st_nlink > 1 at Walk #2) remain covered by inotify file watches through release via assert_events_unchanged().",
+    "Timing risk 2 fix (new external hardlinks covered by transient inode watches pre-rename through release): _index_matches_parent(..., regular_paths=...) collects tracked regular file paths (100644/100755) while iterating ls-tree -rz, _walk_and_stamp_tree records lstat stamps for non-skipped regular files, and _ScopedTreeWatch.pin_tracked_files freezes tracked regular files and gitdir regular files (excluding lock/index). assert_pinned_files_unchanged() arms a transient IN_WATCH_MUTATIONS inotify watch strictly BEFORE os.lstat on each pinned file, strictly BEFORE the bounded pre-rename barrier and os.rename(lock, moved). Any new external hardlink (IN_ATTRIB) or write via that alias (IN_MODIFY/IN_CLOSE_WRITE) after a file is watched/statted or after rename is caught by assert_events_unchanged() before unlink. Pre-existing external hardlinks (st_nlink > 1 at Walk #2) remain watched from Walk #2 through release.",
     "Timing risk 3 fix (post-rename competing lock writer and hold cleanup): _release_verified_stale_lock catches FileExistsError on os.link(moved, lock, follow_symlinks=False) in finally, never overwriting a new writer's lock, and unlinks moved (allowing hold_dir.rmdir() to remove stale-lock-*) only when _is_verified_unused_stale_moved() confirms moved is still our verified, unused, stale 0-byte inode with intact F_WRLCK lease. In a double race where moved is a foreign replacement inode and another writer also occupies index.lock, moved stays preserved under stale-lock-*/index.lock so neither writer's data is lost.",
     "Non-empty locks, symlinks, hardlinks, active leases/workers/PIDs, unexpired lease_expires_at, foreign leases/events, live processes (including external --git-dir=/--work-tree=/-C/GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE, symlink+.. paths, late git processes started during private-index status or state-only authorize/release verify_authority, and mid-walk git update-ref transactions in 6,500-ignored-file trees), non-dumpable git processes, in-progress git ops (including HEAD.lock and common-gitdir current-branch ref .lock transactions), scratch-only or dirty trees, mode-only changes, hidden index flags, dirty submodules, behind_base, owner dispatches, late inode replacements (including during final authorize and post-rename xb writers), late authority/worktree mutations (including mid-walk writes to already-scanned tracked or ignored files, writes via pre-existing or newly created external hardlinks, and mutations right before release rename), inotify ENOSPC/Q_OVERFLOW fail-closed errors, lease breaks, authority drift, and unlink errors all fail closed."
   ],
@@ -68,46 +69,54 @@
       "hidden_true_behavior": "Re-leases worktree/gitdir and immediately re-runs _scan_process_users before zero-walk checks."
     },
     "pantheon_worktree_readonly_probe": {
-      "tracked_regular_files_pinned": 19771,
-      "gitdir_regular_files_pinned": 6,
-      "watch_count": 5005,
-      "worktree_watches": 5002,
-      "gitdir_watches": 2,
+      "tracked_regular_files_pinned": 19772,
+      "gitdir_regular_files_pinned": 8,
+      "max_user_watches": 389628,
+      "watch_count": 24786,
+      "watch_share_pct": 6.36,
+      "worktree_dir_watches": 5003,
+      "worktree_file_watches": 19772,
+      "gitdir_dir_watches": 2,
       "ref_parent_watches": 1,
-      "walk_watch_ms": 1161.479,
-      "pin_ms": 259.093,
-      "assert_pinned_files_ms": 104.135,
-      "assert_events_ms": 0.08,
-      "transient_resources": "1 inotify fd (IN_NONBLOCK|IN_CLOEXEC) + 5005 watch descriptors (incl. 1 filtered ref-parent watch) + in-memory pinned lstat tuples for 19771 tracked and 6 gitdir regular files",
-      "fd_counts": { "before": 6, "during": 7, "after": 6, "leaked": 0 }
+      "walk_watch_ms": 1210.192,
+      "pin_ms": 402.108,
+      "assert_pinned_files_ms": 321.228,
+      "assert_events_ms": 0.066,
+      "close_ms": 37.336,
+      "transient_resources": "1 inotify fd (IN_NONBLOCK|IN_CLOEXEC) + 24786 watch descriptors (6.36% of host max_user_watches=389628; dirs + tracked regular files + gitdir regular files + 1 filtered ref-parent watch) + in-memory pinned lstat tuples for 19772 tracked and 8 gitdir regular files; ignored files consume 0 file watches",
+      "fd_counts": { "before": 6, "during": 7, "after": 6, "leaked": 0 },
+      "real_proc_probe": {
+        "total_pids_visible": 6,
+        "same_uid_pids_visible": 6,
+        "passes": 2,
+        "hidden": false,
+        "scan_ms": 35.141,
+        "note": "Worker runs inside an isolated PID namespace (bwrap --unshare-pid) seeing only 6 PIDs; 2 passes = Pass 0 inspection + Pass 1 zero-pending convergence. Fixture/namespace timings (e.g. 9.8ms rename-to-unlink) cannot represent a full host /proc with hundreds of same-UID processes (where Codex observed ~280ms rename-to-unlink on prior single-pass head 490c7b1c98)."
+      }
     },
     "bulk_12500_tracked_files_probe": {
       "positive_control": {
         "ok": true,
-        "pinned_lstat_ms": 53.056,
-        "pre_rename_bounded_ms": 9.75,
-        "pre_rename_events_ms": 0.072,
-        "rename_to_unlink_ms": 8.553,
-        "release_events_ms": 0.058,
-        "verify_processes_ms": 0.361,
-        "verify_processes_to_unlink_ms": 3.399,
+        "watch_count": 12517,
+        "pinned_watch_and_lstat_ms": 200.7,
+        "pre_rename_events_ms": 0.057,
+        "rename_to_unlink_ms": 9.775,
+        "release_events_ms": 0.056,
+        "verify_processes_ms": 0.344,
+        "verify_processes_to_unlink_ms": 3.803,
         "lock_exists_after": false,
         "stale_dirs_after": 0
       },
-      "real_thread_during_pinned_lstat": {
-        "edit_guide": { "ok": false, "error_class": "index_lock_worktree_changed", "renamed": false, "unlinked": false, "lock_ino_unchanged": true, "thread_done_after_pinned_start_ms": 0.507, "pinned_lstat_ms": 67.364 },
-        "create_extra_py": { "ok": false, "error_class": "index_lock_worktree_changed", "renamed": false, "unlinked": false, "lock_ino_unchanged": true, "thread_done_after_pinned_start_ms": 0.477, "pinned_lstat_ms": 92.379 },
-        "external_git_update_ref_start": { "ok": false, "error_class": "index_lock_in_use", "renamed": false, "unlinked": false, "lock_ino_unchanged": true, "thread_done_after_pinned_start_ms": 3.363, "pinned_lstat_ms": 86.909 }
+      "real_thread_hardlink_during_pinned_lstat": {
+        "ok": false,
+        "error_class": "index_lock_worktree_changed",
+        "renamed": false,
+        "lock_ino_unchanged": true,
+        "thread_done_after_pinned_start_ms": 0.777,
+        "pinned_watch_and_lstat_ms": 254.125,
+        "note": "Thread woke immediately after self.source was watched and lstat'd (no pause on recovery), ran os.link + write_bytes via external alias while zzbulk was still checked; refused pre-rename with original lock inode preserved."
       },
-      "codex_18ms_post_rename_repro": {
-        "before_50f53a61_rename_to_unlink_ms": { "edit_guide": 70.16, "create_extra_py": 64.19, "external_git_update_ref_start": 64.86 },
-        "after_this_head": {
-          "edit_guide": { "rename_to_unlink_ms": 8.103, "rename_to_action_done_ms": 18.483, "unlinked_before_action_done": true },
-          "create_extra_py": { "rename_to_unlink_ms": 8.063, "rename_to_action_done_ms": 18.441, "unlinked_before_action_done": true },
-          "external_git_update_ref_start": { "rename_to_unlink_ms": 9.8, "rename_to_action_done_ms": 22.085, "unlinked_before_action_done": true }
-        },
-        "note": "Unloaded quiet dev-host probe (no pauses, pure audit hook timing). release_events_ms is 0.058ms (O(1) in repo file count, zero per-file os.lstat loops) compared to 53.056ms pinned_lstat_ms now completed strictly before os.rename."
-      }
+      "proc_namespace_note": "Fixture/PID-namespace rename_to_unlink_ms (~9.8ms with 6 PIDs) is an unloaded lower bound and does NOT represent a full host /proc (Codex observed ~280ms rename-to-unlink on real host /proc with prior single-pass head 490c7b1c98). Release verify_watch remains O(1) in repo file count (0.056ms, zero tracked-file os.lstat or inotify_add_watch calls)."
     },
     "bulk_6500_ignored_files_test": {
       "worktree_walks": 2,
@@ -123,22 +132,22 @@
     },
     "focused_review_and_rc4": {
       "command": "timeout 540 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"ReviewIndexLockTests or test_denied_cwd_is_hidden_only_with_proof_of_extra_capabilities or test_process_exiting_during_the_scan_is_not_a_user\" --tb=short",
-      "result": "54 passed, 233 deselected, 171 subtests passed in 282.00s (0:04:41)",
+      "result": "55 passed, 233 deselected, 178 subtests passed in 233.29s (0:03:53)",
       "exit_code": 0
     },
     "module_and_clean_retry": {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_worker_workspace.py -k \"WorkerWorkspaceModuleTests or RecoveryWorktreeCleanRetryTests\" --tb=short",
-      "result": "10 passed, 277 deselected, 4 subtests passed in 34.69s",
+      "result": "10 passed, 278 deselected, 4 subtests passed in 29.30s",
       "exit_code": 0
     },
     "host_storage_and_worker_recovery": {
       "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_host_storage.py .orchestrator/rewrite/test_worker_recovery.py --tb=short",
-      "result": "36 passed, 112 subtests passed in 4.78s",
+      "result": "36 passed, 112 subtests passed in 5.37s",
       "exit_code": 0
     },
     "supervisor_workspace": {
       "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py -k \"LostLeaseWorkspaceRecoveryTests or LostLeaseWorktreeRecoveryEligibilityTests or CrossRepositoryWorkerWorkspaceTests\" --tb=short",
-      "result": "31 passed, 493 deselected, 27 subtests passed in 92.02s (0:01:32)",
+      "result": "31 passed, 493 deselected, 27 subtests passed in 79.23s (0:01:19)",
       "exit_code": 0
     },
     "runtime_mirror_guard": {
@@ -158,19 +167,20 @@
     "new_recurring_jobs": 0,
     "new_emitters": 0,
     "new_persistent_writers": 0,
-    "notes": "Only unlinks an existing confirmed-stale 0-byte index.lock file in the linked worktree gitdir via a transient mkdtemp hold dir (stale-lock-*), snapshots index into a transient $TMPDIR dir (stale-lock-idx-*), and holds one transient ExitStack-scoped Linux inotify fd (IN_NONBLOCK|IN_CLOEXEC) with directory watches, st_nlink>1 file watches, and one non-recursive filtered ref-parent watch per symbolic-ref hop plus in-memory pinned lstat tuples for tracked regular and gitdir regular files; all transient resources are cleaned up/closed before returning (except the documented double-race hold preservation case where moved is a foreign replacement inode and a second writer simultaneously occupies index.lock). Creates no archive directory, cache, queue, table, persistent watcher, service, schedule, config, or persistent file. Reuses the existing worker_worktree_refreshed activity log entry. docs/operations/storage-manifest.json is unchanged."
+    "notes": "Only unlinks an existing confirmed-stale 0-byte index.lock file in the linked worktree gitdir via a transient mkdtemp hold dir (stale-lock-*), snapshots index into a transient $TMPDIR dir (stale-lock-idx-*), and holds one transient ExitStack-scoped Linux inotify fd (IN_NONBLOCK|IN_CLOEXEC) with directory watches, st_nlink>1 file watches, transient file watches on tracked regular (100644/100755) and gitdir regular files (excl. lock/index; 24786 total = 6.36% of host max_user_watches=389628 on Pantheon worktree), and one non-recursive filtered ref-parent watch per symbolic-ref hop plus in-memory pinned lstat tuples; all transient resources are cleaned up/closed before returning (~37ms close, fd delta 0, except the documented double-race hold preservation case). _scan_process_users runs at most _SCAN_PROCESS_USERS_MAX_PASSES=8 passes over same-UID /proc entries (in-memory dict per call, bounded, no cache). Creates no archive directory, cache, queue, table, persistent watcher, service, schedule, config, or persistent file. Reuses the existing worker_worktree_refreshed activity log entry. docs/operations/storage-manifest.json is unchanged."
   },
   "limits": [
     "Source-level proof only. The live Supervisor runtime is unchanged until the governed runtime promotion process promotes the merged commit.",
     "Process, lease, and tree-watch checks rely on Linux /proc visibility for the Supervisor euid, F_SETLEASE(F_WRLCK) kernel lease support, and Linux inotify (inotify_init1/inotify_add_watch); ENOSPC/overflow/unavailable watch states fail closed.",
     "Only applies to authorized review dispatches (allow_index_split_repair=True) with a matching prior owner lease or failed identical reviewer retry lease; owner dispatches and non-clean trees remain refused.",
-    "Tracked regular files (100644/100755) and gitdir regular files are re-statted via os.lstat in assert_pinned_files_unchanged() (O(N_tracked + N_gitdir_reg)) strictly BEFORE the bounded pre-rename barrier and os.rename(lock, moved), catching newly created external hardlinks and writes prior to rename without extra walks or watches. Pre-rename and post-rename assert_events_unchanged() perform zero per-file os.lstat loops (O(1) in repository tracked file count), draining inotify events and checking root samestat plus ref-parent events. Newly hardlinked ignored files outside Git's tracked set are not re-walked.",
+    "Tracked regular files (100644/100755) and gitdir regular files (excluding lock/index) receive transient IN_WATCH_MUTATIONS inotify watches immediately before os.lstat in assert_pinned_files_unchanged() (O(N_tracked + N_gitdir_reg)) strictly BEFORE the bounded pre-rename barrier and os.rename(lock, moved), covering new external hardlinks (IN_ATTRIB) and alias writes (IN_MODIFY/IN_CLOSE_WRITE) through release. Pre-rename and post-rename assert_events_unchanged() remain O(1) in repo tracked file count with zero per-file os.lstat or inotify_add_watch calls. Ignored files outside Git's tracked set do not receive file watches.",
+    "_scan_process_users covers same-UID /proc PIDs visible in the caller's PID namespace via bounded delta-rescan (up to _SCAN_PROCESS_USERS_MAX_PASSES=8 passes tracking (st_uid, st_ino, st_ctime_ns, raw_cmdline_or_sentinel)). On this worker's isolated PID namespace (6 PIDs) Pass 0 + Pass 1 took 35.1ms; on a full host /proc with hundreds of same-UID processes, Codex observed ~280ms rename-to-unlink on prior single-pass head 490c7b1c98, and the new convergence pass adds one extra stat+cmdline check over unchanged same-UID PIDs (plus full inspection only for newly spawned or cmdline-changed PIDs). Unbounded churn fails closed with index_lock_process_view_unknown: process churn during scan.",
     "packed-refs.lock is intentionally not rejected globally so unrelated packed-branch deletions are not falsely refused; packed-refs itself remains stamped in _gitdir_ref_stamp.",
     "In _release_verified_stale_lock, if a competing writer creates a new index.lock after os.rename(lock, moved), the new lock is never overwritten and moved is unlinked (cleaning stale-lock-*) only when moved is still our verified, unused, stale 0-byte inode with intact F_WRLCK lease. In a double race where moved is a foreign replacement inode while a second writer also occupies index.lock, stale-lock-*/index.lock is intentionally left in place to avoid losing either writer's data."
   ],
   "residual_findings": [
-    "Out of scope (parent-split archive recovery from DEV-FIX-51F0EDBD8F8E03ED / PR #9519): _restore_reused_index_split in .orchestrator/rewrite/worker_workspace.py:2389-2392 still performs stat-then-unlink (_index_identity(lock) != lock_id followed by lock.unlink()) rather than moving into a private hold and unlinking the verified moved inode. Not modified here; flagged for follow-up under the owning RC4 class.",
+    "Out of scope (parent-split archive recovery from DEV-FIX-51F0EDBD8F8E03ED / PR #9519): _restore_reused_index_split in .orchestrator/rewrite/worker_workspace.py:2493-2496 still performs stat-then-unlink (_index_identity(lock) != lock_id followed by lock.unlink()) rather than moving into a private hold and unlinking the verified moved inode. Not modified here; flagged for follow-up under the owning RC4 class.",
     "Intentional safety cleanup limit (double race in _release_verified_stale_lock): if writer #1 replaces index.lock before os.rename(lock, moved) and writer #2 creates a new index.lock via O_CREAT|O_EXCL after os.rename, both writers are preserved (writer #2 at index.lock, writer #1 at stale-lock-*/index.lock). Normal single post-rename writer races verify moved as our unused stale 0-byte inode and remove both moved and stale-lock-* cleanly.",
-    "Minimal non-atomizable final syscall interval (without cross-process transactions/locks): between verify_processes() returning and moved.unlink() inside _release_verified_stale_lock (~3.4ms unloaded on 12,500 tracked files, bounded and O(1) in repository tracked file count: _verify_moved_and_index_identity(), _check_index_operation(), _check_head_ref_lock(), F_GETLEASE, assert_events_unchanged() at ~0.058ms, _gitdir_ref_stamp(), os.path.lexists(lock), and moved.unlink()), and specifically between the last syscall (os.path.lexists(lock) / assert_events_unchanged()) and moved.unlink(), a concurrent writer or a newly created external hardlink targeting an st_nlink==1 file created and written strictly after assert_pinned_files_unchanged() finished could only be injected in the sub-millisecond/hook window inside the bounded tail; tracked as residual under RC4 WP4.5 rather than introducing cross-process locking or extra full-tree scans."
+    "Minimal non-atomizable final syscall interval (without cross-process transactions/locks): between the final verification syscalls inside _release_verified_stale_lock (converged _scan_process_users pass, _verify_moved_and_index_identity(), _check_index_operation(), _check_head_ref_lock(), F_GETLEASE, O(1) assert_events_unchanged(), _gitdir_ref_stamp(), os.path.lexists(lock)) and moved.unlink(), a concurrent writer or a brand-new external git process spawning strictly after the final /proc convergence pass returned and before moved.unlink() executes cannot be eliminated without cross-process locking or transactions. Newly created external hardlinks targeting tracked regular files and gitdir regular files are now watched from assert_pinned_files_unchanged() through release via transient inotify watches; tracked as residual under RC4 WP4.5 rather than introducing cross-process locking or persistent watchers."
   ]
 }

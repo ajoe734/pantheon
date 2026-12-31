@@ -4080,6 +4080,7 @@ class ReviewIndexLockTests(unittest.TestCase):
         new_file_str = str(self.workspace / "new file")
         guide_str = str(self.source)
         extra_py = self.workspace / "extra.py"
+        ext_link = self.root / "ext-hardlink-guide"
         gitdir = self.index.parent
         common_dir = Path(self.fixture._git(self.repo, "rev-parse", "--absolute-git-dir"))
         branch_ref = self.git("symbolic-ref", "HEAD")
@@ -4090,12 +4091,16 @@ class ReviewIndexLockTests(unittest.TestCase):
             if "tx_cm" in ctx:
                 ctx["tx_cm"].__exit__(None, None, None)
             self.leases[self.task["id"]].pop("active", None)
+            ext_link.unlink(missing_ok=True)
             extra_py.unlink(missing_ok=True)
             self.source.write_bytes(orig_source)
 
         def run_action(action, ctx):
             if action == "edit_already_statted_guide" or action == "edit_guide":
                 self.source.write_bytes(b"concurrent guide rewrite\n")
+            elif action in ("hardlink_and_write_already_statted_guide", "hardlink_and_write_guide"):
+                os.link(self.source, ext_link)
+                ext_link.write_bytes(b"changed via link\n")
             elif action == "create_untracked_extra_py" or action == "create_extra_py":
                 extra_py.write_bytes(b"# concurrent extra\n")
             elif action == "external_git_update_ref_start":
@@ -4128,6 +4133,8 @@ class ReviewIndexLockTests(unittest.TestCase):
         expected_errors = {
             "edit_already_statted_guide": "index_lock_worktree_changed",
             "edit_guide": "index_lock_worktree_changed",
+            "hardlink_and_write_already_statted_guide": "index_lock_worktree_changed",
+            "hardlink_and_write_guide": "index_lock_worktree_changed",
             "create_untracked_extra_py": "index_lock_worktree_changed",
             "create_extra_py": "index_lock_worktree_changed",
             "external_git_update_ref_start": "index_lock_in_use",
@@ -4139,6 +4146,7 @@ class ReviewIndexLockTests(unittest.TestCase):
 
         for action in (
             "edit_already_statted_guide",
+            "hardlink_and_write_already_statted_guide",
             "create_untracked_extra_py",
             "external_git_update_ref_start",
             "lease_active_true",
@@ -4211,6 +4219,7 @@ class ReviewIndexLockTests(unittest.TestCase):
 
         for action in (
             "edit_guide",
+            "hardlink_and_write_guide",
             "create_extra_py",
             "external_git_update_ref_start",
             "lease_active_true",
@@ -4265,17 +4274,24 @@ class ReviewIndexLockTests(unittest.TestCase):
         with self.subTest(phase="positive_control_zero_lstat_in_release_watch"):
             info = self._setup_clean_zero_lock()
             aged = self._aged_time_ns(info, 4560)
+            real_add_watch = self.module._ScopedTreeWatch._add_watch
             trace = {
                 "order": [],
                 "pinned_calls": 0,
                 "in_release_events": False,
                 "release_file_lstats": [],
+                "release_add_watch_calls": [],
             }
 
             def wrapped_pinned_ok(self_watch):
                 trace["pinned_calls"] += 1
                 trace["order"].append("pinned")
                 return real_pinned(self_watch)
+
+            def wrapped_add_watch_ok(self_watch, path, *, mask, bucket):
+                if trace["in_release_events"]:
+                    trace["release_add_watch_calls"].append(os.fsdecode(path))
+                return real_add_watch(self_watch, path, mask=mask, bucket=bucket)
 
             def wrapped_rename_ok(src, dst, *args, **kwargs):
                 if Path(src) == self.lock:
@@ -4301,6 +4317,7 @@ class ReviewIndexLockTests(unittest.TestCase):
 
             with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
                     mock.patch.object(self.module._ScopedTreeWatch, "assert_pinned_files_unchanged", wrapped_pinned_ok), \
+                    mock.patch.object(self.module._ScopedTreeWatch, "_add_watch", wrapped_add_watch_ok), \
                     mock.patch.object(self.module._ScopedTreeWatch, "assert_events_unchanged", wrapped_events_ok), \
                     mock.patch.object(self.module.os, "lstat", wrapped_lstat_ok), \
                     mock.patch.object(self.module.os, "rename", wrapped_rename_ok):
@@ -4310,6 +4327,7 @@ class ReviewIndexLockTests(unittest.TestCase):
             self.assertEqual(trace["pinned_calls"], 1)
             self.assertEqual(trace["order"], ["pinned", "rename", "release_events"])
             self.assertEqual(trace["release_file_lstats"], [])
+            self.assertEqual(trace["release_add_watch_calls"], [])
             self.assertFalse(self.lock.exists())
             self.assertEqual(self.index.read_bytes(), self.original)
             self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
@@ -4350,6 +4368,7 @@ class ReviewIndexLockTests(unittest.TestCase):
                 "worktree_walks": 0,
                 "gitdir_walks": 0,
                 "pinned_calls": 0,
+                "max_watches": 0,
                 "pinned_done_ns": 0,
                 "rename_ns": 0,
                 "unlink_ns": 0,
@@ -4376,6 +4395,7 @@ class ReviewIndexLockTests(unittest.TestCase):
             def wrapped_pinned(self_watch):
                 metrics["pinned_calls"] += 1
                 result = real_pinned(self_watch)
+                metrics["max_watches"] = max(metrics["max_watches"], self_watch.watch_count)
                 metrics["pinned_done_ns"] = time.monotonic_ns()
                 return result
 
@@ -4408,6 +4428,7 @@ class ReviewIndexLockTests(unittest.TestCase):
             self.assertEqual(metrics["worktree_walks"], 2)
             self.assertEqual(metrics["gitdir_walks"], 2)
             self.assertEqual(metrics["pinned_calls"], 1)
+            self.assertGreaterEqual(metrics["max_watches"], 12503)
             self.assertGreater(metrics["rename_ns"], metrics["pinned_done_ns"])
             self.assertGreater(metrics["unlink_ns"], metrics["rename_ns"])
             tail_ms = (metrics["unlink_ns"] - metrics["rename_ns"]) / 1e6
@@ -4415,20 +4436,35 @@ class ReviewIndexLockTests(unittest.TestCase):
             self.leases[self.task["id"]] = initial_lease
 
         real_iterdir = Path.iterdir
-        for action in ("edit_guide", "create_extra_py", "external_git_update_ref_start"):
+        real_lstat = os.lstat
+        guide_str = str(self.source)
+        ext_link = self.root / "ext-12500-hardlink"
+        for action in (
+            "edit_guide",
+            "hardlink_and_write_guide",
+            "create_extra_py",
+            "external_git_update_ref_start",
+        ):
             with self.subTest(phase="real_thread_during_pinned_lstat", action=action):
                 info = self._setup_clean_zero_lock()
                 orig_lock_ino = info.st_ino
                 aged = self._aged_time_ns(info, 4560)
                 prior_lease = dict(self.leases[self.task["id"]])
+                fd_before = self._fd_count()
                 wake = threading.Event()
-                holder = {"proc": None, "renamed": 0, "error": None, "extra_pids": set()}
+                holder = {
+                    "proc": None, "renamed": 0, "error": None,
+                    "extra_pids": set(), "in_pinned": False, "woke": False,
+                }
 
                 def worker():
                     try:
                         wake.wait(timeout=5)
                         if action == "edit_guide":
                             self.source.write_bytes(b"thread rewrite during pinned lstat\n")
+                        elif action == "hardlink_and_write_guide":
+                            os.link(self.source, ext_link)
+                            ext_link.write_bytes(b"changed via link\n")
                         elif action == "create_extra_py":
                             extra_py.write_bytes(b"# thread extra during pinned lstat\n")
                         else:
@@ -4461,7 +4497,25 @@ class ReviewIndexLockTests(unittest.TestCase):
                             entries.append(path / str(pid))
                     return iter(entries)
 
+                def wrapped_lstat_wake(path, *args, **kwargs):
+                    result = real_lstat(path, *args, **kwargs)
+                    if (
+                        action == "hardlink_and_write_guide"
+                        and holder["in_pinned"]
+                        and not holder["woke"]
+                        and os.fsdecode(path) == guide_str
+                    ):
+                        holder["woke"] = True
+                        wake.set()
+                    return result
+
                 def wrapped_pinned_wake(self_watch):
+                    if action == "hardlink_and_write_guide":
+                        holder["in_pinned"] = True
+                        try:
+                            return real_pinned(self_watch)
+                        finally:
+                            holder["in_pinned"] = False
                     wake.set()
                     return real_pinned(self_watch)
 
@@ -4475,12 +4529,16 @@ class ReviewIndexLockTests(unittest.TestCase):
                 try:
                     with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
                             mock.patch.object(self.module._ScopedTreeWatch, "assert_pinned_files_unchanged", wrapped_pinned_wake), \
+                            mock.patch.object(self.module.os, "lstat", wrapped_lstat_wake), \
                             mock.patch.object(self.module.os, "rename", wrapped_rename_count), \
                             mock.patch.object(Path, "iterdir", iterdir_with_thread_child):
                         ok, error, request = self.prepare()
                     t.join(timeout=5)
                     self.assertFalse(t.is_alive())
                     self.assertIsNone(holder["error"])
+                    if action == "hardlink_and_write_guide":
+                        self.assertTrue(holder["woke"])
+                        self.assertTrue(ext_link.exists())
                     self.assertEqual(holder["renamed"], 0)
                     self.assertFalse(ok, error)
                     self.assertNotIn("index_lock_postcondition_failed", error)
@@ -4515,8 +4573,328 @@ class ReviewIndexLockTests(unittest.TestCase):
                             proc.kill()
                             proc.communicate(timeout=5)
                             raise
+                    ext_link.unlink(missing_ok=True)
                     extra_py.unlink(missing_ok=True)
                     self.source.write_bytes(orig_source)
+                self.assertEqual(self._fd_count(), fd_before)
+
+    def test_stale_zero_index_lock_refuses_git_spawned_during_release_proc_scan(self):
+        gitdir = self.index.parent
+        real_iterdir = Path.iterdir
+        real_readlink = os.readlink
+        real_rename = os.rename
+        real_scan = self.module._scan_process_users
+        real_read_bytes = Path.read_bytes
+
+        def stop_proc(proc, *, abort_git=False):
+            if proc is None:
+                return
+            try:
+                if proc.poll() is None:
+                    if abort_git:
+                        proc.stdin.write("abort\n")
+                        proc.stdin.flush()
+                        abort_line = proc.stdout.readline().strip()
+                        _, stderr = proc.communicate(timeout=5)
+                        self.assertEqual(abort_line, "abort: ok", stderr)
+                        self.assertEqual(proc.returncode, 0, stderr)
+                    else:
+                        proc.stdin.write("\n")
+                        proc.stdin.flush()
+                        proc.communicate(timeout=5)
+                else:
+                    proc.communicate(timeout=5)
+            except Exception:
+                proc.kill()
+                proc.communicate(timeout=5)
+                raise
+
+        def start_benign():
+            proc = subprocess.Popen(
+                ["sh", "-c", "printf 'ready\\n'; read line"],
+                cwd="/",
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(proc.stdout.readline().strip(), "ready")
+            return proc
+
+        with self.subTest("git_spawned_during_release_proc_scan_pass0"):
+            info = self._setup_clean_zero_lock()
+            orig_lock_ino = info.st_ino
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            benign = start_benign()
+            holder = {
+                "post_rename": False, "in_release_scan": False,
+                "iterdir_calls": 0, "git_proc": None, "spawned": False,
+            }
+
+            def wrapped_rename(src, dst, *args, **kwargs):
+                result = real_rename(src, dst, *args, **kwargs)
+                if Path(src) == self.lock:
+                    holder["post_rename"] = True
+                return result
+
+            def wrapped_scan(*args, **kwargs):
+                if holder["post_rename"]:
+                    holder["in_release_scan"] = True
+                try:
+                    return real_scan(*args, **kwargs)
+                finally:
+                    holder["in_release_scan"] = False
+
+            def wrapped_iterdir(path):
+                if holder["in_release_scan"] and path == Path("/proc"):
+                    holder["iterdir_calls"] += 1
+                    pids = [str(os.getpid()), str(benign.pid)]
+                    if holder["git_proc"] is not None and holder["iterdir_calls"] >= 2:
+                        pids.append(str(holder["git_proc"].pid))
+                    return iter(path / pid for pid in pids)
+                return real_iterdir(path)
+
+            def wrapped_readlink(path, *args, **kwargs):
+                result = real_readlink(path, *args, **kwargs)
+                if (
+                    holder["in_release_scan"]
+                    and not holder["spawned"]
+                    and os.fsdecode(path) == f"/proc/{benign.pid}/cwd"
+                ):
+                    holder["spawned"] = True
+                    proc = subprocess.Popen(
+                        ["git", f"--git-dir={gitdir}", "update-ref", "--stdin"],
+                        cwd="/",
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    holder["git_proc"] = proc
+                    proc.stdin.write("start\n")
+                    proc.stdin.flush()
+                    self.assertEqual(proc.stdout.readline().strip(), "start: ok")
+                return result
+
+            try:
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                        mock.patch.object(self.module.os, "rename", wrapped_rename), \
+                        mock.patch.object(self.module, "_scan_process_users", wrapped_scan), \
+                        mock.patch.object(Path, "iterdir", wrapped_iterdir), \
+                        mock.patch.object(self.module.os, "readlink", wrapped_readlink):
+                    ok, error, request = self.prepare()
+                self.assertTrue(holder["spawned"])
+                self.assertGreaterEqual(holder["iterdir_calls"], 2)
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_in_use", error)
+                self.assertNotIn("live_process", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                self.assertTrue(self.lock.exists())
+                self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                self.assertEqual(self.lock.read_bytes(), b"")
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+            finally:
+                stop_proc(holder["git_proc"], abort_git=True)
+                stop_proc(benign)
+
+        with self.subTest("existing_process_execs_git_during_release_proc_scan_pass0"):
+            info = self._setup_clean_zero_lock()
+            orig_lock_ino = info.st_ino
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            helper = subprocess.Popen(
+                ["sh", "-c", "printf 'ready\\n'; IFS= read -r gd; exec git \"--git-dir=$gd\" update-ref --stdin"],
+                cwd="/",
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(helper.stdout.readline().strip(), "ready")
+            holder = {
+                "post_rename": False, "in_release_scan": False,
+                "iterdir_calls": 0, "execed": False,
+            }
+
+            def wrapped_rename(src, dst, *args, **kwargs):
+                result = real_rename(src, dst, *args, **kwargs)
+                if Path(src) == self.lock:
+                    holder["post_rename"] = True
+                return result
+
+            def wrapped_scan(*args, **kwargs):
+                if holder["post_rename"]:
+                    holder["in_release_scan"] = True
+                try:
+                    return real_scan(*args, **kwargs)
+                finally:
+                    holder["in_release_scan"] = False
+
+            def wrapped_iterdir(path):
+                if holder["in_release_scan"] and path == Path("/proc"):
+                    holder["iterdir_calls"] += 1
+                    return iter(path / pid for pid in (str(os.getpid()), str(helper.pid)))
+                return real_iterdir(path)
+
+            def wrapped_readlink(path, *args, **kwargs):
+                result = real_readlink(path, *args, **kwargs)
+                if (
+                    holder["in_release_scan"]
+                    and not holder["execed"]
+                    and os.fsdecode(path) == f"/proc/{helper.pid}/cwd"
+                ):
+                    holder["execed"] = True
+                    helper.stdin.write(f"{gitdir}\nstart\n")
+                    helper.stdin.flush()
+                    self.assertEqual(helper.stdout.readline().strip(), "start: ok")
+                return result
+
+            try:
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                        mock.patch.object(self.module.os, "rename", wrapped_rename), \
+                        mock.patch.object(self.module, "_scan_process_users", wrapped_scan), \
+                        mock.patch.object(Path, "iterdir", wrapped_iterdir), \
+                        mock.patch.object(self.module.os, "readlink", wrapped_readlink):
+                    ok, error, request = self.prepare()
+                self.assertTrue(holder["execed"])
+                self.assertGreaterEqual(holder["iterdir_calls"], 2)
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_in_use", error)
+                self.assertNotIn("live_process", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                self.assertTrue(self.lock.exists())
+                self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                self.assertEqual(self.lock.read_bytes(), b"")
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+            finally:
+                stop_proc(helper, abort_git=holder["execed"])
+
+        with self.subTest("unbounded_proc_churn_fails_closed"):
+            info = self._setup_clean_zero_lock()
+            orig_lock_ino = info.st_ino
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            benign = start_benign()
+            holder = {
+                "post_rename": False, "in_release_scan": False,
+                "iterdir_calls": 0, "cmdline_calls": 0,
+            }
+            cmdline_target = Path(f"/proc/{benign.pid}/cmdline")
+
+            def wrapped_rename(src, dst, *args, **kwargs):
+                result = real_rename(src, dst, *args, **kwargs)
+                if Path(src) == self.lock:
+                    holder["post_rename"] = True
+                return result
+
+            def wrapped_scan(*args, **kwargs):
+                if holder["post_rename"]:
+                    holder["in_release_scan"] = True
+                try:
+                    return real_scan(*args, **kwargs)
+                finally:
+                    holder["in_release_scan"] = False
+
+            def wrapped_iterdir(path):
+                if holder["in_release_scan"] and path == Path("/proc"):
+                    holder["iterdir_calls"] += 1
+                    return iter(path / pid for pid in (str(os.getpid()), str(benign.pid)))
+                return real_iterdir(path)
+
+            def wrapped_read_bytes(path_self):
+                if holder["in_release_scan"] and path_self == cmdline_target:
+                    holder["cmdline_calls"] += 1
+                    return f"churn-{holder['cmdline_calls']}\0".encode()
+                return real_read_bytes(path_self)
+
+            try:
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                        mock.patch.object(self.module.os, "rename", wrapped_rename), \
+                        mock.patch.object(self.module, "_scan_process_users", wrapped_scan), \
+                        mock.patch.object(Path, "iterdir", wrapped_iterdir), \
+                        mock.patch.object(Path, "read_bytes", wrapped_read_bytes):
+                    ok, error, request = self.prepare()
+                self.assertEqual(holder["iterdir_calls"], self.module._SCAN_PROCESS_USERS_MAX_PASSES)
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_process_view_unknown", error)
+                self.assertIn("process churn during scan", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                self.assertTrue(self.lock.exists())
+                self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                self.assertEqual(self.lock.read_bytes(), b"")
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+            finally:
+                stop_proc(benign)
+
+        with self.subTest("benign_process_spawned_during_release_proc_scan_converges_and_succeeds"):
+            info = self._setup_clean_zero_lock()
+            aged = self._aged_time_ns(info, 4560)
+            fd_before = self._fd_count()
+            benign1 = start_benign()
+            holder = {
+                "post_rename": False, "in_release_scan": False,
+                "iterdir_calls": 0, "benign2": None, "spawned": False,
+            }
+
+            def wrapped_rename(src, dst, *args, **kwargs):
+                result = real_rename(src, dst, *args, **kwargs)
+                if Path(src) == self.lock:
+                    holder["post_rename"] = True
+                return result
+
+            def wrapped_scan(*args, **kwargs):
+                if holder["post_rename"]:
+                    holder["in_release_scan"] = True
+                try:
+                    return real_scan(*args, **kwargs)
+                finally:
+                    holder["in_release_scan"] = False
+
+            def wrapped_iterdir(path):
+                if holder["in_release_scan"] and path == Path("/proc"):
+                    holder["iterdir_calls"] += 1
+                    pids = [str(os.getpid()), str(benign1.pid)]
+                    if holder["benign2"] is not None and holder["iterdir_calls"] >= 2:
+                        pids.append(str(holder["benign2"].pid))
+                    return iter(path / pid for pid in pids)
+                return real_iterdir(path)
+
+            def wrapped_readlink(path, *args, **kwargs):
+                result = real_readlink(path, *args, **kwargs)
+                if (
+                    holder["in_release_scan"]
+                    and not holder["spawned"]
+                    and os.fsdecode(path) == f"/proc/{benign1.pid}/cwd"
+                ):
+                    holder["spawned"] = True
+                    holder["benign2"] = start_benign()
+                return result
+
+            try:
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                        mock.patch.object(self.module.os, "rename", wrapped_rename), \
+                        mock.patch.object(self.module, "_scan_process_users", wrapped_scan), \
+                        mock.patch.object(Path, "iterdir", wrapped_iterdir), \
+                        mock.patch.object(self.module.os, "readlink", wrapped_readlink):
+                    ok, error, request = self.prepare()
+                self.assertTrue(holder["spawned"])
+                self.assertGreaterEqual(holder["iterdir_calls"], 3)
+                self.assertTrue(ok, error)
+                self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+                self.assertFalse(self.lock.exists())
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+            finally:
+                stop_proc(holder["benign2"])
+                stop_proc(benign1)
+            self.assertEqual(self._fd_count(), fd_before)
 
 
 class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
