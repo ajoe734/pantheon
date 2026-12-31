@@ -4896,6 +4896,312 @@ class ReviewIndexLockTests(unittest.TestCase):
                 stop_proc(benign1)
             self.assertEqual(self._fd_count(), fd_before)
 
+    @contextmanager
+    def _git_repo_update_ref_prepare(self, commands, *, cwd=None):
+        proc = subprocess.Popen(
+            ["git", "update-ref", "--stdin"],
+            cwd=cwd or self.repo,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            payload = "start\n" + "\n".join(commands) + "\nprepare\n"
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+            self.assertEqual(proc.stdout.readline().strip(), "start: ok")
+            self.assertEqual(proc.stdout.readline().strip(), "prepare: ok")
+            yield proc
+        finally:
+            try:
+                if proc.poll() is None and proc.stdin is not None and not proc.stdin.closed:
+                    proc.stdin.write("abort\n")
+                    proc.stdin.flush()
+                    abort_line = proc.stdout.readline().strip() if proc.stdout is not None else ""
+                    _, stderr = proc.communicate(timeout=5)
+                    self.assertEqual(abort_line, "abort: ok", stderr)
+                    self.assertEqual(proc.returncode, 0, stderr)
+                else:
+                    proc.communicate(timeout=5)
+            except Exception:
+                proc.kill()
+                proc.communicate(timeout=5)
+                raise
+
+    def test_stale_zero_index_lock_refuses_worktree_private_ref_and_root_tx_locks(self):
+        gitdir = self.index.parent
+        common_dir = Path(self.fixture._git(self.repo, "rev-parse", "--absolute-git-dir"))
+        wt_id = gitdir.name
+        initial_lease = dict(self.leases[self.task["id"]])
+
+        def assert_refused_with_tx(tx_commands, lock_rel):
+            info = self._setup_clean_zero_lock()
+            orig_lock_ino = info.st_ino
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            lock_target = gitdir / lock_rel
+            with self._git_repo_update_ref_prepare(tx_commands):
+                self.assertTrue(lock_target.exists(), f"missing lock {lock_target}")
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                    ok, error, request = self.prepare()
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_git_operation_in_progress", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                self.assertTrue(self.lock.exists())
+                self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                self.assertEqual(self.lock.read_bytes(), b"")
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+            self.assertFalse(lock_target.exists())
+
+        with self.subTest("preexisting_worktree_private_ref_probe"):
+            assert_refused_with_tx(
+                [f"create worktrees/{wt_id}/refs/worktree/probe {self.head}"],
+                "refs/worktree/probe.lock",
+            )
+
+        with self.subTest("preexisting_worktree_nested_private_ref"):
+            assert_refused_with_tx(
+                [f"create worktrees/{wt_id}/refs/worktree/nested/probe {self.head}"],
+                "refs/worktree/nested/probe.lock",
+            )
+
+        with self.subTest("preexisting_worktree_orig_head_lock"):
+            assert_refused_with_tx(
+                [f"update worktrees/{wt_id}/ORIG_HEAD {self.head}"],
+                "ORIG_HEAD.lock",
+            )
+
+        with self.subTest("late_worktree_private_ref_before_release_rename"):
+            info = self._setup_clean_zero_lock()
+            orig_lock_ino = info.st_ino
+            aged = self._aged_time_ns(info, 4560)
+            prior_lease = dict(self.leases[self.task["id"]])
+            real_rename = os.rename
+            tx_ctx = {}
+            probe_lock = gitdir / "refs/worktree/probe.lock"
+
+            def prepare_private_ref_before_rename(src, dst, *args, **kwargs):
+                if Path(src) == self.lock and "cm" not in tx_ctx:
+                    cm = self._git_repo_update_ref_prepare(
+                        [f"create worktrees/{wt_id}/refs/worktree/probe {self.head}"],
+                    )
+                    tx_ctx["cm"] = cm
+                    cm.__enter__()
+                return real_rename(src, dst, *args, **kwargs)
+
+            try:
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged), \
+                        mock.patch.object(self.module.os, "rename", prepare_private_ref_before_rename):
+                    ok, error, request = self.prepare()
+                self.assertIn("cm", tx_ctx)
+                self.assertTrue(probe_lock.exists())
+                self.assertFalse(ok, error)
+                self.assertIn("index_lock_git_operation_in_progress", error)
+                self.assertNotIn("workspace_path", request.metadata)
+                self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                self.assertTrue(self.lock.exists())
+                self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                self.assertEqual(self.lock.read_bytes(), b"")
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+            finally:
+                if "cm" in tx_ctx:
+                    tx_ctx["cm"].__exit__(None, None, None)
+
+        with self.subTest("main_repo_private_ref_control"):
+            info = self._setup_clean_zero_lock()
+            aged = self._aged_time_ns(info, 4560)
+            main_probe_lock = common_dir / "refs/worktree/probe.lock"
+            with self._git_repo_update_ref_prepare(
+                [f"create refs/worktree/probe {self.head}"],
+            ):
+                self.assertTrue(main_probe_lock.exists())
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                    ok, error, request = self.prepare()
+                self.assertTrue(ok, error)
+                self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+                self.assertFalse(self.lock.exists())
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+                self.assertTrue(main_probe_lock.exists())
+            self.leases[self.task["id"]] = dict(initial_lease)
+
+        with self.subTest("sibling_worktree_private_ref_control"):
+            sibling_path = self.root / "sibling-worktree"
+            self.fixture._git(
+                self.repo, "worktree", "add", "-b", "sibling-probe-branch",
+                str(sibling_path), "HEAD",
+            )
+            try:
+                sibling_gitdir = Path(
+                    self.fixture._git(sibling_path, "rev-parse", "--absolute-git-dir")
+                )
+                sibling_probe_lock = sibling_gitdir / "refs/worktree/probe.lock"
+                info = self._setup_clean_zero_lock()
+                aged = self._aged_time_ns(info, 4560)
+                with self._git_repo_update_ref_prepare(
+                    [f"create worktrees/{sibling_gitdir.name}/refs/worktree/probe {self.head}"],
+                ):
+                    self.assertTrue(sibling_probe_lock.exists())
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                        ok, error, request = self.prepare()
+                    self.assertTrue(ok, error)
+                    self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+                    self.assertFalse(self.lock.exists())
+                    self.assertEqual(self.index.read_bytes(), self.original)
+                    self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+                    self.assertTrue(sibling_probe_lock.exists())
+                self.leases[self.task["id"]] = dict(initial_lease)
+            finally:
+                self.fixture._git(self.repo, "worktree", "remove", "--force", str(sibling_path))
+                self.fixture._git(self.repo, "branch", "-D", "sibling-probe-branch")
+
+    def test_stale_zero_index_lock_refuses_git_pointer_file_users(self):
+        gitdir = self.index.parent
+        initial_lease = dict(self.leases[self.task["id"]])
+
+        ptr_dir = self.root / "ptr-dir"
+        ptr_dir.mkdir()
+        pointer = ptr_dir / "gitptr"
+        pointer.write_bytes((self.workspace / ".git").read_bytes())
+        resolved_ptr = self.fixture._git("/", f"--git-dir={pointer}", "rev-parse", "--absolute-git-dir")
+        self.assertTrue(os.path.samefile(resolved_ptr, gitdir))
+
+        sym_ptr = self.root / "sym-gitptr"
+        sym_ptr.symlink_to(pointer)
+
+        ext_cwd = self.root / "ext-cwd"
+        nested_cwd = ext_cwd / "sub" / "deep"
+        nested_cwd.mkdir(parents=True)
+        rel_to_gitdir = os.path.relpath(gitdir, ext_cwd)
+        (ext_cwd / ".git").write_text(f"gitdir: {rel_to_gitdir}\n", encoding="utf-8")
+        for check_dir in (ext_cwd, nested_cwd):
+            resolved_cwd = self.fixture._git(check_dir, "rev-parse", "--absolute-git-dir")
+            self.assertTrue(os.path.samefile(resolved_cwd, gitdir))
+
+        other_repo = self.root / "unrelated-ptr-repo"
+        other_repo.mkdir()
+        self.fixture._git(other_repo, "init", "-b", "main")
+        (other_repo / "file.txt").write_text("unrelated\n", encoding="utf-8")
+        self.fixture._git(other_repo, "add", "file.txt")
+        self.fixture._git(
+            other_repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "-m", "unrelated initial",
+        )
+        other_ptr = ptr_dir / "other-gitptr"
+        other_ptr.write_text(f"gitdir: {other_repo / '.git'}\n", encoding="utf-8")
+        other_ext = self.root / "other-ext-cwd"
+        other_ext.mkdir()
+        (other_ext / ".git").write_text(
+            f"gitdir: {os.path.relpath(other_repo / '.git', other_ext)}\n", encoding="utf-8",
+        )
+
+        refusal_cases = (
+            ("git_dir_eq_external_pointer", ["git", f"--git-dir={pointer}", "update-ref", "--stdin"], "/", None),
+            ("git_dir_sep_external_pointer", ["git", "--git-dir", str(pointer), "update-ref", "--stdin"], "/", None),
+            (
+                "git_dir_env_external_pointer",
+                ["git", "update-ref", "--stdin"],
+                "/",
+                dict(os.environ, GIT_DIR=str(pointer)),
+            ),
+            ("git_dir_symlink_to_pointer", ["git", f"--git-dir={sym_ptr}", "update-ref", "--stdin"], "/", None),
+            (
+                "git_dir_rel_before_C_pointer",
+                ["git", f"--git-dir={pointer.name}", "-C", str(ptr_dir), "update-ref", "--stdin"],
+                "/",
+                None,
+            ),
+            ("external_cwd_relative_dotgit_discovery", ["git", "update-ref", "--stdin"], ext_cwd, None),
+            ("external_cwd_nested_relative_dotgit_discovery", ["git", "update-ref", "--stdin"], nested_cwd, None),
+            (
+                "dash_C_external_nested_relative_dotgit_discovery",
+                ["git", "-C", str(nested_cwd), "update-ref", "--stdin"],
+                "/",
+                None,
+            ),
+        )
+        for label, cmd, cwd, env in refusal_cases:
+            with self.subTest(label):
+                info = self._setup_clean_zero_lock()
+                orig_lock_ino = info.st_ino
+                aged = self._aged_time_ns(info, 4560)
+                prior_lease = dict(self.leases[self.task["id"]])
+                with self._git_update_ref_tx(cmd, cwd=cwd, env=env):
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                        ok, error, request = self.prepare()
+                    self.assertFalse(ok, error)
+                    self.assertIn("index_lock_in_use", error)
+                    self.assertNotIn("workspace_path", request.metadata)
+                    self.assertEqual(self.leases[self.task["id"]], prior_lease)
+                    self.assertTrue(self.lock.exists())
+                    self.assertEqual(self.lock.lstat().st_ino, orig_lock_ino)
+                    self.assertEqual(self.lock.read_bytes(), b"")
+                    self.assertEqual(self.index.read_bytes(), self.original)
+                    self.assertEqual(list(gitdir.glob("stale-lock-*")), [])
+
+        control_cases = (
+            ("unrelated_pointer_git_dir_eq_control", ["git", f"--git-dir={other_ptr}", "update-ref", "--stdin"], "/", None),
+            (
+                "unrelated_pointer_git_dir_env_control",
+                ["git", "update-ref", "--stdin"],
+                "/",
+                dict(os.environ, GIT_DIR=str(other_ptr)),
+            ),
+            ("unrelated_external_cwd_dotgit_control", ["git", "update-ref", "--stdin"], other_ext, None),
+        )
+        for label, cmd, cwd, env in control_cases:
+            with self.subTest(label):
+                info = self._setup_clean_zero_lock()
+                aged = self._aged_time_ns(info, 4560)
+                with self._git_update_ref_tx(cmd, cwd=cwd, env=env):
+                    with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                        ok, error, request = self.prepare()
+                    self.assertTrue(ok, error)
+                    self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+                    self.assertFalse(self.lock.exists())
+                    self.assertEqual(self.index.read_bytes(), self.original)
+                    self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+                self.leases[self.task["id"]] = dict(initial_lease)
+
+        with self.subTest("fifo_dotgit_nonblocking_control"):
+            fifo_dir = self.root / "fifo-dotgit-dir"
+            fifo_dir.mkdir()
+            os.mkfifo(fifo_dir / ".git")
+            proc = subprocess.Popen(
+                ["sh", "-c", "printf 'ready\\n'; read line"],
+                cwd=fifo_dir,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.assertEqual(proc.stdout.readline().strip(), "ready")
+                info = self._setup_clean_zero_lock()
+                aged = self._aged_time_ns(info, 4560)
+                with mock.patch.object(self.module.time, "time_ns", return_value=aged):
+                    ok, error, request = self.prepare()
+                self.assertTrue(ok, error)
+                self.assertEqual(request.metadata["workspace_path"], str(self.workspace))
+                self.assertFalse(self.lock.exists())
+                self.assertEqual(self.index.read_bytes(), self.original)
+                self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
+            finally:
+                try:
+                    if proc.poll() is None:
+                        proc.stdin.write("\n")
+                        proc.stdin.flush()
+                    proc.communicate(timeout=5)
+                except Exception:
+                    proc.kill()
+                    proc.communicate(timeout=5)
+                    raise
+            self.leases[self.task["id"]] = dict(initial_lease)
+
 
 class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
     """Exercise archive revalidation through the real canonical handoff."""

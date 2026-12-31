@@ -1216,7 +1216,7 @@ def _extract_cmdline_path_candidates(
             candidates.append((raw, explicit))
         else:
             seen_bases: list[str] = []
-            for base in (base_for_item, cwd):
+            for base in (base_for_item, effective_base, cwd):
                 if base and os.path.isabs(base) and base not in seen_bases:
                     seen_bases.append(base)
                     candidates.append((os.path.join(base, raw), explicit))
@@ -1225,6 +1225,151 @@ def _extract_cmdline_path_candidates(
 
 _SCAN_PROCESS_USERS_MAX_PASSES = 8
 _SCAN_PROC_EXITING = object()
+_GITFILE_MAX_BYTES = 8192
+_GITFILE_MAX_HOPS = 4
+_GIT_DISCOVERY_MAX_DEPTH = 128
+
+
+def _resolve_gitfile_targets(
+    path: str,
+    *,
+    cache: dict[str, tuple[str, ...]] | None = None,
+) -> tuple[str, ...]:
+    """Safely resolve a Git pointer file (`gitdir: ...`) without blocking or loops."""
+    if not path or not os.path.isabs(path) or "\0" in path or "\n" in path or len(path) > 4096:
+        return ()
+    if cache is not None and path in cache:
+        return cache[path]
+    results: list[str] = []
+    seen_targets: set[str] = set()
+    seen_inodes: set[tuple[int, int]] = set()
+    queue: list[tuple[str, int]] = [(path, 0)]
+    while queue:
+        current, hop = queue.pop(0)
+        if (
+            not current
+            or not os.path.isabs(current)
+            or "\0" in current
+            or "\n" in current
+            or len(current) > 4096
+        ):
+            continue
+        fd = -1
+        try:
+            fd = os.open(current, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size < 8 or st.st_size > 65536:
+                continue
+            inode_key = (st.st_dev, st.st_ino)
+            if inode_key in seen_inodes:
+                continue
+            seen_inodes.add(inode_key)
+            chunks: list[bytes] = []
+            total = 0
+            limit = _GITFILE_MAX_BYTES + 1
+            while total < limit:
+                chunk = os.read(fd, limit - total)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > _GITFILE_MAX_BYTES:
+                continue
+            raw = b"".join(chunks)
+        except OSError:
+            continue
+        finally:
+            if fd >= 0:
+                with suppress(OSError):
+                    os.close(fd)
+        if not raw.startswith(b"gitdir:"):
+            continue
+        target_bytes = raw[len(b"gitdir:"):].rstrip(b"\r\n").lstrip(b" \t")
+        if (
+            not target_bytes
+            or b"\0" in target_bytes
+            or b"\n" in target_bytes
+            or b"\r" in target_bytes
+        ):
+            continue
+        target = os.fsdecode(target_bytes)
+        if os.path.isabs(target):
+            next_candidates = [target]
+        else:
+            next_candidates = []
+            logical_dir = os.path.dirname(current)
+            if logical_dir:
+                next_candidates.append(os.path.join(logical_dir, target))
+            with suppress(OSError):
+                real_dir = os.path.dirname(os.path.realpath(current))
+                if real_dir and real_dir != logical_dir:
+                    next_candidates.append(os.path.join(real_dir, target))
+        for cand in next_candidates:
+            if cand not in seen_targets:
+                seen_targets.add(cand)
+                results.append(cand)
+                if hop + 1 < _GITFILE_MAX_HOPS:
+                    queue.append((cand, hop + 1))
+    resolved = tuple(results)
+    if cache is not None:
+        cache[path] = resolved
+    return resolved
+
+
+def _discover_git_dotgit_targets(
+    start_dir: str,
+    *,
+    dir_cache: dict[str, tuple[str, ...]] | None = None,
+    gitfile_cache: dict[str, tuple[str, ...]] | None = None,
+) -> tuple[str, ...]:
+    """Discover `.git` upward from start_dir and resolve pointer files without blocking."""
+    if (
+        not start_dir
+        or not os.path.isabs(start_dir)
+        or "\0" in start_dir
+        or "\n" in start_dir
+        or len(start_dir) > 4096
+    ):
+        return ()
+    try:
+        cur = os.path.realpath(start_dir)
+    except OSError:
+        cur = os.path.normpath(start_dir)
+    visited: list[str] = []
+    result: tuple[str, ...] = ()
+    for _ in range(_GIT_DISCOVERY_MAX_DEPTH):
+        if dir_cache is not None and cur in dir_cache:
+            result = dir_cache[cur]
+            break
+        visited.append(cur)
+        dot_git = os.path.join(cur, ".git")
+        try:
+            st = os.lstat(dot_git)
+        except OSError:
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+            continue
+        if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            result = (dot_git, *_resolve_gitfile_targets(dot_git, cache=gitfile_cache))
+            break
+        if stat.S_ISDIR(st.st_mode):
+            if os.path.lexists(os.path.join(dot_git, "HEAD")):
+                result = (dot_git,)
+                break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+            continue
+        # Non-regular, non-symlink, non-directory (FIFO/socket/device): never open it.
+        result = (dot_git,)
+        break
+    if dir_cache is not None:
+        for d in visited:
+            dir_cache[d] = result
+    return result
 
 
 def _scan_process_users(
@@ -1323,6 +1468,23 @@ def _scan_process_users(
         if (proc / "self").resolve(strict=True).name != own_pid:
             raise RuntimeError(f"{prefix}_process_view_unknown")
         for pass_idx in range(_SCAN_PROCESS_USERS_MAX_PASSES):
+            gitfile_cache: dict[str, tuple[str, ...]] = {}
+            dotgit_cache: dict[str, tuple[str, ...]] = {}
+
+            def refers_gitfile(path_value: str) -> bool:
+                return any(
+                    refers(target, resolve_symlinks=True)
+                    for target in _resolve_gitfile_targets(path_value, cache=gitfile_cache)
+                )
+
+            def refers_discovered_gitdir(dir_path: str) -> bool:
+                return any(
+                    refers(target, resolve_symlinks=True)
+                    for target in _discover_git_dotgit_targets(
+                        dir_path, dir_cache=dotgit_cache, gitfile_cache=gitfile_cache,
+                    )
+                )
+
             current_entries = [
                 process for process in proc.iterdir() if process.name.isdigit()
             ]
@@ -1374,14 +1536,26 @@ def _scan_process_users(
                 pid_name = process.name
                 try:
                     args = raw_cmdline.split(b"\0")
+                    argv0_base = os.path.basename(args[0]) if args else b""
+                    is_git_proc = argv0_base == b"git" or argv0_base.startswith(b"git-")
                     decoded_args = [os.fsdecode(arg) for arg in args if arg]
-                    abs_candidates, _ = _extract_cmdline_path_candidates(decoded_args)
+                    abs_candidates, abs_effective_base = _extract_cmdline_path_candidates(decoded_args)
                     checked_abs: dict[str, bool] = {}
+                    checked_gitfile: set[str] = set()
+                    checked_discovery: set[str] = set()
                     for cand, explicit in abs_candidates:
                         resolve_symlinks = explicit or "/" in cand
                         if refers(cand, resolve_symlinks=resolve_symlinks):
                             raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                        if explicit or is_git_proc:
+                            checked_gitfile.add(cand)
+                            if refers_gitfile(cand):
+                                raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
                         checked_abs[cand] = checked_abs.get(cand, False) or resolve_symlinks
+                    if abs_effective_base:
+                        checked_discovery.add(abs_effective_base)
+                        if refers_discovered_gitdir(abs_effective_base):
+                            raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
                     try:
                         cwd = os.readlink(process / "cwd")
                     except PermissionError as denied:
@@ -1423,35 +1597,47 @@ def _scan_process_users(
                             if base and os.path.isabs(base)
                         )
                     )
+                    for base in env_bases:
+                        if base not in checked_discovery:
+                            checked_discovery.add(base)
+                            if refers_discovered_gitdir(base):
+                                raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
                     real_bases: dict[str, str] = {}
                     for cand, explicit in cmd_candidates:
                         resolve_symlinks = explicit or "/" in cand
                         prev = checked_abs.get(cand)
-                        if prev is not None and (prev or not resolve_symlinks):
-                            continue
-                        if refers(
-                            cand,
-                            resolve_symlinks=resolve_symlinks,
-                            real_bases=real_bases,
-                            known_bases=env_bases,
-                        ):
-                            raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                        if prev is None or (resolve_symlinks and not prev):
+                            if refers(
+                                cand,
+                                resolve_symlinks=resolve_symlinks,
+                                real_bases=real_bases,
+                                known_bases=env_bases,
+                            ):
+                                raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
+                        if (explicit or is_git_proc) and cand not in checked_gitfile:
+                            checked_gitfile.add(cand)
+                            if refers_gitfile(cand):
+                                raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
                     for entry in (process / "environ").read_bytes().split(b"\0"):
                         key, sep, value = entry.partition(b"=")
                         if sep and key in (b"GIT_DIR", b"GIT_WORK_TREE", b"GIT_INDEX_FILE") and value:
                             env_path = os.fsdecode(value)
                             if os.path.isabs(env_path):
+                                env_candidates = [env_path]
                                 matched = refers(env_path, resolve_symlinks=True)
                             else:
+                                env_candidates = [os.path.join(base, env_path) for base in env_bases]
                                 matched = any(
                                     refers(
-                                        os.path.join(base, env_path),
+                                        env_cand,
                                         resolve_symlinks=True,
                                         real_bases=real_bases,
                                         known_bases=env_bases,
                                     )
-                                    for base in env_bases
+                                    for env_cand in env_candidates
                                 )
+                            if not matched and key == b"GIT_DIR":
+                                matched = any(refers_gitfile(env_cand) for env_cand in env_candidates)
                             if matched:
                                 raise RuntimeError(f"{prefix}_in_use: pid {pid_name}")
                     inspect_fds(process)
@@ -2134,6 +2320,64 @@ def _check_index_operation(gitdir: Path) -> None:
             continue
         raise RuntimeError(f"index_lock_git_operation_in_progress: {marker}")
 
+    is_linked = os.path.lexists(gitdir / "commondir")
+    ignored_root_locks = {"index.lock"} if is_linked else {"index.lock", "packed-refs.lock"}
+    try:
+        with os.scandir(gitdir) as entries:
+            for entry in entries:
+                if entry.name.endswith(".lock") and entry.name not in ignored_root_locks:
+                    raise RuntimeError(f"index_lock_git_operation_in_progress: {entry.name}")
+    except FileNotFoundError:
+        pass
+
+    if is_linked:
+        private_dirs = (gitdir / "refs", gitdir / "logs")
+    else:
+        try:
+            (gitdir / "logs" / "HEAD.lock").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise RuntimeError("index_lock_git_operation_in_progress: logs/HEAD.lock")
+        private_dirs = (
+            gitdir / "refs" / "worktree",
+            gitdir / "refs" / "bisect",
+            gitdir / "refs" / "rewritten",
+            gitdir / "logs" / "refs" / "worktree",
+            gitdir / "logs" / "refs" / "bisect",
+            gitdir / "logs" / "refs" / "rewritten",
+        )
+
+    for private_dir in private_dirs:
+        stack: list[Path] = [private_dir]
+        while stack:
+            current = stack.pop()
+            try:
+                dir_info = current.lstat()
+            except FileNotFoundError:
+                continue
+            rel_current = os.path.relpath(current, gitdir)
+            if stat.S_ISLNK(dir_info.st_mode):
+                raise RuntimeError(f"index_lock_git_operation_in_progress: {rel_current}")
+            if not stat.S_ISDIR(dir_info.st_mode):
+                continue
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        rel = os.path.relpath(entry.path, gitdir)
+                        if entry.name.endswith(".lock"):
+                            raise RuntimeError(f"index_lock_git_operation_in_progress: {rel}")
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        if stat.S_ISLNK(info.st_mode):
+                            raise RuntimeError(f"index_lock_git_operation_in_progress: {rel}")
+                        if stat.S_ISDIR(info.st_mode):
+                            stack.append(Path(entry.path))
+            except FileNotFoundError:
+                continue
+
 
 _STALE_ZERO_INDEX_LOCK_MIN_AGE_SECONDS = 300
 
@@ -2325,6 +2569,7 @@ def _recover_stale_zero_index_lock(
         raise RuntimeError("index_lock_nonempty")
     if not _is_stale_zero_index_lock(lock_id, min_age_seconds=min_age_seconds):
         raise RuntimeError("index_lock_not_stale")
+    _check_index_operation(index.parent)
     _check_head_ref_lock(index.parent)
     lock = index.with_name("index.lock")
 
