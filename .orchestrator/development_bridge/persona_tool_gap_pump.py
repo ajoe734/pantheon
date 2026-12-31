@@ -17,7 +17,6 @@ import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
-from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -33,6 +32,8 @@ PUMP_ENABLED_ENV = "PANTHEON_PERSONA_TOOL_GAP_PUMP_ENABLED"
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_REQUESTS_PER_PERSONA = 50
 MAX_PERSONAS = 20
+# The only statuses the Persona ``engineering-sync`` route accepts.
+ENGINEERING_SYNC_STATUSES = frozenset({"approved", "expired", "revoked"})
 HttpJson = Callable[[str, str, Mapping[str, str], Mapping[str, Any] | None], dict[str, Any]]
 
 
@@ -82,16 +83,14 @@ class HttpPersonaRequestOwner:
         # The owner route is digest-bound and needs the tenant/persona of the stored request, which the
         # sync helper resolved through ``get`` immediately before this call.
         ctx = self._last_get
-        if ctx is None:
+        if ctx is None or status not in ENGINEERING_SYNC_STATUSES:
+            # A request still waiting for review keeps its owner record; there is nothing to write back.
             return None
         body: dict[str, Any] = {"status": status, "content_digest": ctx["content_digest"]}
         if persona_summary:
             body["persona_summary"] = persona_summary
         url = f"{self._request_url(ctx['persona_id'], request_id)}/engineering-sync"
-        try:
-            return self._http("POST", url, self._headers(ctx["tenant_id"]), body)
-        except HTTPError:
-            return None
+        return self._http("POST", url, self._headers(ctx["tenant_id"]), body)
 
     _last_get: dict[str, str] | None = None
 
@@ -105,19 +104,33 @@ class HttpPersonaRequestOwner:
 class _RememberingOwner:
     """Adapter so ``sync_restricted_receipt_to_owner`` keeps the get() scope for the digest-bound POST."""
 
+    get_error: Exception | None = None
+
     def __init__(self, owner: HttpPersonaRequestOwner) -> None:
         self._owner = owner
 
     def get(self, *, persona_id: str, tenant_id: str, request_id: str) -> dict[str, Any]:
-        return self._owner.get_and_remember(persona_id=persona_id, tenant_id=tenant_id, request_id=request_id)
+        try:
+            return self._owner.get_and_remember(persona_id=persona_id, tenant_id=tenant_id, request_id=request_id)
+        except Exception as exc:
+            self.get_error = exc
+            raise
 
     def record_apply_transition(self, **kwargs: Any) -> dict[str, Any] | None:
         return self._owner.record_apply_transition(**kwargs)
 
 
 def sync_receipt_over_http(owner: HttpPersonaRequestOwner, receipt: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Write one restricted receipt back to the Persona owner (profile is never mutated)."""
-    return sync_restricted_receipt_to_owner(_RememberingOwner(owner), receipt)
+    """Write one restricted receipt back to the Persona owner (profile is never mutated).
+
+    Returns ``None`` when there is nothing to write; a failed owner call raises.
+    """
+    adapter = _RememberingOwner(owner)
+    result = sync_restricted_receipt_to_owner(adapter, receipt)
+    if adapter.get_error is not None:
+        # The shared sync helper turns a failed read into ``None``, which would be reported as ``ok``.
+        raise adapter.get_error
+    return result
 
 
 def _token(env: Mapping[str, str], *names: str) -> str:
