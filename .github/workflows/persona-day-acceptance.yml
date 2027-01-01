@@ -4,6 +4,17 @@ on:
   schedule:
     - cron: "30 11 * * 1-5"  # after the persona daily cycle (10:00Z, window over 10:45Z); judges that UTC day
   workflow_dispatch:
+    inputs:  # used by the regime originals step only
+      tenant:
+        description: Tenant for the regime originals check
+        required: false
+        default: tenant-dev
+        type: string
+      session:
+        description: Trading day (YYYY-MM-DD) for the regime originals check; empty means the latest cycle day
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -16,7 +27,7 @@ jobs:
   persona-day:
     runs-on: ubuntu-latest
     environment: dev
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       ACCEPTANCE_BFF_URL: ${{ vars.DEV_BFF_URL }}
       # Read-only viewer dev-login identity (existing dev secret); exchanged in memory, never printed.
@@ -32,13 +43,30 @@ jobs:
         if: always()
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
         run: timeout 120s python3 -I acceptance/pool_risk_snapshot_day.py | tee pool-risk-snapshot-day.json
-      # Capture and gap report only (GET only); it judges nothing and never changes the two verdicts above.
-      # The log and artifact hold counts, hashes, versions and gap codes; captured records are discarded.
-      - name: Regime originals readable (GET only; viewer identity)
+      # Last check step, so its deploy key is absent from the two verdicts above. It runs the README capture
+      # and checker on the dev VM (read-only) and never changes the job result: its verdict is the JSON's.
+      # Only counts, hashes, versions and gap codes come back; raw records stay on the host and are removed.
+      - name: Regime originals capture and regime_hosted check (dev VM, read-only)
         if: always()
         continue-on-error: true
+        timeout-minutes: 9
+        env:
+          ACCEPTANCE_TENANT_ID: ${{ inputs.tenant || 'tenant-dev' }}
+          ACCEPTANCE_SESSION: ${{ inputs.session }}
+          DEV_DEPLOY_SSH_HOST: ${{ vars.DEV_DEPLOY_SSH_HOST }}
+          DEV_DEPLOY_SSH_USER: ${{ vars.NONPROD_REMOTE_USER }}
+          DEV_DEPLOY_SSH_PRIVATE_KEY: ${{ secrets.DEV_DEPLOY_SSH_PRIVATE_KEY }}
+          DEV_DEPLOY_SSH_KNOWN_HOSTS: ${{ vars.DEV_DEPLOY_SSH_KNOWN_HOSTS }}
+          PANTHEON_DEPLOY_WORKTREE_ROOT: ${{ vars.DEV_DEPLOY_WORKTREE_ROOT }}
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
-        run: timeout 120s python3 -I acceptance/regime_capture.py | tee regime-capture.json
+        run: |
+          credentials_dir="${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'rm -rf -- "${credentials_dir}"' EXIT
+          # A failed preparation still produces the summary, which then lists the connection gap.
+          scripts/dev_vm_ssh.sh prepare "${credentials_dir}" >/dev/null || echo "::warning::dev SSH preparation failed"
+          unset DEV_DEPLOY_SSH_PRIVATE_KEY
+          bash acceptance/regime_originals_hosted.sh | tee regime-originals.json \
+            || { echo "::warning::regime_hosted not passed; see regime-originals.json"; exit 1; }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -46,5 +74,5 @@ jobs:
           path: |
             persona-day.json
             pool-risk-snapshot-day.json
-            regime-capture.json
+            regime-originals.json
           retention-days: 30

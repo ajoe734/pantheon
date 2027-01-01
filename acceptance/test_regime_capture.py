@@ -1,12 +1,16 @@
 """Offline capture examples over stub GETs. No hosted call and no hosted evidence."""
 import json
 import os
+import re
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+import yaml
 
 from acceptance import persona_day, regime_capture as tool, regime_hosted
 from acceptance.test_regime_hosted import DAY, JOB, PID, TENANT, capture  # noqa: F401 (fixture)
@@ -264,11 +268,183 @@ def test_only_get_reaches_the_owners(world, tmp_path, monkeypatch, capsys):
     assert {method for method, _ in sent[1:]} == {"GET"}
 
 
+ROOT = Path(__file__).resolve().parents[1]
+
+
 def test_workflow_step_is_isolated_from_other_verdicts():
-    text = (Path(__file__).resolve().parents[1] / ".github/workflows/persona-day-acceptance.yml").read_text()
-    step = text.split("acceptance/regime_capture.py")[0].rsplit("\n      - ", 1)[1]
-    assert "continue-on-error: true" in step and "if: always()" in step
-    assert "regime-capture.json" in text
+    text = (ROOT / ".github/workflows/persona-day-acceptance.yml").read_text()
+    steps = yaml.safe_load(text)["jobs"]["persona-day"]["steps"]
+    index, step = next((i, s) for i, s in enumerate(steps)
+                       if "regime_originals_hosted.sh" in s.get("run", ""))
+    assert step["if"] == "always()" and step["continue-on-error"] is True
+    # Only the artifact upload follows, so no other verdict ever runs with the deploy key around.
+    assert [s.get("uses") for s in steps[index + 1:]] == ["actions/upload-artifact@v4"]
+    assert "DEV_DEPLOY_SSH" not in json.dumps(steps[:index]) and "rm -rf" in step["run"]
+    assert step["env"]["ACCEPTANCE_SESSION"] == "${{ inputs.session }}"
+    assert "inputs." not in step["run"]  # dispatch text reaches the shell as data only
+    assert "ACCEPTANCE_REGISTRY" not in text  # no such read identity exists in the dev environment
+    assert "regime-originals.json" in steps[-1]["with"]["path"] and steps[-1]["with"]["retention-days"] == 30
+
+
+def test_host_script_only_reads():
+    text = (ROOT / "acceptance/regime_originals_hosted.sh").read_text()
+    assert set(re.findall(r"\bcompose (ps|cp|exec|up|down|run|restart|stop|start|rm|kill|build|pull)\b", text)) \
+        == {"ps", "cp", "exec"}
+    assert "--originals /work/originals" in text and "acceptance.regime_hosted /work/capture" in text
+    assert "--read-only" in text and "--pull never" in text
+    assert not re.search(r"regime/evaluate|sudo |docker (build|pull|push)|JWT_SECRET", text)
+
+
+# --- the whole hosted script, over a fake ssh and docker and a local read surface ---------------
+
+FAKE_DOCKER = """\
+import json, os, shutil, subprocess, sys
+state = os.environ["FAKE_STATE"]
+args = sys.argv[1:]
+with open(os.path.join(state, "calls"), "a") as log:
+    log.write(json.dumps(args) + "\\n")
+if args[0] == "inspect":
+    seen = os.path.join(state, "inspected-" + args[-1])
+    changed = os.path.exists(seen) and os.path.exists(os.path.join(state, "redeploy"))
+    open(seen, "a").close()
+    print("sha256:" + ("bb" if changed else "aa"))
+elif args[0] == "compose":
+    verb, rest = args[5], args[6:]
+    if verb == "ps":
+        print({"persona": "a1", "registry": "b2", "operator-bff": "c3"}[rest[-1]])
+    elif verb == "cp":
+        source = os.path.join(state, "persona", rest[0].split(":", 1)[1].lstrip("/"))
+        if not os.path.isdir(source):
+            sys.exit(1)
+        shutil.copytree(source, rest[1])
+    else:
+        assert rest[:4] == ["-T", "registry", "python", "-"] and "RegimeStore" in sys.stdin.read()
+        sys.stdout.write(open(os.path.join(state, "strategies.json")).read())
+elif args[0] == "run":
+    work = args[args.index("-v") + 1].rsplit(":", 1)[0]
+    inner = [a.replace("/work/", work + "/") for a in args[args.index("--entrypoint") + 3:]]
+    sys.exit(subprocess.call([os.environ["FAKE_PYTHON"], *inner], cwd=os.environ["FAKE_REPO"]))
+"""
+
+
+@pytest.fixture
+def hosted(world, tmp_path):
+    """Run acceptance/regime_originals_hosted.sh as the workflow does, against stand-ins for the VM."""
+    class Handler(BaseHTTPRequestHandler):
+        def reply(self, status, body):
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        def do_POST(self):
+            self.reply(200, {"access_token": "viewer-token"})
+
+        def do_GET(self):
+            try:
+                self.reply(200, world.fetch(self.path))
+            except persona_day.ProbeHttpError:
+                self.reply(404, {})
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}"
+
+    state, bin_dir, home, scratch = (tmp_path / n for n in ("state", "bin", "home", "scratch"))
+    saved = state / "persona/data/bff/regime_originals" / TENANT / DAY
+    for directory in (saved, bin_dir, scratch, home / "worktrees/dev-root"):
+        directory.mkdir(parents=True)
+    for name in ("evaluations", "roster", "runs"):
+        (saved / (name + ".json")).write_text(json.dumps(world.data[name]))
+    (state / "strategies.json").write_text(json.dumps(world.data["strategies"]))
+    checkout = home / "worktrees/dev-root"
+    (checkout / "docker-compose.yml").write_text("services: {}\n")
+    git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@t"]
+    for command in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "x"]):
+        subprocess.run(git + command, check=True)
+    (state / "docker.py").write_text(FAKE_DOCKER)
+    for name, body in (("docker", f'exec "{sys.executable}" "{state}/docker.py" "$@"'),
+                       ("ssh", '[[ -e "$FAKE_STATE/offline" ]] && exit 255; exec bash -s')):
+        (bin_dir / name).write_text("#!/usr/bin/env bash\n" + body + "\n")
+        (bin_dir / name).chmod(0o755)
+    for name in ("key", "known_hosts"):
+        (state / name).write_text("x\n")
+        (state / name).chmod(0o600)
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(home), "TMPDIR": str(scratch), "no_proxy": "*",
+        "FAKE_STATE": str(state), "FAKE_PYTHON": sys.executable, "FAKE_REPO": str(ROOT),
+        "DEV_DEPLOY_SSH_HOST": "dev-host", "DEV_DEPLOY_SSH_USER": "deploy",
+        "DEV_DEPLOY_SSH_KEY_FILE": str(state / "key"),
+        "DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE": str(state / "known_hosts"),
+        "PANTHEON_DEPLOY_WORKTREE_ROOT": str(home / "worktrees"),
+        "ACCEPTANCE_TENANT_ID": TENANT, "ACCEPTANCE_SESSION": DAY, "ACCEPTANCE_BFF_URL": url,
+        "ACCEPTANCE_VIEWER_CLIENT_ID": "viewer", "ACCEPTANCE_VIEWER_CLIENT_SECRET": "s3cret '$x",
+        "ACCEPTANCE_REGISTRY_URL": url, "ACCEPTANCE_REGISTRY_TOKEN": "registry-token",
+    }
+    if os.environ.get("PYTHONPATH"):
+        env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+
+    def run(**overrides):
+        result = subprocess.run(["bash", str(ROOT / "acceptance/regime_originals_hosted.sh")], cwd=tmp_path,
+                                env={**env, **overrides}, capture_output=True, text=True, timeout=120)
+        assert list(scratch.glob("regime-originals.*")) == []  # removed on success and on failure
+        output = result.stdout + result.stderr
+        for raw in (PID, "req-0", "run-a", "family-a", "registry-a", "reviewer-a", "s3cret", "-token"):
+            assert raw not in output
+        report = json.loads(result.stdout)
+        assert (result.returncode == 0) == (report["verdict"] == "passed")
+        return report
+
+    run.state, run.saved = state, saved
+    yield run
+    server.shutdown()
+
+
+def test_hosted_script_passes_on_complete_originals(hosted):
+    report = hosted()
+    assert report["verdict"] == "passed" and report["gaps"] == []
+    assert report["regime_hosted"]["verdict"] == "passed" and report["capture"]["complete"]
+    assert report["capture"]["model_history"]["volatility/short"]
+    assert report["deployment"]["before"] == report["deployment"]["after"]
+
+
+@pytest.mark.parametrize("name", ["evaluations", "roster", "runs", "strategies"])
+def test_hosted_script_never_passes_with_an_original_missing(hosted, name):
+    if name == "strategies":
+        (hosted.state / "strategies.json").write_text("")
+    else:
+        (hosted.saved / (name + ".json")).unlink()
+    report = hosted()
+    assert report["verdict"] == "not_passed"
+    assert any(gap.startswith(name + ".") for gap in report["gaps"])
+
+
+def test_hosted_script_without_registry_identity_lists_the_gap(hosted):
+    report = hosted(ACCEPTANCE_REGISTRY_URL="", ACCEPTANCE_REGISTRY_TOKEN="")
+    assert report["verdict"] == "not_passed"
+    assert {"registry.read_identity_missing", "market.registry_interface_unconfigured",
+            "models.registry_interface_unconfigured", "check.missing.market.json"} <= set(report["gaps"])
+
+
+def test_hosted_script_fails_when_the_deployment_changes(hosted):
+    (hosted.state / "redeploy").touch()
+    report = hosted()
+    assert report["verdict"] == "not_passed" and report["gaps"] == ["deployment.changed_during_run"]
+    assert report["regime_hosted"]["verdict"] == "passed"
+
+
+def test_hosted_script_reports_a_lost_connection(hosted):
+    (hosted.state / "offline").touch()
+    report = hosted()
+    assert report["verdict"] == "not_passed" and "host.connection_failed" in report["gaps"]
+
+
+def test_hosted_script_rejects_a_shell_shaped_session(hosted):
+    report = hosted(ACCEPTANCE_SESSION="$(touch pwned)")
+    assert "scope.invalid" in report["gaps"]
+    assert not (hosted.state / "calls").exists()
 
 
 # --- the three hosted gaps, reproduced with the owners' own code -------------------------------

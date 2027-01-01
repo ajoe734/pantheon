@@ -1847,6 +1847,7 @@ class HostedScaleJourneyProjectionReader:
 def calibrated_control_room_client(monkeypatch, tmp_path, _saved_evaluator_result_stub):
     """Calibrated hosted-scale TestClient exercising all six control-room reads & real owner paths."""
     source._setup_env.__wrapped__(monkeypatch)
+    monkeypatch.setattr(ps, "_pm12_current_quarter_id", lambda _snapshot_at: "2026-Q4")  # fixture data is 2026-Q4
     dataset = calibrated_control_room_dataset()
     prov_ledger = HostedScalePostgresProvisioningLedger(dataset["personas"], row_count=170)
     journey_reader = HostedScaleJourneyProjectionReader()
