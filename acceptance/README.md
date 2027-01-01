@@ -129,9 +129,10 @@ Task: PERSONA-DAY-ACCEPTANCE-PROBE-TRUTHFUL-20261118. Workflow `.github/workflow
 
 ## Regime originals capture and check (`acceptance/regime_capture.py`, `acceptance/regime_hosted.py`)
 
-Task: REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115. The daily persona-day workflow runs the capture without
-`--originals` and uploads only its summary (counts, hashes, versions, fixed codes), so that run is expected to list
-originals as missing. It never passes the original task.
+Task: REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115. The daily persona-day workflow runs
+`acceptance/regime_originals_hosted.sh` (REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-11), which does the capture with
+`--originals` and the check below on the dev VM and uploads only `regime-originals.json`. It never passes the original
+task.
 
 | Original | Source |
 |---|---|
@@ -168,6 +169,26 @@ rm -r "$WORK"
   sessions (`gates.history.value`, or `sessions` * `protocol.cadence_sessions` when no gate ran). Reasons are limited
   to the shapes `validation.py` writes; exception text after a prefix is dropped and anything else is null. A model
   refused before registration leaves no entry there; its reason has to come from the fit run's own record.
+
+### Hosted entry point (`acceptance/regime_originals_hosted.sh`)
+
+- Manual run: `gh workflow run persona-day-acceptance.yml --ref dev -f tenant=tenant-dev -f session=YYYY-MM-DD`.
+  The scheduled run (`30 11 * * 1-5`) judges the latest cycle day. Saved originals are kept 14 days.
+- Connection: `scripts/dev_vm_ssh.sh` with the existing dev deploy key, and `docker compose -p pantheon` in
+  `<DEV_DEPLOY_WORKTREE_ROOT>/dev-root`, as in `nonprod-deploy.yml`.
+- On the host: `compose ps/cp/exec` and `docker inspect` read the services. Capture and checker run in a throwaway
+  `docker run --rm --read-only` container of the deployed persona image, which supplies their code and dependencies,
+  so they are the deployed release's versions. Only the umask 077 temp directory is written; it is removed on exit.
+- Identities: the viewer dev-login. The dev environment has **no** `ACCEPTANCE_REGISTRY_URL` /
+  `ACCEPTANCE_REGISTRY_TOKEN`, and the per-service registry-reader tokens inside the stack are not borrowed. Until
+  Human/Ops provides a read identity, the run lists `registry.read_identity_missing`, `models` and `market` stay
+  missing, `model_history` is empty, and the verdict cannot be `passed`.
+- Verdict: `regime-originals.json` field `verdict` (`passed` / `not_passed`) with `gaps`. The step is
+  `continue-on-error`, so a green job does **not** mean the regime check passed; read the artifact. It is
+  `not_passed` on any missing original, connection failure, unconfirmed cleanup, or a change of the deploy checkout or
+  of the persona, Registry or BFF container or image during the run.
+- Runtime budget: at most one scheduled run per weekday; one artifact file of a few KB, 30-day retention; no host
+  growth.
 
 ## persona-pool-member-rules probe (`acceptance/probes/persona-pool-member-rules`)
 

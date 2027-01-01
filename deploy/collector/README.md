@@ -275,6 +275,23 @@ A packed day therefore keeps about 143 MB instead of about 481 MB on disk, and t
 roughly late summer 2027, it does not remove it. Compressing the two metadata files as well would bring it to about
 30 GB; that changes the bundle layout and needs its own decision.
 
+## Unchanged trade days are stored once
+
+Applies to every run whose items all carry `trade_date` (no source list, no setting).
+
+- A trade date is unchanged when its `(item id, content_sha256)` set equals the one in the newest complete bundle
+  that stored it (`kept_bundles` in `state/collector-state.json`, at most 1,000 dates per source).
+- When every date of a complete run is unchanged, no bundle is written. The check is recorded (`checked_at`,
+  `checked_run_count`), and `status.json` keeps naming the newest published bundle so hosted can still verify it.
+- Once that bundle is 3/4 of a cadence old (18 hours for daily data) a bundle is published again so hosted does
+  not judge the source stale: on a trading day this is usually the next morning's 06:15Z run, over a weekend about
+  every 18 hours. Its unchanged raw files are hard links; `manifest.json` and `items.jsonl` are new (about 22 MB
+  for one TPEx price day, measured on 2026-12-29).
+- A changed date writes a bundle. Rows identical to the kept copy of that date are hard links too.
+- A kept bundle that is already packed (`raw.zip`) cannot be linked, so its raw files are written again.
+- Requests, schedules, spacing and retention are unchanged. Copying the data directory needs `cp -a` or
+  `rsync -H`, otherwise the hard links become separate files.
+
 ## Warrants: collected while listed, skipped and deleted at expiry
 
 Design of record: `SD_MARKET_DATA_ONE_WRITE_PER_DAY_2026-11-16` section 4.3 (decision B: 抓，到期就刪).

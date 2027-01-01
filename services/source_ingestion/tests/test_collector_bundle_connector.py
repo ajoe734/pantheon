@@ -5049,3 +5049,66 @@ def measure_mi_history(root):
                           intake_runs=run, records_per_run=sizes, skipped_index_rows=skipped, wall_seconds=elapsed,
                           peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                           daily_run=daily_run, daily_latency_with_controller_pauses_seconds=latency)))
+
+
+def test_unchanged_trade_day_runs_keep_the_hosted_no_new_data_boundary(tmp_path, monkeypatch):
+    """COLLECTOR-UNCHANGED-DAY-NO-DUPLICATE-BUNDLE: real runner output, unchanged hosted adapter."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / 'deploy' / 'collector'))
+    from collector_stack.config import DEFAULT_POLICY_PATH, load_collector_config
+    from collector_stack.fetchers import FetchResponse, FixtureTransport
+    from collector_stack.privacy import AuthorHasher
+    from collector_stack.runner import CollectorRunner
+
+    source = 'collector-tw-twse-price-history'
+    body = (Path(__file__).resolve().parents[3] / 'deploy/collector/tests/fixtures/twse_mi_index_20261110.json').read_bytes()
+    transport = FixtureTransport()
+    transport.register('https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX', lambda url: FetchResponse(
+        requested_url=url, final_url=url, http_status=200, body=body, headers={}))
+    salt = tmp_path / 'salt'
+    salt.write_bytes(b'unit-test-salt-at-least-32-bytes-long')
+    root = tmp_path / 'collector'
+    runner = CollectorRunner(load_collector_config(DEFAULT_POLICY_PATH), root_dir=root,
+                             transport=transport, hasher=AuthorHasher.from_file(salt))
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+
+    def run(run_id, hours_ago):
+        stamp = now - timedelta(hours=hours_ago)
+        assert runner.run_source(source, run_id=run_id, started_at=stamp, finished_at=stamp,
+                                 collect_kwargs={'dates': ['2026-11-10']}).status == 'complete'
+
+    cursors = [None]  # the scheduler hands the committed watermark back to the next pull
+
+    def pull():
+        files = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+        adapter = adapter_for(files, json.loads(files['bundles/index.json'])['bundles'], tmp_path,
+                              source_id=source, source_type='market', dataset='tw_price_daily', max_records=1000)
+        result = adapter.pull(cursor=cursors[-1])
+        adapter.save_resume_cursor(result)
+        cursors.append(result.next_cursor)
+        return result, files
+
+    run('first', 21)
+    first, before = pull()
+    assert first.records and first.observed['health_state'] == 'healthy'
+    run('again-1', 20)
+    run('again-2', 19)
+    second, after = pull()
+    assert second.records == () and second.no_new_data is True and second.complete is True
+    assert second.observed['health_state'] == 'healthy', second.observed
+    assert second.next_cursor == first.next_cursor
+    assert [n for n in after if n.startswith('bundles/' + source)] == \
+        [n for n in before if n.startswith('bundles/' + source)]
+    status = json.loads(after['status.json'])
+    assert status['sources'][source]['last_run_id'] == 'first'
+    assert datetime.fromisoformat(status['updated_at'].replace('Z', '+00:00')) == now - timedelta(hours=19)
+
+    # 21h after 'first' (past 3/4 of the daily cadence) the same content is published again as hard links.
+    run('aged', 0)
+    third, republished = pull()
+    assert third.observed['health_state'] == 'healthy', third.observed
+    assert third.complete is True
+    # A published bundle is consumed again, as every scheduled run was before; the record ids do not change.
+    assert sorted(r.source_id for r in third.records) == sorted(r.source_id for r in first.records)
+    assert json.loads(republished['status.json'])['sources'][source]['last_run_id'] == 'aged'
+    raw = [p for p in (root / 'bundles' / source).rglob('raw/*')]
+    assert len({p.stat().st_ino for p in raw}) * 2 == len(raw)

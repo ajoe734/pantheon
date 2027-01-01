@@ -619,6 +619,7 @@ class EngineeringResumeWorktreeTests(unittest.TestCase):
                 mock.patch.object(sup, "write_activity_log"), \
                 mock.patch.object(worker_workspace, "write_activity_log") as log:
             sup.process_queue(self.config, self.runtime)
+        self.runtime_module.save_runtime_state(self.config, self.runtime)
         self.refusals = [c.args[1]["resume_refusal"] for c in log.call_args_list
                          if "resume_refusal" in c.args[1]]
         self.refresh = [c.args[1]["refresh_status"] for c in log.call_args_list
@@ -863,6 +864,7 @@ class EngineeringResumeWorktreeTests(unittest.TestCase):
             "OTHER": (leases, {"path": lease["path"], "task_id": "OTHER"}),
         }[key]
         with mock.patch.dict(target, {key: value}):
+            self.runtime_module.save_runtime_state(self.config, self.runtime)
             if key in ("path", "branch", "OTHER"):
                 self._assert_refused_twice(before, status="leased_workspace_rejected",
                                            workspace_error=reason)
@@ -877,6 +879,7 @@ class EngineeringResumeWorktreeTests(unittest.TestCase):
                         worktree_path=self.git.worktree, source_root=self.git.repo,
                         base_ref=lease["base_ref"]), "lease.last_target_agent")
                 self._assert_refused_twice(before, reason)
+        self.runtime_module.save_runtime_state(self.config, self.runtime)
         self._assert_original_writer_once(before)
 
 

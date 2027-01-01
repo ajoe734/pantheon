@@ -1891,7 +1891,7 @@ def test_200_symbol_800_row_scan_dedup_and_set_aside_manifest_reads(tmp_path, mo
     bundle_mod.BundleWriter(host, policies={reports.SOURCE: policy}).write_bundle(
         policy=policy, run_id=PRICE_RUN + "-d2-later",
         items=p_spider.collect(dates=("2026-12-22",), fetched_at="2026-12-22T10:50:00Z"),
-        started_at="2026-12-22T10:50:00Z", finished_at="2026-12-22T10:50:00Z")
+        started_at="2026-12-22T10:50:00Z", finished_at="2026-12-22T10:50:00Z", skip_unchanged=False)
     _host_status(host, last_run_id=PRICE_RUN + "-d2-later", last_run_at="2026-12-22T10:50:00Z")
 
     scandir_count = manifest_reads = 0
@@ -4180,7 +4180,7 @@ def _publish_same_price_again(host: Path) -> None:
                        json.dumps({"stat": "OK", "date": "20261222", "tables": [table]}))
     bundle.BundleWriter(host, policies={reports.SOURCE: policy}).write_bundle(
         policy=policy, run_id=PRICE_RUN + "-later", items=spider.collect(dates=(reports.DAY,), fetched_at=PRICE_AT),
-        started_at="2026-12-22T10:30:00Z", finished_at="2026-12-22T10:30:00Z")
+        started_at="2026-12-22T10:30:00Z", finished_at="2026-12-22T10:30:00Z", skip_unchanged=False)
     _host_status(host, last_run_id=PRICE_RUN + "-later", last_run_at="2026-12-22T10:30:00Z")
 
 
