@@ -136,7 +136,45 @@ class WorkerWorkspaceModuleTests(unittest.TestCase):
             self.assertTrue(callable(getattr(worker_workspace, name)), name)
 
 
-class RecoveryWorktreeQuarantineTests(unittest.TestCase):
+def _test_processes(proc):
+    """Walk live child lists on every scan, including writers started mid-test."""
+    pending = [str(os.getpid())]
+    seen = set()
+    while pending:
+        pid = pending.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        process = proc / pid
+        yield process
+        try:
+            threads = list((process / "task").iterdir())
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        for thread in threads:
+            try:
+                pending.extend((thread / "children").read_text().split())
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # Thread exited since enumeration.
+
+
+class _WorkspaceProcessTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # Several flows reset setUp/doCleanups between rounds. Keep the PID
+        # boundary across those resets, leaving the explicit host probe alone.
+        iterdir = Path.iterdir
+
+        def fixture_iterdir(path):
+            if path == Path("/proc"):
+                return _test_processes(path)
+            return iterdir(path)
+
+        cls.enterClassContext(mock.patch.object(Path, "iterdir", fixture_iterdir))
+
+
+class RecoveryWorktreeQuarantineTests(_WorkspaceProcessTests):
     """Recovery archives WIP without replacing the committed task source."""
 
     def setUp(self) -> None:
@@ -1093,7 +1131,7 @@ class RecoveryWorktreeQuarantineTests(unittest.TestCase):
                     self._assert_changed_head_retry_rejected(binding)
 
 
-class ReviewIndexLockTests(unittest.TestCase):
+class ReviewIndexLockTests(_WorkspaceProcessTests):
     """Real linked index, canonical delivery, and the supervisor lease entry."""
 
     def setUp(self):
@@ -1137,19 +1175,6 @@ class ReviewIndexLockTests(unittest.TestCase):
             },
         }
         self.leases = self.state["worker_worktrees"]["leases"]
-
-        # Exercise the real proc entries of this process and all its children.
-        # Unrelated runner services may deny cwd access even for the same uid.
-        # The separate host probe above intentionally has no such boundary.
-        iterdir = Path.iterdir
-
-        def fixture_iterdir(path):
-            if path != Path("/proc"):
-                return iterdir(path)
-            children = Path("/proc/thread-self/children").read_text().split()
-            return (path / pid for pid in [str(os.getpid()), *children])
-
-        self.enterContext(mock.patch.object(Path, "iterdir", fixture_iterdir))
 
     def git(self, *args):
         return self.fixture._git(self.workspace, *args)
@@ -2022,7 +2047,7 @@ class ReviewIndexLockTests(unittest.TestCase):
         self.assertEqual(self.leases[self.task["id"]]["last_queue_event_id"], self.event)
 
 
-class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
+class RecoveryWorktreeCleanRetryTests(_WorkspaceProcessTests):
     """Exercise archive revalidation through the real canonical handoff."""
 
     def setUp(self) -> None:
@@ -2211,7 +2236,7 @@ class RecoveryWorktreeCleanRetryTests(unittest.TestCase):
         self._assert_same_history()
 
 
-class CleanupFinalJudgmentTests(unittest.TestCase):
+class CleanupFinalJudgmentTests(_WorkspaceProcessTests):
     """Cleanup removes only what the state at removal still allows."""
 
     def _cleanup_fixture(self, *, status: str = "done"):
@@ -2681,7 +2706,7 @@ class CleanupFinalJudgmentTests(unittest.TestCase):
         self.assertFalse(workspace.exists())
 
 
-class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
+class RecoveryCurrentbaseDeliveryTests(_WorkspaceProcessTests):
     """Current-base scoped recovery to versioned branch preserving old branch byte-identical."""
 
     def setUp(self) -> None:
@@ -4454,6 +4479,49 @@ class RecoveryCurrentbaseDeliveryTests(unittest.TestCase):
         if not launches and lease_kept:
             self.assertEqual(state["worker_worktrees"]["leases"][self.task_id], lease)
         return launches, before, state
+
+    def test_dispatch_ignores_only_foreign_unreadable_cwd(self) -> None:
+        # Run dispatch in a sibling so sleep is genuinely outside its PID tree.
+        with subprocess.Popen(["sleep", "90"], cwd="/") as foreign:
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-m", "unittest",
+                     "test_worker_workspace.RecoveryCurrentbaseDeliveryTests.probe_foreign_cwd"],
+                    cwd=Path(__file__).resolve().parent,
+                    env={**os.environ, "FOREIGN_SLEEP_PID": str(foreign.pid)},
+                    capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            finally:
+                foreign.kill()
+
+    def probe_foreign_cwd(self) -> None:
+        foreign = Path("/proc") / os.environ["FOREIGN_SLEEP_PID"]
+        readlink = os.readlink
+        denied = []
+
+        def deny_cwd(path, *args, **kwargs):
+            if path == foreign / "cwd":
+                denied.append(path)
+                raise PermissionError(13, "Permission denied", str(path))
+            return readlink(path, *args, **kwargs)
+
+        with mock.patch.object(os, "readlink", deny_cwd):
+            launches, _, _ = self._planned_exit_resume(None, requeue=True)
+            self.assertEqual(launches, [1])
+            self.assertFalse(denied)
+
+            # Expose the same process to the same real scanner as a control.
+            iterdir = Path.iterdir
+
+            def visible(path):
+                entries = iterdir(path)
+                return itertools.chain(entries, [foreign]) if path == Path("/proc") else entries
+
+            with mock.patch.object(Path, "iterdir", visible):
+                launches, _, _ = self._planned_exit_resume(None, requeue=True)
+            self.assertTrue(denied)
+            self.assertEqual(launches, [])
 
     def test_writer_in_another_checkout_of_the_card_blocks_dispatch(self) -> None:
         def tree(suffix):
