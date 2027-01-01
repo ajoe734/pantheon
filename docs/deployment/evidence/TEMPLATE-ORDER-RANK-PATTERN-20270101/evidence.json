@@ -1,0 +1,99 @@
+{
+  "task_id": "TEMPLATE-ORDER-RANK-PATTERN-20270101",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "track": "functional",
+  "hosted": "Reserved for operator acceptance. No VM or SSH access.",
+  "base": "0701528b9bbf3783d5a53d481e9912a9a6d9fc4e",
+  "code_commit": "18324a66194347457a5cc628c2acd2bf4104d92f",
+  "test_commit": "e27b251c4e2437a1d2812d52177e27847ba49341",
+  "review_refresh": {
+    "pr": 9641,
+    "previous_head": "a8766ec84347ccf1df9053633eb91e5bb4cc72f3",
+    "previous_ci": "Branch CI 53123405462 failed Service suites in the postgres job. Research job 164503967025 passed with 2153 passed, 128 skipped and 10 subtests passed.",
+    "dev_base": "866fe00ff8f95076be03d04d514e21b0a9dd012c",
+    "refresh_commit": "60ed4c483c911eba33a3554eff8f696a3802570f",
+    "scope": "The dev refresh left services/research unchanged from the previous head. The ordering measurements still compare the original base and code_commit.",
+    "verification": {
+      "command": "python -m pytest -q --disable-warnings --tb=short services/research/tests/test_template_demand_search.py -k 'training_order or training_patterns or test_rank_ or legacy_positive or variant_rotation or volume_variants or time_budget or one_search_evaluates_ten or search_killed_after or both_budget_stops'",
+      "passed": 31,
+      "deselected": 199,
+      "seconds": 43.96,
+      "exit": 0
+    }
+  },
+  "change": {
+    "scope": "Only _signal_pattern changed in production. The existing 3 sorted symbols, 60 history bars and up to 30 following in-sample observations are unchanged.",
+    "pattern": "Count positives among finite sample scores. The inclusive 5% through 95% interval retains the original symbol-major sign bytes. Otherwise prefix R and encode each day's descending 1-based positions by symbol. Stable ties follow symbol order. Missing cells are zero and a fully missing sample still returns None.",
+    "limits": "The hint sees no returns and runs no backtest. Full compilation still makes its own choice on the longer training window. Artifact ids, gates, receipt handling, recomputation for legacy attempts and run limits are unchanged."
+  },
+  "measurement": {
+    "method": "Use entries() from test_template_demand_search with _training_sample(market, ds, 0.7) and _ordered_template_views, no priority or previous attempts. Consume the full iterator, adding each scorable time_series template_id to seen before resuming. Filter out VWAP0 and alpha101:#41 with missing inputs. Separately classify scorable ids by _compile_choice using the full universe and 0.7 split outside ordering and timing. Count monthly_liquidity60_template10_v1 in the first 40. Compare the git base and code commit on identical inputs.",
+    "timing": "Python 3.12, time.perf_counter, warm up once then five complete ordering passes per version including sampling. Require identical yields across repetitions. Compare medians. Limit for the added time is 5 seconds.",
+    "review_fixture": {
+      "source": "test_template_demand_search._rank_context(size=60, sessions=487), overlapping recorded 2330.TW windows aligned under test aliases. 29220 records.",
+      "scorable": 169,
+      "compiled_rank": 107,
+      "distinct_patterns_among_compiled_rank": {"base": 2, "current": 99},
+      "compiled_rank_in_first_40": {"base": 2, "current": 19, "minimum": 15},
+      "ordering_sample_rank_in_first_40": {"base": 3, "current": 19},
+      "base_seconds": [0.621318, 0.629808, 0.634852, 1.009813, 0.616548],
+      "current_seconds": [0.628018, 0.636091, 0.632186, 0.645465, 0.628785],
+      "base_median_seconds": 0.629808,
+      "current_median_seconds": 0.632186,
+      "added_seconds": 0.002378,
+      "exit": 0
+    },
+    "second_fixture": {
+      "source": "docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-REUSE-20261222/measure/equality.py build() on local TWSE export. 60 symbols x 487 sessions, 29220 rows including seven observations carried by the offline harness.",
+      "export_sha256": "7af9415dfb654492d5b09ba18b143f6868dbb1b96d6f58de07275b9f08d74c43",
+      "scorable": 169,
+      "compiled_rank": 110,
+      "compiled_rank_in_first_40": {"base": 4, "current": 19},
+      "base_seconds": [0.625793, 0.60653, 0.612033, 0.601689, 0.602733],
+      "current_seconds": [0.626029, 0.627144, 0.653247, 0.623656, 0.628299],
+      "base_median_seconds": 0.60653,
+      "current_median_seconds": 0.627144,
+      "added_seconds": 0.020614,
+      "comparison": "Identical scorable id multiset, identical bytes and relative order for every template in the sample's inclusive sign interval.",
+      "exit": 0
+    }
+  },
+  "validation": [
+    {
+      "command": "python -m pytest -q --disable-warnings --tb=short services/research/tests/test_template_demand_search.py -k 'training_order or training_patterns or test_rank_ or legacy_positive or variant_rotation or volume_variants or time_budget or one_search_evaluates_ten or search_killed_after or both_budget_stops'",
+      "passed": 31,
+      "seconds": 43.07,
+      "exit": 0
+    },
+    {
+      "command": "python -m pytest -q --tb=short --disable-warnings services/research/tests/test_template_search_same_day_reuse.py services/research/tests/test_template_search_restart_continuity.py",
+      "passed": 54,
+      "seconds": 41.92,
+      "exit": 0
+    }
+  ],
+  "assertions": [
+    "The positive-order replay retains all four exact all-one legacy sign vectors and original 87 and 66 fill checks. It now requires four distinct rank patterns. The replay test name reflects this distinction.",
+    "After CNTN10, resume now expects KMID then VMA10. VMA10 has a different rank pattern and takes its original slot ahead of VSUMD10. Existing receipt, trial, count and final exhaustion assertions remain.",
+    "The exhausted-family test retains the original case and adds CNTN5 and WVMA20, whose daily rankings coincide. A separate test checks deferral before the next priority tier.",
+    "The portable catalogue test checks ordering-sample classification independently of compile choice, legacy sign bytes and relative order, all 169 ids exactly once and matched families first. Replacing price and volume fields after bar 90 for every symbol in both market and records leaves the order unchanged. Threshold, tie and missing-cell tests cover the finite denominator and all-missing fallback."
+  ],
+  "runtime_budget": {
+    "change": "No new or changed job, emitter or persistent writer. Rank bytes are transient and released with the ordering iterator.",
+    "run_budget": 10,
+    "run_time_budget_seconds": 600,
+    "additional_jobs": 0,
+    "additional_writers": 0,
+    "additional_persistent_bytes_per_day": 0
+  },
+  "manifest_sync_required": false,
+  "residual_findings": [
+    {
+      "test": "services/governance/test_approval_authority_postgres.py::test_registry_original_approval_receipt_and_evidence_after_restart",
+      "evidence": "https://github.com/ajoe734/pantheon/actions/runs/53123405462/job/164503967056",
+      "finding": "Uvicorn could not bind 127.0.0.1:49377 (errno 98). The server helper releases its ephemeral socket before the subprocess binds, leaving a window for port reuse.",
+      "follow_up": "Coordinator to route the port reservation race to the Governance test owner. This PR leaves the test and CI configuration unchanged."
+    }
+  ]
+}

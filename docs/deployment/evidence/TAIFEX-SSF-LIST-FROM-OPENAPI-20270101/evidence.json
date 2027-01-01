@@ -1,0 +1,35 @@
+{
+  "task_id": "TAIFEX-SSF-LIST-FROM-OPENAPI-20270101",
+  "evidence_level": "functional",
+  "hosted_verification": "not done; belongs to the operator acceptance task. No VM or SSH access was used.",
+  "change": "The live taifex_ssf_contracts fetch reads SSFLists from openapi.taifex.com.tw in place of the www.taifex.com.tw stockLists page. Unit comes from the contract specification rule (stock 2000, mini stock 100, ETF 10000, mini ETF 1000); ETF or stock comes from the margin table. Rows from this path carry unit_basis=contract_specification_rule. Stored payloads with stockLists take the unchanged page path.",
+  "fixture": "services/source_ingestion/tests/fixtures/taifex_openapi_forms/ssf_lists_recorded.json, one public read of https://openapi.taifex.com.tw/v1/SSFLists; see provenance.json.",
+  "runtime_budget": {
+    "requests_per_refresh": "one more official API request and one less website page; five endpoints as before",
+    "request_ceilings": "unchanged: 30 for SSF, 66 combined",
+    "new_writer": false,
+    "row_growth": "each row from the new path gains one field, unit_basis (about 45 bytes)"
+  },
+  "manifest_sync_required": false,
+  "tests": [
+    {"command": ".venv-pantheon/bin/python -m pytest -q services/source_ingestion/tests/{test_taiwan_official_connectors,test_provider_adapter_chip_session_and_bounds,test_datasets_keyed_write,test_taifex_openapi_response_forms,test_provider_management_coverage}.py services/execution/lean_runtime/{test_instrument_candidates,test_futures_session_inputs,test_expression_policy}.py", "result": "642 passed, 1 skipped"},
+    {"command": ".venv-pantheon/bin/python -m pytest -q scripts/test_source_ingest_deploy_diagnostics_contract.py scripts/test_dev_tw_market_refresh.py", "result": "752 passed (run per file: 696 and 56)"}
+  ],
+  "changed_assertions": [
+    {"test": "test_taiwan_official_connectors.py::test_taifex_ssf_fetch_reads_only_the_two_reviewed_hosts (renamed ..._only_the_official_api_host)", "change": "hosts are openapi.taifex.com.tw only and www is asserted absent; the fake serves SSFLists", "why": "acceptance 1; the website is no longer requested"},
+    {"test": "test_taiwan_official_connectors.py, real five-endpoint reader test (bad and empty margin bodies)", "change": "the fifth canned body is SSFLists", "why": "fifth request changed; assertions unchanged"},
+    {"test": "test_provider_adapter_chip_session_and_bounds.py::test_request_ceiling_with_frontier_retry", "change": "the failing fifth request is SSFLists", "why": "same ceiling assertions"},
+    {"test": "test_provider_adapter_chip_session_and_bounds.py::recorded_ssf helper", "change": "serves SSFLists rows instead of synthetic page HTML; margin rows gain ContractName", "why": "the unit rule reads the contract name"},
+    {"test": "scripts/test_dev_tw_market_refresh.py (two SSF ceiling fakes)", "change": "the failing fifth request is SSFLists", "why": "ceilings and ordering checks unchanged"},
+    {"test": "scripts/test_source_ingest_deploy_diagnostics_contract.py", "change": "fifth URL is SSFLists and the host set is openapi.taifex.com.tw only", "why": "fifth request changed"},
+    {"test": "test_taifex_openapi_response_forms.py", "change": "SSF_ROWS gains a real SSFLists row", "why": "the new reader gets the same two-form checks"}
+  ],
+  "review_fix": "Review of head f2ff68ef3a found that the SSFLists path accepted a payload without SingleStockFuturesETFMargining and listed ETF contracts as absent. SSFLists does not mark ETF families, so that path now always requires the table; test_taifex_ssf_list_path_refuses_a_missing_etf_margin_table covers it.",
+  "limits": [
+    "The unit rule was exercised on the names in the recorded margin fixtures, not on all 327 live contracts. An in-scope name that fits no rule refuses the fetch with its contract code.",
+    "SSFLists has only been observed as JSON. A comma separated form with other than the English keys is refused, not guessed.",
+    "Existing behaviour, not changed here: SingleStockFuturesETFMargining was observed on 2026-11-18 as CSV with Chinese headers (provenance.json), which its reader does not accept. A refresh served that form would fail.",
+    "Acceptance 3 refuses an ETF Type in the stock margin table only; a non-ETF Type in the ETF table follows the margin table.",
+    "SSFLists underlying names are read and checked equal to the page names; normalized rows carry no underlying name field, as before."
+  ]
+}

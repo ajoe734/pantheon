@@ -10553,7 +10553,7 @@ def test_offline_worst_case_external_request_ceilings(tmp_path: Path, monkeypatc
         import io
         name = req.full_url.rsplit("/", 1)[-1]
         ssf_calls[name] += 1
-        if name == "stockLists" or ssf_calls[name] % 3:
+        if name == "SSFLists" or ssf_calls[name] % 3:
             raise TimeoutError("offline timeout")
         return io.BytesIO(ok_ssf_body[name])
 
@@ -11361,7 +11361,7 @@ def test_r3_redirect_transport_external_request_ceilings(tmp_path: Path, monkeyp
             resp.msg = "Found"
             return resp
         name = base.rsplit("/", 1)[-1]
-        if name != "stockLists" and ssf_logical_by_name.get(name, 0) % 3 == 0:
+        if name != "SSFLists" and ssf_logical_by_name.get(name, 0) % 3 == 0:
             hdrs = email.message.Message()
             hdrs["Content-Type"] = "application/json"
             resp = _uresp.addinfourl(_io.BytesIO(ok_ssf_body[name]), hdrs, req.full_url, code=200)

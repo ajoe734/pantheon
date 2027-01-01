@@ -6,6 +6,7 @@ Run with GOV_APPROVAL_TEST_DSN pointing only to a dedicated gov_approval_test
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import hmac
 import json
@@ -19,7 +20,7 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import httpx
 import psycopg
@@ -59,21 +60,34 @@ def owner_env():
 
 
 @contextmanager
-def server(env, app="services.governance.main:app"):
+def listening_socket():
+    """Reserve the address until every child using it has exited."""
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
-        port = sock.getsockname()[1]
-    # Capture bounded foreground child output; always wait and collect exit.
-    with tempfile.TemporaryFile(mode='w+') as output:
+        sock.listen()
+        yield sock
+
+
+def server_url(listener):
+    host, port = listener.getsockname()
+    return f'http://{host}:{port}'
+
+
+@contextmanager
+def server(env, app="services.governance.main:app", *, listener=None):
+    # A caller can own the listener across restarts or reserve both owner URLs.
+    reservation = listening_socket() if listener is None else nullcontext(listener)
+    with reservation as sock, tempfile.TemporaryFile(mode='w+') as output:
+        url = server_url(sock)
+        fd = sock.fileno()
         process = subprocess.Popen([sys.executable, '-m', 'uvicorn', app,
-                                    '--host', '127.0.0.1', '--port', str(port), '--log-level', 'warning'],
-                                   env=env, stdout=output, stderr=subprocess.STDOUT)
-        url = f'http://127.0.0.1:{port}'
+                                    '--fd', str(fd), '--log-level', 'warning'],
+                                   pass_fds=(fd,), env=env, stdout=output, stderr=subprocess.STDOUT)
         try:
             for _ in range(150):
                 if process.poll() is not None:
                     output.seek(0)
-                    pytest.fail('Governance failed startup: ' + output.read())
+                    pytest.fail(f'{app} failed startup: ' + output.read())
                 try:
                     if httpx.get(url+'/health', timeout=.5).status_code == 200:
                         break
@@ -81,7 +95,8 @@ def server(env, app="services.governance.main:app"):
                     pass
                 time.sleep(.1)
             else:
-                pytest.fail('Governance startup timed out')
+                output.seek(0)
+                pytest.fail(f'{app} startup timed out: ' + output.read())
             yield url
         finally:
             process.terminate()
@@ -90,10 +105,28 @@ def server(env, app="services.governance.main:app"):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=10)
-                pytest.fail('Governance failed to terminate')
+                output.seek(0)
+                pytest.fail(f'{app} failed to terminate: ' + output.read())
             output.seek(0)
             terminal_output = output.read()
             assert code in (0, -15), terminal_output
+
+
+def test_listener_reserved_before_health_and_between_restarts(owner_env):
+    with listening_socket() as listener:
+        address = listener.getsockname()
+        expected_url = server_url(listener)
+        for _ in range(2):
+            # No child is running here, so only the parent can hold the port.
+            assert listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+            with socket.socket() as competitor, pytest.raises(OSError) as error:
+                competitor.bind(address)
+            assert error.value.errno == errno.EADDRINUSE
+            with server(owner_env, listener=listener) as url:
+                assert url == expected_url
+                assert httpx.get(url + '/health', timeout=5).status_code == 200
+        assert listener.getsockname() == address
+    assert listener.fileno() == -1
 
 
 @pytest.fixture(scope='module')

@@ -5,11 +5,8 @@ the market boundary come from the governed market dataset owner (never from a
 persona symbol list); this module never fills missing inputs. Passing artifacts
 remain paper research candidates, not approved pool members.
 
-Re-evaluation rule (TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125): the artifact id
-digests the dataset snapshot, so it changes every trading day. A template is
-evaluated at most once per demand regardless: an attempt already recorded for
-its template_id is never repeated because a newer snapshot exists, so the
-family trial count rises once per template, not once per template per day.
+A convention-bearing receipt pins the choice for the demand across snapshots.
+Legacy positive-only attempts can migrate to the rank convention once.
 """
 from __future__ import annotations
 
@@ -43,7 +40,7 @@ from services.registry.candidate_pool import (
 )
 from services.registry.strategy_artifact import validate_strategy_artifact
 from services.source_ingestion.candidate_pool_market_feed import _PRICE_LIKE as _DAILY_PRICE_LIKE_DATASETS
-from services.source_ingestion.hypothesis_compiler import attach_default_market_screen
+from services.source_ingestion.hypothesis_compiler import _default_constant, _pair_defaults, attach_default_market_screen
 from services.source_ingestion.survivorship_attestation import attest_daily_bars_window
 
 FAMILY_TRIAL_BUDGET = 500
@@ -1140,22 +1137,137 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
     return _CardMarket(market, store_path) if classify_filers else market
 
 
-def compile_template(template: Mapping, *, universe: list[str], demand: Mapping,
-                     source_ref: str, dataset: Mapping) -> dict:
-    """Lift literal constants into declared controls; preserve the template signal.
+_COMPILE_CONVENTION = ("positive_signal_long_v1", "whole_governed_tw_boundary.v1", "flat_exit_actual_inventory.v1")
+_RANK_CONVENTION = "monthly_liquidity60_template10_v1"
 
-    A fixed positive-signal long / non-positive flat rule supplies the trading
-    boundary. No parameter selection observes the out-of-sample window.
+
+def _in_sample_calendar(market, dataset, ratio):
+    """Use the screened replication split, including sessions without prices."""
+    if not 0 < ratio < 1:
+        raise ValueError("invalid_in_sample_ratio")
+    sessions = set((market or {}).get("trading_sessions", ()))
+    sessions.update(r["date"] for r in dataset["records"])
+    return sorted(sessions)[:int(len(sessions) * ratio)]
+
+
+def _compile_choice(template, market, dataset, symbols, ratio):
+    """Score only IS symbol-days. The decision on session i sees bars through i-1.
+
+    Use the next session close for the forward return, including the last IS
+    close only as an outcome. Never pair across a missing session.
     """
+    from services.registry.candidate_pool import _cutoff
+    from services.registry.factor_rule import _parse_timestamp_utc
+    from services.research.replication.mechanism_tests import _ranks, pearson
+
+    positive_rule = {"convention_id": _COMPILE_CONVENTION[0]}
+    params = {}
+    attach_default_market_screen({}, params, [])
+    history = params["hc_default_history"]
+    if len(symbols) < params["hc_default_min_size"] or not dataset.get("records"):
+        return positive_rule
+    # The registered daily templates have zero lag. Never evaluate a lagged
+    # input as if it were visible on the observation date.
+    if any(i["availability_lag_days"] or i.get("availability_lag_minutes") for i in template["inputs"]):
+        return positive_rule
+    days = _in_sample_calendar(market, dataset, ratio)
+    if len(days) <= history:
+        return positive_rule
+    cutoff = {day: _cutoff(date.fromisoformat(day) + timedelta(days=1)) for day in days}
+    next_day = dict(zip(days, days[1:]))
+    # Direct compiler callers may have only governed records. Search uses
+    # the already materialized market, including its availability timestamps.
+    by_symbol = defaultdict(list)
+    if not market:
+        for row in dataset["records"]:
+            if row["date"] in cutoff:
+                by_symbol[_symbols([row["instrument"]])[0]].append((row["date"], row))
+    pairs = defaultdict(list)
+    positive = total = 0
+    for symbol in symbols:
+        if market:
+            for bar in market["symbols"].get(symbol, {}).get("bars", ()):
+                day = bar["event_time"][:10]
+                if day > days[-1]:
+                    break
+                if day in cutoff:
+                    by_symbol[symbol].append((day, bar))
+        series = sorted(by_symbol.pop(symbol, ()), key=lambda item: item[0])
+        visible = {day: bar for day, bar in series if bar.get("available_time")
+                   and _parse_timestamp_utc(bar["available_time"]) <= cutoff[day]}
+        observations = [day for day in visible if day in next_day]
+        if len(observations) < history:
+            continue
+        try:
+            env = {i["name"]: [visible[day][i["field"]] for day in observations] for i in template["inputs"]}
+            values = evaluate_alpha_template_series(template, env)
+        except (KeyError, AlphaTemplateValidationError, ArithmeticError):
+            continue
+        for day, value in zip(observations[history - 1:], values[history - 1:]):
+            if not math.isfinite(value):
+                continue
+            total += 1
+            positive += value > 0
+            following = visible.get(next_day[day])
+            if following and visible[day]["close"] > 0:
+                pairs[day].append((value, following["close"] / visible[day]["close"] - 1))
+    if not total:
+        return positive_rule
+    share = positive / total
+    if 0.05 <= share <= 0.95:
+        return {**positive_rule, "positive_share": share}
+    correlations = []
+    for observations in pairs.values():
+        scores, returns = zip(*observations)
+        rho = pearson(_ranks(scores), _ranks(returns))
+        if rho is not None:
+            correlations.append(rho)
+    mean = math.fsum(correlations) / len(correlations) if correlations else None
+    return {"convention_id": _RANK_CONVENTION, "positive_share": share,
+            "mean_rank_correlation": mean, "rank_side": "bottom" if mean is not None and mean < 0 else "top"}
+
+
+def _rank_strategy(logic, params, controls, signal, side):
+    """Keep default eligibility and delegate all trading rules to the screen-only pairing."""
+    volume = "rank_volume"
+    while any(i["name"] == volume for i in logic["inputs"]):
+        volume += "_"
+    logic["inputs"].append({"name": volume, "dataset": "tw_price_volume", "field": "volume",
+                            "availability_lag_days": 0})
+    liquidity = {"op": "ts_mean", "args": [
+        {"op": "mul", "args": [{"ref": "hc_default_close"}, {"ref": volume}]},
+        {"const_param": "hc_default_liquidity_window"}]}
+    logic["screen"]["steps"] = [
+        {"kind": "rank", "refresh": "monthly", "side": "top", "expression": liquidity,
+         "count": _default_constant(params, controls, "liquid_count", 60)},
+        {"kind": "rank", "refresh": "monthly", "side": side, "expression": signal,
+         "count": _default_constant(params, controls, "pick_count", 10)},
+    ]
+    paired, _ = _pair_defaults({"strategy_logic": logic, "parameters": params,
+                                "mutation_surface": {"controls": controls}},
+                               {"screen_idea": logic["screen"]})
+    return paired["strategy_logic"], paired["parameters"], paired["mutation_surface"]["controls"]
+
+
+def compile_template(template: Mapping, *, universe: list[str], demand: Mapping,
+                     source_ref: str, dataset: Mapping, choice: Mapping | None = None) -> dict:
+    """Lift constants and compile the IS choice, preserving legacy positive artifacts exactly."""
+    from services.research.replication.gate_config import GateConfig
+
     template = validate_alpha_template(template)
     if template["scope"] != "time_series":
         raise ValueError("cross_sectional_template")
     symbols = _symbols(universe)
+    if choice is None:
+        choice = _compile_choice(template, dataset.get("candidate_pool_market"), dataset, symbols,
+                                 GateConfig.DEFAULT_IN_SAMPLE_RATIO)
+    rank = choice["convention_id"] == _RANK_CONVENTION
     params = copy.deepcopy(template["parameters"])
     zero_key = "demand_zero"
     while zero_key in params:
         zero_key += "_"
-    params[zero_key] = 0.0
+    if not rank:
+        params[zero_key] = 0.0
 
     def lift(node):
         if "const" in node:
@@ -1177,10 +1289,27 @@ def compile_template(template: Mapping, *, universe: list[str], demand: Mapping,
     attach_default_market_screen(logic, screen_params, controls)
     screen_params.pop("market")
     params.update(screen_params)
+    if rank:
+        logic["kind"] = "factor_rule_v1"
+        logic, params, controls = _rank_strategy(logic, params, controls, signal, choice["rank_side"])
+        # The dataset id binds the governed snapshot. Later bar values are not compile inputs.
+        snapshot = [dataset["dataset_id"], dataset["source_dataset_refs"]]
+        convention = [_RANK_CONVENTION, logic["screen"]]
+    else:
+        snapshot = dataset
+        convention = _COMPILE_CONVENTION[:2]
+        logic = {
+            "kind": "factor_rule_v1", "inputs": logic["inputs"], "screen": logic["screen"], "signal": signal,
+            "entry": {"long_when": {"op": "gt", "args": [{"ref": "signal"}, {"const_param": zero_key}]},
+                      "short_when": None},
+            "exit": {"max_holding_bars": None,
+                     "flat_when": {"op": "not", "args": [{"op": "gt", "args": [{"ref": "signal"}, {"const_param": zero_key}]}]}},
+            "strength": {"op": "clip01", "args": [{"op": "abs", "args": [{"ref": "signal"}]}]},
+        }
     parameters = {**params, "market": "TW", "symbols": symbols, "bar_frequency": "1d",
                   "data_source": str(dataset["dataset_id"]), "order_quantity": 10, "quantity_type": "SHARES"}
     identity = _digest([demand["tenant_id"], demand["demand_id"], source_ref, template,
-                        symbols, dataset, parameters, signal, "positive_signal_long_v1", "whole_governed_tw_boundary.v1"])[:24]
+                        symbols, snapshot, parameters, signal, *convention])[:24]
     artifact = {
         "artifact_schema_version": "1.0", "artifact_id": "template-demand-" + identity,
         "strategy_id": "template-" + _digest([demand["tenant_id"], template["template_id"]])[:20],
@@ -1194,14 +1323,7 @@ def compile_template(template: Mapping, *, universe: list[str], demand: Mapping,
             "signal_interface": "services.execution.lean_runtime.paper_signal_producer:Strategy",
             "signal_schema_version": "1.0",
         },
-        "strategy_logic": {
-            "kind": "factor_rule_v1", "inputs": logic["inputs"], "screen": logic["screen"], "signal": signal,
-            "entry": {"long_when": {"op": "gt", "args": [{"ref": "signal"}, {"const_param": zero_key}]},
-                      "short_when": None},
-            "exit": {"max_holding_bars": None,
-                     "flat_when": {"op": "not", "args": [{"op": "gt", "args": [{"ref": "signal"}, {"const_param": zero_key}]}]}},
-            "strength": {"op": "clip01", "args": [{"op": "abs", "args": [{"ref": "signal"}]}]},
-        },
+        "strategy_logic": logic,
         "parameters": parameters,
         "mutation_surface": {"controls": controls,
                              "immutable_parameters": [k for k in parameters if k not in params]},
@@ -1258,8 +1380,6 @@ def inputs_available(template: Mapping, universe: list[str], dataset: Mapping) -
     return bool(usable_symbols(template, universe, dataset)[0])
 
 
-
-_COMPILE_CONVENTION = ("positive_signal_long_v1", "whole_governed_tw_boundary.v1", "flat_exit_actual_inventory.v1")
 
 
 def _gate_digest(gate) -> str:
@@ -1435,8 +1555,8 @@ def _training_sample(market, dataset, ratio):
         return None
     # As in run_replication_backtest_protocol, cut on shared sessions, never
     # an individual symbol's bar count. Reserve the last IS day for next-open fills.
-    calendar = sorted(set(market["trading_sessions"]) | {r["date"] for r in dataset["records"]})
-    stop = min(history + 30, int(len(calendar) * ratio) - 1)
+    calendar = _in_sample_calendar(market, dataset, ratio)
+    stop = min(history + 30, len(calendar) - 1)
     if stop <= history:
         return None
     days = calendar[:stop]
@@ -1461,21 +1581,37 @@ def _training_sample(market, dataset, ratio):
 
 
 def _signal_pattern(template, sample):
-    """Proxy for positive_signal_long_v1, never proof of fills or grounds for exclusion."""
+    """Ordering hint from sampled signs or ranks, never grounds for exclusion."""
     if any(i["dataset"] != "tw_price_volume" or i["availability_lag_days"]
            or i.get("availability_lag_minutes") for i in template["inputs"]):
         return None
     history, symbols = sample
     pattern = bytearray()
+    scores = []
     for bars in symbols:
         try:
             env = {i["name"]: [bar[i["field"]] for bar in bars] for i in template["inputs"]}
             series = evaluate_alpha_template_series(template, env)
         except (KeyError, AlphaTemplateValidationError, ArithmeticError):
             return None
-        # The screen needs history *prior* bars. Strength is not order size.
-        pattern.extend(2 if not math.isfinite(v) else int(v > 0) for v in series[history:])
-    return bytes(pattern) if pattern.count(2) < len(pattern) else None
+        scores.append(series[history:])
+        pattern.extend(2 if not math.isfinite(v) else int(v > 0) for v in scores[-1])
+    finite = len(pattern) - pattern.count(2)
+    if not finite:
+        return None
+    if 0.05 <= pattern.count(1) / finite <= 0.95:
+        return bytes(pattern)
+
+    # Keep ranks distinct from sign patterns. _training_sample supplies symbols
+    # in lexical order, so stable sorting breaks ties by symbol. Zero is missing.
+    ranks = bytearray(b"R")
+    for day in zip(*scores):
+        positions = bytearray(len(day))
+        present = (i for i, value in enumerate(day) if math.isfinite(value))
+        for rank, i in enumerate(sorted(present, key=day.__getitem__, reverse=True), 1):
+            positions[i] = rank
+        ranks.extend(positions)
+    return bytes(ranks)
 
 
 def _ordered_template_views(entries, priority, tenant_id, seen, *, sample=None, expired=lambda: False):
@@ -1642,7 +1778,8 @@ class TemplateDemandSearch:
         from services.research.candidate_registration import TemplateProofCapturingGate
 
         previous = ((demand.get("discovery") or {}).get("template_search") or {}).get("attempts") or {}
-        seen = {r.get("template_id") for r in previous.values() if isinstance(r, Mapping)}
+        seen = {r.get("template_id") for r in previous.values() if isinstance(r, Mapping) and r.get("convention_id")}
+        legacy = {r.get("template_id") for r in previous.values() if isinstance(r, Mapping)} - seen
         record = {"run_at": timestamp, "attempts": {}, "templates_attempted": 0,
                   "excluded": [], "excluded_by_reason": {}, "paper_only": True}
         if checkpoint:
@@ -1760,6 +1897,9 @@ class TemplateDemandSearch:
             release_free_memory()
             ratio = getattr(getattr(self.gate, "config", None), "in_sample_ratio", None)
             sample = _training_sample(market, dataset, ratio)
+            if ratio is None:
+                from services.research.replication.gate_config import GateConfig
+                ratio = GateConfig.DEFAULT_IN_SAMPLE_RATIO
             for view in _ordered_template_views(entries, priority, demand["tenant_id"], seen,
                                                 sample=sample, expired=expired):
                 if checkpoint and expired():
@@ -1785,14 +1925,20 @@ class TemplateDemandSearch:
                     record["excluded"].append({"template_id": tid, "family_id": family, "reason": "family_tried"})
                     continue
                 if tid in seen:
-                    continue  # evaluated once per demand: a newer daily snapshot never re-spends a family trial
+                    continue  # A convention-bearing receipt pins this template across snapshots.
                 usable, dropped = usable_symbols(template, universe, dataset)
                 if not usable:
                     record["excluded"].append({"template_id": tid, "reason": "template_inputs_missing"})
                     continue
-                key = _digest([tid, entry["checksum"], dataset["dataset_id"], usable,
-                               _COMPILE_CONVENTION, gate_digest])
-                identity = {"template_id": tid, "family_id": family, "dataset_id": dataset["dataset_id"],
+                choice = _compile_choice(template, market, dataset, usable, ratio)
+                convention = _COMPILE_CONVENTION
+                if choice["convention_id"] == _RANK_CONVENTION:
+                    convention = (_RANK_CONVENTION, choice["rank_side"], _COMPILE_CONVENTION[-1])
+                elif tid in legacy:
+                    seen.add(tid)
+                    continue
+                key = _digest([tid, entry["checksum"], dataset["dataset_id"], usable, convention, gate_digest])
+                identity = {**choice, "template_id": tid, "family_id": family, "dataset_id": dataset["dataset_id"],
                             "attempt_day": timestamp[:10], "demand_ref": demand["demand_id"]}
                 if checkpoint:
                     identity["logical_run_id"] = checkpoint["logical_run_id"]
@@ -1838,7 +1984,7 @@ class TemplateDemandSearch:
                     record["reason"] = f"market_evaluation_over_limit:{n_symbols}x{n_days}:{self.max_symbol_days}"
                     break
                 artifact = compile_template(template, universe=usable, demand=demand,
-                                            source_ref="registry:" + entry["registry_id"], dataset=dataset)
+                                            source_ref="registry:" + entry["registry_id"], dataset=dataset, choice=choice)
                 aid = artifact["artifact_id"]
                 if aid in previous:
                     continue
