@@ -40,8 +40,9 @@ MAX_UNSENT_EVENTS = 10_080  # ~7 days at the existing 60-second controller tick
 ABSTENTION_REASON_MAX_CHARS = 200
 
 # Fixed typed abstention reasons requested by build_hypothesis_prompt() so
-# non-tradeable documents and single-company anecdotes close before compilation
-# with separate ledger outcome counts while preserving the card schema.
+# non-tradeable documents and single-company anecdotes close before compilation.
+# Ledger events keep outcome "no_hypothesis" with detail starting with the fixed
+# code; ExtractionLedger.outcome_counts() counts them separately.
 ABSTENTION_NOT_A_TRADING_RULE = "not_a_trading_rule"
 ABSTENTION_SINGLE_COMPANY_ONLY = "single_company_only"
 TYPED_ABSTENTION_REASONS = frozenset({
@@ -55,10 +56,21 @@ def typed_abstention_reason(reason: str | None) -> Optional[str]:
     text = str(reason or "").strip()
     if not text:
         return None
-    head = re.split(r"[\s:;,\-–—(]", text, maxsplit=1)[0].strip().lower()
+    head = re.split(r"[\s:;,.\-–—(：；，。（]", text, maxsplit=1)[0].strip().lower()
     if head in TYPED_ABSTENTION_REASONS:
         return head
     return None
+
+
+def _strip_answer_shape_retry_prefix(detail: str) -> str:
+    """Remove a leading ``model_answer_shape_retry:<job_id>: `` tag when present."""
+    prefix = f"{MODEL_ANSWER_SHAPE_RETRY}:"
+    if not detail.startswith(prefix):
+        return detail
+    rest = detail[len(prefix):]
+    if ":" not in rest:
+        return detail
+    return rest.split(":", 1)[1].lstrip()
 
 ORIGINS = ("paper", "book", "video", "news", "community_theme")
 _TESTABILITY_PATTERN = r"^(testable|not_testable|needs_data:[A-Za-z0-9_.\-]{1,80})$"
@@ -1233,6 +1245,55 @@ class ExtractionLedger:
             events.append(event)
         return events
 
+    def outcome_counts(
+        self,
+        source_id: str | None = None,
+        *,
+        since: str | datetime | None = None,
+    ) -> dict[str, int]:
+        """Read-only event outcome counts, splitting typed ``no_hypothesis`` codes.
+
+        ``no_hypothesis`` events whose detail starts with a fixed abstention code
+        (after stripping any ``model_answer_shape_retry:<job_id>: `` prefix added
+        by :meth:`tag_model_answer_shape_retry`) are counted under that code
+        (``not_a_trading_rule`` or ``single_company_only``); untyped
+        ``no_hypothesis`` details stay counted as ``no_hypothesis``. All other
+        outcomes keep their stored names.
+        """
+        since_dt: Optional[datetime] = None
+        if since is not None:
+            if isinstance(since, datetime):
+                since_dt = since if since.tzinfo else since.replace(tzinfo=timezone.utc)
+            else:
+                since_dt = datetime.fromisoformat(str(since).strip().replace("Z", "+00:00"))
+                if since_dt.tzinfo is None:
+                    since_dt = since_dt.replace(tzinfo=timezone.utc)
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT ts, outcome, detail FROM events"
+                + (" WHERE source_id=?" if source_id else "")
+                + " ORDER BY id",
+                (source_id,) if source_id else (),
+            ).fetchall()
+        counts: dict[str, int] = {}
+        for ts, outcome, detail in rows:
+            if since_dt is not None:
+                try:
+                    row_dt = datetime.fromisoformat(str(ts).strip().replace("Z", "+00:00"))
+                    if row_dt.tzinfo is None:
+                        row_dt = row_dt.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    continue
+                if row_dt < since_dt:
+                    continue
+            label = str(outcome or "")
+            if label == "no_hypothesis":
+                code = typed_abstention_reason(_strip_answer_shape_retry_prefix(str(detail or "")))
+                if code is not None:
+                    label = code
+            counts[label] = counts.get(label, 0) + 1
+        return counts
+
 
 # ---------------------------------------------------------------------------
 # Eligibility
@@ -1783,12 +1844,11 @@ class HypothesisExtractor:
     def _answered(
         self, sid: str, input_digest: str, status: str, detail: str, extra: Optional[dict[str, Any]] = None,
         *, usage: Optional[Mapping[str, Any]] = None, card: Optional[Mapping[str, Any]] = None,
-        ledger_outcome: Optional[str] = None,
     ) -> ExtractionOutcome:
         """Record the answer of a paid call and keep it for an unchanged later version."""
         event_detail = (f"{card['testability']}; reanchored_spans={int((extra or {}).get('reanchored_spans', 0))}"
                         if card is not None else detail)
-        event_id = self._ledger.record(sid, ledger_outcome or status, event_detail, usage=usage)
+        event_id = self._ledger.record(sid, status, event_detail, usage=usage)
         self._ledger.put_input_answer(
             sid, input_digest, outcome=status, detail=detail, event_id=event_id, card=card,
         )
@@ -1913,14 +1973,18 @@ class HypothesisExtractor:
                     usage=usage,
                 )
             abstention_code = typed_abstention_reason(reason)
+            if abstention_code is not None:
+                stripped = reason.strip()
+                detail = abstention_code + stripped[len(abstention_code):]
+            else:
+                detail = reason
             return self._answered(
                 sid,
                 input_digest,
                 "no_hypothesis",
-                reason,
+                detail,
                 {"abstention_code": abstention_code} if abstention_code is not None else None,
                 usage=usage,
-                ledger_outcome=abstention_code or "no_hypothesis",
             )
         try:
             prediction_rejections: list[dict[str, Any]] = []

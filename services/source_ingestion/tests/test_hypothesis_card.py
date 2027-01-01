@@ -57,11 +57,119 @@ def test_typed_abstention_reason_parsing():
     assert typed_abstention_reason("not_a_trading_rule") == ABSTENTION_NOT_A_TRADING_RULE
     assert typed_abstention_reason("not_a_trading_rule: event study tied to one date") == ABSTENTION_NOT_A_TRADING_RULE
     assert typed_abstention_reason("NOT_A_TRADING_RULE - comparison of past periods") == ABSTENTION_NOT_A_TRADING_RULE
+    assert typed_abstention_reason("not_a_trading_rule.") == ABSTENTION_NOT_A_TRADING_RULE
+    assert typed_abstention_reason("not_a_trading_rule：事後比較") == ABSTENTION_NOT_A_TRADING_RULE
+    assert typed_abstention_reason("not_a_trading_rule_extra") is None
     assert typed_abstention_reason("single_company_only") == ABSTENTION_SINGLE_COMPANY_ONLY
     assert typed_abstention_reason("single_company_only(one named issuer)") == ABSTENTION_SINGLE_COMPANY_ONLY
     assert typed_abstention_reason("no testable mechanism") is None
     assert typed_abstention_reason("") is None
     assert typed_abstention_reason(None) is None
+
+
+def test_extraction_ledger_outcome_counts_splits_typed_abstentions_and_strips_retry_prefix():
+    from datetime import datetime, timedelta, timezone
+
+    from services.source_ingestion.connectors.base import SourceRecord, SourceRecordStatus, SourceType
+    from services.source_ingestion.hypothesis_card import (
+        ABSTENTION_NOT_A_TRADING_RULE,
+        ABSTENTION_SINGLE_COMPANY_ONLY,
+        ExtractionLedger,
+        HypothesisExtractor,
+    )
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClient
+
+    ledger = ExtractionLedger(":memory:", daily_cap=400)
+    ledger.record("s-plain-1", "no_hypothesis", "no testable mechanism")
+    ledger.record("s-plain-2", "no_hypothesis", "")
+    ledger.record("s-not-rule", "no_hypothesis", "not_a_trading_rule: event study")
+    ledger.record("s-single", "no_hypothesis", "single_company_only: named issuer")
+
+    ev_r1 = ledger.record("s-retry-not-rule", "no_hypothesis", "not_a_trading_rule: past comparison")
+    ev_r2 = ledger.record("s-retry-single", "no_hypothesis", "single_company_only: single stock")
+    ev_r3 = ledger.record("s-retry-plain", "no_hypothesis", "no testable mechanism")
+    assert ev_r1 is not None and ev_r2 is not None and ev_r3 is not None
+    ledger.tag_model_answer_shape_retry(ev_r1, "distill-job-1")
+    ledger.tag_model_answer_shape_retry(ev_r2, "distill-job-1")
+    ledger.tag_model_answer_shape_retry(ev_r3, "distill-job-1")
+
+    ledger.record("s-other", "card", "testable; reanchored_spans=0")
+    ledger.record("s-other", "compiled", "sha256:abc")
+    ledger.record("s-other", "failed", "invalid_schema: bad")
+    ledger.record("s-other", "non_directional_card", "direction=neutral")
+
+    raw_abstentions = [e for e in ledger.events() if e["source_id"] != "s-other"]
+    assert len(raw_abstentions) == 7
+    assert all(e["outcome"] == "no_hypothesis" for e in raw_abstentions)
+
+    assert ledger.outcome_counts() == {
+        "no_hypothesis": 3,
+        ABSTENTION_NOT_A_TRADING_RULE: 2,
+        ABSTENTION_SINGLE_COMPANY_ONLY: 2,
+        "card": 1,
+        "compiled": 1,
+        "failed": 1,
+        "non_directional_card": 1,
+    }
+    assert ledger.outcome_counts("s-retry-not-rule") == {ABSTENTION_NOT_A_TRADING_RULE: 1}
+    assert ledger.outcome_counts("s-retry-plain") == {"no_hypothesis": 1}
+
+    # Verify `since` filtering across ISO Z and +00:00 timestamps.
+    old_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    cutoff_z = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    assert ledger._keeper is not None
+    ledger._keeper.execute("UPDATE events SET ts=? WHERE source_id='s-plain-1'", (old_ts,))
+    ledger._keeper.execute("UPDATE events SET ts=? WHERE source_id='s-not-rule'", (old_ts,))
+    ledger._keeper.commit()
+    assert ledger.outcome_counts(since=cutoff_z) == {
+        "no_hypothesis": 2,
+        ABSTENTION_NOT_A_TRADING_RULE: 1,
+        ABSTENTION_SINGLE_COMPANY_ONLY: 2,
+        "card": 1,
+        "compiled": 1,
+        "failed": 1,
+        "non_directional_card": 1,
+    }
+
+    # Uppercase + leading spaces abstention is normalized at storage time while keeping outcome no_hypothesis.
+    def transport(_payload):
+        return {
+            "output": {
+                "structured_data": {
+                    "is_abstained": True,
+                    "abstention_reason": "  NOT_A_TRADING_RULE: past comparison",
+                    "hypothesis_card": None,
+                },
+                "usage": {"input_tokens": 10, "output_tokens": 10},
+            }
+        }
+
+    ext_ledger = ExtractionLedger(":memory:", daily_cap=400)
+    extractor = HypothesisExtractor(SemanticExtractionClient(transport_fn=transport), ext_ledger)
+    src = SourceRecord(
+        source_id="s-upper",
+        connector_id="test-news",
+        source_type=SourceType.NEWS,
+        title="Taiwan stock study",
+        content_ref="urn:test:s-upper",
+        status=SourceRecordStatus.NORMALIZED,
+        metadata={
+            "tenant_id": "test",
+            "body": "Taiwan stock attention was compared across volatility regimes.",
+            "language": "en",
+            "market": "TW",
+            "license_scope": "collector_public_web",
+            "access_scope": ["research"],
+        },
+    )
+    out = extractor.extract(src, digest="d1")
+    assert out.status == "no_hypothesis"
+    assert out.extra["abstention_code"] == ABSTENTION_NOT_A_TRADING_RULE
+    ev = ext_ledger.events("s-upper")
+    assert len(ev) == 1
+    assert ev[0]["outcome"] == "no_hypothesis"
+    assert ev[0]["detail"] == "not_a_trading_rule: past comparison"
+    assert ext_ledger.outcome_counts("s-upper") == {ABSTENTION_NOT_A_TRADING_RULE: 1}
 
 
 def test_offline_replay_six_shapes_preserve_market_rule_fingerprint(tmp_path, monkeypatch):
@@ -309,15 +417,31 @@ def test_offline_replay_six_shapes_preserve_market_rule_fingerprint(tmp_path, mo
     assert len(compile_calls) == 2  # only the two tradeable cards reached compilation
     assert ledger.summary()["compile_calls"] == 2
 
-    outcome_counts = collections.Counter(e["outcome"] for e in ledger.events())
+    raw_counts = collections.Counter(e["outcome"] for e in ledger.events())
+    assert raw_counts["no_hypothesis"] == 4
+    assert raw_counts["card"] == 2
+    assert raw_counts[COMPILED] == 2
+    assert ABSTENTION_NOT_A_TRADING_RULE not in raw_counts
+    assert ABSTENTION_SINGLE_COMPANY_ONLY not in raw_counts
+
+    outcome_counts = ledger.outcome_counts()
     assert outcome_counts[ABSTENTION_NOT_A_TRADING_RULE] == 3
     assert outcome_counts[ABSTENTION_SINGLE_COMPANY_ONLY] == 1
     assert outcome_counts["card"] == 2
     assert outcome_counts[COMPILED] == 2
+    assert "no_hypothesis" not in outcome_counts
 
     for sid in ("shape-event-date", "shape-two-group-compare", "shape-revenue-forecast"):
         assert queue.get(sid).skip_reason.startswith(f"no_hypothesis: {ABSTENTION_NOT_A_TRADING_RULE}:")
+        sid_events = ledger.events(sid)
+        assert len(sid_events) == 1
+        assert sid_events[0]["outcome"] == "no_hypothesis"
+        assert sid_events[0]["detail"].startswith(f"{ABSTENTION_NOT_A_TRADING_RULE}:")
     assert queue.get("shape-named-no-char").skip_reason.startswith(f"no_hypothesis: {ABSTENTION_SINGLE_COMPANY_ONLY}:")
+    named_events = ledger.events("shape-named-no-char")
+    assert len(named_events) == 1
+    assert named_events[0]["outcome"] == "no_hypothesis"
+    assert named_events[0]["detail"].startswith(f"{ABSTENTION_SINGLE_COMPANY_ONLY}:")
     assert queue.get("shape-named-with-char").status == "done"
     assert queue.get("shape-market-wide").status == "done"
 

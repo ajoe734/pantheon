@@ -650,7 +650,17 @@ def test_ledger_counts_typed_abstentions_and_non_directional_separately(tmp_path
     assert ledger.summary()["compile_calls"] == 3
     assert ledger.calls_today() == 8 + 3
 
-    counts = collections.Counter(e["outcome"] for e in ledger.events())
+    raw_counts = collections.Counter(e["outcome"] for e in ledger.events())
+    assert raw_counts["no_hypothesis"] == 3
+    assert raw_counts[NON_DIRECTIONAL_CARD] == 2
+    assert raw_counts["not_expressible"] == 1
+    assert raw_counts["needs_data"] == 1
+    assert raw_counts["compiled"] == 1
+    assert raw_counts["card"] == 5
+    assert ABSTENTION_NOT_A_TRADING_RULE not in raw_counts
+    assert ABSTENTION_SINGLE_COMPANY_ONLY not in raw_counts
+
+    counts = ledger.outcome_counts()
     assert counts["no_hypothesis"] == 1
     assert counts[ABSTENTION_NOT_A_TRADING_RULE] == 1
     assert counts[ABSTENTION_SINGLE_COMPANY_ONLY] == 1

@@ -4450,3 +4450,178 @@ def test_previous_prompt_digest_reuses_stored_input_answers_without_recall(tmp_p
     assert "reused_event_id" not in res_changed.extra
     assert len(transport.calls) == 1
     assert "not_a_trading_rule" in transport.calls[0]["prompt"]
+
+
+@pytest.mark.parametrize(
+    ("code", "body", "reason"),
+    [
+        (
+            hypothesis_card.ABSTENTION_NOT_A_TRADING_RULE,
+            "Taiwan stock market attention was compared between high volatility months and low volatility months in 2026.",
+            "not_a_trading_rule: compares past high and low volatility periods without a trading entry rule",
+        ),
+        (
+            hypothesis_card.ABSTENTION_SINGLE_COMPANY_ONLY,
+            "Taiwan listed AlphaCorp announced a new factory opening in southern Taiwan with no market factor stated.",
+            "single_company_only: names one company with no catalogue-expressible market characteristic",
+        ),
+    ],
+)
+def test_answer_shape_retry_typed_abstention_normal_close_and_probe(tmp_path, code, body, reason):
+    from services.source_ingestion.semantic_extraction import ExtractionFailureCode
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClientError
+
+    clock, start_iso = _answer_shape_probe_clock()
+    calls: list[dict[str, Any]] = []
+
+    def transport(payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(payload)
+        if len(calls) == 1:
+            raise SemanticExtractionClientError(
+                "OPENCLAW_TOOL_ARGS_INVALID_JSON: bad json", ExtractionFailureCode.INVALID_SCHEMA, 422,
+            )
+        return {
+            "output": {
+                "structured_data": {
+                    "is_abstained": True,
+                    "abstention_reason": reason,
+                    "hypothesis_card": None,
+                },
+                "usage": {"input_tokens": 10, "output_tokens": 10},
+            }
+        }
+
+    worker, queue, ledger, _ = _queue_worker(tmp_path, transport, clock=clock)
+    ledger.enable_compile_reserve(True)
+    worker.enqueue_from_source_record(_source("src-1", body=body))
+
+    r1 = worker.run_pending()
+    assert r1.skipped == 1 and len(calls) == 1 and ledger.calls_today() == 1
+    clock[0] += 700
+
+    r2 = worker.run_pending()
+    assert r2.model_answer_shape_retried == 1 and r2.skipped == 1
+    assert len(calls) == 2 and ledger.calls_today() == 2
+
+    job = queue.get("src-1")
+    assert job.status == "skipped"
+    assert job.skip_reason == f"no_hypothesis: {reason}"
+
+    events = ledger.events("src-1")
+    assert len(events) == 2
+    assert events[1]["outcome"] == "no_hypothesis"
+    assert events[1]["detail"] == f"model_answer_shape_retry:{job.job_id}: {reason}"
+    assert ledger.outcome_counts() == {"failed": 1, code: 1}
+
+    clock[0] += 700
+    assert worker.run_pending().processed == 0
+    assert len(calls) == 2 and ledger.calls_today() == 2
+
+    worker2, queue2, ledger2 = _answer_shape_restart_worker(tmp_path, transport, clock)
+    assert worker2.run_pending().processed == 0
+    assert len(calls) == 2 and ledger2.calls_today() == 2
+
+    probe = _run_8137_probe(queue2.path, tmp_path / "l.sqlite", start_iso=start_iso)
+    assert probe["retries_made"] == 1
+    assert probe["rows_retried_twice"] == {}
+    assert probe["selected_without_paid_outcome"] == []
+    assert probe["retry_outcomes"] == {"no_hypothesis": 1}
+    assert probe["answer_shape_failures"] == {"OPENCLAW_TOOL_ARGS_INVALID_JSON": 1}
+    assert sum(r["n"] for r in probe["calls_by_utc_day"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("code", "body", "reason"),
+    [
+        (
+            hypothesis_card.ABSTENTION_NOT_A_TRADING_RULE,
+            "Taiwan stock market attention was compared between high volatility months and low volatility months in 2026.",
+            "not_a_trading_rule: compares past high and low volatility periods without a trading entry rule",
+        ),
+        (
+            hypothesis_card.ABSTENTION_SINGLE_COMPANY_ONLY,
+            "Taiwan listed AlphaCorp announced a new factory opening in southern Taiwan with no market factor stated.",
+            "single_company_only: names one company with no catalogue-expressible market characteristic",
+        ),
+    ],
+)
+def test_answer_shape_retry_typed_abstention_crash_after_tag_no_third_call(
+    tmp_path, monkeypatch, code, body, reason
+):
+    from services.source_ingestion.semantic_extraction import ExtractionFailureCode
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClientError
+
+    clock, start_iso = _answer_shape_probe_clock()
+    calls: list[dict[str, Any]] = []
+
+    def transport(payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(payload)
+        if len(calls) == 1:
+            raise SemanticExtractionClientError(
+                "OPENCLAW_TOOL_ARGS_INVALID_JSON: bad json", ExtractionFailureCode.INVALID_SCHEMA, 422,
+            )
+        return {
+            "output": {
+                "structured_data": {
+                    "is_abstained": True,
+                    "abstention_reason": reason,
+                    "hypothesis_card": None,
+                },
+                "usage": {"input_tokens": 10, "output_tokens": 10},
+            }
+        }
+
+    worker, queue, ledger, _ = _queue_worker(tmp_path, transport, clock=clock)
+    ledger.enable_compile_reserve(True)
+    worker.enqueue_from_source_record(_source("src-1", body=body))
+
+    r1 = worker.run_pending()
+    assert r1.skipped == 1 and len(calls) == 1 and ledger.calls_today() == 1
+    clock[0] += 700
+
+    def crash_mark_skipped(*_args, **_kwargs):
+        raise RuntimeError("simulated crash after tag_model_answer_shape_retry")
+
+    monkeypatch.setattr(queue, "mark_skipped", crash_mark_skipped)
+    with pytest.raises(RuntimeError, match="simulated crash after tag_model_answer_shape_retry"):
+        worker.run_pending()
+
+    crashed_job = queue.get("src-1")
+    assert crashed_job.status == "leased"
+    assert len(calls) == 2 and ledger.calls_today() == 2
+    events = ledger.events("src-1")
+    assert len(events) == 2
+    assert events[1]["outcome"] == "no_hypothesis"
+    assert events[1]["detail"] == f"model_answer_shape_retry:{crashed_job.job_id}: {reason}"
+
+    clock[0] += worker._job_lease_seconds() + 60
+
+    def fail_on_call_transport(_payload: dict[str, Any]) -> dict[str, Any]:
+        raise AssertionError("third model call must not happen after crash restart")
+
+    worker2, queue2, ledger2 = _answer_shape_restart_worker(tmp_path, fail_on_call_transport, clock)
+    # First pass after lease expiry recovers the started lease back to pending with backoff.
+    r_recover = worker2.run_pending()
+    assert r_recover.processed == 0 and len(calls) == 2 and ledger2.calls_today() == 2
+    assert queue2.get("src-1").status == "pending"
+
+    clock[0] += 700
+    r_restart = worker2.run_pending()
+    assert r_restart.skipped == 1 and r_restart.extraction_retried == 0
+    assert len(calls) == 2 and ledger2.calls_today() == 2
+    after = queue2.get("src-1")
+    assert after.status == "skipped"
+    assert after.skip_reason == f"no_hypothesis: {reason}"
+    assert ledger2.outcome_counts() == {"failed": 1, code: 1}
+
+    clock[0] += 700
+    assert worker2.run_pending().processed == 0
+    assert len(calls) == 2 and ledger2.calls_today() == 2
+
+    probe = _run_8137_probe(queue2.path, tmp_path / "l.sqlite", start_iso=start_iso)
+    assert probe["retries_made"] == 1
+    assert probe["rows_retried_twice"] == {}
+    assert probe["selected_without_paid_outcome"] == []
+    assert probe["retry_outcomes"] == {"no_hypothesis": 1}
+    assert probe["answer_shape_failures"] == {"OPENCLAW_TOOL_ARGS_INVALID_JSON": 1}
+    assert sum(r["n"] for r in probe["calls_by_utc_day"]) == 2
