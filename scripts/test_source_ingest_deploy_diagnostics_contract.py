@@ -1457,8 +1457,8 @@ seen_urls: list[str] = []
 def fake_fetch_official(request, *, caller, timeout_seconds, max_bytes, parse):
     seen_urls.append(request.full_url)
     name = request.full_url.rsplit("/", 1)[-1]
-    if name == "stockLists":
-        return parse((ssf_fixtures / "stockLists.html").read_text(encoding="utf-8").encode("utf-8"))
+    if name == "SSFLists":
+        return parse((root_dir / "services" / "source_ingestion" / "tests" / "fixtures" / "taifex_openapi_forms" / "ssf_lists_recorded.json").read_bytes())
     raw = json.loads((ssf_fixtures / f"{name}.json").read_text(encoding="utf-8"))
     return parse(b"\\xef\\xbb\\xbf" + json.dumps(raw).encode("utf-8"))
 
@@ -1494,10 +1494,10 @@ assert seen_urls == [
     "https://openapi.taifex.com.tw/v1/SingleStockFuturesETFMargining",
     "https://openapi.taifex.com.tw/v1/DailyMarketReportFut",
     "https://openapi.taifex.com.tw/v1/FinalSettlementPriceSSF",
-    "https://www.taifex.com.tw/cht/2/stockLists",
+    "https://openapi.taifex.com.tw/v1/SSFLists",
 ]
 assert not any("InstitutionalInvestors" in u for u in seen_urls)
-assert {u.split("/")[2] for u in seen_urls} == {"openapi.taifex.com.tw", "www.taifex.com.tw"}
+assert {u.split("/")[2] for u in seen_urls} == {"openapi.taifex.com.tw"}
 
 readback_resp = client.get(
     "/api/source-ingest/controller/readback",
