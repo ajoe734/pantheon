@@ -1,0 +1,75 @@
+{
+  "task_id": "CI-WORKER-WORKSPACE-TEST-20270101",
+  "scope": "RC1 required check failures under CI load. Functional CI evidence only.",
+  "base": {
+    "sha": "09fe0afe301d56032c5aa9f2b635c6912c46a7e6",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/53092442153",
+    "sweep_job_ids_in_shard_order": [164407103533, 164407103571, 164407103644],
+    "sweep_wall_seconds": [439, 503, 579],
+    "workspace_seconds": 421.1,
+    "passed": 266,
+    "subtests_passed": 785
+  },
+  "before_dev_refresh": {
+    "sha": "ec1632bf6413c687363dba6288d6488271a8ec20",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/53110986031",
+    "conclusion": "success",
+    "sweep_job_ids_in_shard_order": [164465035504, 164465035510, 164465035577],
+    "sweep_wall_seconds": [595, 501, 509],
+    "workspace_part_seconds": [126.3, 95.9, 92.2],
+    "passed_per_part": [89, 89, 89],
+    "subtests_passed_per_part": [291, 224, 270],
+    "refresh_reason": "PR #9638 advanced dev. The merge changed none of the workspace or inventory files."
+  },
+  "sweep": {
+    "file": ".orchestrator/rewrite/test_worker_workspace.py",
+    "shard": 2,
+    "mechanism": "SWEEP_SPLITS uses the existing three-way strided selection in the same four-worker pool.",
+    "unchanged": ["worker_workspace.py", "branch-ci.yml", "600 second sweep timeout", "retry rules", "heavy solo order"],
+    "final_head_measurement": "https://github.com/ajoe734/pantheon/pull/9640",
+    "timing_source": "The PR comparison table records the exact final head, workspace parts and sweep wall times alongside run 53092442153. Committing subsequent measurements here would change the measured head.",
+    "max_part_seconds": 300
+  },
+  "functional_checks": {
+    "python": "3.12.3",
+    "commands": [
+      "python -m pytest -q -p no:cacheprovider scripts/test_ci_test_inventory.py",
+      "python scripts/ci_test_inventory.py check",
+      "python -m pytest -q -p no:cacheprovider --collect-only .orchestrator/rewrite/test_worker_workspace.py",
+      "python -m pytest -q -p no:cacheprovider .orchestrator/rewrite/test_worker_workspace.py -k 'foreign_unreadable or test_unreadable_holder or test_denied_cwd or test_process_exiting or test_process_using_private_gitdir or nondumpable' --tb=short"
+    ],
+    "inventory_tests_passed": 39,
+    "inventory_guard": "passed",
+    "local_sweep": {
+      "command": "python scripts/ci_test_inventory.py run-shard --shard 2 --of 3 --jobs 4 --batch-size 10 --timeout 600 --files-from <file containing only the workspace test path>",
+      "exit_code": 0,
+      "workspace_part_seconds": [312.5, 251.4, 236.9],
+      "wall_seconds": 316,
+      "passed": 267,
+      "subtests_passed": 785,
+      "note": "The first local part exceeded 300 seconds. The acceptance target applies to Branch CI."
+    },
+    "focused_tests_passed": 10,
+    "focused_subtests_passed": 9,
+    "base_nodes": 266,
+    "collected_nodes_per_part": [89, 89, 89],
+    "unique_nodes": 267,
+    "removed_nodes": [],
+    "added_node": "RecoveryCurrentbaseDeliveryTests::test_dispatch_ignores_only_foreign_unreadable_cwd",
+    "coverage": "Compared the real base collection with the flattened _collect_parts output. All original nodes remain. The inventory test compares the sorted selections and the real pytest node IDs and rejects duplicates.",
+    "regression": "A sleep process and the unittest dispatch probe are siblings. Only readlink of the sleep cwd raises PermissionError(13). With the shared PID boundary, _planned_exit_resume(None, requeue=True) never reads that cwd and launches once. Exposing the same live PID exercises the denial and launches nothing.",
+    "assertions_changed": [],
+    "scan_boundary": "The class fixture enumerates self and live descendants via each thread's children on every /proc listing. All other paths and the real _scan_process_users remain intact. Existing unknown, in-use, git, exiting and non-dumpable cases retain their assertions. The explicit host probe remains unfiltered."
+  },
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_persistent_writers": 0,
+    "hosted_count": 0,
+    "hosted_bytes": 0,
+    "growth_bytes_per_day": 0,
+    "cadence": "Existing CI sweep only",
+    "cap_and_cleanup": "Existing worker pool and test temporary directories. The regression reaps its sleep process on exit. No hosted storage or retention change."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": []
+}
