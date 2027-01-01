@@ -1796,6 +1796,25 @@ def _ssf_payload() -> dict:
     }
 
 
+_SSF_LISTS_RECORDED = _Path(__file__).parent / "fixtures" / "taifex_openapi_forms" / "ssf_lists_recorded.json"
+
+
+def _ssf_lists() -> list:
+    return _json.loads(_SSF_LISTS_RECORDED.read_text(encoding="utf-8-sig"))
+
+
+def _ssf_list_payload() -> dict:
+    """The live shape: the same margin and market tables with ``SSFLists`` in place of the page.
+
+    The recorded list is cut to the families of the recorded page, because the market fixture
+    holds only those contracts and every listed margin contract needs market evidence.
+    """
+    payload = _ssf_payload()
+    families = set(_tw_official.parse_taifex_stock_lists_units(payload.pop("stockLists")))
+    payload["SSFLists"] = [row for row in _ssf_lists() if row["Contract"][:2] in families]
+    return payload
+
+
 def _ssf_row(rows, contract: str, month: str = "202611") -> dict:
     return next(row for row in rows if row["contract"] == contract and row["contract_month"] == month)
 
@@ -2015,6 +2034,107 @@ def test_taifex_ssf_stock_lists_units() -> None:
     assert units["QF"]["underlying_code"] == "2330"
 
 
+def _ssf_rows(payload, **kwargs):
+    return _tw_official.TaifexDerivativesChipAdapter().normalized_rows_from_payload(
+        payload, dataset="taifex_ssf_contracts", **kwargs
+    )
+
+
+def test_taifex_ssf_list_path_equals_the_stored_page_path() -> None:
+    page_units = _tw_official.parse_taifex_stock_lists_units(_ssf_payload()["stockLists"])
+    listed = _tw_official._taifex_ssf_list_families(_ssf_lists())
+    names = {
+        row["Contract"]: row["ContractName"]
+        for table in ("SingleStockFuturesMargining", "SingleStockFuturesETFMargining")
+        for row in _ssf_payload()[table]
+    }
+    assert len(page_units) == 7
+    for family, page in page_units.items():
+        code = family + "F"
+        assert listed[family]["underlying_code"] == page["underlying_code"]
+        assert listed[family]["underlying_name"] == page["underlying_name"]
+        # CCF has no margin row in this small fixture; its full-size name is the only thing assumed.
+        name = names.get(code, "聯電期貨")
+        assert _tw_official._taifex_ssf_spec_unit(code, name, page["is_etf"]) == page["unit"]
+
+    stamp = {"available_time": "2026-11-06T16:30:00Z"}
+    old = {(r["contract"], r["contract_month"]): r for r in _ssf_rows(_ssf_payload(), **stamp)}
+    new = {(r["contract"], r["contract_month"]): r for r in _ssf_rows(_ssf_list_payload(), **stamp)}
+    assert old.keys() == new.keys()
+    assert {r["underlying_code"] for r in new.values()} >= {"2330", "2317", "0050"}
+    for key, row in new.items():
+        before = dict(old[key])
+        after = dict(row)
+        assert after.pop("unit_basis") == "contract_specification_rule"
+        assert "unit_basis" not in before
+        assert before.pop("api_endpoint") == _tw_official.TAIFEX_SSF_STOCK_LISTS_URL
+        assert after.pop("api_endpoint") == "https://openapi.taifex.com.tw/v1/SSFLists"
+        before.pop("ingest_time"), after.pop("ingest_time")
+        assert after == before
+
+
+@pytest.mark.parametrize("code, name, is_etf, unit", [
+    ("CDF", "台積電期貨", False, 2000),
+    ("QFF", "小型台積電期貨", False, 100),
+    ("NYF", "元大台灣50ETF期貨", True, 10000),
+    ("SRF", "小型元大台灣50ETF期貨", True, 1000),
+])
+def test_taifex_ssf_contract_specification_unit(code, name, is_etf, unit) -> None:
+    assert _tw_official._taifex_ssf_spec_unit(code, name, is_etf) == unit
+
+
+@pytest.mark.parametrize("name", ["", "台積電", "台積電選擇權", "微型台積電期貨", "小型微型台積電期貨", "小型期貨", "期貨"])
+def test_taifex_ssf_refuses_a_contract_name_that_fits_no_unit_rule(name) -> None:
+    payload = _ssf_list_payload()
+    next(r for r in payload["SingleStockFuturesMargining"] if r["Contract"] == "QFF")["ContractName"] = name
+    with pytest.raises(SourceEvidenceError, match="no unit rule for contract QFF"):
+        _ssf_rows(payload)
+
+
+def test_taifex_ssf_bond_etf_with_empty_type_takes_the_etf_margin_table() -> None:
+    payload = _ssf_list_payload()
+    listed = next(r for r in _ssf_lists() if r["Contract"] == "RZF")
+    assert listed["Type"] == ""
+    payload["SSFLists"].append(listed)
+    # RZF has no row in the market fixture; every SRF month is repeated under its code.
+    payload["DailyMarketReportFut"] += [
+        {**r, "Contract": "RZF"} for r in payload["DailyMarketReportFut"] if r["Contract"] == "SRF"
+    ]
+    rows = [r for r in _ssf_rows(payload) if r["contract"] == "RZF"]
+    assert rows
+    assert {(r["underlying_code"], r["underlying_kind"], r["unit"]) for r in rows} == {("00679B", "etf", 10000)}
+
+
+def test_taifex_ssf_refuses_an_etf_type_in_the_stock_margin_table() -> None:
+    payload = _ssf_list_payload()
+    next(r for r in payload["SSFLists"] if r["Contract"] == "CDF")["Type"] = "上市ETF標的證券"
+    with pytest.raises(SourceEvidenceError, match="CDF.*stock margin table"):
+        _ssf_rows(payload)
+
+
+def test_taifex_ssf_refuses_a_contract_missing_from_or_contradicting_ssf_lists() -> None:
+    payload = _ssf_list_payload()
+    payload["SSFLists"] = [r for r in payload["SSFLists"] if r["Contract"] != "QFF"]
+    with pytest.raises(SourceEvidenceError, match="QFF.*missing from SSFLists"):
+        _ssf_rows(payload)
+    payload = _ssf_list_payload()
+    next(r for r in payload["SSFLists"] if r["Contract"] == "QFF")["StockCode"] = "2317"
+    with pytest.raises(SourceEvidenceError, match="join mismatch for QFF"):
+        _ssf_rows(payload)
+    payload = _ssf_list_payload()
+    payload["SSFLists"] = []
+    with pytest.raises(SourceEvidenceError, match="SSFLists parse failure"):
+        _ssf_rows(payload)
+
+
+def test_taifex_ssf_list_path_refuses_a_missing_etf_margin_table() -> None:
+    payload = _ssf_list_payload()
+    assert {"NYF", "SRF"} <= {row["Contract"] for row in payload["SSFLists"]}
+    del payload["SingleStockFuturesETFMargining"]
+    with pytest.raises(SourceEvidenceError, match="SingleStockFuturesETFMargining missing"):
+        _ssf_rows(payload)
+
+
 def test_taifex_ssf_records_carry_partition_date_and_schema() -> None:
     adapter = _tw_official.TaifexDerivativesChipAdapter()
     records = adapter.records_from_payload(_ssf_payload(), dataset="taifex_ssf_contracts", trace_id="t")
@@ -2027,15 +2147,13 @@ def test_taifex_ssf_records_carry_partition_date_and_schema() -> None:
     assert record.metadata["raw_row"]["margin"]["Contract"] == "QFF"
 
 
-def test_taifex_ssf_fetch_reads_only_the_two_reviewed_hosts(monkeypatch) -> None:
-    payload = _ssf_payload()
+def test_taifex_ssf_fetch_reads_only_the_official_api_host(monkeypatch) -> None:
+    payload = _ssf_list_payload()
     seen: list[str] = []
 
     def fake_fetch(request, *, caller, timeout_seconds, max_bytes, parse):
         seen.append(request.full_url)
         name = request.full_url.rsplit("/", 1)[-1]
-        if name == "stockLists":
-            return parse(payload["stockLists"].encode("utf-8"))
         return parse(b"\xef\xbb\xbf" + _json.dumps(payload[name]).encode("utf-8"))
 
     monkeypatch.setattr(_tw_official, "_fetch_official", fake_fetch)
@@ -2043,7 +2161,8 @@ def test_taifex_ssf_fetch_reads_only_the_two_reviewed_hosts(monkeypatch) -> None
 
     assert sorted(fetched) == sorted(payload)
     hosts = {url.split("/")[2] for url in seen}
-    assert hosts == {"openapi.taifex.com.tw", "www.taifex.com.tw"}
+    assert "www.taifex.com.tw" not in hosts
+    assert hosts == {"openapi.taifex.com.tw"}
     assert len(seen) == 5
     rows = _tw_official.TaifexDerivativesChipAdapter().normalized_rows_from_payload(fetched, dataset="taifex_ssf_contracts")
     assert _ssf_row(rows, "QFF")["settlement_price"] == 2133.0
@@ -3484,7 +3603,7 @@ def test_taifex_ssf_r2_missing_underlying_incomplete_contracts_and_error_bodies(
             '[{"Date":"20261224","Contract":"QFF","ContractMonth(Week)":"202701",'
             '"Open":"1","High":"1","Low":"1","Last":"1","Volume":"1","SettlementPrice":"1","OpenInterest":"1","TradingSession":"一般"}]'
         ).encode("utf-8"),
-        "stockLists": (_SSF_FIXTURES / "stockLists.html").read_bytes(),
+        "SSFLists": _SSF_LISTS_RECORDED.read_bytes(),
     }
     for bad_margin in (b"<html><body>503 Service Unavailable</body></html>", b'{"error":"rate_limited"}'):
         def _fake_fetch(request, *, caller, timeout_seconds, max_bytes, parse, _bad=bad_margin):
