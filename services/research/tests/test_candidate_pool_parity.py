@@ -214,3 +214,46 @@ def test_shared_coverage_predicate_preserves_the_pool_snapshot_rule(delisted, su
     artifact = screen_artifact()
     snapshot = build_candidate_pool_snapshot(artifact, market, '2026-10-22')
     assert snapshot['survivorship_limited'] is bool(missing)
+
+
+def test_monthly_rank_paper_matches_backtest_with_extra_low_turnover_names():
+    from services.research.tests.test_template_demand_search import _rank_context, _rank_compile, entries
+
+    context = _rank_context(size=60)
+    dataset = context["dataset"]
+    market = dataset["candidate_pool_market"]
+    template = entries("qlib_alpha158:VMA10")[0]["entry"]["metadata"]["alpha_template"]
+    artifact = _rank_compile(context, template)
+    prepared = GovernedVectorbtInputAdapter().prepare({**dataset, "strategy_id": artifact["strategy_id"]})
+    views = _screened_artifact_view_sequence(prepared, artifact)
+    symbol = prepared.instruments[0]
+    snapshots = [v["candidate_pool_snapshot"] for v in views[symbol]]
+    refreshes = [s for i, s in enumerate(snapshots) if s["members"] and
+                 s["members"] != snapshots[i - 1]["members"]]
+    assert len(refreshes) >= 2
+    expanded = copy.deepcopy(market)
+    # One name fails eligibility. The other clears the daily floor, so only
+    # the monthly liquidity rank can keep it out of the formula competition.
+    for code, turnover in (("9001.TW", 1_000_000), ("9002.TW", 20_000_000)):
+        payload = copy.deepcopy(market["symbols"][symbol])
+        for bar in payload["bars"]:
+            bar["volume"] = int(turnover / bar["close"])
+            bar["traded_value"] = bar["volume"] * bar["close"]
+        expanded["symbols"][code] = payload
+
+    for expected in refreshes:
+        day = expected["as_of"]
+        for source in (market, expanded):
+            decisions = CurrentArtifactStrategy()(paper_binding(artifact, source, day),
+                                                  day + "T12:00:00Z")["portfolio_decisions"]
+            actual = decisions[0]["metadata"]["candidate_pool_snapshot"]
+            assert len(actual["members"]) == 10
+            assert actual["members"] == expected["members"]
+            assert {o["symbol"] for o in decisions if o["action"] == "BUY"} == set(expected["members"])
+            if source is market:
+                assert actual == expected
+            else:
+                assert actual["steps"][0]["members"] == context["universe"]
+                assert "9002.TW" in actual["steps"][0]["scores"]
+                assert "9001.TW" not in actual["steps"][0]["scores"]
+                assert actual["steps"][1] == expected["steps"][1]
