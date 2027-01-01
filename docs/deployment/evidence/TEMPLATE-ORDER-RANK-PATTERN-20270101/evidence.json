@@ -7,6 +7,21 @@
   "base": "0701528b9bbf3783d5a53d481e9912a9a6d9fc4e",
   "code_commit": "18324a66194347457a5cc628c2acd2bf4104d92f",
   "test_commit": "e27b251c4e2437a1d2812d52177e27847ba49341",
+  "review_refresh": {
+    "pr": 9641,
+    "previous_head": "a8766ec84347ccf1df9053633eb91e5bb4cc72f3",
+    "previous_ci": "Branch CI 53123405462 failed Service suites in the postgres job. Research job 164503967025 passed with 2153 passed, 128 skipped and 10 subtests passed.",
+    "dev_base": "866fe00ff8f95076be03d04d514e21b0a9dd012c",
+    "refresh_commit": "60ed4c483c911eba33a3554eff8f696a3802570f",
+    "scope": "The dev refresh left services/research unchanged from the previous head. The ordering measurements still compare the original base and code_commit.",
+    "verification": {
+      "command": "python -m pytest -q --disable-warnings --tb=short services/research/tests/test_template_demand_search.py -k 'training_order or training_patterns or test_rank_ or legacy_positive or variant_rotation or volume_variants or time_budget or one_search_evaluates_ten or search_killed_after or both_budget_stops'",
+      "passed": 31,
+      "deselected": 199,
+      "seconds": 43.96,
+      "exit": 0
+    }
+  },
   "change": {
     "scope": "Only _signal_pattern changed in production. The existing 3 sorted symbols, 60 history bars and up to 30 following in-sample observations are unchanged.",
     "pattern": "Count positives among finite sample scores. The inclusive 5% through 95% interval retains the original symbol-major sign bytes. Otherwise prefix R and encode each day's descending 1-based positions by symbol. Stable ties follow symbol order. Missing cells are zero and a fully missing sample still returns None.",
@@ -73,5 +88,12 @@
     "additional_persistent_bytes_per_day": 0
   },
   "manifest_sync_required": false,
-  "residual_findings": []
+  "residual_findings": [
+    {
+      "test": "services/governance/test_approval_authority_postgres.py::test_registry_original_approval_receipt_and_evidence_after_restart",
+      "evidence": "https://github.com/ajoe734/pantheon/actions/runs/53123405462/job/164503967056",
+      "finding": "Uvicorn could not bind 127.0.0.1:49377 (errno 98). The server helper releases its ephemeral socket before the subprocess binds, leaving a window for port reuse.",
+      "follow_up": "Coordinator to route the port reservation race to the Governance test owner. This PR leaves the test and CI configuration unchanged."
+    }
+  ]
 }
