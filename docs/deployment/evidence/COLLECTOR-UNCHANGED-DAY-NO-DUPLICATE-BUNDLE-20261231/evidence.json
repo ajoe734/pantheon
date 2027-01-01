@@ -1,0 +1,177 @@
+{
+  "task_id": "COLLECTOR-UNCHANGED-DAY-NO-DUPLICATE-BUNDLE-20261231",
+  "owner": "Claude2",
+  "reviewer": "Antigravity2",
+  "manifest_sync_required": false,
+  "rule": "BundleWriter.write_bundle: a complete run whose items all carry trade_date and match, per date, the (item_id, content_sha256) set of the newest complete bundle that stored that date writes nothing while the source's newest published bundle is under 3/4 cadence old; otherwise it writes a bundle and hard-links every raw file the kept bundle of that date already holds loose.",
+  "interpretation_for_review": [
+    "Acceptance 1 (no new raw files) and 3 (status stays current, hosted unchanged) conflict when a day stays unchanged for over 48 hours (weekends, holidays): hosted requires status.last_run_at to equal a published bundle's finished_at and be under twice the cadence old. A bundle is therefore republished once the newest is 18 hours old (also on a trading day, usually at the next morning's 06:15Z run) with hard-linked raw files: a new manifest.json and items.jsonl, no new raw file.",
+    "A kept bundle already packed into raw.zip (older than 30 days) cannot be linked; such a republish writes raw files again.",
+    "The check of a skipped run is recorded in collector-state.json kept_bundles (checked_at, checked_run_count).",
+    "Hosted consumes a republished bundle like any new bundle: it returns the same record ids again, as every scheduled run did before. A connector test asserts healthy, complete and identical ids."
+  ],
+  "offline_replay_2026_12_29": {
+    "status": "done",
+    "input": {
+      "read": "2026-12-31T20:09Z to 20:14Z. HttpBundleTransport GET only, inside pantheon-source-ingest-1 on hosted dev (scripts/dev_vm_ssh.sh, pinned known_hosts): bundles/index.json, then manifest.json and items.jsonl of every collector-tw-tpex-price-history run dated 2026-12-29, then the 27,637 distinct raw files those manifests list (sha256 checked on each). No token or environment value was printed or copied. Nothing was changed on hosted or on the collector host, which was not logged in to. The temporary copy was deleted after the replay.",
+      "runs": [
+        {
+          "run_id": "run-20261229T001722Z",
+          "status": "complete",
+          "items": 13797,
+          "trade_date": "2026-12-28",
+          "bundle_sha256": "c2087fe9b4aeaa694a0b6d2ed796910ae52b2826e571b3972c375efdf82cd01c",
+          "replay": "written"
+        },
+        {
+          "run_id": "run-20261229T061959Z",
+          "status": "complete",
+          "items": 13797,
+          "trade_date": "2026-12-28",
+          "bundle_sha256": "c2087fe9b4aeaa694a0b6d2ed796910ae52b2826e571b3972c375efdf82cd01c",
+          "replay": "skipped, kept run-20261229T001722Z"
+        },
+        {
+          "run_id": "close-2026-12-29-1440",
+          "status": "partial",
+          "items": 0,
+          "bundle_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "replay": "written (no items; partial runs are outside the rule)"
+        },
+        {
+          "run_id": "close-2026-12-29-1450",
+          "status": "partial",
+          "items": 0,
+          "bundle_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "replay": "written (no items)"
+        },
+        {
+          "run_id": "close-2026-12-29-1500",
+          "status": "complete",
+          "items": 13837,
+          "trade_date": "2026-12-29",
+          "bundle_sha256": "4d7e9655672a87751a45251b436be3298cc8fdd4ee2344672ca2247418773264",
+          "replay": "written (provisional close)"
+        },
+        {
+          "run_id": "run-20261229T121947Z",
+          "status": "complete",
+          "items": 13837,
+          "trade_date": "2026-12-29",
+          "bundle_sha256": "c499f844abbb160abab853e40852067ba4d9ee7d3cfe60722f1dade221d17609",
+          "replay": "written; 3 of 13,837 rows differ from the close capture, the other 13,834 raw files are hard links"
+        },
+        {
+          "run_id": "run-20261229T181709Z",
+          "status": "complete",
+          "items": 13837,
+          "trade_date": "2026-12-29",
+          "bundle_sha256": "c499f844abbb160abab853e40852067ba4d9ee7d3cfe60722f1dade221d17609",
+          "replay": "skipped, kept run-20261229T121947Z"
+        }
+      ],
+      "note": "The index lists five complete runs and two empty partial close captures for the date."
+    },
+    "method": "Empty root, runs in finished_at order through CollectorRunner.run_source (collector replaced by the fetched rows and raw bytes) and BundleWriter; the two empty partial captures through BundleWriter.write_bundle with their recorded status. Every written items.jsonl is byte-identical to the host file and every manifest has the same items and bundle_sha256. Baseline: the same writer with one empty root per run, which stores each run whole as the host does.",
+    "distinct_contents": "3 among the five complete runs (c2087fe9, 4d7e9655, c499f844); all 3 kept, the 2 repeats not stored",
+    "measured": {
+      "inodes": {
+        "before": 69133,
+        "after": 27657,
+        "saved": 41476
+      },
+      "files": {
+        "before": 69119,
+        "after": 27647,
+        "saved": 41472
+      },
+      "apparent_file_bytes": {
+        "before": 176763674,
+        "after": 92510496,
+        "saved": 84253178
+      },
+      "allocated_bytes_ext4_replay": {
+        "before": 400138240,
+        "after": 183492608,
+        "saved": 216645632
+      },
+      "manifest_plus_items_bytes": {
+        "before": 108983896,
+        "after": 65406165,
+        "saved": 43577731
+      },
+      "new_raw_files": {
+        "run-20261229T001722Z": 13797,
+        "close-2026-12-29-1500": 13837,
+        "run-20261229T121947Z": 3
+      }
+    },
+    "scope": "Allocated bytes are from the replay filesystem, not the host. The empty root makes the first run store the 2026-12-28 rows in full; on the host they would already be kept from 12-28. The 12-28 bundles were not read, so that steady-state case is derived, not measured."
+  },
+  "runtime_budget": {
+    "basis": "Per-copy counts and bytes from the 2026-12-29 replay of real host bundles; host totals (free and daily inodes) from the task card (read-only host measurement 2026-12-31). Not a post-deploy measurement.",
+    "inputs": {
+      "free_inodes": 2112161,
+      "inodes_per_day_before": 93000,
+      "tpex_price_inodes_per_day_before": 69000,
+      "files_per_tpex_copy": 13837
+    },
+    "per_trading_day_inodes_after": {
+      "derived_steady_state": 37852,
+      "replay_empty_root_upper": 51657,
+      "derivation": "24,000 other + 13,837 close capture + 3 changed rows + 3 bundles x 4 inodes (republish of the previous date, close, official)"
+    },
+    "per_non_trading_day_inodes_after_upper_bound": 24000,
+    "tpex_files_saved_per_trading_day": {
+      "replay_measured": 41472,
+      "derived_steady_state_inodes": 55281
+    },
+    "tpex_raw_disk_bytes_saved_per_trading_day": {
+      "replay_measured_allocated_including_metadata": 216645632,
+      "derived_steady_state_allocated_including_metadata": 273000000
+    },
+    "projected_inodes_exhausted": {
+      "before": "2027-01-23 (card: 01-23 to 01-26)",
+      "after_replay_empty_root_upper": "2027-02-23",
+      "after_derived_steady_state": "2027-03-08"
+    },
+    "assumptions": [
+      "deployed from 2027-01-01",
+      "the other 24,000 inodes a day are unchanged, although other trade-date sources also stop repeating",
+      "no relief from packing or pruning",
+      "TWSE calendar from tw_exchange_holidays.json",
+      "the 3 changed rows between close capture and official copy are one day's sample"
+    ],
+    "kept_bundles_state": "271 B per trade date per source, capped at 1,000 dates per source",
+    "republish_inodes": "4 per republish (run directory, raw directory, manifest.json, items.jsonl); hard links use none. Within the rounding of the per-day inode figures",
+    "byte_growth": {
+      "tpex_metadata_bytes_per_bundle": {
+        "close_and_official_measured": 21825286,
+        "2026-12-28_measured": 21754020
+      },
+      "tpex_manifest_plus_items_bytes_per_trading_day": {
+        "before": 108983896,
+        "after": 65406165,
+        "note": "measured on 12-29; includes one 2026-12-28 bundle, which in steady state is the hard-linked 18 h republish; manifest.json and items.jsonl are rewritten in full each time"
+      },
+      "tpex_metadata_bytes_per_non_trading_day_after": "about 29 MB (one republish per 18 h, derived)",
+      "host_disk_bytes_per_trading_day_after": "about 233 to 289 MB: the 506 MB/day baseline (12-15..12-22, storage manifest) less the TPEx savings above (217 MB measured on the empty root, about 273 MB derived); other sources assumed unchanged"
+    }
+  },
+  "storage_manifest": "updated: entry 'Collector host bundles' and new entry for kept_bundles",
+  "verification": {
+    "base": "origin/dev 9b54035a14 merged (f925758baf)",
+    "deploy/collector: pytest tests": "925 passed, 8 skipped",
+    "pytest services/source_ingestion/tests/test_collector_*.py": "618 passed, 4 skipped",
+    "scripts/check_storage_manifest.py": "exit 0",
+    "python -m unittest scripts.test_check_storage_manifest": "11 tests OK"
+  },
+  "ci_return_53035701602": {
+    "head": "be320f1e2c",
+    "failure": "Smoke acceptance, source ingestion tests: two shards reported 28 and 37 failures.",
+    "cause": "Three test publishers republished rows identical to an earlier run, then set status.json to the new run id. The rule skips that bundle, so status named a run that was never published. The runner does not do this: a skipped run keeps status naming the newest published bundle.",
+    "fix": "Test only, approved by Human/Ops contract revision: skip_unchanged=False in _publish_same_price_again and the warm price republish (test_intraday_volume_bounds.py) and _publish_later_price (test_intraday_volume_retention.py). No production or hosted code changed.",
+    "local_run": "The 57 source ingestion test files that reach the collector writer, directly or through another test module, in 4 batches: 4425 passed, 13 skipped, 0 failed. The other source ingestion files and the CI steps skipped after the failure were not run locally."
+  },
+  "collector_host_changes": "none"
+}

@@ -41,12 +41,12 @@ def test_piped_probe_steps_enable_pipefail():
     assert not offenders, offenders
 
 
-def test_persona_day_uses_existing_viewer_identity_only():
+def test_persona_day_uses_existing_viewer_identity_and_deploy_connection_only():
     text = PERSONA.read_text()
     assert "DEV_ACCEPTANCE_READ_TOKEN" not in text
     assert "secrets.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET" in text
     secrets = set(re.findall(r"secrets\.([A-Z0-9_]+)", text))
-    assert secrets == {"DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET"}
+    assert secrets == {"DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET", "DEV_DEPLOY_SSH_PRIVATE_KEY"}
     assert "cron:" in text and '"30 11 * * 1-5"' in text
     assert "--lease-held" not in text and "persist-credentials" not in text
 
@@ -111,7 +111,10 @@ def test_state_probes_have_their_own_triggers_and_concurrency():
     state = yaml.safe_load(STATE.read_text())
     daily = {"schedule": [{"cron": "30 11 * * 1-5"}], "workflow_dispatch": None}
     assert set(persona["jobs"]) == {"persona-day"}
-    assert _triggers(persona) == daily
+    assert _triggers(persona)["schedule"] == daily["schedule"]  # at most one scheduled run per trading day
+    assert set(_triggers(persona)) == set(daily)
+    inputs = _triggers(persona)["workflow_dispatch"]["inputs"]
+    assert set(inputs) == {"tenant", "session"} and not any(spec["required"] for spec in inputs.values())
     assert set(state["jobs"]) == {"state-probes"}
     triggers = _triggers(state)
     assert set(triggers) == {"schedule", "workflow_run", "workflow_dispatch"}
@@ -762,3 +765,14 @@ def test_state_all_skipped_end_to_end_never_reports_passed(tmp_path, monkeypatch
     second_summary = second_summary_file.read_text(encoding="utf-8")
     assert "state verdict: `pending` (`all_probes_skipped`) (passed=`0`, failed=`0`, skipped=`1`)" in second_summary
     assert "state verdict: `passed`" not in second_summary
+
+
+def test_persona_day_and_pool_verdicts_are_unaffected_by_the_regime_step():
+    job = yaml.safe_load(PERSONA.read_text())["jobs"]["persona-day"]
+    persona, pool, regime = [s for s in job["steps"] if "run" in s]
+    assert persona["run"].strip() == "python3 -I acceptance/persona_day.py | tee persona-day.json"
+    assert pool["run"].strip() == (
+        "timeout 120s python3 -I acceptance/pool_risk_snapshot_day.py | tee pool-risk-snapshot-day.json")
+    assert "env" not in persona and "env" not in pool and "continue-on-error" not in persona | pool
+    assert not any(key.startswith(("DEV_DEPLOY", "ACCEPTANCE_SESSION")) for key in job["env"])
+    assert regime["continue-on-error"] is True and regime["timeout-minutes"] < job["timeout-minutes"]

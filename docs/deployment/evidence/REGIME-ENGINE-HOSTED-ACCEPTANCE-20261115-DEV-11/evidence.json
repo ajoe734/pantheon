@@ -1,0 +1,44 @@
+{
+  "task_id": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-DEV-11",
+  "original_task": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+  "resume_point": "After merge, dispatch persona-day-acceptance.yml once on dev and record the run id and the regime-originals.json gaps on the original task. This card does not edit the PR #9633 evidence or claim hosted acceptance.",
+  "entry_point": {
+    "workflow": ".github/workflows/persona-day-acceptance.yml",
+    "script": "acceptance/regime_originals_hosted.sh",
+    "dispatch": "gh workflow run persona-day-acceptance.yml --ref dev -f tenant=tenant-dev -f session=YYYY-MM-DD",
+    "artifact": "persona-day-acceptance / regime-originals.json"
+  },
+  "post_merge_dispatch": "not run: the workflow step exists on dev only after merge",
+  "identity_check": {
+    "method": "gh variable list and gh secret list (names only), repository and dev environment",
+    "ACCEPTANCE_REGISTRY_URL": "absent",
+    "ACCEPTANCE_REGISTRY_TOKEN": "absent",
+    "not_borrowed": "Per-service registry-reader principals issued by scripts/issue_dev_paper_principals.py belong to stack services.",
+    "consequence": "models and market originals, model_history depth and refusal reasons stay missing (acceptance items 1 to 3 of the original task); the verdict cannot be passed.",
+    "needs": "Human/Ops decision on a Registry read identity for acceptance"
+  },
+  "reused_connection": ["secrets.DEV_DEPLOY_SSH_PRIVATE_KEY", "vars.DEV_DEPLOY_SSH_KNOWN_HOSTS", "vars.DEV_DEPLOY_SSH_HOST", "vars.NONPROD_REMOTE_USER", "vars.DEV_DEPLOY_WORKTREE_ROOT", "secrets.DEV_BFF_DEV_LOGIN_VIEWER_CLIENT_SECRET"],
+  "design_choice": {
+    "what": "Capture and checker run in a docker run --rm --read-only container of the deployed persona image; the host temp directory is the only writable mount.",
+    "why": "The checker needs pydantic and jsonschema; whether the host python has them is not established.",
+    "reviewer_note": "This creates and removes one container (up to three times per run). It changes no service, volume or saved file, but it is more than a pure read command."
+  },
+  "local_verification": {
+    "pytest": "acceptance/test_regime_capture.py acceptance/test_regime_hosted.py scripts/test_acceptance_workflows_truthful.py scripts/test_paper_risk_journey_daily_workflow.py: 264 passed",
+    "image_imports": "capture, strategy export and checker imported in a fresh venv of dependencies/locks/services-control-plane-persona.txt over a tree without the .dockerignore paths",
+    "not_verified": "No SSH, docker or hosted read was performed. The script tests use stand-in ssh and docker."
+  },
+  "quarter_rollover_fix": {
+    "file": "services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py",
+    "what": "The calibrated control-room fixture pins the current quarter to 2026-Q4, the quarter of its data. Test only; added to the task artifacts by Human/Ops.",
+    "cause": "Service suites on head f35c8d5f2b failed after 2027-01-01 (run 53062848252: one test each in test_control_room_cpu_inventory.py and test_control_room_slim_views.py).",
+    "verification": "Nine control-room, cockpit and fixture-consumer test files run locally in three batches: 158 passed, 4 skipped."
+  },
+  "runtime_budget": {
+    "cadence": "one scheduled run per weekday plus manual dispatch",
+    "artifact": "one JSON file of a few KB, 30-day retention",
+    "host_growth": "none; temp directory removed on exit",
+    "new_writers": 0
+  },
+  "manifest_sync_required": false
+}

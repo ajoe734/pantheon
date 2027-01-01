@@ -9103,7 +9103,7 @@
    "cadence": "about 55 market and macro bundles a day (381 in 2026-12-15..21) plus the social, news and paper sources",
    "count_at_hosted_scale": "39,863 MB on 2026-12-22, of which market and macro 38,987 MB on disk for about 16.7 GB of content (read-only host measurement from the task card)",
    "size": "loose market bundles use about 2.3 times their content because each raw file of about 1 KB takes a 4 KiB block",
-   "growth_per_day": "506 MB on disk before packing (measured 12-15..12-22), about 481 MB of it market. Once packed, a market day keeps about 143 MB: 134 MB manifest.json and items.jsonl plus about 10 MB raw.zip (offline estimate)",
+   "growth_per_day": "506 MB on disk before packing (measured 12-15..12-22), about 481 MB of it market. Once packed, a market day keeps about 143 MB: 134 MB manifest.json and items.jsonl plus about 10 MB raw.zip (offline estimate). COLLECTOR-UNCHANGED-DAY-NO-DUPLICATE-BUNDLE-20261231 (source change, not host measured): a trade date whose items are unchanged is not stored again, and unchanged rows of a republished or changed date are hard links. Inodes from 2,112,161 free on 2026-12-31: about 37,900 per trading day (93,000 before; TPEx price 69,000 becomes about 13,850, derived from a replay of the 2026-12-29 host bundles; 51,700 if every first copy is new; other sources assumed unchanged at 24,000) and at most 24,000 per non-trading day. Projected full 2027-03-08 (2027-02-23 at the upper figure; about 2027-01-23 before), without packing or pruning relief. Replay of 2026-12-29 (empty root, offline, not the host filesystem): TPEx 69,133 to 27,657 inodes, 400 to 183 MB allocated, manifest.json plus items.jsonl 109 to 65 MB; 3 of 13,837 rows differed between close capture and official copy. A republish at 18 h (usually the next morning on a trading day) adds 4 inodes and about 22 MB of new metadata, about 29 MB per non-trading day. Host on disk about 233 to 289 MB per trading day, taking the 506 MB baseline less the TPEx savings with other sources unchanged",
    "cap": "By age only, no byte cap: 30 days loose, then 730 days packed for the 15 archive_sources; 90 days for every other source. Estimated steady state for market bundles about 115 GB, which is MORE than the 78 GB host disk. Estimated full about late summer 2027 instead of February 2027. An unpacked bundle of a listed source is never deleted, only reported",
    "cleanup": "pantheon-collector-prune.timer (daily 03:30) calls prune_bundles; pantheon-collector-pack.timer (daily 04:30) removes loose raw files after verification",
    "readers": [
@@ -9659,6 +9659,29 @@
    "readers": [
     "scripts/verify_agora_viz_v22_hosted_acceptance.py",
     "scripts/run_agora_viz_v23_hosted_proof.py"
+   ]
+  },
+  {
+   "name": "Collector kept trade-date references (kept_bundles in collector-state.json)",
+   "path": "collector host /var/lib/pantheon-collector/state/collector-state.json",
+   "kind": "runtime_budget",
+   "owner": "market-data domain cb4f6795 / collector_stack",
+   "task": "COLLECTOR-UNCHANGED-DAY-NO-DUPLICATE-BUNDLE-20261231",
+   "register_class": "RC2",
+   "bound_status": "bounded",
+   "writer": "CollectorStateStore.record_kept_bundles, called only by BundleWriter.write_bundle (existing atomic state replacement and lock)",
+   "cadence": "once per existing complete run of trade-date items; no new job, timer, request or file",
+   "count_at_hosted_scale": "at most 1,000 trade dates per source; about 10 trade-date sources",
+   "size": "271 B per trade date (indented JSON); at most about 271 KB per source and 2.7 MB in all, replaced in place",
+   "growth_per_day": "about 271 B per source per new trade date until the cap, then 0",
+   "cap": "KEPT_TRADE_DATE_LIMIT = 1000 newest trade dates per source",
+   "cleanup": "oldest dates are dropped on every write; atomic replacement of the existing state file",
+   "bound_proof": {
+    "file": "deploy/collector/collector_stack/state.py",
+    "contains": "KEPT_TRADE_DATE_LIMIT = 1000"
+   },
+   "readers": [
+    "deploy/collector/collector_stack/bundle.py"
    ]
   }
  ]
