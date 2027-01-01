@@ -2611,8 +2611,11 @@ def test_training_patterns_track_equal_orders_despite_different_formulas():
         tpl = entry['metadata']['alpha_template']
         name = tpl['origin']['ref']
         patterns[name] = _signal_pattern(tpl, sample)
+        # The ordering hint still models the legacy positive convention. Keep
+        # its original fills as the control for the new rank order replay.
         artifact = compile_template(tpl, universe=context['universe'], demand={'tenant_id': 't', 'demand_id': 'rd'},
-                                    source_ref='registry:' + entry['registry_id'], dataset=prefix)
+                                    source_ref='registry:' + entry['registry_id'], dataset=prefix,
+                                    choice={'convention_id': 'positive_signal_long_v1'})
         sizes = _artifact_order_sizes(prepared, artifact)
         orders[name] = [(symbol, day, size) for symbol in sorted(sizes)
                         for day, size in zip(prepared.dates_by_instrument[symbol], sizes[symbol])
@@ -2623,6 +2626,151 @@ def test_training_patterns_track_equal_orders_despite_different_formulas():
         assert orders[name] == orders['VMA10']
     assert len(orders['KMID']) == 66
     assert len({patterns[n] for n in ('KMID', 'VSUMD10', 'CNTN10')}) == 3
+
+
+def _rank_context(size=12, sessions=130):
+    """Align overlapping, unmodified TWSE OHLCV windows on one calendar for a portable replay.
+
+    Symbols are test aliases. Using only the two original names cannot exercise a ten-name cut.
+    """
+    ds = governed_view()
+    rows = [row for row in ds['records'] if row['instrument'] == '2330.TW']
+    universe = [f'{7000 + n}.TW' for n in range(size)]
+    ds['records'] = [
+        dict(row, date=day['date'], available_time=day['available_time'], instrument=symbol)
+        for offset, symbol in enumerate(universe)
+        for day, row in zip(rows[:sessions], rows[offset:offset + sessions])
+    ]
+    ds['dataset_id'] = f'recorded-2330-windows-{size}-{sessions}'
+    ds['candidate_pool_market'] = market_from_dataset(ds)
+    ds['candidate_pool_market'].update(includes_delisted=True, includes_suspended=True)
+    return dict(dataset=ds, universe=universe)
+
+
+def _rank_compile(context, template, **kwargs):
+    return compile_template(template, **context, demand={'tenant_id': 't', 'demand_id': 'rd'},
+                            source_ref='registry:' + template['template_id'], **kwargs)
+
+
+def test_rank_orders_separate_four_positive_signals_and_preserve_signed_artifacts():
+    from services.research.vectorbt.adapter.vectorbt_adapter import GovernedVectorbtInputAdapter, _artifact_order_sizes
+
+    context = _rank_context()
+    prepared = GovernedVectorbtInputAdapter().prepare({**context['dataset'], 'strategy_id': 'order-replay'})
+
+    def orders(artifact):
+        sizes = _artifact_order_sizes(prepared, artifact)
+        return tuple((symbol, day, size) for symbol in sorted(sizes)
+                     for day, size in zip(prepared.dates_by_instrument[symbol], sizes[symbol]) if math.isfinite(size))
+
+    base, ranked = set(), set()
+    for view in _signal_context()['templates']:
+        template = view['entry']['metadata']['alpha_template']
+        legacy = _rank_compile(context, template, choice={'convention_id': 'positive_signal_long_v1'})
+        artifact = _rank_compile(context, template)
+        before, after = orders(legacy), orders(artifact)
+        assert before and after
+        if template['origin']['ref'] in ('KMID', 'VSUMD10'):
+            assert artifact == legacy and after == before
+            continue
+        base.add(before)
+        ranked.add(after)
+        logic = artifact['strategy_logic']
+        screen = logic['screen']
+        assert screen['eligibility'] == legacy['strategy_logic']['screen']['eligibility']
+        assert [(s['kind'], s['refresh'], artifact['parameters'][s['count']['const_param']])
+                for s in screen['steps']] == [('rank', 'monthly', 60), ('rank', 'monthly', 10)]
+        assert screen['steps'][0]['side'] == 'top'
+        assert any(size == 0 for _, _, size in after)  # flat on leaving the pool
+        # Compare resolved expressions even when lifting assigns different literal keys.
+        def resolve(node, params):
+            if 'const_param' in node:
+                return params[node['const_param']]
+            if 'args' in node:
+                return node['op'], [resolve(a, params) for a in node['args']]
+            return node
+        assert resolve(screen['steps'][1]['expression'], artifact['parameters']) == resolve(
+            legacy['strategy_logic']['signal'], legacy['parameters'])
+    assert len(base) == 1 and len(ranked) == 4
+
+
+def test_rank_receipt_uses_only_training_decisions_and_forward_returns(tmp_path):
+    from services.research.template_demand_search import _compile_choice
+    from scipy.stats import spearmanr
+    from services.registry.alpha_template import evaluate_alpha_template_series
+
+    search, _, demand, context = setup_search(tmp_path, templates=entries('qlib_alpha158:VMA10'))
+    context.update(_rank_context())
+    tpl = context['templates'][0]['entry']['metadata']['alpha_template']
+    ds = context['dataset']
+    market = ds['candidate_pool_market']
+    ratio = search.gate.config.in_sample_ratio = 0.6
+    split = int(len(market['trading_sessions']) * ratio)
+    scores, returns = [], []
+    for name in context['universe']:
+        bars = market['symbols'][name]['bars'][:split]
+        scores.append(evaluate_alpha_template_series(tpl, {'volume': [b['volume'] for b in bars]})[59:-1])
+        returns.append([b['close'] / a['close'] - 1 for a, b in zip(bars[59:], bars[60:])])
+    expected = [spearmanr(x, y).statistic for x, y in zip(zip(*scores), zip(*returns))]
+    receipt, = search.run(demand)['discovery']['template_search']['attempts'].values()
+    assert receipt['mean_rank_correlation'] == pytest.approx(sum(expected) / len(expected))
+    assert receipt['rank_side'] == ('bottom' if sum(expected) < 0 else 'top')
+    assert receipt['positive_share'] == 1.0
+    assert receipt['convention_id'] == 'monthly_liquidity60_template10_v1'
+
+    def compile_from_market():
+        choice = _compile_choice(tpl, market, ds, context['universe'], ratio)
+        assert all(receipt[k] == v for k, v in choice.items())
+        return _rank_compile(dict(dataset=ds, universe=context['universe']), tpl, choice=choice)
+
+    before = compile_from_market()
+    poison = dict.fromkeys(('open', 'high', 'low', 'close', 'volume', 'traded_value'), -1234)
+    later = set(market['trading_sessions'][split:])
+    for payload in market['symbols'].values():
+        for bar in payload['bars'][split:]:
+            bar.update(poison)
+    for row in ds['records']:
+        if row['date'] in later:
+            row.update(poison)
+    assert compile_from_market() == before
+
+
+def test_legacy_positive_receipts_migrate_only_once_and_rank_reuse_is_separate(tmp_path):
+    from services.research.template_demand_search import _COMPILE_CONVENTION, _digest, _gate_digest
+
+    templates = entries('qlib_alpha158:KMID', 'qlib_alpha158:VMA10')
+    search, store, demand, context = setup_search(tmp_path, templates=templates)
+    context.update(_rank_context())
+    prior = {}
+    for view in templates:
+        entry = view['entry']
+        tpl = entry['metadata']['alpha_template']
+        tid = tpl['template_id']
+        family = f"template:qlib_alpha158:{tpl['family']}"
+        old_key = _digest([tid, entry['checksum'], context['dataset']['dataset_id'], context['universe'],
+                           _COMPILE_CONVENTION, _gate_digest(search.gate)])
+        prior[tid] = {'template_id': tid, 'family_id': family, 'status': 'rejected', 'reuse_key': old_key,
+                      'attempt_day': store._now().date().isoformat(), 'gate': {'gate_run_id': 'old-' + tid},
+                      'family_trial_count': search.gate.record_family_trial(family)}
+    store.record_template_search('tenant-a', demand['demand_id'], {'attempts': prior})
+    result = search.run(demand)['discovery']['template_search']
+    aid, = result['run_attempt_ids']
+    fresh = result['attempts'][aid]
+    assert fresh['template_id'] == 'qlib_alpha158:VMA10'
+    assert fresh['reuse_key'] != prior[fresh['template_id']]['reuse_key']
+    assert fresh['family_trial_count'] == 2
+    assert all(result['attempts'][tid] == row for tid, row in prior.items())
+    other = store.open('tenant-a', {**BODY, 'persona_id': 'other'})
+    second = search.run(other)['discovery']['template_search']
+    assert second['templates_attempted'] == 0
+    reuse = next(r for r in second['attempts'].values() if r['template_id'] == fresh['template_id'])
+    assert reuse['reused_from']['attempt_id'] == aid
+    for k in ('convention_id', 'rank_side', 'mean_rank_correlation'):
+        assert reuse[k] == fresh[k]
+    context['dataset']['dataset_id'] += '-revised'
+    for row in (demand, other):
+        assert search.run(row)['discovery']['template_search']['templates_attempted'] == 0
+    assert search.gate.get_family_total_trial_count(fresh['family_id']) == 2
 
 
 def test_training_order_resumes_from_receipt_ids_and_keeps_repeats(tmp_path):
