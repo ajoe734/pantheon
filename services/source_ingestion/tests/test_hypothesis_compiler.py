@@ -1976,3 +1976,86 @@ def test_unwritable_field_names_are_unparsable_with_or_without_screen_idea(field
         out = comp.compile(card)
         assert out.status == NOT_EXPRESSIBLE and out.reason == "unparsable_signal_input"
         assert comp.store.needs_data_report() == []
+
+
+# --- HYPOTHESIS-CARD-TRADEABLE-RULE-20270101 --------------------------------
+
+
+def test_compile_prompt_universe_preservation_rule_unchanged():
+    prompt = hc.build_compile_prompt({**_card(), "universe": "TWSE listed"}, hc.catalogue_summary())
+    assert "Preserve the universe, including named instruments and benchmarks. If the rule cannot express" in prompt
+    assert "that scope, return not_expressible. Never broaden the sample or change the market." in prompt
+
+
+@pytest.mark.parametrize("direction", ["neutral", "unspecified"])
+def test_non_directional_card_closes_before_compile_call(direction):
+    from services.source_ingestion.hypothesis_card import ExtractionLedger
+
+    calls = []
+
+    def proposer(card, catalogue):
+        calls.append(card)
+        return _proposal()
+
+    ledger = ExtractionLedger(":memory:", daily_cap=400)
+    store = CompilerStore()
+    compiler = HypothesisCompiler(proposer, store, ledger=ledger)
+    card = {
+        **_card(),
+        "direction": direction,
+        "universe": "TWSE listed",
+        "testability": "testable",
+    }
+    first = compiler.compile(card, source_id="src-nd", digest="d1", tenant_id="t1")
+    assert first.status == NOT_EXPRESSIBLE
+    assert first.reason == f"{hc.NON_DIRECTIONAL_CARD}:{direction}"
+    assert not first.extra.get("cached")
+    assert calls == []
+    assert ledger.calls_today() == 0
+    assert ledger.summary()["compile_calls"] == 0
+    assert store.drafts() == []
+    assert store.needs_data_report() == []
+    events = ledger.events("src-nd")
+    assert len(events) == 1
+    assert events[0]["outcome"] == hc.NON_DIRECTIONAL_CARD
+    assert events[0]["detail"] == f"direction={direction}"
+    assert "usage" not in events[0]
+
+    replay = compiler.compile(card, source_id="src-nd", digest="d1", tenant_id="t1")
+    assert replay.status == NOT_EXPRESSIBLE
+    assert replay.reason == f"{hc.NON_DIRECTIONAL_CARD}:{direction}"
+    assert replay.extra.get("cached") is True
+    assert calls == []
+    assert len(ledger.events("src-nd")) == 1
+
+
+@pytest.mark.parametrize("direction", ["long", "short", "long_short"])
+def test_directional_cards_take_normal_compile_path(direction):
+    from services.source_ingestion.hypothesis_card import ExtractionLedger
+
+    calls = []
+
+    def proposer(card, catalogue):
+        calls.append(card["direction"])
+        p = _proposal()
+        if direction == "short":
+            p["strategy_logic"]["entry"] = {
+                "long_when": None,
+                "short_when": {"op": "lt", "args": [{"ref": "signal"}, {"const_param": "z"}]},
+            }
+        elif direction == "long_short":
+            p["strategy_logic"]["entry"] = {
+                "long_when": {"op": "gt", "args": [{"ref": "signal"}, {"const_param": "z"}]},
+                "short_when": {"op": "lt", "args": [{"ref": "signal"}, {"const_param": "z"}]},
+            }
+        return p
+
+    ledger = ExtractionLedger(":memory:", daily_cap=400)
+    compiler = HypothesisCompiler(proposer, CompilerStore(), ledger=ledger)
+    card = {**_card(), "direction": direction, "universe": "TWSE listed", "testability": "testable"}
+    out = compiler.compile(card, source_id=f"src-{direction}", digest="d1", tenant_id="t1")
+    assert out.status == COMPILED, out.reason
+    assert calls == [direction]
+    assert ledger.calls_today() == 1
+    assert ledger.summary()["compile_calls"] == 1
+    assert ledger.events(f"src-{direction}")[0]["outcome"] == COMPILED

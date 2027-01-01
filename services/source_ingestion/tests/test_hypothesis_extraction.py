@@ -2711,7 +2711,7 @@ def test_reanchor_all_card_layers_persist_offsets_and_ledger_count(tmp_path, par
 def test_abstention_consistency_updates_input_digest_but_preserves_card_contract():
     import hashlib
     assert hypothesis_card.extraction_input_digest(BODY, source_record_id="src-1", origin="news_article") == (
-        "sha256:735382766ae04b55a29df828b52a430e09e37a9e62e1b9fecd6cad9ef2cf1edc")
+        "sha256:a56473392a342c32e16f2e2d731663a732675c970461886922dcf8f3160c28a9")
     for schema, expected in [
         (hypothesis_card.hypothesis_card_model_schema(), "af4fdf28f200541753faac5bc1112215bde093b0e64402eab695d84181bcaeae"),
         (hypothesis_card_contract_schema(), "f0f7e4418a9bbcaa54d422fae49d9ccd0d69d064c75ca29494c975d933060963"),
@@ -4369,3 +4369,84 @@ def test_no_hypothesis_close_is_classified_by_call_not_by_text(tmp_path):
     assert fixed_defect_for_skip_reason(
         "no_hypothesis_reused: reused L2 event 1, extraction input unchanged; Who am I? Who are you?"
     ) is not None
+
+
+# --- HYPOTHESIS-CARD-TRADEABLE-RULE-20270101 --------------------------------
+
+
+def test_tradeable_rule_prompt_content_and_limits_unchanged():
+    from services.source_ingestion.semantic_extraction import (
+        HYPOTHESIS_CARD_MAX_INPUT_TOKENS_DEFAULT,
+        estimate_prompt_tokens,
+        hypothesis_card_token_limits,
+    )
+
+    prompt = hypothesis_card.build_hypothesis_prompt(
+        "股" * hypothesis_card.MAX_PROMPT_TEXT_CHARS, source_record_id="src-1", origin="news",
+    )
+    assert "any trading day" in prompt
+    assert "Taiwan listed stocks" in prompt
+    assert "catalogue inputs" in prompt
+    assert "which stocks qualify" in prompt
+    assert "when to buy" in prompt
+    assert "when to leave" in prompt
+    assert hypothesis_card.ABSTENTION_NOT_A_TRADING_RULE in prompt
+    assert "comparison of past periods or groups" in prompt
+    assert "one calendar date" in prompt
+    assert "forecast of a company result" in prompt
+    assert "without a price direction" in prompt
+    assert "names specific companies" in prompt
+    assert "whole-market filter" in prompt
+    assert "catalogue fields" in prompt
+    assert hypothesis_card.ABSTENTION_SINGLE_COMPANY_ONLY in prompt
+    assert "Exact citations are still required" in prompt
+    assert "two to four independently testable predictions" in prompt
+    assert hypothesis_card.DEFAULT_DAILY_CALL_CAP == 400
+    assert hypothesis_card.MAX_PROMPT_TEXT_CHARS == 20_000
+    assert hypothesis_card.ABSTENTION_REASON_MAX_CHARS == 200
+    limits = hypothesis_card_token_limits()
+    assert limits["max_input_tokens"] == 40_000
+    assert limits["max_output_tokens"] == 6144
+    schema = json.dumps(hypothesis_card.hypothesis_card_model_schema(), ensure_ascii=False)
+    assert estimate_prompt_tokens(prompt, schema) < HYPOTHESIS_CARD_MAX_INPUT_TOKENS_DEFAULT
+
+
+def test_previous_prompt_digest_reuses_stored_input_answers_without_recall(tmp_path):
+    """Acceptance 8: rows stored under the previous prompt digest are still found and reused."""
+    prev_digest = hypothesis_card.previous_extraction_input_digest(BODY, source_record_id="src-1", origin="news_article")
+    assert prev_digest == "sha256:735382766ae04b55a29df828b52a430e09e37a9e62e1b9fecd6cad9ef2cf1edc"
+    cur_digest = hypothesis_card.extraction_input_digest(BODY, source_record_id="src-1", origin="news_article")
+    assert cur_digest != prev_digest
+
+    # 1. Previous-prompt no_hypothesis row reused by both extractor and worker with 0 model calls.
+    transport = _Transport(ABSTAIN)
+    worker, queue, ledger, _ = _queue_worker(tmp_path, transport)
+    old_abstain_digest = hypothesis_card.previous_extraction_input_digest(BODY, source_record_id="src-old-abs", origin="news")
+    eid_abs = ledger.record("src-old-abs", "no_hypothesis", "no_testable_mechanism")
+    ledger.put_input_answer("src-old-abs", old_abstain_digest, outcome="no_hypothesis", detail="no_testable_mechanism", event_id=eid_abs)
+    (j_abs,) = _process_each(worker, queue, _source("src-old-abs", body=BODY, revision=2))
+    assert j_abs.status == "skipped"
+    assert j_abs.skip_reason.startswith(f"no_hypothesis_reused: reused L2 event {eid_abs}")
+    assert len(transport.calls) == 0
+    assert len(ledger.events("src-old-abs")) == 1  # no new ledger event on reuse
+
+    # 2. Previous-prompt card row reused with 0 model calls.
+    old_card_digest = hypothesis_card.previous_extraction_input_digest(BODY, source_record_id="src-old-card", origin="news")
+    saved_card = _card(sid="src-old-card", testability="testable")
+    eid_card = ledger.record("src-old-card", "card", "testable; reanchored_spans=0")
+    ledger.put_input_answer("src-old-card", old_card_digest, outcome="card", detail="", event_id=eid_card, card=saved_card)
+    extractor = HypothesisExtractor(SemanticExtractionClient(transport_fn=transport), ledger)
+    reused_card = extractor.extract(_source("src-old-card", body=BODY, revision=2), digest="v-new")
+    assert reused_card.status == "card"
+    assert reused_card.extra["reused_event_id"] == eid_card
+    assert reused_card.extra["input_digest"] == old_card_digest
+    assert len(transport.calls) == 0
+    assert len(ledger.events("src-old-card")) == 1
+
+    # 3. Changing the document text misses both digests and calls the model with the new prompt.
+    revised = BODY + " Updated trading condition."
+    res_changed = extractor.extract(_source("src-old-abs", body=revised, revision=3), digest="v-revised")
+    assert res_changed.status == "no_hypothesis"
+    assert "reused_event_id" not in res_changed.extra
+    assert len(transport.calls) == 1
+    assert "not_a_trading_rule" in transport.calls[0]["prompt"]
