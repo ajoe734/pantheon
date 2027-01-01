@@ -114,5 +114,32 @@
    "bytes": 14389,
    "form": "csv"
   }
+ },
+ "ssf_lists_recorded.json": {
+  "url": "https://openapi.taifex.com.tw/v1/SSFLists",
+  "fetched_at": "2027-01-01T07:06:08Z",
+  "sha256": "882349112cb915a7e1a1bf0ef2d15a4ba3c09d72d695705a1465c5b158d6f08f",
+  "bytes": 50130,
+  "derived": false,
+  "fresh_fetch": true,
+  "response_headers": {
+   "date": "Fri, 01 Jan 2027 07:06:08 GMT",
+   "content-type": "application/octet-stream",
+   "server": "cloudflare",
+   "x-frame-options": "SAMEORIGIN",
+   "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://validator.swagger.io; connect-src 'self'; frame-ancestors 'self';",
+   "strict-transport-security": "max-age=31536000; includeSubDomains",
+   "cross-origin-embedder-policy": "credentialless",
+   "cross-origin-opener-policy": "same-origin",
+   "cross-origin-resource-policy": "same-origin",
+   "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=()",
+   "x-content-type-options": "nosniff",
+   "referrer-policy": "strict-origin-when-cross-origin",
+   "last-modified": "Thu, 31 Dec 2026 22:38:04 GMT",
+   "vary": "Accept-Encoding",
+   "cf-cache-status": "DYNAMIC",
+   "content-disposition": "attachment; filename=SSFLists.json",
+   "cf-ray": "a72fadf94cab826b-TPE"
+  }
  }
 }
