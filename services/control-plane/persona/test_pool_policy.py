@@ -305,3 +305,51 @@ def test_publication_change_reports_running_pins_without_or_with_other_joined_at
     assert carried["changed"] is False and not admission_only(carried)
     moved = publication_change({"pool_version": 6, "members": [{**pin, "risk_weight": .5}]}, pool, load_policy())
     assert not admission_only(moved) and moved["reasons"][0] == "weight_changed:a"
+
+
+def test_pool_health_idle_and_active_resolved_limits_and_explicit_missing_refusal():
+    policy = load_policy()
+    days = [(date(2026, 11, 27) + timedelta(days=i)).isoformat() for i in range(20)]
+
+    idle_obs = [
+        {"date": d, "source_ref": "snap:idle", "gross_notional": 0.0, "gross_limit": 0.15,
+         "drawdown": 0.0, "drawdown_limit": 0.05}
+        for d in days
+    ]
+    idle_health = pool_health([], {}, idle_obs, policy)
+    assert idle_health["gross_utilisation"] == {"status": "known", "value": 0.0, "reason": None}
+    assert idle_health["drawdown_utilisation"] == {"status": "known", "value": 0.0, "reason": None}
+    assert idle_health["idle_day_share"] == {"status": "known", "value": 1.0, "reason": None}
+
+    active_obs = [
+        {"date": d, "source_ref": "snap:active", "gross_notional": 0.075, "gross_limit": 0.15,
+         "drawdown": 0.01, "drawdown_limit": 0.05}
+        for d in days
+    ]
+    active_health = pool_health([], {}, active_obs, policy)
+    assert active_health["gross_utilisation"]["status"] == "known"
+    assert active_health["gross_utilisation"]["value"] == pytest.approx(0.5)
+    assert active_health["drawdown_utilisation"]["status"] == "known"
+    assert active_health["drawdown_utilisation"]["value"] == pytest.approx(0.2)
+    assert active_health["idle_day_share"] == {"status": "known", "value": 0.0, "reason": None}
+
+    # Explicit missing/invalid drawdown_limit or drawdown refuses drawdown_utilisation strictly.
+    pre_ladder = [
+        {**r, "drawdown_limit": None} if i < 6 else r
+        for i, r in enumerate(idle_obs)
+    ]
+    for mutated in (
+        pre_ladder,
+        [{**active_obs[0], "drawdown_limit": 0.0}, *active_obs[1:]],
+        [{**active_obs[0], "drawdown_limit": -0.05}, *active_obs[1:]],
+        [{**active_obs[0], "drawdown": None}, *active_obs[1:]],
+    ):
+        res = pool_health([], {}, mutated, policy)
+        assert res["gross_utilisation"]["status"] == "known"
+        assert res["idle_day_share"]["status"] == "known"
+        assert res["drawdown_utilisation"] == {
+            "status": "unknown",
+            "value": None,
+            "reason": "drawdown_or_drawdown_limit_missing",
+        }
+        assert "health_inputs_unknown" in res["demand_reasons"]
