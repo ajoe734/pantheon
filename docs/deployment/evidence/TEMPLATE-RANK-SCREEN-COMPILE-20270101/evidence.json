@@ -1,0 +1,304 @@
+{
+  "task_id": "TEMPLATE-RANK-SCREEN-COMPILE-20270101",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "status": "ready_for_review",
+  "track": "functional",
+  "hosted": "No VM or SSH access. Hosted verification belongs to operator acceptance.",
+  "base": "09fe0afe301d56032c5aa9f2b635c6912c46a7e6",
+  "code_commit": "a140b0ce0c36c608abb4923119d7367f43668645",
+  "rule": {
+    "selection": "A screen decision sees prior bars. Use only the shared gate training calendar. From the first 60-bar history, count finite observed symbol-days. Keep positive_signal_long_v1 at 5% through 95% inclusive. Insufficient history, a universe below minimum size or no finite scores retain the legacy path. The registered daily inputs have zero lag.",
+    "direction": "For a ranked template use the mean of defined cross-sectional daily Spearman correlations (average ties) with the adjacent session close return. Both prices are inside training. Negative selects bottom, otherwise top. Undefined days do not enter the average. No defined correlation records null and selects top.",
+    "screen": "monthly_liquidity60_template10_v1 uses shared eligibility, monthly top 60 by 20-session mean of close times volume, then 10 by the lifted expression. The hypothesis compiler's _pair_defaults supplies long_hold_while_in_pool.v1. Daily safety removals and the whole-boundary contribution gate remain active.",
+    "reuse": "Pre-convention receipts cover only the positive rule. A new receipt, including same-day reuse, pins the convention across restarts and snapshot changes. Rank keys include the convention and side. Positive keys preserve the legacy hash. The positive artifact retains the original snapshot digest. Rank identity uses the dataset id and source refs plus the compiled screen, excluding future bar values.",
+    "changed_assertions": "No assertion removed or relaxed. test_training_patterns_track_equal_orders_despite_different_formulas explicitly compiles the positive control because the ordering hint models that convention. Its exact 87 and 66 fill assertions still run. New tests exercise the default automatic choice separately."
+  },
+  "validation": [
+    {
+      "suite": "services/research/tests/test_template_demand_search.py",
+      "command": "python -m pytest --tb=short --disable-warnings with collected test ids in file order, split into bounded batches",
+      "batches": [
+        {
+          "ids": "1-69",
+          "passed": 69,
+          "seconds": 137.44
+        },
+        {
+          "ids": "70-87",
+          "passed": 18,
+          "seconds": 288.19
+        },
+        {
+          "ids": "88-222 plus test_template_search_same_day_reuse.py, test_template_search_restart_continuity.py and test_candidate_pool_parity.py",
+          "passed": 201,
+          "seconds": 235.93
+        }
+      ],
+      "exit": 0
+    },
+    {
+      "command": "python -m pytest -q --disable-warnings --tb=short services/research/replication/tests/test_gate_screen_contribution.py services/research/tests/test_daily_screen_flat_fills.py services/research/tests/test_template_search_process.py::test_per_trial_cleanup_preserves_candidate_receipt_parity_and_bounds",
+      "passed": 31,
+      "seconds": 54.61,
+      "exit": 0
+    },
+    {
+      "command": "python -m pytest -q services/research/tests/test_template_demand_search.py -k 'test_rank_ or legacy_positive or training_order or training_patterns'",
+      "passed": 12,
+      "exit": 0,
+      "overlap": "included in the 201-test batch"
+    },
+    {
+      "checks": "Independent scipy.stats.spearmanr result at a custom split, poison every later bar in both rows and market, exact threshold edges, direct reversed records, recorded-window orders and exits, legacy migration, negative reuse and unchanged family count on retry. Paper replay compares 60 names with 62 including one below the daily floor and one passing eligibility but outside the liquidity cut."
+    },
+    {
+      "check": "Iterate load_library_templates on the 60 x 487 measurement fixture, restrict to time_series, call usable_symbols, _compile_choice and compile_template, validate unchanged default screen detection for each positive artifact and non-default detection for every rank artifact.",
+      "no_inputs": 2,
+      "positive": 59,
+      "rank_top": 45,
+      "rank_bottom": 65,
+      "exit": 0
+    }
+  ],
+  "earlier_batches": [
+    "The initial combined regression reached the 400s command timeout (exit 124). Replaced by the passing bounded batches above.",
+    "An initial focused run failed the legacy proxy comparison at 39 monthly fills versus 87 positive-rule fills. It passed after explicitly selecting its historical control.",
+    "An optional full catalogue loop including one uncached build_candidate_pool_snapshot per ranked artifact exceeded 300 seconds (exit 124). The separate compile sweep passed. Snapshot and order coverage comes from the parity tests, recorded replays and ten measured gates."
+  ],
+  "recorded_orders": {
+    "input": "Same local TWSE export as the benchmark. Use the first 130 sessions (2024-11-11 through 2025-05-27, before any carried bars) and the last 12 symbols in the harness's sorted universe. 1560 original records. Run the base and new compile_template through GovernedVectorbtInputAdapter and _artifact_order_sizes on the same dataset.",
+    "digest": "First 16 SHA-256 hex digits of json.dumps(sorted finite symbol, date, size triples, sort_keys=True). Artifact comparison uses the same encoding of the entire artifact.",
+    "positive_control": "CNTN10, VMA10, WVMA5 and VSUMP20 each had 807 orders with digest def918997f49b575 at base.",
+    "rank_order_count_and_digest": {
+      "CNTN10": [
+        579,
+        "f870d925a29e3ee3"
+      ],
+      "VMA10": [
+        579,
+        "784af9f5f81a01d2"
+      ],
+      "WVMA5": [
+        578,
+        "989aeb568ad03203"
+      ],
+      "VSUMP20": [
+        579,
+        "ceb3fc59720f93bd"
+      ]
+    },
+    "unchanged_artifact_digest_order_count_and_digest": {
+      "KMID": [
+        "a28c0e19b4fe9690",
+        536,
+        "aa69eb96e8254f80"
+      ],
+      "VSUMD10": [
+        "80dafa26023aa703",
+        526,
+        "73264255675769d2"
+      ]
+    },
+    "sensitivity": "All 60 and the first 12 symbols each gave two base sequences because CNTN10 sometimes equalled zero. All four rank sequences differed in both slices. KMID and VSUMD10 artifacts and orders were unchanged. No tuning on returns.",
+    "portable_fixture": "CI uses calendar-aligned overlapping windows of recorded 2330 OHLCV with test aliases. The local original-symbol results above were separately replayed against git base."
+  },
+  "measurement": {
+    "input": "docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-REUSE-20261222/measure/equality.py build() using the local TWSE export 2024-11-11 through 2026-11-12. The existing offline harness carries 7 missing observations (0050 x5, 2317 and 3665 x1 each) and assumes coverage. No production imputation or hosted attestation.",
+    "export_sha256": "7af9415dfb654492d5b09ba18b143f6868dbb1b96d6f58de07275b9f08d74c43",
+    "method": "Python 3.12.3, real vectorbt, temporary stores, setup_search with 1536 MiB guard and the ten registered templates listed below. Supply daily dataset, market and sorted universe in memory. Measure one TemplateDemandSearch.run with time.monotonic and Linux ru_maxrss including cold imports and gate backtests. Excludes fixture loading, hosted reads, parent service and registration. Other local tests ran concurrently.",
+    "timed_commit": "9344c6d6d4",
+    "recheck": "At a140b0ce0c recompiled all 10 from the measured demand and same market. Choices, artifact ids and the 20 saved screen/control artifact checksums all matched (exit 0).",
+    "symbols": 60,
+    "sessions": 487,
+    "rows": 29220,
+    "seconds": 587.877,
+    "peak_rss_KiB": 691788,
+    "last_gate_started_seconds": 538.49,
+    "search_reason": "search_completed",
+    "rank_evaluations": 10,
+    "whole_boundary_controls": 10,
+    "admitted": 0,
+    "exit": 0,
+    "family_trials": {
+      "template:qlib_alpha158:momentum": 2,
+      "template:qlib_alpha158:volume": 18
+    },
+    "receipts": [
+      {
+        "template_id": "qlib_alpha158:CNTN10",
+        "positive_share": 0.9973809523809524,
+        "mean_rank_correlation": -0.003057109916624899,
+        "rank_side": "bottom",
+        "family_trial_count": 2,
+        "status": "rejected",
+        "screened_backtest_run_id": "vbt-real-546856105646",
+        "control_backtest_run_id": "vbt-real-546856105646-entry-only"
+      },
+      {
+        "template_id": "qlib_alpha158:VMA10",
+        "positive_share": 1.0,
+        "mean_rank_correlation": -0.006794608198046923,
+        "rank_side": "bottom",
+        "family_trial_count": 2,
+        "status": "rejected",
+        "screened_backtest_run_id": "vbt-real-05b9ae1e851e",
+        "control_backtest_run_id": "vbt-real-05b9ae1e851e-entry-only"
+      },
+      {
+        "template_id": "qlib_alpha158:VSUMP20",
+        "positive_share": 1.0,
+        "mean_rank_correlation": 0.0004837448888935695,
+        "rank_side": "top",
+        "family_trial_count": 4,
+        "status": "rejected",
+        "screened_backtest_run_id": "vbt-real-a58be357ccf1",
+        "control_backtest_run_id": "vbt-real-a58be357ccf1-entry-only"
+      },
+      {
+        "template_id": "qlib_alpha158:WVMA10",
+        "positive_share": 1.0,
+        "mean_rank_correlation": -0.0007617318264250293,
+        "rank_side": "bottom",
+        "family_trial_count": 6,
+        "status": "rejected",
+        "screened_backtest_run_id": "vbt-real-2d7f9df9035c",
+        "control_backtest_run_id": "vbt-real-2d7f9df9035c-entry-only"
+      },
+      {
+        "template_id": "qlib_alpha158:VMA20",
+        "positive_share": 1.0,
+        "mean_rank_correlation": -0.006107656948573781,
+        "rank_side": "bottom",
+        "family_trial_count": 8,
+        "status": "rejected",
+        "screened_backtest_run_id": "vbt-real-c758a174ee0e",
+        "control_backtest_run_id": "vbt-real-c758a174ee0e-entry-only"
+      },
+      {
+        "template_id": "qlib_alpha158:WVMA20",
+        "positive_share": 1.0,
+        "mean_rank_correlation": 0.0006704415565778942,
+        "rank_side": "top",
+        "family_trial_count": 10,
+        "status": "rejected",
+        "screened_backtest_run_id": "vbt-real-f7f83d38f250",
+        "control_backtest_run_id": "vbt-real-f7f83d38f250-entry-only"
+      },
+      {
+        "template_id": "qlib_alpha158:VMA30",
+        "positive_share": 1.0,
+        "mean_rank_correlation": -0.007793608348918712,
+        "rank_side": "bottom",
+        "family_trial_count": 12,
+        "status": "rejected",
+        "screened_backtest_run_id": "vbt-real-af0244714ad5",
+        "control_backtest_run_id": "vbt-real-af0244714ad5-entry-only"
+      },
+      {
+        "template_id": "qlib_alpha158:WVMA30",
+        "positive_share": 1.0,
+        "mean_rank_correlation": -0.0007659787589073662,
+        "rank_side": "bottom",
+        "family_trial_count": 14,
+        "status": "rejected",
+        "screened_backtest_run_id": "vbt-real-c6f3c78fa71d",
+        "control_backtest_run_id": "vbt-real-c6f3c78fa71d-entry-only"
+      },
+      {
+        "template_id": "qlib_alpha158:VMA5",
+        "positive_share": 1.0,
+        "mean_rank_correlation": -0.013720445367926586,
+        "rank_side": "bottom",
+        "family_trial_count": 16,
+        "status": "rejected",
+        "screened_backtest_run_id": "vbt-real-c83c3ee259b7",
+        "control_backtest_run_id": "vbt-real-c83c3ee259b7-entry-only"
+      },
+      {
+        "template_id": "qlib_alpha158:WVMA5",
+        "positive_share": 0.9999404761904762,
+        "mean_rank_correlation": -0.007740338047662984,
+        "rank_side": "bottom",
+        "family_trial_count": 18,
+        "status": "rejected",
+        "screened_backtest_run_id": "vbt-real-54fac26a8a41",
+        "control_backtest_run_id": "vbt-real-54fac26a8a41-entry-only"
+      }
+    ]
+  },
+  "manifest_sync_required": true,
+  "runtime_budget": {
+    "change": "No new writer, job, file or schedule. Existing receipts gain convention and training statistics. A separate serialized sync should update the receipt estimates and legacy migration bound.",
+    "limits": "One search per open demand in the existing weekday cycle. 10 fresh evaluations per demand per UTC day, no new start at 600 seconds, child timeout 1200 seconds, 500 family trial limit. Each fully measured rank gate spent the existing two trials for screened and control. 31200 symbol-days and 640/448 MiB cold/warm memory reserves unchanged.",
+    "proposed_entries": [
+      {
+        "owner": "research",
+        "kind": "owner_json_store",
+        "pattern": "/data/research-orchestrator/research_demands.json",
+        "writer": "ResearchDemandStore.record_template_search",
+        "cadence": "Existing atomic updates on terminal attempts, registration and run end",
+        "count_at_hosted_scale": "One file and transient replacement, 4 daily searches for 4 open demands, also model 12 demands",
+        "size": "Measured 465054 bytes for ten failed rank attempts in the indented demand file, including 1986 bytes of new choice fields. Use that as the run payload estimate. Passing artifacts, registration, reuse and retries vary.",
+        "growth_per_day": "At ten fresh rank attempts each, estimate 1860216 bytes for 4 demands or 5580648 for 12 per file, plus reuse, retries and registration. New choice fields account for about 7944 or 23832 bytes.",
+        "cap": "At 171 templates up to 171 current receipts per demand plus up to 171 pre-migration positive receipts on legacy open demands. No file byte cap.",
+        "cleanup": "30-day TTL. Closed gate and artifact bodies compact 60 days after expiry, leaving the existing compact field subset. Rows remain.",
+        "bound_proof": {
+          "file": "services/research/research_demand.py",
+          "contains": "CLOSED_COMPACT_AFTER = timedelta(days=60)"
+        }
+      },
+      {
+        "owner": "research",
+        "kind": "owner_json_store",
+        "pattern": "/data/research-orchestrator/research_runs.json",
+        "writer": "ResearchOrchestratorStore._put_record",
+        "cadence": "Existing creation and updates per search run. Explicit retries retain snapshots",
+        "count_at_hosted_scale": "One file and transient replacement, 4 daily searches for 4 open demands, also model 12 demands",
+        "size": "Measured 465054 bytes for ten failed rank attempts in the indented demand file, including 1986 bytes of new choice fields. Use that as the run payload estimate. Passing artifacts, registration, reuse and retries vary.",
+        "growth_per_day": "At ten fresh rank attempts each, estimate 1860216 bytes for 4 demands or 5580648 for 12 per file, plus reuse, retries and registration. New choice fields account for about 7944 or 23832 bytes.",
+        "cap": "RESEARCH_STORE_MAX_RUNS defaults to 5000 records, retaining active runs. No file byte cap.",
+        "cleanup": "prune_record_map removes oldest terminal records above the count limit. Atomic rename consumes replacement.",
+        "bound_proof": {
+          "file": "services/research/store.py",
+          "contains": "RESEARCH_STORE_MAX_RUNS"
+        }
+      }
+    ]
+  },
+  "ci_return": {
+    "pr": 9637,
+    "tested_head": "3c4429963e524bd6113b12cc5c324f5c95bc3dd7",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/53107841773",
+    "research_suite": "Job 164455320960 passed with 2145 tests and 10 subtests passing, 128 skipped. The failing shard was outside Research.",
+    "rechecks": [
+      {
+        "command": "python -m pytest -q --disable-warnings --tb=short services/research/tests/test_template_demand_search.py services/research/tests/test_candidate_pool_parity.py -k 'rank or training_patterns_track_equal_orders' --durations=10",
+        "passed": 10,
+        "seconds": 19.54,
+        "exit": 0,
+        "overlap": "Already included in the 319 Research passes."
+      },
+      {
+        "command": "python -m pytest -q --tb=short .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_in_scope_rename_resumes_and_restores_with_default_git_config",
+        "passed": 1,
+        "subtests_passed": 8,
+        "seconds": 15.74,
+        "exit": 0
+      }
+    ],
+    "scope": "The recovery test builds a temporary git repository with its own service and evidence files. git diff --exit-code origin/dev -- .orchestrator/ returned 0. Resubmit with this evidence only. The new head requires its own review and checks."
+  },
+  "residual_findings": [
+    {
+      "class": "RC1 WP1.4 required CI checks",
+      "area": ".orchestrator/rewrite/test_worker_workspace.py",
+      "observations": [
+        "Test sweep shard 2 job 164455320946 failed at line 6771. The in-scope rename with requeue=True and modify_after_mv=True recorded zero launches instead of one.",
+        "Shard 2 job 164464547675 timed out after 600 seconds on the same file. This does not identify which test was running."
+      ],
+      "disposition": "Refer both observations to the development tooling coordinator. The isolated local test passed. The cause remains undetermined. No worker, workflow or timeout changes in this PR."
+    }
+  ],
+  "distinct_pytest_passes": 319
+}

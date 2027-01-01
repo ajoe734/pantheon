@@ -161,6 +161,22 @@ mandate's markets), `tried_families` (families with exhausted trial budget or re
    universe; each is compiled to `factor_rule_v1` and sent through the §10 gate with its own family trial
    counter. This is the persona-initiated search that does not depend on external text.
 
+**Template compilation amendment, 2027-01-01.** On the 60-symbol, 521-session sample through
+2026-12-31, 110 of 169 scorable time-series formulas fell outside the 5%–95% positive range
+in training through 2026-05-14. Of these, 99 were positive at least 99% of the time, so a
+zero threshold gave nearly identical buy-and-hold orders. Weekly and monthly selection each
+produced 110 distinct pick sequences in training. Monthly turnover averaged 0.41 new names
+per session versus 1.30 weekly. The monthly cadence is fixed.
+
+After 60 prior bars, measure the positive share of finite symbol-day values on the gate's
+training calendar. Keep the positive rule at 5% through 95% inclusive. Otherwise retain daily
+eligibility and monthly rank by mean close × volume over 20 sessions (highest 60), then by
+the original formula (10). Use the bottom 10 for negative mean daily Spearman correlation
+with next-session returns, the top 10 otherwise. Both closes must be in training. Hold while
+in the pool and exit on removal. The receipt pins the convention and ranking decision per
+demand. Legacy positive attempts can migrate once. Costs, gate and control trials, and search
+limits stay unchanged. No new job or writer is introduced.
+
 **Read surface.** The research items page shows open demands, what each consumer did with them and which
 candidate satisfied them (existing BFF research read route; no new page).
 
