@@ -1,0 +1,310 @@
+{
+  "task_id": "TEMPLATE-SEARCH-SYMBOL-DAY-BOUND-20270101",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "problem_register_class": "RC2 Discovery",
+  "incident": "Dev State Probes 53184153776 on d6e68ec753 refused 60 x 521 (31,260 symbol-days) against 31,200 before trial 1.",
+  "change": "Budget MAX_DATASET_SYMBOLS times DEFAULT_MARKET_WINDOW_DAYS (60 x 800 = 48,000). The settled reader selects the newest 800 trading sessions before snapshot hashing. Search evaluates the supplied boundary intact. Search refuses to compile or spend a trial if the symbol count, session count or caller budget is exceeded.",
+  "unchanged": {
+    "min_pit_bars": 480,
+    "min_calendar_span_days": 730,
+    "pit_checks": "Before liquidity ranking and after available_time filtering",
+    "memory_guard": "Child and any waiting service RSS plus 640 MiB cold or 448 MiB warm must fit 90% of the limit. Unreadable inputs still fail closed.",
+    "default_limit_mib": 1024,
+    "run_budget": 10,
+    "run_seconds": 600,
+    "child_timeout_seconds": 1200
+  },
+  "measurement": {
+    "scope": "Local deterministic shape replay on Linux, Python 3.12.3, pyarrow 26.0.1, numpy 2.4.6, vectorbt 1.1.1. No hosted data or deployment. Configured guard limits via absent cgroup path, no kernel memory cap. Timings include concurrent local test load.",
+    "fixture": "In a temporary DailyBarsStore use test_governed_market_dataset.trading_days(900, \"2026-12-31\") dropping zero-based indices divisible by 15. For each remaining day i and symbol 7000+n.TWSE (0 <= n < 60), copy OHLCV from test_template_demand_search.governed_view() 2330.TW row (i+n) modulo 683. Write with store_from_records. Load via load_settled_market_dataset as of noon UTC the day after session 521 and 840. The 840-session store yields exactly the latest 800.",
+    "protocol": "Fresh interpreter per run, empty Numba cache per paired run and shared cache across standalone runs, ARROW_DEFAULT_MEMORY_POOL=system and one OpenBLAS/OMP/Numba thread. TemplateDemandSearch.run includes the governed loader, market_from_dataset(project_non_traded=True, classify_filers=False), builtin qlib_alpha158 KMID and ROC5, run_budget=2, real SharedReplicationGate, vectorbt, isolated demand, trial and backtest stores. Fixture assumes suspended and delisted coverage to reach guards. No registrar. All evaluated candidates were rejected by the gate.",
+    "metrics": "time.monotonic around search and evaluate_template_candidate. Linux resource.getrusage(RUSAGE_SELF).ru_maxrss in KiB is cumulative. Peak uses the larger of ru_maxrss and post-evaluation /proc/self/statm RSS. Growth subtracts pre-evaluation RSS from that peak at each check. Service runs import services.research.main in both processes and pass the parent statm path. The parent RSS stayed constant. Standalone runs omit the parent.",
+    "dev_shape": [
+      {
+        "stored_sessions_as_of": 521,
+        "snapshot_id": "gmd-2025-09-10-e72877840f40262d61f66b438f48b6e659589f21",
+        "first": "2023-07-24",
+        "last": "2025-09-10",
+        "symbols": 60,
+        "sessions": 521,
+        "configured_limit_mib": 1536,
+        "service_rss_bytes": 85942272,
+        "checks": [
+          {
+            "template": "KMID",
+            "guard_child_rss_bytes": 207548416,
+            "reserve_mib": 640,
+            "admitted_to_evaluation": true,
+            "evaluation_seconds": 66.335,
+            "child_rss_after_bytes": 682881024,
+            "child_high_water_kib": 665708,
+            "observed_growth_from_guard_bytes": 475332608
+          },
+          {
+            "template": "ROC5",
+            "guard_child_rss_bytes": 666853376,
+            "reserve_mib": 448,
+            "admitted_to_evaluation": true,
+            "evaluation_seconds": 25.404,
+            "child_rss_after_bytes": 705032192,
+            "child_high_water_kib": 687288,
+            "observed_growth_from_guard_bytes": 38178816
+          }
+        ],
+        "templates_attempted": 2,
+        "reason": "search_completed",
+        "search_wall_seconds": 98.552,
+        "child_ru_maxrss_kib": 687288,
+        "observed_peak_child_bytes": 705032192,
+        "observed_peak_child_plus_service_mib": 754.33,
+        "exit_code": 0,
+        "subprocess_wall_seconds": 103.357
+      },
+      {
+        "stored_sessions_as_of": 840,
+        "snapshot_id": "gmd-2026-12-31-31bca06503a6eb2f23207d651c5506b4a8dd2ac4",
+        "first": "2023-09-20",
+        "last": "2026-12-31",
+        "symbols": 60,
+        "sessions": 800,
+        "configured_limit_mib": 1536,
+        "service_rss_bytes": 85835776,
+        "checks": [
+          {
+            "template": "KMID",
+            "guard_child_rss_bytes": 218537984,
+            "reserve_mib": 640,
+            "admitted_to_evaluation": true,
+            "evaluation_seconds": 79.78,
+            "child_rss_after_bytes": 720642048,
+            "child_high_water_kib": 702672,
+            "observed_growth_from_guard_bytes": 502104064
+          },
+          {
+            "template": "ROC5",
+            "guard_child_rss_bytes": 694390784,
+            "reserve_mib": 448,
+            "admitted_to_evaluation": true,
+            "evaluation_seconds": 29.795,
+            "child_rss_after_bytes": 741974016,
+            "child_high_water_kib": 723576,
+            "observed_growth_from_guard_bytes": 47583232
+          }
+        ],
+        "templates_attempted": 2,
+        "reason": "search_completed",
+        "search_wall_seconds": 119.1,
+        "child_ru_maxrss_kib": 723576,
+        "observed_peak_child_bytes": 741974016,
+        "observed_peak_child_plus_service_mib": 789.46,
+        "exit_code": 0,
+        "subprocess_wall_seconds": 123.675
+      }
+    ],
+    "fallback_with_service": [
+      {
+        "stored_sessions_as_of": 521,
+        "snapshot_id": "gmd-2025-09-10-e72877840f40262d61f66b438f48b6e659589f21",
+        "first": "2023-07-24",
+        "last": "2025-09-10",
+        "symbols": 60,
+        "sessions": 521,
+        "configured_limit_mib": 1024,
+        "service_rss_bytes": 86032384,
+        "checks": [
+          {
+            "template": "KMID",
+            "guard_child_rss_bytes": 200847360,
+            "reserve_mib": 640,
+            "admitted_to_evaluation": true,
+            "evaluation_seconds": 67.736,
+            "child_rss_after_bytes": 674770944,
+            "child_high_water_kib": 657844,
+            "observed_growth_from_guard_bytes": 473923584
+          },
+          {
+            "template": "ROC5",
+            "guard_child_rss_bytes": 658395136,
+            "reserve_mib": 448,
+            "admitted_to_evaluation": false
+          }
+        ],
+        "templates_attempted": 1,
+        "reason": "market_evaluation_over_memory:744427520+469762048:1073741824",
+        "search_wall_seconds": 74.153,
+        "child_ru_maxrss_kib": 657844,
+        "observed_peak_child_bytes": 674770944,
+        "observed_peak_child_plus_service_mib": 725.56,
+        "exit_code": 0,
+        "subprocess_wall_seconds": 78.428
+      },
+      {
+        "stored_sessions_as_of": 840,
+        "snapshot_id": "gmd-2026-12-31-31bca06503a6eb2f23207d651c5506b4a8dd2ac4",
+        "first": "2023-09-20",
+        "last": "2026-12-31",
+        "symbols": 60,
+        "sessions": 800,
+        "configured_limit_mib": 1024,
+        "service_rss_bytes": 85938176,
+        "checks": [
+          {
+            "template": "KMID",
+            "guard_child_rss_bytes": 218693632,
+            "reserve_mib": 640,
+            "admitted_to_evaluation": false
+          }
+        ],
+        "templates_attempted": 0,
+        "reason": "template_search_unavailable:market_evaluation_over_memory:304631808+671088640:1073741824",
+        "search_wall_seconds": 8.626,
+        "child_ru_maxrss_kib": 300056,
+        "observed_peak_child_bytes": 307257344,
+        "observed_peak_child_plus_service_mib": 374.98,
+        "exit_code": 0,
+        "subprocess_wall_seconds": 12.256
+      }
+    ],
+    "standalone": [
+      {
+        "stored_sessions_as_of": 521,
+        "snapshot_id": "gmd-2025-09-10-e72877840f40262d61f66b438f48b6e659589f21",
+        "first": "2023-07-24",
+        "last": "2025-09-10",
+        "symbols": 60,
+        "sessions": 521,
+        "configured_limit_mib": 1024,
+        "service_rss_bytes": 0,
+        "checks": [
+          {
+            "template": "KMID",
+            "guard_child_rss_bytes": 181538816,
+            "reserve_mib": 640,
+            "admitted_to_evaluation": true,
+            "evaluation_seconds": 71.023,
+            "child_rss_after_bytes": 646139904,
+            "child_high_water_kib": 630104,
+            "observed_growth_from_guard_bytes": 464601088
+          },
+          {
+            "template": "ROC5",
+            "guard_child_rss_bytes": 630235136,
+            "reserve_mib": 448,
+            "admitted_to_evaluation": false
+          }
+        ],
+        "templates_attempted": 1,
+        "reason": "market_evaluation_over_memory:630235136+469762048:1073741824",
+        "search_wall_seconds": 77.374,
+        "child_ru_maxrss_kib": 630104,
+        "observed_peak_child_bytes": 646139904,
+        "observed_peak_child_plus_service_mib": 616.21,
+        "exit_code": 0
+      },
+      {
+        "stored_sessions_as_of": 840,
+        "snapshot_id": "gmd-2026-12-31-31bca06503a6eb2f23207d651c5506b4a8dd2ac4",
+        "first": "2023-09-20",
+        "last": "2026-12-31",
+        "symbols": 60,
+        "sessions": 800,
+        "configured_limit_mib": 1024,
+        "service_rss_bytes": 0,
+        "checks": [
+          {
+            "template": "KMID",
+            "guard_child_rss_bytes": 200536064,
+            "reserve_mib": 640,
+            "admitted_to_evaluation": true,
+            "evaluation_seconds": 45.038,
+            "child_rss_after_bytes": 536465408,
+            "child_high_water_kib": 522844,
+            "observed_growth_from_guard_bytes": 335929344
+          },
+          {
+            "template": "ROC5",
+            "guard_child_rss_bytes": 511205376,
+            "reserve_mib": 448,
+            "admitted_to_evaluation": false
+          }
+        ],
+        "templates_attempted": 1,
+        "reason": "market_evaluation_over_memory:511205376+469762048:1073741824",
+        "search_wall_seconds": 54.315,
+        "child_ru_maxrss_kib": 522844,
+        "observed_peak_child_bytes": 536465408,
+        "observed_peak_child_plus_service_mib": 511.61,
+        "exit_code": 0
+      },
+      {
+        "stored_sessions_as_of": 840,
+        "snapshot_id": "gmd-2026-12-31-31bca06503a6eb2f23207d651c5506b4a8dd2ac4",
+        "first": "2023-09-20",
+        "last": "2026-12-31",
+        "symbols": 60,
+        "sessions": 800,
+        "configured_limit_mib": 1536,
+        "service_rss_bytes": 0,
+        "checks": [
+          {
+            "template": "KMID",
+            "guard_child_rss_bytes": 200482816,
+            "reserve_mib": 640,
+            "admitted_to_evaluation": true,
+            "evaluation_seconds": 76.562,
+            "child_rss_after_bytes": 674811904,
+            "child_high_water_kib": 661592,
+            "observed_growth_from_guard_bytes": 476987392
+          },
+          {
+            "template": "ROC5",
+            "guard_child_rss_bytes": 649924608,
+            "reserve_mib": 448,
+            "admitted_to_evaluation": true,
+            "evaluation_seconds": 31.297,
+            "child_rss_after_bytes": 698445824,
+            "child_high_water_kib": 680796,
+            "observed_growth_from_guard_bytes": 48521216
+          }
+        ],
+        "templates_attempted": 2,
+        "reason": "search_completed",
+        "search_wall_seconds": 117.247,
+        "child_ru_maxrss_kib": 680796,
+        "observed_peak_child_bytes": 698445824,
+        "observed_peak_child_plus_service_mib": 666.09,
+        "exit_code": 0
+      }
+    ],
+    "interpretation": "Both Dev-shaped searches evaluate twice. With 1 GiB the standalone runs and paired 521-day run keep one receipt before refusing the warm trial. At 800 days with the service, 304631808 bytes of resident pages plus the cold reserve exceed 90% of 1 GiB. The guard correctly refuses before trial 1. These readings do not guarantee capacity on a loaded host."
+  },
+  "validation": [
+    {
+      "command": "python -m pytest -q services/research/tests/test_governed_market_dataset.py services/research/tests/test_template_search_process.py",
+      "exit_code": 0,
+      "passed": 74,
+      "seconds": 149.03
+    },
+    {
+      "command": "python -m pytest -q services/research/tests/test_template_demand_search.py",
+      "exit_code": 0,
+      "passed": 232,
+      "seconds": 545.59
+    },
+    {
+      "command": "python -m pytest -q scripts/test_compose_memory_limits.py -k research_limit_covers_hosted_shape_evaluation_and_guard",
+      "exit_code": 0,
+      "passed": 1,
+      "deselected": 9
+    }
+  ],
+  "runtime_budget": {
+    "new_or_changed_persistent_writers": 0,
+    "new_or_changed_schedules": 0,
+    "new_emitters": 0,
+    "new_writer_bytes_per_day": 0,
+    "cleanup": "Existing receipt retention and run cadence unchanged. Replay stores are disposable worker fixtures."
+  },
+  "manifest_sync_required": false
+}
