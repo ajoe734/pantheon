@@ -39,6 +39,7 @@ from services.registry.candidate_pool import (
     missing_survivorship_attestations,
 )
 from services.registry.strategy_artifact import validate_strategy_artifact
+from services.research.governed_market_dataset import DEFAULT_MARKET_WINDOW_DAYS, MAX_DATASET_SYMBOLS
 from services.source_ingestion.candidate_pool_market_feed import _PRICE_LIKE as _DAILY_PRICE_LIKE_DATASETS
 from services.source_ingestion.hypothesis_compiler import _default_constant, _pair_defaults, attach_default_market_screen
 from services.source_ingestion.survivorship_attestation import attest_daily_bars_window
@@ -60,14 +61,10 @@ RUN_TIME_BUDGET_SECONDS = 600.0
 #    already hold the market and reserve the 448 MiB increment (TEMPLATE-SEARCH-RUN-BUDGET-20261224: at 60x487 the
 #    child rests near 715 MiB and the largest growth of one later evaluation was about 265 MiB). The independent
 #    revalidation worker uses the same 448 MiB export.
-# 2. Symbol-day guard (second bound): the replay is linear in bars (0.156 ms/symbol-day at 60x240 and 0.180 ms at
-#    60x485, ratio 1.15); complete evaluate_template_candidate runs took 19.8-22.2 s at 20x487, 36.1-37.8 s at 40x487,
-#    45.2-46.7 s at 50x487, and 52.6-54.1 s at 58x487 (OLS 3.28 s + 1.757 ms/symbol-day -> 56.10 s at hosted 60x501
-#    and 58.10 s at 60x520; screened+control diagnostic 157.6 s at 58x487 under load 5.9-9.6), well within the 287 s at
-#    which the former 10x520 bound (5,200 symbol-days) was measured. MAX_EVALUATION_SYMBOL_DAYS is set to 31,200
-#    (60x520, +10.5% above measured 58x487), admitting hosted 60x500 and observed 60x501 (30,060) plus 2-year calendar
-#    variance; any boundary above either guard is refused before compiling or spending a trial, never truncated.
-# Service cap evidence: docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/evidence.json.
+# 2. The governed reader rolls the window before computing the snapshot and checking PIT history.
+#    Budget its full rectangle here, including the longest settled window. A smaller per-run budget
+#    can only refuse the evaluation, never change the snapshot or sample its bars.
+#    See docs/deployment/evidence/TEMPLATE-SEARCH-SYMBOL-DAY-BOUND-20270101/evidence.json.
 # The source-attestation preflight runs before either resource guard.
 EVALUATION_MEMORY_INCREMENT_BYTES = 448 * 1024 * 1024
 SEARCH_COLD_BYTES = 640 * 1024 * 1024
@@ -75,7 +72,7 @@ DEFAULT_MEMORY_LIMIT_BYTES = 1024 * 1024 * 1024
 MEMORY_LIMIT_ENV = "RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES"
 CGROUP_MEMORY_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
 PROC_STATM_PATH = Path("/proc/self/statm")
-MAX_EVALUATION_SYMBOL_DAYS = 31200
+MAX_EVALUATION_SYMBOL_DAYS = MAX_DATASET_SYMBOLS * DEFAULT_MARKET_WINDOW_DAYS
 _UNSET = object()
 _LOGGER = logging.getLogger(__name__)
 # Provisional bound authorized by the RC2 coordinator (2026-11-30): the real
@@ -1978,7 +1975,8 @@ class TemplateDemandSearch:
                     )
                     break
                 n_symbols, n_days = evaluation_cost(usable, dataset)
-                if n_symbols * n_days > self.max_symbol_days:
+                if (n_symbols > MAX_DATASET_SYMBOLS or n_days > DEFAULT_MARKET_WINDOW_DAYS
+                        or n_symbols * n_days > self.max_symbol_days):
                     # Second bound: fail closed before compiling or spending a trial; the boundary is never truncated.
                     record["refused_template_id"] = tid
                     record["reason"] = f"market_evaluation_over_limit:{n_symbols}x{n_days}:{self.max_symbol_days}"
