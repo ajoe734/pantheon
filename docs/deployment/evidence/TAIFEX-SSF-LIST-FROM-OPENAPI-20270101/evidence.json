@@ -12,8 +12,8 @@
   },
   "manifest_sync_required": false,
   "tests": [
-    {"command": ".venv-pantheon/bin/python -m pytest -q services/source_ingestion/tests/{test_taiwan_official_connectors,test_provider_adapter_chip_session_and_bounds,test_datasets_keyed_write,test_taifex_openapi_response_forms,test_provider_management_coverage}.py services/execution/lean_runtime/{test_instrument_candidates,test_futures_session_inputs,test_expression_policy}.py", "result": "641 passed, 1 skipped"},
-    {"command": ".venv-pantheon/bin/python -m pytest -q scripts/test_source_ingest_deploy_diagnostics_contract.py scripts/test_dev_tw_market_refresh.py", "result": "752 passed"}
+    {"command": ".venv-pantheon/bin/python -m pytest -q services/source_ingestion/tests/{test_taiwan_official_connectors,test_provider_adapter_chip_session_and_bounds,test_datasets_keyed_write,test_taifex_openapi_response_forms,test_provider_management_coverage}.py services/execution/lean_runtime/{test_instrument_candidates,test_futures_session_inputs,test_expression_policy}.py", "result": "642 passed, 1 skipped"},
+    {"command": ".venv-pantheon/bin/python -m pytest -q scripts/test_source_ingest_deploy_diagnostics_contract.py scripts/test_dev_tw_market_refresh.py", "result": "752 passed (run per file: 696 and 56)"}
   ],
   "changed_assertions": [
     {"test": "test_taiwan_official_connectors.py::test_taifex_ssf_fetch_reads_only_the_two_reviewed_hosts (renamed ..._only_the_official_api_host)", "change": "hosts are openapi.taifex.com.tw only and www is asserted absent; the fake serves SSFLists", "why": "acceptance 1; the website is no longer requested"},
@@ -24,6 +24,7 @@
     {"test": "scripts/test_source_ingest_deploy_diagnostics_contract.py", "change": "fifth URL is SSFLists and the host set is openapi.taifex.com.tw only", "why": "fifth request changed"},
     {"test": "test_taifex_openapi_response_forms.py", "change": "SSF_ROWS gains a real SSFLists row", "why": "the new reader gets the same two-form checks"}
   ],
+  "review_fix": "Review of head f2ff68ef3a found that the SSFLists path accepted a payload without SingleStockFuturesETFMargining and listed ETF contracts as absent. SSFLists does not mark ETF families, so that path now always requires the table; test_taifex_ssf_list_path_refuses_a_missing_etf_margin_table covers it.",
   "limits": [
     "The unit rule was exercised on the names in the recorded margin fixtures, not on all 327 live contracts. An in-scope name that fits no rule refuses the fetch with its contract code.",
     "SSFLists has only been observed as JSON. A comma separated form with other than the English keys is refused, not guessed.",

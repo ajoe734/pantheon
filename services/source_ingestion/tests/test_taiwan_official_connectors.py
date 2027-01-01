@@ -2127,6 +2127,14 @@ def test_taifex_ssf_refuses_a_contract_missing_from_or_contradicting_ssf_lists()
         _ssf_rows(payload)
 
 
+def test_taifex_ssf_list_path_refuses_a_missing_etf_margin_table() -> None:
+    payload = _ssf_list_payload()
+    assert {"NYF", "SRF"} <= {row["Contract"] for row in payload["SSFLists"]}
+    del payload["SingleStockFuturesETFMargining"]
+    with pytest.raises(SourceEvidenceError, match="SingleStockFuturesETFMargining missing"):
+        _ssf_rows(payload)
+
+
 def test_taifex_ssf_records_carry_partition_date_and_schema() -> None:
     adapter = _tw_official.TaifexDerivativesChipAdapter()
     records = adapter.records_from_payload(_ssf_payload(), dataset="taifex_ssf_contracts", trace_id="t")

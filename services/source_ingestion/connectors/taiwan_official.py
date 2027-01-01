@@ -3911,8 +3911,10 @@ def taifex_ssf_normalized_rows(
                     f"(underlying {m['underlying_code']})"
                 )
         snapshot_empty_underlyings = []
+    # SSFLists does not say which families are ETFs, so that path always needs the table.
     if etf_margin_table_missing and (
-        any(isinstance(u, Mapping) and bool(u.get("is_etf")) for u in units.values())
+        from_list
+        or any(isinstance(u, Mapping) and bool(u.get("is_etf")) for u in units.values())
         or not results
         or snapshot_empty_underlyings
     ):
