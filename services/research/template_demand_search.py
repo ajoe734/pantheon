@@ -1581,21 +1581,37 @@ def _training_sample(market, dataset, ratio):
 
 
 def _signal_pattern(template, sample):
-    """Proxy for positive_signal_long_v1, never proof of fills or grounds for exclusion."""
+    """Ordering hint from sampled signs or ranks, never grounds for exclusion."""
     if any(i["dataset"] != "tw_price_volume" or i["availability_lag_days"]
            or i.get("availability_lag_minutes") for i in template["inputs"]):
         return None
     history, symbols = sample
     pattern = bytearray()
+    scores = []
     for bars in symbols:
         try:
             env = {i["name"]: [bar[i["field"]] for bar in bars] for i in template["inputs"]}
             series = evaluate_alpha_template_series(template, env)
         except (KeyError, AlphaTemplateValidationError, ArithmeticError):
             return None
-        # The screen needs history *prior* bars. Strength is not order size.
-        pattern.extend(2 if not math.isfinite(v) else int(v > 0) for v in series[history:])
-    return bytes(pattern) if pattern.count(2) < len(pattern) else None
+        scores.append(series[history:])
+        pattern.extend(2 if not math.isfinite(v) else int(v > 0) for v in scores[-1])
+    finite = len(pattern) - pattern.count(2)
+    if not finite:
+        return None
+    if 0.05 <= pattern.count(1) / finite <= 0.95:
+        return bytes(pattern)
+
+    # Keep ranks distinct from sign patterns. _training_sample supplies symbols
+    # in lexical order, so stable sorting breaks ties by symbol. Zero is missing.
+    ranks = bytearray(b"R")
+    for day in zip(*scores):
+        positions = bytearray(len(day))
+        present = (i for i, value in enumerate(day) if math.isfinite(value))
+        for rank, i in enumerate(sorted(present, key=day.__getitem__, reverse=True), 1):
+            positions[i] = rank
+        ranks.extend(positions)
+    return bytes(ranks)
 
 
 def _ordered_template_views(entries, priority, tenant_id, seen, *, sample=None, expired=lambda: False):

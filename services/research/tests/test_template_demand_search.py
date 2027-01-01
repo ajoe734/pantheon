@@ -2591,7 +2591,19 @@ def _signal_context(history_days=130):
             'templates': entries(*('qlib_alpha158:' + n for n in names))}
 
 
-def test_training_patterns_track_equal_orders_despite_different_formulas():
+def _legacy_signs(template, sample):
+    from services.research.template_demand_search import evaluate_alpha_template_series
+
+    history, symbols = sample
+    signs = bytearray()
+    for bars in symbols:
+        env = {i['name']: [bar[i['field']] for bar in bars] for i in template['inputs']}
+        values = evaluate_alpha_template_series(template, env)[history:]
+        signs.extend(2 if not math.isfinite(v) else int(v > 0) for v in values)
+    return bytes(signs)
+
+
+def test_training_patterns_distinguish_ranks_despite_equal_positive_orders():
     from services.research.template_demand_search import _training_sample, _signal_pattern
     from services.research.vectorbt.adapter.vectorbt_adapter import GovernedVectorbtInputAdapter, _artifact_order_sizes
 
@@ -2605,14 +2617,14 @@ def test_training_patterns_track_equal_orders_despite_different_formulas():
     assert len(prefix['records']) == 270
     prepared = GovernedVectorbtInputAdapter().prepare(
         {**prefix, 'strategy_id': 'offline', 'candidate_pool_market': market_from_dataset(prefix)})
-    orders, patterns = {}, {}
+    orders, patterns, signs = {}, {}, {}
     for view in context['templates']:
         entry = view['entry']
         tpl = entry['metadata']['alpha_template']
         name = tpl['origin']['ref']
         patterns[name] = _signal_pattern(tpl, sample)
-        # The ordering hint still models the legacy positive convention. Keep
-        # its original fills as the control for the new rank order replay.
+        signs[name] = _legacy_signs(tpl, sample)
+        # Keep the original positive-rule fills as a control.
         artifact = compile_template(tpl, universe=context['universe'], demand={'tenant_id': 't', 'demand_id': 'rd'},
                                     source_ref='registry:' + entry['registry_id'], dataset=prefix,
                                     choice={'convention_id': 'positive_signal_long_v1'})
@@ -2621,9 +2633,11 @@ def test_training_patterns_track_equal_orders_despite_different_formulas():
                         for day, size in zip(prepared.dates_by_instrument[symbol], sizes[symbol])
                         if math.isfinite(size)]
     assert len(orders['VMA10']) == 87 and {size for _, _, size in orders['VMA10']} == {10}
-    for name in ('VMA10', 'VSUMP20', 'WVMA5', 'CNTN10'):
-        assert patterns[name] == bytes([1] * 90)
+    positive = ('VMA10', 'VSUMP20', 'WVMA5', 'CNTN10')
+    for name in positive:
+        assert signs[name] == bytes([1] * 90)
         assert orders[name] == orders['VMA10']
+    assert len({patterns[n] for n in positive}) == 4
     assert len(orders['KMID']) == 66
     assert len({patterns[n] for n in ('KMID', 'VSUMD10', 'CNTN10')}) == 3
 
@@ -2650,6 +2664,111 @@ def _rank_context(size=12, sessions=130):
 def _rank_compile(context, template, **kwargs):
     return compile_template(template, **context, demand={'tenant_id': 't', 'demand_id': 'rd'},
                             source_ref='registry:' + template['template_id'], **kwargs)
+
+
+def test_training_order_catalogue_rank_coverage_and_prefix_isolation(monkeypatch):
+    from services.research import template_demand_search as module
+
+    ds = _rank_context(size=60, sessions=487)['dataset']
+    market = ds['candidate_pool_market']
+    sample = module._training_sample(market, ds, 0.7)
+    assert len(ds['records']) == 60 * 487
+    assert sample[0] == 60 and [len(bars) for bars in sample[1]] == [90] * 3
+    views = [v for v in entries() if v['entry']['metadata']['alpha_template']['scope'] == 'time_series']
+    templates = {t['template_id']: t for t in (v['entry']['metadata']['alpha_template'] for v in views)}
+    signs = {k: _legacy_signs(t, sample) for k, t in templates.items()
+             if all(i['field'] in sample[1][0][0] for i in t['inputs'])}
+    assert len(signs) == 169
+    ranked = {k for k, p in signs.items() if not 0.05 <= p.count(1) / (len(p) - p.count(2)) <= 0.95}
+    for k in signs.keys() - ranked:
+        assert module._signal_pattern(templates[k], sample) == signs[k]
+
+    def ordered(priority=()):
+        seen = set()
+        prefix = module._training_sample(market, ds, 0.7)
+        result = []
+        for view in module._ordered_template_views(views, priority, 'tenant-a', seen, sample=prefix):
+            tid = view['entry']['metadata']['alpha_template']['template_id']
+            if tid in signs:
+                result.append(tid)
+                seen.add(tid)  # as for a terminal attempt, before resuming the iterator
+        assert sorted(result) == sorted(signs)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, '_signal_pattern', lambda t, s: signs.get(t['template_id']))
+        base = ordered()
+    current = ordered()
+    assert len(ranked.intersection(base[:40])) < 15
+    assert len(ranked.intersection(current[:40])) >= 15
+    assert [k for k in current if k not in ranked] == [k for k in base if k not in ranked]
+    priority = ordered({'volume'})
+    matched = [templates[k]['family'] == 'volume' for k in priority]
+    assert matched == sorted(matched, reverse=True)
+    poison = dict.fromkeys(('open', 'high', 'low', 'close', 'volume', 'traded_value'), object())
+    for payload in market['symbols'].values():
+        for bar in payload['bars'][90:]:
+            bar.update(poison)
+    for row in ds['records']:
+        if row['date'] > market['trading_sessions'][89]:
+            row.update(poison)
+    assert ordered() == current
+
+
+def test_training_order_equal_ranks_defer_within_tier():
+    from services.research import template_demand_search as module
+
+    ds = _signal_context()['dataset']
+    sample = module._training_sample(ds['candidate_pool_market'], ds, 0.7)
+    views = entries(*('qlib_alpha158:' + n for n in ('CNTN5', 'WVMA20', 'WVMA5', 'KMID')))
+    templates = [v['entry']['metadata']['alpha_template'] for v in views]
+    patterns = {t['origin']['ref']: module._signal_pattern(t, sample) for t in templates}
+    assert patterns['CNTN5'].startswith(b'R')
+    assert patterns['CNTN5'] == patterns['WVMA20'] != patterns['WVMA5']
+    seen, names = set(), []
+    for view in module._ordered_template_views(views, {'momentum', 'volume'}, 'tenant-a', seen, sample=sample):
+        tpl = view['entry']['metadata']['alpha_template']
+        names.append(tpl['origin']['ref'])
+        seen.add(tpl['template_id'])
+    assert names == ['CNTN5', 'WVMA5', 'WVMA20', 'KMID']
+
+
+@pytest.mark.parametrize('positive', [2, 3, 57, 58])
+def test_training_order_finite_thresholds_and_tied_symbols(positive):
+    from services.research import template_demand_search as module
+
+    ds = _rank_context(sessions=116)['dataset']
+    history, symbols = sample = module._training_sample(ds['candidate_pool_market'], ds, 0.7)
+    tpl = entries('qlib_alpha158:KMID')[0]['entry']['metadata']['alpha_template']
+    for n, bars in enumerate(symbols):
+        for i, bar in enumerate(bars[history:]):
+            bar['open'] = bar['close'] * (0.5 if n * 20 + i < positive else 2)
+    pattern = module._signal_pattern(tpl, sample)
+    if positive in (3, 57):
+        assert pattern == bytes([1] * positive + [0] * (60 - positive))
+    else:
+        assert pattern == b'R' + bytes([1, 2, 3] * 20)
+
+
+def test_training_order_marks_missing_scores_and_counts_only_finite_cells(monkeypatch):
+    from services.research import template_demand_search as module
+
+    ds = _rank_context(sessions=116)['dataset']
+    history, symbols = sample = module._training_sample(ds['candidate_pool_market'], ds, 0.7)
+    tpl = entries('qlib_alpha158:KMID')[0]['entry']['metadata']['alpha_template']
+    for bars in symbols:
+        for bar in bars[history:]:
+            bar['open'] = bar['close'] / 2
+    for bar in symbols[1][-3:]:
+        bar['open'] = bar['close']
+    # 57/60 stays signed. Losing one zero yields 57/59 and a missing middle symbol.
+    original = module.evaluate_alpha_template_series
+    series = [original(tpl, {k: [bar[k] for bar in bars] for k in ('open', 'close')}) for bars in symbols]
+    series[1][-1] = math.nan
+    monkeypatch.setattr(module, 'evaluate_alpha_template_series', Mock(side_effect=series))
+    assert module._signal_pattern(tpl, sample) == b'R' + bytes([1, 2, 3] * 17 + [1, 3, 2] * 2 + [1, 0, 2])
+    monkeypatch.setattr(module, 'evaluate_alpha_template_series', Mock(return_value=[math.nan] * len(symbols[0])))
+    assert module._signal_pattern(tpl, sample) is None
 
 
 def test_rank_orders_separate_four_positive_signals_and_preserve_signed_artifacts():
@@ -2785,7 +2904,7 @@ def test_training_order_resumes_from_receipt_ids_and_keeps_repeats(tmp_path):
     result = search.run(demand)['discovery']['template_search']
     assert {aid: result['attempts'][aid] for aid in held} == held
     assert [result['attempts'][aid]['template_id'] for aid in result['run_attempt_ids']] == [
-        'qlib_alpha158:KMID', 'qlib_alpha158:VSUMD10']
+        'qlib_alpha158:KMID', 'qlib_alpha158:VMA10']
     assert result['templates_attempted'] == 2
     search.run_budget = RUN_BUDGET
     final = search.run(demand)['discovery']['template_search']
@@ -2794,12 +2913,16 @@ def test_training_order_resumes_from_receipt_ids_and_keeps_repeats(tmp_path):
     assert search.run(demand)['discovery']['template_search']['templates_attempted'] == 0
 
 
-def test_training_order_does_not_count_an_exhausted_family_as_coverage(tmp_path):
+@pytest.mark.parametrize('equal_ranks', [False, True])
+def test_training_order_does_not_count_an_exhausted_family_as_coverage(tmp_path, equal_ranks):
     search, _, demand, context = setup_search(tmp_path, run_budget=2, family_budget=1)
     context.update(_signal_context())
-    # CNTN10 is first and has VMA10's pattern, but cannot spend a trial.
+    if equal_ranks:
+        # CNTN5 has WVMA20's rank pattern but cannot spend a trial.
+        context['templates'] = entries(*('qlib_alpha158:' + n for n in ('CNTN5', 'KMID', 'WVMA20', 'WVMA5')))
     search.gate.record_family_trial('template:qlib_alpha158:momentum')
-    assert _attempted(search.run(demand)) == ['qlib_alpha158:KMID', 'qlib_alpha158:VMA10']
+    expected = 'qlib_alpha158:WVMA20' if equal_ranks else 'qlib_alpha158:VMA10'
+    assert _attempted(search.run(demand)) == ['qlib_alpha158:KMID', expected]
 
 
 def test_training_order_respects_requested_tier_and_configured_calendar(tmp_path, monkeypatch):
