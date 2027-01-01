@@ -335,7 +335,7 @@ def test_request_ceiling_with_frontier_retry(tmp_path, monkeypatch, ssf):
         attempts[name] += 1
         # Each preceding endpoint succeeds only on its last attempt.
         # The last endpoint exhausts all attempts in both frontier claims.
-        if name in {"stockLists", "PutCallRatio"} or attempts[name] % 3:
+        if name in {"SSFLists", "PutCallRatio"} or attempts[name] % 3:
             raise TimeoutError("offline transient read failure")
         return io.BytesIO(json.dumps(payload[name]).encode())
 
@@ -743,18 +743,20 @@ def recorded_ssf(monkeypatch, lines):
     """The recorded 2026-11-17 market CSV, cut after ``lines`` lines, joined for 2330's CDF and QFF."""
     pin_clock(monkeypatch, "2026-11-18T08:25:00+08:00")
     fixture = Path(__file__).parent / "fixtures/taifex_tx_daily/DailyMarketReportFut_csv_recorded.csv"
-    stock = "".join(
-        f"<tr><td>{family}</td>" + "<td></td>" + "<td>2330</td>" + "<td></td>" * 8 + "<td>2000</td><td></td><td></td></tr>"
-        for family in ("CD", "QF")
-    )
+    listed = [
+        {"Contract": code, "UnderlyingStock": "台灣積體電路製造股份有限公司", "StockCode": "2330",
+         "StockName": "台積電", "Type": "上市普通股標的證券"}
+        for code in ("CDF", "QFF")
+    ]
     serve(monkeypatch, {
         "/DailyMarketReportFut": b"".join(fixture.read_bytes().splitlines(keepends=True)[:lines]),
         "/SingleStockFuturesMargining": json.dumps([
-            {"Contract": code, "UnderlyingSecurityCode": "2330", "Date": "20261117"} for code in ("CDF", "QFF")
+            {"Contract": code, "UnderlyingSecurityCode": "2330", "ContractName": name, "Date": "20261117"}
+            for code, name in (("CDF", "台積電期貨"), ("QFF", "小型台積電期貨"))
         ]).encode(),
         "/SingleStockFuturesETFMargining": b"[]",
         "/FinalSettlementPriceSSF": b"[]",
-        "/stockLists": stock.encode(),
+        "/SSFLists": json.dumps(listed).encode(),
     })
     call = ssf_call(1, 5000)
     del call["fetch"]["request"]["payload"]
