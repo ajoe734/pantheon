@@ -45,9 +45,11 @@ def sample():
                               "telemetry_summary": {"metrics": {"pnl": amount}}}
                              for p, amount in zip(ids, [102.05, -2.04])]}},
         "ranking": {"page_info": page(2), "data": {
-            "summary": {"persona_count": 2, "evidence_ref_count": 1},
+            "summary": {"persona_count": 2, "ranked_count": 2, "top_persona_id": ids[0],
+                        "evidence_ref_count": 1},
             "evidence_refs": [{"ref_id": "public"}],
-            "items": [{"persona_id": p, "evidence_refs": [{"ref_id": "telemetry:" + p}]} for p in ids]}},
+            "items": [{"persona_id": p, "rank": rank, "evidence_refs": [{"ref_id": "telemetry:" + p}]}
+                      for rank, p in enumerate(ids, start=1)]}},
         # Explicit exposure currency is the pending upstream contract.
         "exposure": {"data": {"summary": {"total_pnl": 100.05, "currency": "TWD"}}},
         "strategies": {"page_info": page(2), "items": [{"state": "draft"}, {"state": "approved"}],
@@ -440,3 +442,273 @@ def test_radar_stops_at_page_limit_even_with_fresh_cursors(monkeypatch):
     with pytest.raises(ValueError):
         probe.fetch("risk", "http://localhost", TOKEN, time.monotonic() + 1)
     assert len(calls) == 10
+
+
+def recorded_quarterly_pages(quarter):
+    """Build cross-page fixtures matching the recorded 2027-Q1 and 2026-Q4 ranking shapes."""
+    ids = ("p1", "p2", "p3")
+    page = {"total": len(ids), "next_page_token": None}
+    pages = sample()
+    pages["cockpit"]["data"]["today"] = {
+        "items": [{"persona_id": p} for p in ids],
+        "summary": {"persona_count": len(ids)},
+    }
+    pages["fleet"]["page_info"] = dict(page)
+    pages["fleet"]["data"]["items"] = [
+        {"persona_id": p, "persona_purpose": "trading", "data_scope": "regular",
+         "archived": False, "state": "paper_owner"}
+        for p in ids
+    ]
+    pages["fleet"]["data"]["summary"].update(
+        total_personas=len(ids),
+        by_lifecycle_state={"paper_owner": len(ids)},
+        population={
+            "authorized_total": 5,
+            "archived_total": 1,
+            "active_total": 4,
+            "by_purpose": {"trading": 4, "advisory_assistant": 1},
+        },
+    )
+    pages["pulse"]["data"]["summary"].update(
+        operator_scope={"status": "verified", "persona_count": len(ids), "runtime_count": len(ids)},
+        runtime_count=len(ids),
+    )
+    pages["pulse"]["data"]["runtime_rows"] = [
+        {"persona_id": p, "runtime_id": "runtime-" + p, "pnl_currency": "TWD",
+         "telemetry_summary": {"metrics": {"pnl": amount}}}
+        for p, amount in zip(ids, [102.05, -2.04, 0.0])
+    ]
+    pages["personas"]["page_info"] = {
+        "total": 5, "next_page_token": None, "canonical_total": 5, "filtered_total": 5,
+    }
+    pages["personas"]["items"] = [
+        {"id": p, "state": "paper_owner", "personaPurpose": "trading", "listScope": "current"}
+        for p in ids
+    ] + [
+        {"id": "old", "state": "retired", "personaPurpose": "trading", "listScope": "test"},
+        {"id": "helper", "state": "consultable", "personaPurpose": "advisory_assistant", "listScope": "current"},
+    ]
+    if quarter == "2027-Q1":
+        items = [
+            {
+                "persona_id": p,
+                "rank": None,
+                "eligible": False,
+                "evidence_refs": [],
+                "pnl": 16661.592196,
+                "return_on_capital": 0.016661592196,
+                "metrics": {
+                    "pnl": None,
+                    "pnl_return": None,
+                    "pnl_return_status": "unknown",
+                    "pnl_return_reason": "missing_quarter_series",
+                    "drawdown": None,
+                    "drawdown_status": "unknown",
+                    "drawdown_reason": "missing_quarter_series",
+                    "telemetry_coverage_count": 0,
+                },
+            }
+            for p in ids
+        ]
+        summary = {
+            "quarter": "2027-Q1",
+            "persona_count": len(ids),
+            "ranked_count": 0,
+            "top_persona_id": None,
+            "evidence_ref_count": 0,
+        }
+    elif quarter == "2026-Q4":
+        ref_counts = (23, 16, 16)
+        items = [
+            {
+                "persona_id": p,
+                "rank": rank,
+                "eligible": True,
+                "evidence_refs": [
+                    {"ref_id": f"telemetry-event:{quarter}-{p}-{i}"}
+                    for i in range(ref_count)
+                ],
+                "pnl": pnl_val,
+                "return_on_capital": pnl_val / 1000000.0,
+                "metrics": {
+                    "pnl": pnl_val,
+                    "pnl_return": pnl_val / 1000000.0,
+                    "pnl_return_status": "known",
+                    "pnl_return_reason": None,
+                    "drawdown": -0.01,
+                    "drawdown_status": "known",
+                    "drawdown_reason": None,
+                    "telemetry_coverage_count": ref_count,
+                },
+            }
+            for rank, (p, ref_count, pnl_val) in enumerate(
+                zip(ids, ref_counts, (16661.592196, 8234.12, 3102.5)), start=1
+            )
+        ]
+        summary = {
+            "quarter": "2026-Q4",
+            "persona_count": len(ids),
+            "ranked_count": len(ids),
+            "top_persona_id": ids[0],
+            "evidence_ref_count": 0,
+        }
+    else:
+        raise ValueError(f"unexpected quarter fixture: {quarter}")
+    pages["ranking"] = {
+        "page_info": dict(page),
+        "data": {
+            "quarter": quarter,
+            "summary": summary,
+            "evidence_refs": [],
+            "items": items,
+        },
+    }
+    return pages
+
+
+def test_recorded_2027_q1_empty_new_quarter_passes_http():
+    pages = recorded_quarterly_pages("2027-Q1")
+    assert all(item["pnl"] == 16661.592196 for item in pages["ranking"]["data"]["items"])
+    report, _ = run_http(pages)
+    assert report["status"] == "passed"
+    assert report["failures"] == []
+    assert set(report) == {"status", "failures", "warnings", "seconds"}
+
+
+@pytest.mark.parametrize("public_refs", [[], [{"ref_id": "quarter-public-ref"}]])
+def test_recorded_2026_q4_ranked_shape_passes_http(public_refs):
+    pages = recorded_quarterly_pages("2026-Q4")
+    pages["ranking"]["data"]["evidence_refs"] = public_refs
+    pages["ranking"]["data"]["summary"]["evidence_ref_count"] = len(public_refs)
+    report, _ = run_http(pages)
+    assert report["status"] == "passed"
+    assert report["failures"] == []
+
+
+@pytest.mark.parametrize("clear_metrics", [False, True])
+def test_ranked_row_with_empty_evidence_fails(clear_metrics):
+    pages = recorded_quarterly_pages("2026-Q4")
+    row = pages["ranking"]["data"]["items"][0]
+    row["evidence_refs"] = []
+    if clear_metrics:
+        row["metrics"]["pnl"] = None
+        row["metrics"]["pnl_return_reason"] = "missing_quarter_series"
+    assert probe.validate(pages) == ["ranking_evidence"]
+
+
+_DELETE = object()
+
+
+def _apply_item_mutation(item, key, value):
+    if "." in key:
+        parent, child = key.split(".", 1)
+        if value is _DELETE:
+            item[parent].pop(child, None)
+        else:
+            item[parent][child] = value
+    elif value is _DELETE:
+        item.pop(key, None)
+    else:
+        item[key] = value
+
+
+@pytest.mark.parametrize("field,value", [
+    ("metrics.pnl_return_reason", "missing_quarter_opening_equity"),
+    ("metrics.pnl_return_reason", "unknown"),
+    ("metrics.pnl_return_reason", ""),
+    ("metrics.pnl_return_reason", " missing_quarter_series "),
+    ("metrics.pnl_return_reason", None),
+    ("metrics.pnl_return_reason", _DELETE),
+    ("metrics.pnl", 0),
+    ("metrics.pnl", 0.0),
+    ("metrics.pnl", 16661.592196),
+    ("metrics.pnl", ""),
+    ("metrics.pnl", _DELETE),
+    ("metrics", None),
+    ("metrics", []),
+    ("metrics", _DELETE),
+    ("rank", _DELETE),
+    ("rank", 0),
+    ("rank", False),
+    ("rank", True),
+    ("rank", "1"),
+])
+def test_unranked_empty_evidence_requires_exact_missing_quarter_series(field, value):
+    pages = recorded_quarterly_pages("2027-Q1")
+    _apply_item_mutation(pages["ranking"]["data"]["items"][0], field, value)
+    assert probe.validate(pages) == ["ranking_evidence"]
+
+
+@pytest.mark.parametrize("with_evidence", [False, True])
+@pytest.mark.parametrize("field,value", [
+    ("ranked_count", 1),
+    ("ranked_count", None),
+    ("ranked_count", False),
+    ("ranked_count", _DELETE),
+    ("top_persona_id", "p1"),
+    ("top_persona_id", ""),
+    ("top_persona_id", _DELETE),
+])
+def test_no_ranked_rows_requires_zero_ranked_count_and_null_top(with_evidence, field, value):
+    pages = recorded_quarterly_pages("2027-Q1")
+    if with_evidence:
+        for item in pages["ranking"]["data"]["items"]:
+            item["evidence_refs"] = [{"ref_id": "telemetry-summary:" + item["persona_id"]}]
+    summary = pages["ranking"]["data"]["summary"]
+    if value is _DELETE:
+        del summary[field]
+    else:
+        summary[field] = value
+    assert probe.validate(pages) == ["ranking_evidence"]
+
+
+def test_post_first_session_mixed_quarter_and_evidence_checks():
+    pages = recorded_quarterly_pages("2027-Q1")
+    first = pages["ranking"]["data"]["items"][0]
+    first.update(
+        rank=1,
+        eligible=True,
+        evidence_refs=[{"ref_id": "telemetry-event:2027-Q1-p1-0"}],
+    )
+    first["metrics"].update(
+        pnl=120.5,
+        pnl_return=0.0001205,
+        pnl_return_status="known",
+        pnl_return_reason=None,
+        drawdown_reason=None,
+        telemetry_coverage_count=1,
+    )
+    pages["ranking"]["data"]["summary"].update(ranked_count=1, top_persona_id="p1")
+    assert probe.validate(pages) == []
+
+    bad_ref = copy.deepcopy(pages)
+    bad_ref["ranking"]["data"]["items"][0]["evidence_refs"][0]["ref_id"] = "   "
+    assert probe.validate(bad_ref) == ["ranking_evidence"]
+
+    bad_public = copy.deepcopy(pages)
+    bad_public["ranking"]["data"]["evidence_refs"] = [{"ref_id": "public-1"}]
+    bad_public["ranking"]["data"]["summary"]["evidence_ref_count"] = 0
+    assert probe.validate(bad_public) == ["ranking_evidence"]
+
+
+@pytest.mark.parametrize("bad_ranked_count", [False, True])
+def test_cli_2027_q1_exit_codes_and_output_schema(bad_ranked_count):
+    pages = recorded_quarterly_pages("2027-Q1")
+    if bad_ranked_count:
+        pages["ranking"]["data"]["summary"]["ranked_count"] = 1
+    with serve(pages) as (url, _):
+        result = subprocess.run(
+            [sys.executable, str(Path(probe.__file__))],
+            capture_output=True,
+            text=True,
+            env={**ENV, "ACCEPTANCE_BFF_URL": url},
+            timeout=15,
+        )
+    assert result.returncode == int(bad_ranked_count)
+    assert not result.stderr
+    report = json.loads(result.stdout)
+    assert set(report) == {"status", "failures", "warnings", "seconds"}
+    if bad_ranked_count:
+        assert report["status"] == "failed" and "ranking_evidence" in report["failures"]
+    else:
+        assert report["status"] == "passed" and report["failures"] == []
