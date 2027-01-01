@@ -4030,3 +4030,32 @@ def test_alpha_registry_reader_preserves_board_deadline_and_single_read_cap(
         second = reader('strategy-artifacts', 'art-2')
         assert second == {}
         assert len(calls) == 1
+
+
+@pytest.mark.parametrize('positive,rank', [(0, True), (1, False), (19, False), (20, True)])
+def test_rank_thresholds_include_five_and_ninety_five_percent_in_positive_rule(positive, rank):
+    from services.research.template_demand_search import _compile_choice
+
+    # 61 training sessions give one decision after 60 prior bars. Perturb
+    # only the open at that decision's signal bar to control KMID's sign.
+    context = _rank_context(size=20, sessions=88)
+    ds = context['dataset']
+    market = ds['candidate_pool_market']
+    tpl = entries('qlib_alpha158:KMID')[0]['entry']['metadata']['alpha_template']
+    for n, symbol in enumerate(context['universe']):
+        bar = market['symbols'][symbol]['bars'][59]
+        bar['open'] = bar['close'] - 1 if n < positive else bar['close'] + 1
+    choice = _compile_choice(tpl, market, ds, context['universe'], 0.7)
+    assert choice['positive_share'] == positive / 20
+    assert (choice['convention_id'] == 'monthly_liquidity60_template10_v1') is rank
+    assert (_rank_compile(context, tpl)['strategy_logic']['screen']['steps'][0]['kind'] == 'rank') is rank
+
+
+def test_rank_direct_compile_from_governed_records_matches_market():
+    context = _rank_context()
+    tpl = entries('qlib_alpha158:WVMA5')[0]['entry']['metadata']['alpha_template']
+    artifact = _rank_compile(context, tpl)
+    assert len(artifact['strategy_logic']['screen']['steps']) == 2
+    del context['dataset']['candidate_pool_market']
+    context['dataset']['records'].reverse()
+    assert _rank_compile(context, tpl) == artifact

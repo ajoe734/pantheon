@@ -40,7 +40,7 @@ from services.registry.candidate_pool import (
 )
 from services.registry.strategy_artifact import validate_strategy_artifact
 from services.source_ingestion.candidate_pool_market_feed import _PRICE_LIKE as _DAILY_PRICE_LIKE_DATASETS
-from services.source_ingestion.hypothesis_compiler import _pair_defaults, attach_default_market_screen
+from services.source_ingestion.hypothesis_compiler import _default_constant, _pair_defaults, attach_default_market_screen
 from services.source_ingestion.survivorship_attestation import attest_daily_bars_window
 
 FAMILY_TRIAL_BUDGET = 500
@@ -1137,7 +1137,17 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
     return _CardMarket(market, store_path) if classify_filers else market
 
 
+_COMPILE_CONVENTION = ("positive_signal_long_v1", "whole_governed_tw_boundary.v1", "flat_exit_actual_inventory.v1")
 _RANK_CONVENTION = "monthly_liquidity60_template10_v1"
+
+
+def _in_sample_calendar(market, dataset, ratio):
+    """Use the screened replication split, including sessions without prices."""
+    if not 0 < ratio < 1:
+        raise ValueError("invalid_in_sample_ratio")
+    sessions = set((market or {}).get("trading_sessions", ()))
+    sessions.update(r["date"] for r in dataset["records"])
+    return sorted(sessions)[:int(len(sessions) * ratio)]
 
 
 def _compile_choice(template, market, dataset, symbols, ratio):
@@ -1154,42 +1164,53 @@ def _compile_choice(template, market, dataset, symbols, ratio):
     params = {}
     attach_default_market_screen({}, params, [])
     history = params["hc_default_history"]
-    if len(symbols) < params["hc_default_min_size"] or not market:
+    if len(symbols) < params["hc_default_min_size"] or not dataset.get("records"):
         return positive_rule
-    calendar = sorted(set(market["trading_sessions"]) | {r["date"] for r in dataset["records"]})
-    days = calendar[:int(len(calendar) * ratio)]
+    # The registered daily templates have zero lag. Never evaluate a lagged
+    # input as if it were visible on the observation date.
+    if any(i["availability_lag_days"] or i.get("availability_lag_minutes") for i in template["inputs"]):
+        return positive_rule
+    days = _in_sample_calendar(market, dataset, ratio)
     if len(days) <= history:
         return positive_rule
     cutoff = {day: _cutoff(date.fromisoformat(day) + timedelta(days=1)) for day in days}
     next_day = dict(zip(days, days[1:]))
+    # Direct compiler callers may have only governed records. Search uses
+    # the already materialized market, including its availability timestamps.
+    by_symbol = defaultdict(list)
+    if not market:
+        for row in dataset["records"]:
+            if row["date"] in cutoff:
+                by_symbol[_symbols([row["instrument"]])[0]].append((row["date"], row))
     pairs = defaultdict(list)
     positive = total = 0
     for symbol in symbols:
-        bars = []
-        for bar in market["symbols"].get(symbol, {}).get("bars", ()):
-            day = bar["event_time"][:10]
-            if day > days[-1]:
-                break
-            if day in cutoff and _parse_timestamp_utc(bar["available_time"]) <= cutoff[day]:
-                bars.append(bar)
-        if len(bars) <= history:
+        if market:
+            for bar in market["symbols"].get(symbol, {}).get("bars", ()):
+                day = bar["event_time"][:10]
+                if day > days[-1]:
+                    break
+                if day in cutoff:
+                    by_symbol[symbol].append((day, bar))
+        series = sorted(by_symbol.pop(symbol, ()), key=lambda item: item[0])
+        visible = {day: bar for day, bar in series if bar.get("available_time")
+                   and _parse_timestamp_utc(bar["available_time"]) <= cutoff[day]}
+        observations = [day for day in visible if day in next_day]
+        if len(observations) < history:
             continue
-        # A numeric prefix must never expose a late input to an earlier decision.
-        if any(i["availability_lag_days"] or i.get("availability_lag_minutes") for i in template["inputs"]):
-            return positive_rule
         try:
-            env = {i["name"]: [b[i["field"]] for b in bars[:-1]] for i in template["inputs"]}
+            env = {i["name"]: [visible[day][i["field"]] for day in observations] for i in template["inputs"]}
             values = evaluate_alpha_template_series(template, env)
         except (KeyError, AlphaTemplateValidationError, ArithmeticError):
             continue
-        for j in range(history - 1, len(values)):
-            value = values[j]
-            day = bars[j]["event_time"][:10]
-            if not math.isfinite(value) or next_day.get(day) != bars[j + 1]["event_time"][:10]:
+        for day, value in zip(observations[history - 1:], values[history - 1:]):
+            if not math.isfinite(value):
                 continue
             total += 1
             positive += value > 0
-            pairs[day].append((value, bars[j + 1]["close"] / bars[j]["close"] - 1))
+            following = visible.get(next_day[day])
+            if following and visible[day]["close"] > 0:
+                pairs[day].append((value, following["close"] / visible[day]["close"] - 1))
     if not total:
         return positive_rule
     share = positive / total
@@ -1208,8 +1229,6 @@ def _compile_choice(template, market, dataset, symbols, ratio):
 
 def _rank_strategy(logic, params, controls, signal, side):
     """Keep default eligibility and delegate all trading rules to the screen-only pairing."""
-    from services.source_ingestion.hypothesis_compiler import _default_constant
-
     volume = "rank_volume"
     while any(i["name"] == volume for i in logic["inputs"]):
         volume += "_"
@@ -1270,15 +1289,15 @@ def compile_template(template: Mapping, *, universe: list[str], demand: Mapping,
     attach_default_market_screen(logic, screen_params, controls)
     screen_params.pop("market")
     params.update(screen_params)
-    logic["kind"] = "factor_rule_v1"
     if rank:
+        logic["kind"] = "factor_rule_v1"
         logic, params, controls = _rank_strategy(logic, params, controls, signal, choice["rank_side"])
         # The dataset id binds the governed snapshot. Later bar values are not compile inputs.
         snapshot = [dataset["dataset_id"], dataset["source_dataset_refs"]]
         convention = [_RANK_CONVENTION, logic["screen"]]
     else:
         snapshot = dataset
-        convention = list(_COMPILE_CONVENTION[:2])
+        convention = _COMPILE_CONVENTION[:2]
         logic = {
             "kind": "factor_rule_v1", "inputs": logic["inputs"], "screen": logic["screen"], "signal": signal,
             "entry": {"long_when": {"op": "gt", "args": [{"ref": "signal"}, {"const_param": zero_key}]},
@@ -1361,8 +1380,6 @@ def inputs_available(template: Mapping, universe: list[str], dataset: Mapping) -
     return bool(usable_symbols(template, universe, dataset)[0])
 
 
-
-_COMPILE_CONVENTION = ("positive_signal_long_v1", "whole_governed_tw_boundary.v1", "flat_exit_actual_inventory.v1")
 
 
 def _gate_digest(gate) -> str:
@@ -1538,8 +1555,8 @@ def _training_sample(market, dataset, ratio):
         return None
     # As in run_replication_backtest_protocol, cut on shared sessions, never
     # an individual symbol's bar count. Reserve the last IS day for next-open fills.
-    calendar = sorted(set(market["trading_sessions"]) | {r["date"] for r in dataset["records"]})
-    stop = min(history + 30, int(len(calendar) * ratio) - 1)
+    calendar = _in_sample_calendar(market, dataset, ratio)
+    stop = min(history + 30, len(calendar) - 1)
     if stop <= history:
         return None
     days = calendar[:stop]
@@ -1892,7 +1909,7 @@ class TemplateDemandSearch:
                     record["excluded"].append({"template_id": tid, "family_id": family, "reason": "family_tried"})
                     continue
                 if tid in seen:
-                    continue  # evaluated once per demand: a newer daily snapshot never re-spends a family trial
+                    continue  # A convention-bearing receipt pins this template across snapshots.
                 usable, dropped = usable_symbols(template, universe, dataset)
                 if not usable:
                     record["excluded"].append({"template_id": tid, "reason": "template_inputs_missing"})
