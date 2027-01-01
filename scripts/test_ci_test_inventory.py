@@ -397,6 +397,28 @@ def test_heavy_solo_order_spreads_across_shards_and_schedules_first():
 
 
 TW_REFRESH = "scripts/test_dev_tw_market_refresh.py"
+WORKER_WORKSPACE = ".orchestrator/rewrite/test_worker_workspace.py"
+
+
+def test_workspace_split_covers_real_dispatch_tests_once(monkeypatch):
+    assert inv.shard_of(WORKER_WORKSPACE, 3) == 2
+    assert inv.plan_batches([WORKER_WORKSPACE, "scripts/test_other.py"]) == [
+        [WORKER_WORKSPACE], ["scripts/test_other.py"],
+    ]
+    collected = []
+    real_pytest = inv._pytest
+
+    def observe(root, args, timeout):
+        rc, out = real_pytest(root, args, timeout)
+        collected.extend(line for line in out.splitlines() if line.startswith(WORKER_WORKSPACE + "::"))
+        return rc, out
+
+    monkeypatch.setattr(inv, "_pytest", observe)
+    parts = inv._collect_parts(inv.REPO_ROOT, WORKER_WORKSPACE, 600)
+    assert len(parts) == 3 and all(parts)
+    nodes = [node for part in parts for node in part]
+    assert sorted(nodes) == sorted(collected)
+    assert len(nodes) == len(set(nodes))
 
 
 def test_refresh_split_runs_every_collected_node_once(tmp_path, monkeypatch):

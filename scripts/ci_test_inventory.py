@@ -393,7 +393,10 @@ HEAVY_SOLO_FILES: frozenset[str] = frozenset(HEAVY_SOLO_ORDER)
 
 # Keep the original file shard and batch position. Spread adjacent parametrized
 # cases over separate processes in the shard's existing worker pool.
-SWEEP_SPLITS = {"scripts/test_dev_tw_market_refresh.py": 3}
+SWEEP_SPLITS = {
+    "scripts/test_dev_tw_market_refresh.py": 3,
+    ".orchestrator/rewrite/test_worker_workspace.py": 3,
+}
 ISOLATED_FILES: frozenset[str] = ISOLATED_STATE_FILES | HEAVY_SOLO_FILES | frozenset(SWEEP_SPLITS)
 
 
