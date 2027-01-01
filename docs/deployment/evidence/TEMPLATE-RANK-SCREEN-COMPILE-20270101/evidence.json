@@ -266,6 +266,39 @@
       }
     ]
   },
-  "residual_findings": [],
+  "ci_return": {
+    "pr": 9637,
+    "tested_head": "3c4429963e524bd6113b12cc5c324f5c95bc3dd7",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/53107841773",
+    "research_suite": "Job 164455320960 passed with 2145 tests and 10 subtests passing, 128 skipped. The failing shard was outside Research.",
+    "rechecks": [
+      {
+        "command": "python -m pytest -q --disable-warnings --tb=short services/research/tests/test_template_demand_search.py services/research/tests/test_candidate_pool_parity.py -k 'rank or training_patterns_track_equal_orders' --durations=10",
+        "passed": 10,
+        "seconds": 19.54,
+        "exit": 0,
+        "overlap": "Already included in the 319 Research passes."
+      },
+      {
+        "command": "python -m pytest -q --tb=short .orchestrator/rewrite/test_worker_workspace.py::RecoveryCurrentbaseDeliveryTests::test_in_scope_rename_resumes_and_restores_with_default_git_config",
+        "passed": 1,
+        "subtests_passed": 8,
+        "seconds": 15.74,
+        "exit": 0
+      }
+    ],
+    "scope": "The recovery test builds a temporary git repository with its own service and evidence files. git diff --exit-code origin/dev -- .orchestrator/ returned 0. Resubmit with this evidence only. The new head requires its own review and checks."
+  },
+  "residual_findings": [
+    {
+      "class": "RC1 WP1.4 required CI checks",
+      "area": ".orchestrator/rewrite/test_worker_workspace.py",
+      "observations": [
+        "Test sweep shard 2 job 164455320946 failed at line 6771. The in-scope rename with requeue=True and modify_after_mv=True recorded zero launches instead of one.",
+        "Shard 2 job 164464547675 timed out after 600 seconds on the same file. This does not identify which test was running."
+      ],
+      "disposition": "Refer both observations to the development tooling coordinator. The isolated local test passed. The cause remains undetermined. No worker, workflow or timeout changes in this PR."
+    }
+  ],
   "distinct_pytest_passes": 319
 }
