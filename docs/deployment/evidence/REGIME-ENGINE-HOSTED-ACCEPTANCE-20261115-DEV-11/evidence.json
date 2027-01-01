@@ -28,6 +28,12 @@
     "image_imports": "capture, strategy export and checker imported in a fresh venv of dependencies/locks/services-control-plane-persona.txt over a tree without the .dockerignore paths",
     "not_verified": "No SSH, docker or hosted read was performed. The script tests use stand-in ssh and docker."
   },
+  "quarter_rollover_fix": {
+    "file": "services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py",
+    "what": "The calibrated control-room fixture pins the current quarter to 2026-Q4, the quarter of its data. Test only; added to the task artifacts by Human/Ops.",
+    "cause": "Service suites on head f35c8d5f2b failed after 2027-01-01 (run 53062848252: one test each in test_control_room_cpu_inventory.py and test_control_room_slim_views.py).",
+    "verification": "Nine control-room, cockpit and fixture-consumer test files run locally in three batches: 158 passed, 4 skipped."
+  },
   "runtime_budget": {
     "cadence": "one scheduled run per weekday plus manual dispatch",
     "artifact": "one JSON file of a few KB, 30-day retention",
