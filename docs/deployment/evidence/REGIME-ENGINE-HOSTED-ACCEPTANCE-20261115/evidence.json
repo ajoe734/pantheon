@@ -1,0 +1,189 @@
+{
+ "task_id": "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115",
+ "owner": "Claude",
+ "reviewer": "Antigravity2",
+ "collected_utc": "2026-12-31T23:48Z to 2027-01-01T00:20Z",
+ "verdict": "not_accepted",
+ "hosted_writes": "none (no evaluate, fit, cycle, backfill, approval or workflow dispatch)",
+ "release_identity": {
+  "status": "passed",
+  "backend": "9b54035a14ed2bf08cc21a24f921c839ec0ff613",
+  "frontend": "8442a869ba1f7ab0bcd0abf96518296856b44933",
+  "release_run": "https://github.com/ajoe734/pantheon/actions/runs/53036835830",
+  "accepted_completed_at": "2026-12-31T21:39:01Z",
+  "deployed_pair_identity_check": "passed",
+  "contains_pr_9616_merge_06203f0c94": true,
+  "contains_pr_9617_merge_147966e566": true,
+  "contains_pr_9631_merge_884b288883": false,
+  "basis": "release artifacts and the latest successful nonprod-deploy run listed at collection time; the live BFF /version was not reachable",
+  "steady_samples_restart_count": {
+   "operator-bff": 0,
+   "persona": 0,
+   "registry": 0,
+   "source-ingest": 0
+  },
+  "artifact_zip_sha256": {
+   "18361843026 cross-repo release": "556219a3580b633abd637455807686f74ac2f9a738c46bc5a6d5e5b5ab2711fc",
+   "18362472451 acceptance verdict": "f4a0dc3f6d921a31aeafd088b83fd11e0c850f8ecc31a7c3785fd34b6d3e9b18",
+   "18361486584 steady restart": "464cc8b66beeae2266fb627ae011f45329c4f2895bcc4272f84ce4a866025ab5",
+   "18360005289 release admission": "72c335d72ad21bbe811fda57fcaa8e8a49bdce960206a92655423361a954d368",
+   "18351419163 persona-day (run 53020852991)": "8ef401be7d2435d6bba0f1ecbd0a2ebec16c4b64cf16e24ca20881557d4276ba"
+  }
+ },
+ "missing_read_paths": [
+  {
+   "path": "dev BFF https://pantheon-dev-bff.35.236.178.81.sslip.io (/health, /ready, /version, /bff/release, /readyz)",
+   "error": "curl: (28) Connection timed out after 20s, HTTP 000"
+  },
+  {
+   "path": "gcloud compute (active account), needed to reach the hosted containers",
+   "error": "Reauthentication failed. cannot prompt during non-interactive execution. Other accounts in the local gcloud store were not used"
+  },
+  {
+   "path": "ACCEPTANCE_REGISTRY_URL/TOKEN, viewer identity, DEV_DEPLOY_SSH_*",
+   "error": "not set in the worker environment"
+  }
+ ],
+ "checks": {
+  "breadth_history": {
+   "status": "unknown",
+   "distinct_dates": null,
+   "first": null,
+   "last": null,
+   "missing_days": null,
+   "trend_medium_aligned_rows": null,
+   "required_rows": {
+    "fit_minimum": 2450,
+    "default_walk_forward": 2572
+   },
+   "last_known": "27 dates, 2026-11-13 to 2026-12-30 (10:47Z observation, before #9617 was deployed). Not a current measurement",
+   "measurement_note": "Deployed 9b54035a14 lacks #9631, so measure_stored_history_depth on it is not a reliable count for market-wide keyed breadth rows (may report 0). Use load_governed_observations and the aligned trend/medium frame with the service container's read settings.",
+   "source": "coordinator read-only observation 2026-12-31T10:47Z-10:55Z on backend 383dc342a2, recorded in canonical activity log event supervisor_plan_revised 2026-12-31T23:47:17Z (changes.next previous value); not re-read by this worker; no raw response file is attached to that observation"
+  },
+  "registry_models": {
+   "status": "unknown_current",
+   "last_known": [
+    {
+     "family": "volatility/medium",
+     "version": "1.86590.84745",
+     "registry_id": "reg-regime-tw-volatility-medium-1.86590.84745-5b241172",
+     "validation": "validation_passed, 3660 sessions",
+     "state": "approved for paper"
+    },
+    {
+     "family": "volatility/short",
+     "versions": [
+      "1.57141.39483",
+      "1.9881.424"
+     ],
+     "validation": "gates_failed:switches_per_year, 3661 and 3662 sessions",
+     "state": "candidate (2026-12-29T09:43Z)"
+    },
+    {
+     "families": [
+      "trend/short",
+      "trend/medium",
+      "risk_appetite/short",
+      "risk_appetite/medium"
+     ],
+     "state": "no tenant-dev version (2026-12-29T09:43Z)"
+    }
+   ],
+   "paper_approval_record": {
+    "decision_id": "apv-cd616a5395ff8c33ab398429a190b169a9d9d50eacfee2bdd647df0bfda1e23c",
+    "role": "governance_reviewer",
+    "decided_at": "2026-12-30T21:31:31Z",
+    "expires": "2027-03-30",
+    "scope": "paper",
+    "note": "user approval in chat 90e6558d; 5.90 switches/year against a limit of 6.0",
+    "receipt": "~/claude-evidence/stuck-acceptance-20261224/raw/regime_approval_20261230.txt",
+    "receipt_sha256": "1fffcd34d56afa65d24aab7709b3a9a6373f489569357926ad409dfc6b87416d"
+   },
+   "prior_receipt_sha256": {
+    "REGIME-ENGINE-HOSTED-ACCEPTANCE-20261115-52608877896-governance-check-20261229.json": "d85d20a90b4d66ce439f952f80c281a38b24b31fcc556cc95c5600cd50c93050"
+   }
+  },
+  "market_state": {
+   "status": "unknown_current",
+   "2026-12-30": "two GETs at 10:47:18Z both 200 and identical, with approved row; volatility/medium high from the approved model; macro expansion",
+   "2026-12-31": "GET 404 at 10:47Z (index for the day not yet ingested); not re-read",
+   "source": "coordinator read-only observation 2026-12-31T10:47Z-10:55Z on backend 383dc342a2, recorded in canonical activity log event supervisor_plan_revised 2026-12-31T23:47:17Z (changes.next previous value); not re-read by this worker; no raw response file is attached to that observation"
+  },
+  "pool_active_members": {
+   "status": "unknown_current",
+   "last_known": "all three pools had no active strategy (all members removed) at 10:47Z on 2026-12-31",
+   "source": "coordinator read-only observation 2026-12-31T10:47Z-10:55Z on backend 383dc342a2, recorded in canonical activity log event supervisor_plan_revised 2026-12-31T23:47:17Z (changes.next previous value); not re-read by this worker; no raw response file is attached to that observation",
+   "not_member_counts": "persona-day pool-risk snapshot (18:56Z) reports 27, 27 and 31 health rows, each failed with drawdown_or_drawdown_limit_missing; row_count is not used here as a member count"
+  },
+  "next_cycle_packets": {
+   "status": "unknown",
+   "reason": "No trading-data cycle has run on a release containing #9616. 2027-01-01 is a market holiday; expected next check is after 2027-01-04T10:00Z, subject to the actual trading calendar.",
+   "previous_cycle_2026_12_31": {
+    "source": "coordinator read-only observation 2026-12-31T10:47Z-10:55Z on backend 383dc342a2, recorded in canonical activity log event supervisor_plan_revised 2026-12-31T23:47:17Z (changes.next previous value); not re-read by this worker; no raw response file is attached to that observation",
+    "two_personas": "registry_unavailable:TimeoutError:evaluate",
+    "third_persona": "evaluate succeeded, 3503 strategies skipped with primary_axis_unavailable:trend/medium:no_approved_model",
+    "regime_state_ref_count": "0 of 3"
+   },
+   "timeout_repro": "not applicable yet: no observation on a release containing #9616"
+  },
+  "persona_day_capture_2026_12_31": {
+   "complete": false,
+   "eligible_personas": 3,
+   "model_status": "all six unknown",
+   "missing": [
+    "evaluations.no_read_interface",
+    "market.registry_interface_unconfigured",
+    "models.registry_interface_unconfigured",
+    "packets.redacted",
+    "roster.no_read_interface",
+    "runs.no_read_interface",
+    "strategies.no_read_interface"
+   ]
+  }
+ },
+ "acceptance": [
+  {
+   "n": 1,
+   "status": "failed",
+   "reason": "As last known: volatility models were fitted and reported, but no trend or risk_appetite versions exist; trend/medium had no approved model at 10:47Z. Not re-read on the current release."
+  },
+  {
+   "n": 2,
+   "status": "passed",
+   "reason": "One volatility/medium model approved for paper, carried from the approval receipt and the 10:47Z market-state read. Not re-read on the current release."
+  },
+  {
+   "n": 3,
+   "status": "unknown",
+   "reason": "A stored 2026-12-30 state and identical GETs were observed. No second evaluate call returning the stored result has been evidenced."
+  },
+  {
+   "n": 4,
+   "status": "failed",
+   "reason": "0 of 3 packets had regime_state_ref on 2026-12-31 (before #9616). Behaviour after the fix is unknown."
+  },
+  {
+   "n": 5,
+   "status": "unknown",
+   "reason": "The three daily-cycle packets had no reference at 10:47Z, so none was fabricated there. Other hosted packets were not read and packets are redacted in the capture."
+  },
+  {
+   "n": 6,
+   "status": "passed",
+   "reason": "Release identity and read-only commands recorded; no credential included."
+  }
+ ],
+ "read_only_commands": [
+  "curl -sS -m 20 https://pantheon-dev-bff.35.236.178.81.sslip.io/{health,ready,version,bff/release,readyz}",
+  "gcloud compute instances list --format='value(name,zone,status)'",
+  "curl -sS https://api.github.com/repos/ajoe734/pantheon/actions/workflows/{nonprod-deploy,persona-day-acceptance}.yml/runs?per_page=10  (anonymous public read while the shared gh quota was refusing requests)",
+  "gh api repos/ajoe734/pantheon/actions/runs/{53036835830,53020852991,53055660743,53030190418}/artifacts",
+  "gh api repos/ajoe734/pantheon/actions/artifacts/<artifact-id>/zip",
+  "git merge-base --is-ancestor <merge-sha> 9b54035a14ed2bf08cc21a24f921c839ec0ff613"
+ ],
+ "residual_findings": [
+  "12/31 persona-day: persona-6507750312870d03a241 failed terminal_packet_today with turn_input_budget_exceeded. This would also block criterion 4 for that persona if it recurs.",
+  "Resume needs an authorised hosted read (gcloud reauthentication or a coordinator run of acceptance/README.md 'Regime originals capture and check') after the 2027-01-04 cycle, plus breadth history of at least 2572 aligned rows before a trend model can be validated."
+ ],
+ "manifest_sync_required": false
+}
