@@ -114,6 +114,30 @@ class TestHypothesisCardThroughRealAdapterValidator:
         prompt = build_hypothesis_prompt("Firms drift.", source_record_id="src-1", origin="paper")
         assert f"at most {ABSTENTION_REASON_MAX_CHARS} characters" in prompt
 
+    @pytest.mark.parametrize("reason", [
+        "not_a_trading_rule",
+        "not_a_trading_rule: compares past high and low volatility periods without an entry rule.",
+        "single_company_only",
+        "single_company_only: names one company with no catalogue-expressible market characteristic.",
+    ])
+    def test_typed_abstention_reasons_pass_adapter_without_schema_change(self, reason):
+        schema = hypothesis_card_model_schema()
+        _assert_both_sides(_answer(is_abstained=True, abstention_reason=reason, hypothesis_card=None),
+                           schema, accepted=True)
+
+    @pytest.mark.parametrize("prefix", ["not_a_trading_rule: ", "single_company_only: "])
+    def test_typed_abstention_reason_over_max_length_is_refused(self, prefix):
+        schema = hypothesis_card_model_schema()
+        too_long = prefix + "x" * (ABSTENTION_REASON_MAX_CHARS - len(prefix) + 1)
+        _assert_both_sides(_answer(is_abstained=True, abstention_reason=too_long, hypothesis_card=None),
+                           schema, accepted=False)
+
+    def test_prompt_states_fixed_abstention_reasons(self):
+        prompt = build_hypothesis_prompt("Firms drift.", source_record_id="src-1", origin="paper")
+        assert "not_a_trading_rule" in prompt
+        assert "single_company_only" in prompt
+        assert f"at most {ABSTENTION_REASON_MAX_CHARS} characters" in prompt
+
 
 @pytest.mark.parametrize("task_type", list(ExtractionTaskType), ids=lambda t: t.value)
 def test_every_schema_sent_to_structured_passes_the_adapter_keyword_check(task_type):
