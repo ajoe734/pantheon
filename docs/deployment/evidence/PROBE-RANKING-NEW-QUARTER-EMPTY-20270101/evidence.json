@@ -1,0 +1,82 @@
+{
+  "task_id": "PROBE-RANKING-NEW-QUARTER-EMPTY-20270101",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "register_class": "WP2.1/WP2.3 Cross-page Management truth contradictions (row of OPS-MGMT-CROSS-PAGE-INVARIANT-PROBE-20261226)",
+  "functional_evidence_only": true,
+  "base_commit": "866fe00ff8f95076be03d04d514e21b0a9dd012c",
+  "hosted": "Not run in this worker task; deferred to the later operator acceptance task per brief. No VM/SSH access (including ssh -F /dev/null) and no operator key reads occurred.",
+  "root_cause": "ranking_evidence in scripts/probe_management_cross_page_invariants.py called rows(item['evidence_refs']) for every row, rejecting an empty list. At the start of 2027-Q1 (2027-01-01T10:23:38Z, market closed; Root 53081613897 and Root 53117521714), GET /bff/management/quarterly-ranking?page_size=200 legitimately returned quarter=2027-Q1, summary.ranked_count=0, summary.top_persona_id=null, summary.evidence_ref_count=0, and three unranked rows with rank=null, evidence_refs=[], metrics.pnl=null, metrics.pnl_return=null, metrics.pnl_return_status='unknown', metrics.pnl_return_reason='missing_quarter_series', metrics.drawdown_reason='missing_quarter_series', and metrics.telemetry_coverage_count=0 (while row-level pnl/return_on_capital retained lifetime paper ledger values such as 16661.592196). The defect is in the probe, not the product.",
+  "changes": [
+    {
+      "path": "scripts/probe_management_cross_page_invariants.py",
+      "summary": "Updated only ranking_evidence(pages): preserves existing non-empty row evidence_refs validation via label(ref['ref_id']) without adding a rank schema gate; checks unranked = ('rank' in item and item['rank'] is None); allows empty row evidence_refs only when unranked is true, metrics is a dict, metrics['pnl'] is None (row-level lifetime pnl ignored), and metrics['pnl_return_reason'] == 'missing_quarter_series'; when every row has explicit rank is None, requires count(summary['ranked_count']) == 0 and summary['top_persona_id'] is None. Public evidence_refs/evidence_ref_count checks, all other checks, CHECKS, PATHS, run_probe, main, exit codes, and JSON output fields are unchanged."
+    },
+    {
+      "path": "scripts/test_probe_management_cross_page_invariants.py",
+      "summary": "Restored sample() to its exact origin/dev state so zero existing tests, assertions, or fixtures are modified, weakened, or deleted. Retained recorded_quarterly_pages() matching the recorded 2027-Q1 unranked shape (including row-level lifetime pnl=16661.592196 and return_on_capital=0.016661592196) and 2026-Q4 ranked shape (ranks 1,2,3 with 23,16,16 evidence refs), plus tests for empty-evidence rejection cases, unranked summary checks (with and without evidence), mixed post-first-session rows, and CLI exit codes/output schema. Added test_recorded_2026_q4_nonempty_evidence_preserved_without_rank_schema_gate covering AC4: deleting items[0].rank, rejecting blank ref_id on a rankless row, allowing non-standard ranks (0, '1') with intact nonempty refs, and skipping the all-unranked summary check when rank keys are absent."
+    },
+    {
+      "path": "docs/deployment/evidence/PROBE-RANKING-NEW-QUARTER-EMPTY-20270101/evidence.json",
+      "summary": "This task evidence manifest."
+    }
+  ],
+  "acceptance_criteria": {
+    "1_empty_evidence_allowed_only_for_unranked_missing_quarter_series": "ranking_evidence checks rank is None and isinstance(metrics, dict) and metrics['pnl'] is None and metrics['pnl_return_reason'] == 'missing_quarter_series'; verified by test_recorded_2027_q1_empty_new_quarter_passes_http.",
+    "2_ranked_or_other_reason_empty_evidence_fails": "Verified by test_ranked_row_with_empty_evidence_fails (clear_metrics=False/True) and test_unranked_empty_evidence_requires_exact_missing_quarter_series (19 mutations covering pnl_return_reason, metrics.pnl, metrics container, and rank).",
+    "3_zero_ranked_rows_checks_summary": "When every row has explicit 'rank' in item and item['rank'] is None, requires count(summary['ranked_count']) == 0 and summary['top_persona_id'] is None; verified by test_no_ranked_rows_requires_zero_ranked_count_and_null_top (with_evidence=False/True, 7 summary mutations each) and test_recorded_2026_q4_nonempty_evidence_preserved_without_rank_schema_gate (all-rankless Q4 rows skip the all-unranked summary gate).",
+    "4_existing_evidence_and_public_ref_checks_preserved": "Non-empty row refs do not pass through a new rank schema gate and continue to run label(ref['ref_id']) with exact public evidence_refs/evidence_ref_count matching; verified by test_recorded_2026_q4_ranked_shape_passes_http, test_recorded_2026_q4_nonempty_evidence_preserved_without_rank_schema_gate, test_post_first_session_mixed_quarter_and_evidence_checks, and unchanged existing test_http_mismatch cases.",
+    "5_tests_use_recorded_2027_q1_and_2026_q4_shapes": "recorded_quarterly_pages('2027-Q1') and recorded_quarterly_pages('2026-Q4') use the exact recorded shapes from the task brief (3 personas, 2027-Q1 lifetime row pnl=16661.592196 with null metrics.pnl and missing_quarter_series; 2026-Q4 ranks 1/2/3 with 23/16/16 refs).",
+    "6_no_other_check_exit_code_or_output_field_changes": "Only ranking_evidence was edited; verified by test_cli_2027_q1_exit_codes_and_output_schema (exact keys status, failures, warnings, seconds; exit 0/1) and test_dev_acceptance_stage.py -k cross_page.",
+    "7_no_existing_test_weakened_or_deleted": "sample() is restored to its exact origin/dev state and all existing tests pass unchanged with zero deleted lines in scripts/test_probe_management_cross_page_invariants.py relative to origin/dev."
+  },
+  "runtime_budget": {
+    "statement": "No new request and no new writer.",
+    "new_http_requests": 0,
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "persistent_growth_bytes_per_day": 0,
+    "cadence": "Unchanged; executes only during existing read-only cross-page invariant probe invocations.",
+    "cleanup": "None required (no persistent state written)."
+  },
+  "manifest_sync_required": false,
+  "verification": {
+    "environment": "Checkout-scoped .venv-pantheon (Python 3.12.3, pytest 9.2.0) on origin/dev 866fe00ff8f95076be03d04d514e21b0a9dd012c.",
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_probe_management_cross_page_invariants.py -p no:cacheprovider",
+        "exit_code": 0,
+        "result": "142 passed in 26.96s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py -k \"cross_page\" -p no:cacheprovider",
+        "exit_code": 0,
+        "result": "9 passed, 527 deselected in 3.83s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_pm12_persona_league.py -k \"close_pause_ranking or close_pause_satisfies_unchanged_pnl_and_ranking_evidence_checks\" -p no:cacheprovider",
+        "exit_code": 0,
+        "result": "5 passed, 702 deselected, 3 warnings in 8.54s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_b3_persona_fleet.py -k \"cross_page_probe\" -p no:cacheprovider",
+        "exit_code": 0,
+        "result": "1 passed, 206 deselected, 3 warnings in 1.05s"
+      },
+      {
+        "command": "git diff --check",
+        "exit_code": 0,
+        "result": "no whitespace errors"
+      },
+      {
+        "command": "python3 scripts/git/diff_budget.py --base origin/dev",
+        "exit_code": 0,
+        "result": "re-run after worker_commit.py on committed head"
+      }
+    ],
+    "total_passed": 157,
+    "total_failed": 0
+  },
+  "residual_findings": []
+}
