@@ -44,6 +44,8 @@ SKIPPED = "skipped"
 BUDGET_EXHAUSTED = "budget_exhausted"
 ATTEMPTS_DEFERRED = "attempts_deferred"
 ATTEMPTS_EXHAUSTED = "attempts_exhausted"
+NON_DIRECTIONAL_CARD = "non_directional_card"
+NON_TRADEABLE_DIRECTIONS = frozenset({"neutral", "unspecified"})
 
 _DATASET_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,80}$")
 
@@ -843,6 +845,16 @@ class HypothesisCompiler:
                 count_need(dataset)
         if testability == "not_testable":
             return CompileOutcome(SKIPPED, "not_testable")
+        direction = str(card.get("direction") or "").strip().lower()
+        if direction in NON_TRADEABLE_DIRECTIONS:
+            reason = f"{NON_DIRECTIONAL_CARD}:{direction}"
+            prior = self._store.get_outcome(key)
+            if prior is not None and prior["status"] == NOT_EXPRESSIBLE and prior["reason"] == reason:
+                return CompileOutcome(NOT_EXPRESSIBLE, reason, extra={"cached": True})
+            self._store.record_outcome(key, NOT_EXPRESSIBLE, reason)
+            if self._ledger is not None:
+                self._ledger.record(sid, NON_DIRECTIONAL_CARD, f"direction={direction}")
+            return CompileOutcome(NOT_EXPRESSIBLE, reason)
         from services.source_ingestion.hypothesis_card import UNPARSABLE_SIGNAL_INPUT, first_missing_ref
 
         missing = idea_missing_datasets(card)
@@ -1222,6 +1234,8 @@ __all__ = [
     "DATA_NEEDS_RETENTION_SECONDS",
     "DATA_NEEDS_TABLE",
     "MARKETS",
+    "NON_DIRECTIONAL_CARD",
+    "NON_TRADEABLE_DIRECTIONS",
     "attribute_market",
     "CompileOutcome",
     "CompilerStore",
