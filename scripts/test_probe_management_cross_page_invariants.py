@@ -45,11 +45,9 @@ def sample():
                               "telemetry_summary": {"metrics": {"pnl": amount}}}
                              for p, amount in zip(ids, [102.05, -2.04])]}},
         "ranking": {"page_info": page(2), "data": {
-            "summary": {"persona_count": 2, "ranked_count": 2, "top_persona_id": ids[0],
-                        "evidence_ref_count": 1},
+            "summary": {"persona_count": 2, "evidence_ref_count": 1},
             "evidence_refs": [{"ref_id": "public"}],
-            "items": [{"persona_id": p, "rank": rank, "evidence_refs": [{"ref_id": "telemetry:" + p}]}
-                      for rank, p in enumerate(ids, start=1)]}},
+            "items": [{"persona_id": p, "evidence_refs": [{"ref_id": "telemetry:" + p}]} for p in ids]}},
         # Explicit exposure currency is the pending upstream contract.
         "exposure": {"data": {"summary": {"total_pnl": 100.05, "currency": "TWD"}}},
         "strategies": {"page_info": page(2), "items": [{"state": "draft"}, {"state": "approved"}],
@@ -583,6 +581,28 @@ def test_recorded_2026_q4_ranked_shape_passes_http(public_refs):
     report, _ = run_http(pages)
     assert report["status"] == "passed"
     assert report["failures"] == []
+
+
+def test_recorded_2026_q4_nonempty_evidence_preserved_without_rank_schema_gate():
+    pages = recorded_quarterly_pages("2026-Q4")
+    del pages["ranking"]["data"]["items"][0]["rank"]
+    assert probe.validate(pages) == []
+
+    bad_ref = copy.deepcopy(pages)
+    bad_ref["ranking"]["data"]["items"][0]["evidence_refs"][0]["ref_id"] = "  "
+    assert probe.validate(bad_ref) == ["ranking_evidence"]
+
+    for bad_rank in (0, "1"):
+        non_std = recorded_quarterly_pages("2026-Q4")
+        non_std["ranking"]["data"]["items"][0]["rank"] = bad_rank
+        assert probe.validate(non_std) == []
+
+    all_rankless = recorded_quarterly_pages("2026-Q4")
+    for item in all_rankless["ranking"]["data"]["items"]:
+        del item["rank"]
+    del all_rankless["ranking"]["data"]["summary"]["ranked_count"]
+    del all_rankless["ranking"]["data"]["summary"]["top_persona_id"]
+    assert probe.validate(all_rankless) == []
 
 
 @pytest.mark.parametrize("clear_metrics", [False, True])

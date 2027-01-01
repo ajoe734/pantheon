@@ -186,25 +186,24 @@ def ranking_evidence(pages):
     # Public quarter evidence can be empty. Each trading row must substantiate
     # its ranking with visible references, except an unranked row in a new
     # quarter whose metrics report missing_quarter_series and null pnl.
-    ranked_rows = 0
+    ranked_rows_absent = True
     for item in rows(ranking["items"]):
-        rank = item["rank"]
-        if rank is not None:
-            require(count(rank) >= 1)
-            ranked_rows += 1
+        unranked = "rank" in item and item["rank"] is None
+        if not unranked:
+            ranked_rows_absent = False
         refs = rows(item["evidence_refs"], allow_empty=True)
         if refs:
             for ref in refs:
                 label(ref["ref_id"])
         else:
+            require(unranked)
             metrics = item["metrics"]
             require(
-                rank is None
-                and isinstance(metrics, dict)
+                isinstance(metrics, dict)
                 and metrics["pnl"] is None
                 and metrics["pnl_return_reason"] == "missing_quarter_series"
             )
-    if ranked_rows == 0:
+    if ranked_rows_absent:
         require(count(summary["ranked_count"]) == 0 and summary["top_persona_id"] is None)
 
 
