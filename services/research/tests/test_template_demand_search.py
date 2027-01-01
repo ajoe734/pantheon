@@ -1284,7 +1284,7 @@ def test_dataset_refusal_precedes_every_template_guard_and_trial(
     (339406848, 402653184, True, f'market_evaluation_over_memory:339406848+{SEARCH_COLD_BYTES}:402653184'),
     (346726400, 402653184, True, f'market_evaluation_over_memory:346726400+{SEARCH_COLD_BYTES}:402653184'),
     # The cold search must fit in memory to reach the symbol-day guard.
-    (346726400, 1536 * 1024**2, True, 'market_evaluation_over_limit:61x520:31200'),
+    (346726400, 1536 * 1024**2, True, 'market_evaluation_over_limit:61x520:48000'),
     (339406848, 402653184, False, 'survivorship_unattested:includes_delisted,includes_suspended'),
 ])
 def test_hosted_zero_attempt_refusals_fail_the_real_research_worker(
@@ -1297,7 +1297,7 @@ def test_hosted_zero_attempt_refusals_fail_the_real_research_worker(
     monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
     monkeypatch.setattr(search_module, 'process_rss_bytes', lambda *a: rss)
     monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *a: limit)
-    if 'over_limit' in reason:  # hosted 60x501 is admitted; a boundary above MAX_EVALUATION_SYMBOL_DAYS is refused
+    if 'over_limit' in reason:  # A shorter history cannot buy a 61st symbol.
         monkeypatch.setattr(search_module, 'evaluation_cost', lambda *a: (61, 520))
     context = hosted_shape_context
     if attested:
@@ -1357,7 +1357,7 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
     assert result['templates_attempted'] == len(result['attempts']) == 1
     expected = (f'market_evaluation_over_memory:1099511627776+{EVALUATION_MEMORY_INCREMENT_BYTES}:1073741824'
                 if guard == 'memory'
-                else 'market_evaluation_over_limit:61x520:31200')
+                else 'market_evaluation_over_limit:61x520:48000')
     assert result['reason'] == expected
     assert sum(search.gate.counts.values()) == 1
     # The Research executor keeps partial searches completed with their existing bare reason.
@@ -1379,6 +1379,40 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
     assert run['template_search']['templates_attempted'] == 1
 
 
+@pytest.mark.parametrize('sessions', [521, 800])
+def test_search_evaluates_the_full_hosted_window(tmp_path, monkeypatch, sessions):
+    from services.research.alpha_replication import admission
+    from services.research.template_demand_search import evaluation_cost
+
+    search, _, demand, context = setup_search(tmp_path)
+    # Replay the recorded OHLCV on a test calendar long enough to exercise the reader ceiling.
+    ds = governed_view()
+    rows = [r for r in ds['records'] if r['instrument'] == '2330.TW']
+    days = [(date(2023, 1, 2) + timedelta(days=i * 3 // 2)).isoformat() for i in range(sessions)]
+    symbols = [f'{7000 + i}.TW' for i in range(60)]
+    ds['records'] = [
+        dict(rows[(i + offset) % len(rows)], instrument=symbol, date=day, available_time=day + 'T08:00:00Z')
+        for i, day in enumerate(days) for offset, symbol in enumerate(symbols)
+    ]
+    ds['candidate_pool_market'] = market_from_dataset(ds, root=tmp_path, classify_filers=False)
+    ds['candidate_pool_market'].update(includes_delisted=True, includes_suspended=True)
+    context.update(universe=symbols, dataset=ds)
+    evaluated = []
+
+    def capture(*, dataset, **kwargs):
+        evaluated.append((dataset['dataset_id'], evaluation_cost(symbols, dataset), len(dataset['records'])))
+        assert dataset['candidate_pool_market']['trading_sessions'] == days
+        return SimpleNamespace(passed=False, admission_status=SimpleNamespace(value='rejected'),
+                               to_dict=lambda: {'reason': 'stub_after_guards'})
+
+    monkeypatch.setattr(admission, 'evaluate_template_candidate', capture)
+    result = search.run(demand)['discovery']['template_search']
+    assert result['templates_attempted'] == 1 and result['reason'] == 'search_completed'
+    assert evaluated == [(ds['dataset_id'], (60, sessions), 60 * sessions)]
+    receipt, = result['attempts'].values()
+    assert receipt['boundary_symbols'] == 60 and receipt['family_trial_count'] == 1
+
+
 def test_hosted_sixty_by_five_hundred_one_boundary_is_admitted_and_above_cap_fails_closed(tmp_path, monkeypatch):
     import services.research.template_demand_search as search_module
     from services.research.alpha_replication import admission
@@ -1386,8 +1420,9 @@ def test_hosted_sixty_by_five_hundred_one_boundary_is_admitted_and_above_cap_fai
         DEFAULT_MEMORY_LIMIT_BYTES, EVALUATION_MEMORY_INCREMENT_BYTES, MAX_EVALUATION_SYMBOL_DAYS,
     )
     assert 60 * 501 <= MAX_EVALUATION_SYMBOL_DAYS  # observed hosted 60x501 = 30,060 is admitted
-    assert MAX_EVALUATION_SYMBOL_DAYS == 60 * 520  # two-year 60x520 ceiling (+10.5% above measured 58x487)
-    assert EVALUATION_MEMORY_INCREMENT_BYTES == 448 * 1024 * 1024  # covers cold-service + 60x520 + control margin
+    from services.research import governed_market_dataset as gmd
+    assert MAX_EVALUATION_SYMBOL_DAYS == gmd.MAX_DATASET_SYMBOLS * gmd.settled_market_policy().window_days
+    assert EVALUATION_MEMORY_INCREMENT_BYTES == 448 * 1024 * 1024
     assert EVALUATION_MEMORY_INCREMENT_BYTES >= 441_864_192  # exceeds observed cold-service 58x487 Eval 1 increment
     assert SEARCH_COLD_BYTES == 640 * 1024**2
     assert DEFAULT_MEMORY_LIMIT_BYTES == 1024 * 1024 * 1024  # conservative non-Dev fallback when cgroup is unreadable
@@ -1428,15 +1463,15 @@ def test_hosted_sixty_by_five_hundred_one_boundary_is_admitted_and_above_cap_fai
     assert compiled == [] and evaluated == []
     assert not (tmp_path / 'refuse_mem' / 'trials.json').exists()
 
-    # Above-cap symbol-day boundary (60x521 = 31,260 > 31,200) fails closed before compile or trial without truncation.
+    # Above-cap symbol-day boundary (60x801) fails closed before compile or trial without truncation.
     search_over, _, demand_over, _ = setup_search(tmp_path / 'refuse', templates=entries('qlib_alpha158:KMID'))
     compiled.clear()
     evaluated.clear()
     monkeypatch.setattr(search_module, 'process_rss_bytes', lambda *a: 346_726_400)
     monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *a: 1536 * 1024 * 1024)
-    monkeypatch.setattr(search_module, 'evaluation_cost', lambda *a: (60, 521))
+    monkeypatch.setattr(search_module, 'evaluation_cost', lambda *a: (60, 801))
     refused = search_over.run(demand_over)['discovery']['template_search']
-    assert refused['reason'] == f'template_search_unavailable:market_evaluation_over_limit:60x521:{MAX_EVALUATION_SYMBOL_DAYS}'
+    assert refused['reason'] == f'template_search_unavailable:market_evaluation_over_limit:60x801:{MAX_EVALUATION_SYMBOL_DAYS}'
     assert refused['templates_attempted'] == 0 and refused['attempts'] == {}
     assert compiled == [] and evaluated == []
     assert not (tmp_path / 'refuse' / 'trials.json').exists()

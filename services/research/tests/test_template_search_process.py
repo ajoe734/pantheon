@@ -322,7 +322,7 @@ def test_per_trial_cleanup_preserves_candidate_receipt_parity_and_bounds(tmp_pat
     assert tds.DEFAULT_MEMORY_LIMIT_BYTES == 1024 * 1024 * 1024
     assert tds.RUN_BUDGET == 10
     assert tds.RUN_TIME_BUDGET_SECONDS == 600.0
-    assert tds.MAX_EVALUATION_SYMBOL_DAYS == 31200
+    assert tds.MAX_EVALUATION_SYMBOL_DAYS == 60 * 800
     assert process.TIMEOUT_SECONDS == 1200
 
     store = ResearchDemandStore(tmp_path / "demands.json")
