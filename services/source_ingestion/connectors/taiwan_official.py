@@ -3065,7 +3065,10 @@ TAIFEX_SSF_OPENAPI_ENDPOINTS: Mapping[str, str] = {
     "SingleStockFuturesETFMargining": f"{TAIFEX_OPENAPI_BASE_URL}/SingleStockFuturesETFMargining",
     "DailyMarketReportFut": f"{TAIFEX_OPENAPI_BASE_URL}/DailyMarketReportFut",
     "FinalSettlementPriceSSF": f"{TAIFEX_OPENAPI_BASE_URL}/FinalSettlementPriceSSF",
+    "SSFLists": f"{TAIFEX_OPENAPI_BASE_URL}/SSFLists",
 }
+# Never requested: the website refuses programs (2026-12-31). Kept so that stored
+# ``stockLists`` payloads replay with the endpoint they were read from.
 TAIFEX_SSF_STOCK_LISTS_URL = "https://www.taifex.com.tw/cht/2/stockLists"
 TAIFEX_SSF_MAX_RECORDS = 5000
 _SSF_CONTRACT_CODE = re.compile(r"^[A-Z]{2}F$")
@@ -3290,6 +3293,57 @@ def _parse_taifex_ssf_etf_margin_body(raw_bytes: bytes) -> tuple[dict[str, Any],
 
 def _parse_taifex_ssf_final_settlement_body(raw_bytes: bytes) -> tuple[dict[str, Any], ...]:
     return _parse_taifex_ssf_table("FinalSettlementPriceSSF", raw_bytes, _TAIFEX_SSF_FINAL_SETTLEMENT_REQUIRED)
+
+
+_TAIFEX_SSF_LIST_REQUIRED: tuple[tuple[str, ...], ...] = (
+    ("Contract",),
+    ("UnderlyingStock",),
+    ("StockCode",),
+    ("Type",),
+)
+
+
+def _parse_taifex_ssf_list_body(raw_bytes: bytes) -> tuple[dict[str, Any], ...]:
+    return _parse_taifex_ssf_table("SSFLists", raw_bytes, _TAIFEX_SSF_LIST_REQUIRED)
+
+
+def _taifex_ssf_list_families(value: Any) -> dict[str, dict[str, Any]]:
+    """Map contract family to underlying code, name and ``Type`` from the ``SSFLists`` table."""
+    families: dict[str, dict[str, Any]] = {}
+    for row in _ssf_payload_rows("SSFLists", value, _TAIFEX_SSF_LIST_REQUIRED):
+        _refuse_broken_identity("SSFLists", row)
+        code = _text(row.get("Contract"))
+        if not _SSF_MARGIN_CONTRACT_CODE.fullmatch(code):
+            raise SourceEvidenceError(f"SSFLists row has missing/invalid Contract {code!r}")
+        if not _SSF_CONTRACT_CODE.match(code):
+            continue
+        entry = {
+            "underlying_code": _normalize_ssf_underlying_code(row.get("StockCode")),
+            "underlying_name": _text(row.get("UnderlyingStock")),
+            "type": _text(row.get("Type")),
+        }
+        if not entry["underlying_code"].strip("0."):
+            raise SourceEvidenceError(f"SSFLists missing/invalid StockCode for SSF {code}")
+        if families.setdefault(code[:2], entry) != entry:
+            raise SourceEvidenceError(f"SSFLists conflicting rows for contract {code}")
+    return families
+
+
+def _taifex_ssf_spec_unit(code: str, contract_name: str, is_etf: bool) -> int:
+    """Shares or beneficiary units per contract under the TAIFEX contract specification.
+
+    The official API publishes no unit. A mini contract's name starts with 小型.
+    A name of any other shape is refused: there is no default unit.
+    """
+    mini = contract_name.startswith("小型")
+    base = contract_name[2:] if mini else contract_name
+    if not base.endswith("期貨") or base == "期貨" or base.startswith(("小型", "微型")):
+        raise SourceEvidenceError(
+            f"taifex_ssf_contracts no unit rule for contract {code}: contract name {contract_name!r}"
+        )
+    if is_etf:
+        return 1000 if mini else 10000
+    return 100 if mini else 2000
 
 
 def _ssf_payload_rows(
@@ -3540,7 +3594,8 @@ def taifex_ssf_normalized_rows(
     """Join the five official SSF sources into one row per contract and month.
 
     Rows exist only for contracts present in a margin table, whose family is in
-    ``stockLists``, and whose code matches ``^[A-Z]{2}F$``. Regular-session
+    ``SSFLists`` (or in the ``stockLists`` page of a stored payload that has no
+    ``SSFLists``), and whose code matches ``^[A-Z]{2}F$``. Regular-session
     market rows with a numeric month are preserved (with ``settlement_price``
     set to ``None`` when ``SettlementPrice`` is non-numeric or non-positive so
     downstream month selection never falls through past an unpriced front month);
@@ -3565,8 +3620,13 @@ def taifex_ssf_normalized_rows(
         raise SourceEvidenceError("SingleStockFuturesMargining: missing table from payload")
     if "DailyMarketReportFut" not in payload or payload.get("DailyMarketReportFut") is None:
         raise SourceEvidenceError("DailyMarketReportFut: missing table from payload")
-    if "stockLists" not in payload or payload.get("stockLists") is None:
-        raise SourceEvidenceError("stockLists: missing table from payload")
+    from_list = "SSFLists" in payload
+    list_name = "SSFLists" if from_list else "stockLists"
+    if payload.get(list_name) is None:
+        raise SourceEvidenceError("SSFLists (or a stored stockLists): missing table from payload")
+    source_endpoint = api_endpoint or (
+        TAIFEX_SSF_OPENAPI_ENDPOINTS["SSFLists"] if from_list else TAIFEX_SSF_STOCK_LISTS_URL
+    )
     etf_margin_table_missing = "SingleStockFuturesETFMargining" not in payload
     for table, margin_mode in (("SingleStockFuturesMargining", "rate"), ("SingleStockFuturesETFMargining", "fixed")):
         if table not in payload:
@@ -3602,17 +3662,18 @@ def taifex_ssf_normalized_rows(
             if previous is not None and previous != entry:
                 raise SourceEvidenceError(f"{table} conflicting margin rows for contract {code}")
             margins[code] = entry
-    stock_lists = payload.get("stockLists")
-    units = (
-        parse_taifex_stock_lists_units(stock_lists)
-        if isinstance(stock_lists, str)
-        else (dict(stock_lists) if isinstance(stock_lists, Mapping) else {})
-    )
+    stock_lists = None if from_list else payload.get("stockLists")
+    if from_list:
+        units = _taifex_ssf_list_families(payload.get("SSFLists"))
+    elif isinstance(stock_lists, str):
+        units = parse_taifex_stock_lists_units(stock_lists)
+    else:
+        units = dict(stock_lists) if isinstance(stock_lists, Mapping) else {}
     if not units:
         raise SourceEvidenceError(
-            "taifex_ssf_contracts stockLists parse failure: no valid contract families"
+            f"taifex_ssf_contracts {list_name} parse failure: no valid contract families"
         )
-    if not isinstance(stock_lists, str):
+    if not from_list and not isinstance(stock_lists, str):
         for fam, u_entry in units.items():
             if (
                 not isinstance(u_entry, Mapping)
@@ -3707,7 +3768,7 @@ def taifex_ssf_normalized_rows(
         if unit_row is None:
             raise SourceEvidenceError(
                 f"taifex_ssf_contracts join failure: contract {code} "
-                f"(underlying {margins[code]['underlying_code']}) missing from stockLists"
+                f"(underlying {margins[code]['underlying_code']}) missing from {list_name}"
             )
         unit_underlying = _normalize_ssf_underlying_code(unit_row.get("underlying_code"))
         market_underlying = _text(_first(row, "UnderlyingSecurityCode", "標的證券代號"))
@@ -3717,7 +3778,7 @@ def taifex_ssf_normalized_rows(
         ):
             raise SourceEvidenceError(
                 f"taifex_ssf_contracts join mismatch for {code}: market row underlying {market_underlying!r} "
-                "contradicts the margin table or stockLists"
+                f"contradicts the margin table or {list_name}"
             )
         if code not in margins:
             if not scope or (unit_underlying and unit_underlying in scope):
@@ -3729,7 +3790,13 @@ def taifex_ssf_normalized_rows(
         if not margin["underlying_code"] or (unit_underlying and unit_underlying != margin["underlying_code"]):
             raise SourceEvidenceError(
                 f"taifex_ssf_contracts join mismatch for {code}: "
-                f"stockLists underlying {unit_underlying!r} != margin underlying {margin['underlying_code']!r}"
+                f"{list_name} underlying {unit_underlying!r} != margin underlying {margin['underlying_code']!r}"
+            )
+        # The margin table that holds the contract says ETF or stock; ``Type`` is empty for bond ETFs.
+        if from_list and "ETF" in unit_row["type"] and margin["margin_mode"] == "rate":
+            raise SourceEvidenceError(
+                f"taifex_ssf_contracts join mismatch for {code}: SSFLists Type {unit_row['type']!r} "
+                "but the contract is in the stock margin table"
             )
         if scope and margin["underlying_code"] not in scope:
             continue
@@ -3739,6 +3806,11 @@ def taifex_ssf_normalized_rows(
                 f"taifex_ssf_contracts join mismatch for {code}: margin row states ContractMonth "
                 f"{margin_month!r}, market row {month!r}"
             )
+        if from_list:
+            is_etf = margin["margin_mode"] == "fixed"
+            unit = _taifex_ssf_spec_unit(code, margin["contract_name"], is_etf)
+        else:
+            is_etf, unit = bool(unit_row.get("is_etf")), int(unit_row["unit"])
         normalized = {
             "dataset": TAIFEX_SSF_DATASET,
             "date": price_date,
@@ -3752,8 +3824,8 @@ def taifex_ssf_normalized_rows(
             "underlying_code": margin["underlying_code"],
             "contract_name": margin["contract_name"],
             "kind": "stock_future",
-            "underlying_kind": "etf" if unit_row.get("is_etf") else "stock",
-            "unit": int(unit_row["unit"]),
+            "underlying_kind": "etf" if is_etf else "stock",
+            "unit": unit,
             "market": "TW",
             "venue": "TAIFEX",
             "settlement_price": settlement,
@@ -3764,9 +3836,11 @@ def taifex_ssf_normalized_rows(
             "last_trading_day_basis": "third_wednesday_no_holiday_shift",
             "last_final_settlement": last_final.get(code),
             "source_dataset": TAIFEX_SSF_DATASET,
-            "api_endpoint": api_endpoint or TAIFEX_SSF_STOCK_LISTS_URL,
+            "api_endpoint": source_endpoint,
             "raw_market_row": dict(row),
         }
+        if from_list:
+            normalized["unit_basis"] = "contract_specification_rule"
         normalized.update({k: v for k, v in margin.items() if k != "underlying_code" and k != "contract_name"})
         results.append(normalized)
     if not market_rows or parsed_ssf_regular_rows == 0 or not ssf_regular_dates:
@@ -3837,8 +3911,10 @@ def taifex_ssf_normalized_rows(
                     f"(underlying {m['underlying_code']})"
                 )
         snapshot_empty_underlyings = []
+    # SSFLists does not say which families are ETFs, so that path always needs the table.
     if etf_margin_table_missing and (
-        any(isinstance(u, Mapping) and bool(u.get("is_etf")) for u in units.values())
+        from_list
+        or any(isinstance(u, Mapping) and bool(u.get("is_etf")) for u in units.values())
         or not results
         or snapshot_empty_underlyings
     ):
@@ -3889,7 +3965,7 @@ def taifex_ssf_normalized_rows(
                 "venue": "TAIFEX",
                 "tombstone": True,
                 "source_dataset": TAIFEX_SSF_DATASET,
-                "api_endpoint": api_endpoint or TAIFEX_SSF_STOCK_LISTS_URL,
+                "api_endpoint": source_endpoint,
                 "snapshot_scope_mode": scope_mode,
                 "snapshot_scope": scope_list,
                 "snapshot_underlyings": snapshot_underlyings,
@@ -4030,6 +4106,7 @@ TAIFEX_OPENAPI_BODY_READERS: Mapping[str, Callable[[bytes], Any]] = {
     "SingleStockFuturesMargining": _parse_taifex_ssf_margin_body,
     "SingleStockFuturesETFMargining": _parse_taifex_ssf_etf_margin_body,
     "FinalSettlementPriceSSF": _parse_taifex_ssf_final_settlement_body,
+    "SSFLists": _parse_taifex_ssf_list_body,
 }
 
 
@@ -4295,7 +4372,7 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
         return parsed
 
     def _fetch_ssf_payload(self, *, timeout_seconds: float = 20.0) -> dict[str, Any]:
-        """Fetch the four OpenAPI tables and the ``stockLists`` page for taifex_ssf_contracts."""
+        """Fetch the five OpenAPI tables for taifex_ssf_contracts."""
         payload: dict[str, Any] = {}
         for name, url in TAIFEX_SSF_OPENAPI_ENDPOINTS.items():
             request = urllib.request.Request(
@@ -4310,17 +4387,6 @@ class TaifexDerivativesChipAdapter(SourceConnectorProvider):
                 # The ETF margin table is served as CSV with a BOM on some reads.
                 parse=TAIFEX_OPENAPI_BODY_READERS[name],
             )
-        request = urllib.request.Request(
-            TAIFEX_SSF_STOCK_LISTS_URL,
-            headers={"Accept": "text/html", "User-Agent": "pantheon-source-ingest/0.1"},
-        )
-        payload["stockLists"] = _fetch_official(
-            request,
-            caller="source_ingest.taifex_ssf_contracts",
-            timeout_seconds=timeout_seconds,
-            max_bytes=2097152,
-            parse=_decode_taifex_bytes,
-        )
         return payload
 
     @staticmethod

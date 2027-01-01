@@ -10,10 +10,6 @@ Signing material is generated in memory; no hosted credentials are used.
 """
 from __future__ import annotations
 
-import socket
-import subprocess
-import sys
-import tempfile
 import time
 import uuid
 from contextlib import contextmanager
@@ -30,9 +26,11 @@ from services.governance.paper_approval_scope import (
 from services.governance.test_approval_authority_postgres import (  # noqa: F401  (owner_env fixture)
     approval_records,
     headers,
+    listening_socket,
     owner_env,
     post,
     server,
+    server_url,
     token,
 )
 from services.registry.paper_strategy_spec import build_strategy_spec
@@ -43,44 +41,15 @@ PAPER_CLAIMS = dict(sub=DEV_PAPER_PROVISIONER_SUBJECT, tenant_id=TENANT, roles=[
 REVIEWER_CLAIMS = dict(sub="synthetic-reviewer", tenant_id=TENANT, roles=["governance_reviewer"])
 
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+# The BFF lifecycle test imports _server(..., _free_port()). Keep the
+# reservation scoped to that call without ever returning a bare port.
+_free_port = listening_socket
 
 
 @contextmanager
-def _server(env, app, port):
-    """Like the shared ``server`` helper but on a pre-chosen port (owner URLs cross-reference)."""
-    with tempfile.TemporaryFile(mode="w+") as output:
-        process = subprocess.Popen([sys.executable, "-m", "uvicorn", app, "--host", "127.0.0.1",
-                                    "--port", str(port), "--log-level", "warning"],
-                                   env=env, stdout=output, stderr=subprocess.STDOUT)
-        url = f"http://127.0.0.1:{port}"
-        try:
-            for _ in range(150):
-                if process.poll() is not None:
-                    output.seek(0)
-                    pytest.fail(f"{app} failed startup: " + output.read())
-                try:
-                    if httpx.get(url + "/health", timeout=.5).status_code == 200:
-                        break
-                except httpx.TransportError:
-                    pass
-                time.sleep(.1)
-            else:
-                pytest.fail(f"{app} startup timed out")
-            yield url
-        finally:
-            process.terminate()
-            try:
-                code = process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=10)
-                pytest.fail(f"{app} failed to terminate")
-            output.seek(0)
-            assert code in (0, -15), output.read()
+def _server(env, app, reservation):
+    with reservation as listener, server(env, app, listener=listener) as url:
+        yield url
 
 
 def _registry_env(owner_env, *, governance_url, environment="dev"):
@@ -104,19 +73,19 @@ def _registry_env(owner_env, *, governance_url, environment="dev"):
 @pytest.fixture(scope="module")
 def paper_owners(owner_env):
     secret = owner_env["PANTHEON_GOVERNANCE_JWT_SECRET"]
-    governance_port, registry_port = _free_port(), _free_port()
-    governance_url = f"http://127.0.0.1:{governance_port}"
-    registry_url = f"http://127.0.0.1:{registry_port}"
-    governance_env = dict(
-        owner_env, GOVERNANCE_DEV_PAPER_APPROVAL_ENABLED="true", PANTHEON_ENV="dev",
-        GOVERNANCE_REGISTRY_BASE_URL=registry_url,
-        GOVERNANCE_REGISTRY_SERVICE_TOKEN=token(secret, sub="governance-registry-reader", roles=["registry-reader"],
-                                                tenant=TENANT, tenant_id=TENANT, aud="isolated-registry"),
-    )
-    registry_env = _registry_env(owner_env, governance_url=governance_url)
-    registry_token = token(secret, sub="registry-operator", roles=["operator"], tenant=TENANT, tenant_id=TENANT, aud="isolated-registry")
-    with _server(governance_env, "services.governance.main:app", governance_port) as governance:
-        with _server(registry_env, "services.registry.service:app", registry_port) as registry:
+    with listening_socket() as governance_socket, listening_socket() as registry_socket:
+        governance_url = server_url(governance_socket)
+        registry_url = server_url(registry_socket)
+        governance_env = dict(
+            owner_env, GOVERNANCE_DEV_PAPER_APPROVAL_ENABLED="true", PANTHEON_ENV="dev",
+            GOVERNANCE_REGISTRY_BASE_URL=registry_url,
+            GOVERNANCE_REGISTRY_SERVICE_TOKEN=token(secret, sub="governance-registry-reader", roles=["registry-reader"],
+                                                    tenant=TENANT, tenant_id=TENANT, aud="isolated-registry"),
+        )
+        registry_env = _registry_env(owner_env, governance_url=governance_url)
+        registry_token = token(secret, sub="registry-operator", roles=["operator"], tenant=TENANT, tenant_id=TENANT, aud="isolated-registry")
+        with (server(governance_env, listener=governance_socket) as governance,
+              server(registry_env, "services.registry.service:app", listener=registry_socket) as registry):
             yield dict(governance_url=governance, registry_url=registry, governance_env=governance_env,
                        registry_env=registry_env, registry_token=registry_token, secret=secret)
 
@@ -225,7 +194,7 @@ def test_paper_principal_lifecycle_is_scoped_durable_and_replayable(paper_owners
     assert latest.status_code == 200 and latest.json() is None
 
     # Restart: the original receipt replays byte-for-byte, scope intact.
-    with _server(owners["governance_env"], "services.governance.main:app", _free_port()) as restarted:
+    with server(owners["governance_env"]) as restarted:
         replay = _paper_post(owners, path + "/decide", decide_body, key, url=restarted)
         assert replay.status_code == 200 and replay.json() == approved
         divergent = _paper_post(owners, path + "/decide", dict(decide_body, rationale="changed"), key, url=restarted)
@@ -254,13 +223,12 @@ def test_paper_principal_lifecycle_is_scoped_durable_and_replayable(paper_owners
 def test_registry_outside_dev_never_admits_scoped_approval(paper_owners, owner_env):
     owners = paper_owners
     registry_env = _registry_env(owner_env, governance_url=owners["governance_url"], environment=None)
-    port = _free_port()
-    with _server(registry_env, "services.registry.service:app", port) as registry_url:
+    with server(registry_env, "services.registry.service:app") as registry_url:
         # Register the candidate on the non-dev Registry, but approve it through the dev Governance owner.
         # Governance must be able to read it: point a dedicated Governance at this Registry.
         governance_env = dict(owners["governance_env"], GOVERNANCE_REGISTRY_BASE_URL=registry_url)
         entry = _register_candidate(owners, url=registry_url)
-        with _server(governance_env, "services.governance.main:app", _free_port()) as governance_url:
+        with server(governance_env) as governance_url:
             local = dict(owners, governance_url=governance_url, governance_env=governance_env)
             _, _, approved = _paper_approve(local, entry)
             assert approved["authorization_scope"] == DEV_PAPER_AUTHORIZATION_SCOPE

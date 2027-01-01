@@ -1,0 +1,180 @@
+{
+  "task": "HYPOTHESIS-CARD-TRADEABLE-RULE-20270101",
+  "register_class": "RC2 WP2.1 strategy discovery",
+  "instance": "2026-12-22 discovery-pipeline hypothesis_cards",
+  "summary": "Require tradeable whole-market Taiwan equity rules at extraction time with fixed abstention codes not_a_trading_rule and single_company_only stored as detail prefixes on ledger outcome no_hypothesis (counted separately via read-only ExtractionLedger.outcome_counts()), preserve reuse of stored input_answers under the previous prompt digest, and close neutral/unspecified cards before the compile model call with ledger outcome non_directional_card.",
+  "prompt_token_budget": {
+    "estimator": "services.source_ingestion.semantic_extraction.estimate_prompt_tokens (ceil(utf8_bytes / 3))",
+    "before": {
+      "empty_text_bytes": 4399,
+      "empty_text_tokens": 1467,
+      "sample_body_bytes": 4473,
+      "sample_body_tokens": 1491,
+      "max_cjk_20000_plus_schema_tokens": 23147
+    },
+    "after": {
+      "empty_text_bytes": 5490,
+      "empty_text_tokens": 1830,
+      "sample_body_bytes": 5564,
+      "sample_body_tokens": 1855,
+      "max_cjk_20000_plus_schema_tokens": 23511
+    },
+    "delta_tokens": {
+      "empty_text": 363,
+      "sample_body": 364,
+      "max_cjk_20000_plus_schema": 364
+    },
+    "unchanged_limits": {
+      "max_prompt_text_chars": 20000,
+      "abstention_reason_max_chars": 200,
+      "daily_call_cap": 400,
+      "max_input_tokens": 40000,
+      "max_output_tokens": 6144
+    }
+  },
+  "schema_and_digest_audit": {
+    "updated_assertions": [
+      {
+        "file": "services/source_ingestion/tests/test_hypothesis_extraction.py",
+        "line": 2714,
+        "test": "test_abstention_consistency_updates_input_digest_but_preserves_card_contract",
+        "before": "sha256:735382766ae04b55a29df828b52a430e09e37a9e62e1b9fecd6cad9ef2cf1edc",
+        "after": "sha256:a56473392a342c32e16f2e2d731663a732675c970461886922dcf8f3160c28a9",
+        "justification": "extraction_input_digest hashes the rendered build_hypothesis_prompt text; updating the prompt to require tradeable rules and define fixed abstention reasons intentionally changes this single pinned prompt digest."
+      }
+    ],
+    "schema_hashes_unchanged": {
+      "hypothesis_card_model_schema_sha256": "af4fdf28f200541753faac5bc1112215bde093b0e64402eab695d84181bcaeae",
+      "hypothesis_card_contract_schema_sha256": "f0f7e4418a9bbcaa54d422fae49d9ccd0d69d064c75ca29494c975d933060963",
+      "line_numbers": [2716, 2717]
+    },
+    "previous_prompt_reuse": {
+      "helper": "services.source_ingestion.hypothesis_card.previous_extraction_input_digest",
+      "verified_previous_digest": "sha256:735382766ae04b55a29df828b52a430e09e37a9e62e1b9fecd6cad9ef2cf1edc",
+      "behaviour": "HypothesisExtractor._reuse_answer checks the current prompt digest first and falls back to the previous prompt digest, touching the matched row and returning it with zero model calls and zero new ledger events."
+    }
+  },
+  "offline_replay_six_shapes": {
+    "test": "services/source_ingestion/tests/test_hypothesis_card.py::test_offline_replay_six_shapes_preserve_market_rule_fingerprint",
+    "provenance": "Synthetic self-written texts representing the six real hosted shapes (no external article text copied) plus existing fixture hypothesis_screen_entry_recorded.json for the market-wide rule.",
+    "shapes": [
+      {"shape": "fixed_date_event_study", "raw_outcome": "no_hypothesis", "counted_as": "not_a_trading_rule", "compile_calls": 0},
+      {"shape": "two_group_comparison", "raw_outcome": "no_hypothesis", "counted_as": "not_a_trading_rule", "compile_calls": 0},
+      {"shape": "company_revenue_forecast", "raw_outcome": "no_hypothesis", "counted_as": "not_a_trading_rule", "compile_calls": 0},
+      {"shape": "named_company_list_with_stated_characteristic", "raw_outcome": "compiled", "universe": "TWSE listed", "compile_calls": 1},
+      {"shape": "named_company_without_characteristic", "raw_outcome": "no_hypothesis", "counted_as": "single_company_only", "compile_calls": 0},
+      {
+        "shape": "market_wide_rule",
+        "raw_outcome": "compiled",
+        "compile_calls": 1,
+        "base_rule_fingerprint": "sha256:af4118a7243aadfaa9cb2dc46c9d573e5075a99285aab42caa5b58ea61beeb4c",
+        "after_rule_fingerprint": "sha256:af4118a7243aadfaa9cb2dc46c9d573e5075a99285aab42caa5b58ea61beeb4c",
+        "base_screen_fingerprint": "sha256:51e40b2f053333de866cba39e00cf2b94518b0571042b5d594ea3b48c2e05f10",
+        "base_entry_fingerprint": "sha256:2ba0353bee849de1454a94c906a94e9fdc5182bb0c41dfae43a2005fc7e7ab3d",
+        "fingerprint_unchanged": true
+      }
+    ]
+  },
+  "non_directional_gate_and_ledger_counts": {
+    "compile_prompt_universe_rule_unchanged": true,
+    "gated_directions": ["neutral", "unspecified"],
+    "passthrough_directions": ["long", "short", "long_short"],
+    "compiler_return_status": "not_expressible",
+    "compiler_return_reason_prefix": "non_directional_card:<direction>",
+    "raw_abstention_ledger_outcome": "no_hypothesis",
+    "typed_abstention_detail_codes": ["not_a_trading_rule", "single_company_only"],
+    "separate_count_method": "services.source_ingestion.hypothesis_card.ExtractionLedger.outcome_counts",
+    "retry_prefix_stripped": "model_answer_shape_retry:<job_id>: ",
+    "ledger_event_outcomes": {
+      "no_hypothesis": "raw outcome preserved for both typed and untyped abstentions; untyped details stay counted as no_hypothesis",
+      "not_a_trading_rule": "detail prefix on raw no_hypothesis event, counted separately by ExtractionLedger.outcome_counts() (no compile call)",
+      "single_company_only": "detail prefix on raw no_hypothesis event, counted separately by ExtractionLedger.outcome_counts() (no compile call)",
+      "non_directional_card": "pre-compile close for direction neutral or unspecified (zero compile call, no usage)",
+      "not_expressible": "compile refusal (meaning preserved)",
+      "needs_data": "missing dataset demand (meaning preserved)",
+      "compiled": "compiled factor_rule_v1 draft (meaning preserved)"
+    }
+  },
+  "answer_shape_retry_compatibility": {
+    "coordinator_decision": "2027-01-01 after PR #9638 review at 2603b31df5",
+    "unchanged_files": [
+      "services/source_ingestion/distillation_worker.py",
+      "docs/deployment/evidence/L2-CARD-ANSWER-SHAPE-RETRY-ONCE-20261130/evidence.json"
+    ],
+    "ledger_outcome_parameter_removed": true,
+    "codes_verified": ["not_a_trading_rule", "single_company_only"],
+    "tests": [
+      "services/source_ingestion/tests/test_hypothesis_extraction.py::test_answer_shape_retry_typed_abstention_normal_close_and_probe",
+      "services/source_ingestion/tests/test_hypothesis_extraction.py::test_answer_shape_retry_typed_abstention_crash_after_tag_no_third_call"
+    ],
+    "normal_close": {
+      "retries_made": 1,
+      "total_calls": 2,
+      "raw_retry_outcome": "no_hypothesis",
+      "outcome_counts": "failed: 1, <code>: 1",
+      "rows_retried_twice": {},
+      "selected_without_paid_outcome": [],
+      "retry_outcomes": {"no_hypothesis": 1}
+    },
+    "crash_after_tag_restart_after_lease_expiry": {
+      "retries_made": 1,
+      "total_calls": 2,
+      "third_call": false,
+      "recovery_note": "first pass after lease expiry recovers started lease to pending with backoff; second pass closes skipped via _prior_answer_shape_paid_outcome with zero transport call",
+      "rows_retried_twice": {},
+      "selected_without_paid_outcome": [],
+      "retry_outcomes": {"no_hypothesis": 1}
+    }
+  },
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_tables_or_files": 0,
+    "new_recurring_jobs": 0,
+    "compile_call_impact": "fewer compile calls (neutral/unspecified cards and typed abstentions never call the compiler)",
+    "manifest_sync_required": false
+  },
+  "hosted_verification_note": "Functional evidence only; no VM or SSH access was used. Post-deploy 24-hour hosted yield comparison (> 9/350 compiled and separate counts for not_a_trading_rule and single_company_only) belongs to the coordinator's acceptance task.",
+  "validation": {
+    "status": "passed",
+    "total_passed": 657,
+    "primary_suites_passed": 644,
+    "sibling_tests_passed": 13,
+    "exit_code": 0,
+    "runs": [
+      {
+        "batch": "batch_a_5_files",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_card.py services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_hypothesis_compiler_wiring.py services/openclaw-gateway-adapter/tests/test_hypothesis_card_schema_contract.py services/source_ingestion/tests/test_discovery_summary.py",
+        "passed": 247,
+        "warnings": 11,
+        "duration_seconds": 65.73,
+        "exit_code": 0
+      },
+      {
+        "batch": "hypothesis_extraction",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_extraction.py",
+        "passed": 250,
+        "warnings": 45,
+        "duration_seconds": 81.11,
+        "exit_code": 0
+      },
+      {
+        "batch": "distillation_worker",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_distillation_worker.py",
+        "passed": 147,
+        "warnings": 3,
+        "duration_seconds": 51.32,
+        "exit_code": 0
+      },
+      {
+        "batch": "sibling_controller_and_demand",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_demand_priority.py services/source_ingestion/tests/test_distillation_controller.py -k \"hypothesis or card or extraction or compiler\"",
+        "passed": 13,
+        "deselected": 75,
+        "warnings": 3,
+        "duration_seconds": 18.73,
+        "exit_code": 0
+      }
+    ],
+    "notes": "Initial combined run of test_hypothesis_extraction.py + test_distillation_worker.py (395 passed, 2 failed) caught that test_answer_shape_retry_typed_abstention_crash_after_tag_no_third_call called worker2.run_pending() only once immediately after lease expiry, whereas DistillationJobQueue._recover_expired() moves a started expired lease back to pending with backoff. Updated the test to assert recovery to pending, advance the clock by 700s, and then re-run worker2.run_pending(), then re-verified green across all 657 tests."
+  }
+}

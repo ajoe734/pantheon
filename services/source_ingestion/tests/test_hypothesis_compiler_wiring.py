@@ -531,3 +531,190 @@ def test_market_attribution_through_worker_to_post(tmp_path, monkeypatch, declar
         assert body["missing_datasets"] == ["example_missing"]
         assert body["evidence_ref"] == "ooda://pk1#data_need=example_missing"
         assert reasons == []
+
+
+def test_ledger_counts_typed_abstentions_and_non_directional_separately(tmp_path, monkeypatch):
+    """Acceptance 5 & 6: separate ledger event outcomes for typed abstentions,
+    non-directional pre-compile closes, and existing outcomes; discovery probe passes."""
+    import collections
+    import datetime as dt
+    import time
+
+    from acceptance.discovery_pipeline_day import stage_hypothesis_cards
+    from services.source_ingestion.discovery_summary import read_discovery_summary
+    from services.source_ingestion.distillation_worker import DistillationJobQueue, DistillationWorker
+    from services.source_ingestion.hypothesis_card import (
+        ABSTENTION_NOT_A_TRADING_RULE,
+        ABSTENTION_SINGLE_COMPANY_ONLY,
+        ExtractionLedger,
+        HypothesisExtractor,
+    )
+    from services.source_ingestion.hypothesis_compiler import (
+        NON_DIRECTIONAL_CARD,
+        CompilerStore,
+        HypothesisCompiler,
+        client_proposer,
+    )
+    from services.source_ingestion.strategy_seed_store import StrategySpecSeedStore
+
+    ledger_path = tmp_path / "l2_extraction_ledger.sqlite"
+    queue_path = tmp_path / "q.sqlite"
+    compiler_path = tmp_path / "hypothesis_compiler.sqlite"
+    seeds_path = tmp_path / "seeds.jsonl"
+    now = int(time.time())
+    switch_iso = dt.datetime.fromtimestamp(now - 60, tz=dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    monkeypatch.setenv("PANTHEON_RELEASE_SWITCHED_AT", switch_iso)
+
+    body = "TWSE stocks with rising monthly revenue yoy outperform over the next 20 trading days."
+    span_text = "TWSE stocks with rising monthly revenue yoy outperform"
+
+    def make_card(sid, *, direction="long", testability="testable", claim="Revenue momentum rule"):
+        return {
+            "claim": claim,
+            "mechanism": "Investors under-react to rising monthly revenue yoy.",
+            "signal_inputs": ["tw_monthly_revenue.yoy"],
+            "rule_sketch": "long top revenue yoy growth for 20 days",
+            "horizon": "20d",
+            "universe": "TWSE listed",
+            "direction": direction,
+            "conditions": [],
+            "cited_spans": [{"source_record_id": sid, "start": 0, "end": len(span_text), "exact_text": span_text}],
+            "testability": testability,
+            "predictions": [
+                {
+                    "statement": "Higher monthly revenue yoy leads to positive forward returns.",
+                    "observable": {"dataset": "tw_monthly_revenue", "field": "yoy"},
+                    "test_kind": "lead_lag",
+                    "expected_sign": "+",
+                    "window": {"before": 0, "after": 20},
+                    "cited_spans": [{"source_record_id": sid, "start": 0, "end": len(span_text), "exact_text": span_text}],
+                },
+                {
+                    "statement": "Close reacts positively after rising monthly revenue yoy.",
+                    "observable": {"dataset": "tw_price_daily", "field": "close"},
+                    "test_kind": "event_window",
+                    "expected_sign": "+",
+                    "window": {"before": 0, "after": 20},
+                    "cited_spans": [{"source_record_id": sid, "start": 0, "end": len(span_text), "exact_text": span_text}],
+                },
+            ],
+        }
+
+    answers_by_sid = {
+        "s-generic": ({"is_abstained": True, "abstention_reason": "no testable mechanism", "hypothesis_card": None}, None),
+        "s-not-rule": ({"is_abstained": True, "abstention_reason": f"{ABSTENTION_NOT_A_TRADING_RULE}: historical group comparison", "hypothesis_card": None}, None),
+        "s-single": ({"is_abstained": True, "abstention_reason": f"{ABSTENTION_SINGLE_COMPANY_ONLY}: named firm without filter", "hypothesis_card": None}, None),
+        "s-neutral": ({"is_abstained": False, "abstention_reason": None, "hypothesis_card": make_card("s-neutral", direction="neutral", claim="Neutral observation")}, None),
+        "s-unspec": ({"is_abstained": False, "abstention_reason": None, "hypothesis_card": make_card("s-unspec", direction="unspecified", claim="Unspecified direction")}, None),
+        "s-not-expr": ({"is_abstained": False, "abstention_reason": None, "hypothesis_card": make_card("s-not-expr", claim="Not expressible rule")}, {"outcome": "not_expressible", "reason": "missing operator"}),
+        "s-needs": ({"is_abstained": False, "abstention_reason": None, "hypothesis_card": make_card("s-needs", claim="Needs missing dataset")}, {"outcome": "needs_data", "dataset": "tw_missing_events", "reason": "missing"}),
+        "s-compiled": ({"is_abstained": False, "abstention_reason": None, "hypothesis_card": make_card("s-compiled", claim="Tradeable revenue rule")}, _proposal()),
+    }
+    compile_prompts: list[str] = []
+
+    def transport(payload):
+        prompt = payload["prompt"]
+        if prompt.startswith("Propose a factor_rule_v1"):
+            compile_prompts.append(prompt)
+            card_json = json.loads(prompt.split("\nCARD: ", 1)[1])
+            for sid, (_, prop) in answers_by_sid.items():
+                if prop is not None and (
+                    (sid == "s-not-expr" and card_json["claim"] == "Not expressible rule")
+                    or (sid == "s-needs" and card_json["claim"] == "Needs missing dataset")
+                    or (sid == "s-compiled" and card_json["claim"] == "Tradeable revenue rule")
+                ):
+                    return {"output": {"structured_data": copy.deepcopy(prop), "usage": {"input_tokens": 10, "output_tokens": 10}}}
+            raise AssertionError(f"unexpected compile call for {card_json['claim']}")
+        for sid, (extract_ans, _) in answers_by_sid.items():
+            if f"source_record_id={sid!r}" in prompt:
+                return {"output": {"structured_data": copy.deepcopy(extract_ans), "usage": {"input_tokens": 10, "output_tokens": 10}}}
+        raise AssertionError("unexpected extract prompt")
+
+    ledger = ExtractionLedger(ledger_path, daily_cap=400)
+    client = sec.SemanticExtractionClient(transport_fn=transport)
+    queue = DistillationJobQueue(queue_path)
+    compiler = HypothesisCompiler(client_proposer(client, ledger=ledger), CompilerStore(compiler_path), ledger=ledger)
+    worker = DistillationWorker(
+        queue,
+        StrategySpecSeedStore(seeds_path),
+        hypothesis_extractor=HypothesisExtractor(client, ledger),
+        hypothesis_compiler=compiler,
+    )
+    for sid in answers_by_sid:
+        src = _source(sid, body=body, tenant_id="test")
+        queue.enqueue_source_record(src, enqueued_at=now)
+    result = worker.run_pending(limit=20, now=dt.datetime.fromtimestamp(now, tz=dt.timezone.utc).isoformat())
+    assert result.created == 1
+    assert result.skipped == 7
+    assert len(compile_prompts) == 3  # neutral, unspecified, and all abstentions skipped before compile
+    assert ledger.summary()["compile_calls"] == 3
+    assert ledger.calls_today() == 8 + 3
+
+    raw_counts = collections.Counter(e["outcome"] for e in ledger.events())
+    assert raw_counts["no_hypothesis"] == 3
+    assert raw_counts[NON_DIRECTIONAL_CARD] == 2
+    assert raw_counts["not_expressible"] == 1
+    assert raw_counts["needs_data"] == 1
+    assert raw_counts["compiled"] == 1
+    assert raw_counts["card"] == 5
+    assert ABSTENTION_NOT_A_TRADING_RULE not in raw_counts
+    assert ABSTENTION_SINGLE_COMPANY_ONLY not in raw_counts
+
+    counts = ledger.outcome_counts()
+    assert counts["no_hypothesis"] == 1
+    assert counts[ABSTENTION_NOT_A_TRADING_RULE] == 1
+    assert counts[ABSTENTION_SINGLE_COMPANY_ONLY] == 1
+    assert counts[NON_DIRECTIONAL_CARD] == 2
+    assert counts["not_expressible"] == 1
+    assert counts["needs_data"] == 1
+    assert counts["compiled"] == 1
+    assert counts["card"] == 5
+
+    assert queue.get("s-neutral").skip_reason == f"hypothesis_not_expressible: {NON_DIRECTIONAL_CARD}:neutral"
+    assert queue.get("s-unspec").skip_reason == f"hypothesis_not_expressible: {NON_DIRECTIONAL_CARD}:unspecified"
+
+    summary = read_discovery_summary(
+        queue_path=queue_path,
+        ledger_path=ledger_path,
+        compiler_store_path=compiler_path,
+        tenant_id="test",
+        now=now + 1,
+        release_switched_at=switch_iso,
+    )
+    llm_calls = summary["llm_calls"]
+    board = {
+        "meta": {"surfaces": {
+            "alpha_factory_hypothesis_cards": {"status": "ok"},
+            "alpha_factory_llm_calls": {"status": "ok"},
+        }},
+        "data": {
+            "counts": {
+                "llm_calls_today": {
+                    "status": "ok",
+                    "value": llm_calls["calls"],
+                    "cap": llm_calls["daily_cap"],
+                    "distinct_sources": llm_calls["distinct_sources"],
+                },
+                "hypothesis_cards_today": {"status": "ok", "value": summary["hypothesis_cards"]["today"]},
+            },
+            "discovery_summary": {
+                "llm_calls": llm_calls,
+                "closed_last_24h": summary["closed_text_records"]["last_24h"],
+            },
+            "discovered": [
+                {
+                    "kind": "hypothesis_card",
+                    "source_id": c["source_id"],
+                    "title": c["title"],
+                    "claim": c["claim"],
+                    "claim_status": c["claim_status"],
+                    "since": c["carded_at"],
+                }
+                for c in summary["hypothesis_cards"]["newest"]
+            ],
+        },
+    }
+    stage = stage_hypothesis_cards(board, dt.datetime.fromtimestamp(now + 1, tz=dt.timezone.utc))
+    assert stage["status"] == "passed", stage
+    assert stage["values"]["verified_last_24h"] == 1
+    assert stage["values"]["ritual_events_since_switch"] == 0

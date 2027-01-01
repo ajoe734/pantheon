@@ -27,6 +27,8 @@ SSF_ROWS = {
     "SingleStockFuturesMargining": _MARGIN_ROW,
     "SingleStockFuturesETFMargining": {"Contract": "NYF", "UnderlyingSecurityCode": "0050"},
     "FinalSettlementPriceSSF": {"Contract": "CAF", "TheFinalSettlementDay": "1151118"},
+    "SSFLists": {"Contract": "CDF", "UnderlyingStock": "台灣積體電路製造股份有限公司", "StockCode": "2330",
+                 "StockName": "台積電", "Type": "上市普通股標的證券"},
 }
 
 

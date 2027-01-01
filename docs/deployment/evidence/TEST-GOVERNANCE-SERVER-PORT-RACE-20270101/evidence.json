@@ -1,0 +1,140 @@
+{
+  "task_id": "TEST-GOVERNANCE-SERVER-PORT-RACE-20270101",
+  "scope": "RC1 required check under CI load. Local functional evidence for test fixtures only.",
+  "base_sha": "866fe00ff8f95076be03d04d514e21b0a9dd012c",
+  "tested_source_commit": "f24d87497fab47bb08768212a059ba173dcb75ec",
+  "acceptance": [
+    "The parent binds IPv4 loopback port 0 and listens. Popen inherits only that listener via pass_fds and uvicorn --fd. The parent closes its copy after wait.",
+    "Both modules use server(). paper_owners reserves two listeners before computing either URL. BFF compatibility names _free_port and _server pass a reservation context to the same launcher.",
+    "test_listener_reserved_before_health_and_between_restarts starts two real Governance processes sequentially on one parent listener. Both serve HTTP 200 at the same /health URL. The parent still owns the address after both exits and closes the descriptor on context exit.",
+    "Before either Popen, including after the first wait, SO_ACCEPTCONN is set and a competing socket gets EADDRINUSE. Synchronous checks precede all health requests of each launch.",
+    "Merged stdout/stderr, early exit polling, 150 health attempts and bounded terminate/wait with kill fallback are retained. Only exits 0 and -15 are accepted.",
+    "All baseline node IDs retained. The original non-dev Registry rejection uses one Registry start. Same-port restart coverage is separate.",
+    "Compared ast.dump of each ast.Assert per original top-level test function against base. All 312 match (191, 65, 39, 17 in file order). No business assertion changes."
+  ],
+  "environment": {
+    "python": "3.12.3",
+    "pytest": "9.2.0",
+    "uvicorn": "0.54.0",
+    "psycopg": "3.3.6",
+    "postgresql": "16.16",
+    "isolation": "Fresh initdb under worker TMPDIR, Unix socket only, GOV_APPROVAL_TEST_DSN points to gov_approval_test. Local loopback HTTP. No hosted access."
+  },
+  "collection": {
+    "command": "python -m pytest -q -p no:cacheprovider --collect-only services/governance/test_approval_authority_postgres.py services/governance/test_paper_approval_postgres.py services/deployment/test_l12_dep_001_dispatcher.py services/control-plane/bff/tests/test_persona_paper_owner_lifecycle_contract.py",
+    "base": 103,
+    "candidate": 104,
+    "removed": [],
+    "added": [
+      "test_listener_reserved_before_health_and_between_restarts"
+    ]
+  },
+  "validation": {
+    "command": "python -m pytest -q -p no:cacheprovider -ra --tb=short services/governance/test_approval_authority_postgres.py services/governance/test_paper_approval_postgres.py services/deployment/test_l12_dep_001_dispatcher.py services/control-plane/bff/tests/test_persona_paper_owner_lifecycle_contract.py",
+    "exit_code": 0,
+    "postgres_exit_code": 0,
+    "passed": 104,
+    "failed": 0,
+    "skipped": 0,
+    "summary": "104 passed, 7 warnings in 196.41s (0:03:16)",
+    "files": [
+      {
+        "path": "services/governance/test_approval_authority_postgres.py",
+        "base_collected": 59,
+        "collected": 60,
+        "passed": 60
+      },
+      {
+        "path": "services/governance/test_paper_approval_postgres.py",
+        "base_collected": 39,
+        "collected": 39,
+        "passed": 39
+      },
+      {
+        "path": "services/deployment/test_l12_dep_001_dispatcher.py",
+        "base_collected": 4,
+        "collected": 4,
+        "passed": 4
+      },
+      {
+        "path": "services/control-plane/bff/tests/test_persona_paper_owner_lifecycle_contract.py",
+        "base_collected": 1,
+        "collected": 1,
+        "passed": 1
+      }
+    ],
+    "incidents_exercised": {
+      "53123405462 / job 164503967056 / PR #9641": "test_registry_original_approval_receipt_and_evidence_after_restart",
+      "52976714433": "test_registry_outside_dev_never_admits_scoped_approval"
+    },
+    "setup_note": "First initdb attempt lacked libpq.so.5 and stopped before pytest. Extracted matching libpq5 locally in TMPDIR, then initialized a fresh cluster."
+  },
+  "supplemental_fault_checks": {
+    "scope": "One-off local pytest checks in TMPDIR against the shared server helper, separate isolated PostgreSQL cluster. Excluded from collection totals.",
+    "passed": 3,
+    "failed": 0,
+    "skipped": 0,
+    "pytest_exit_code": 0,
+    "postgres_exit_code": 0,
+    "cases": [
+      "Missing ASGI module causes startup failure with module name from child output.",
+      "Redirect health GETs to a nonexistent path on the real service. Require startup timed out.",
+      "SIGSTOP the healthy child and confirm stopped via waitpid. Require failure to terminate and reaped return code -SIGKILL."
+    ]
+  },
+  "runtime_budget": {
+    "cadence": "No new recurring job, emitter or persistent writer. Test processes only.",
+    "hosted_count": 0,
+    "hosted_bytes": 0,
+    "growth_bytes_per_day": 0,
+    "cap_bytes": 0,
+    "cleanup": "Context managers close sockets and existing child-output temporary files. Worker TMPDIR is ephemeral."
+  },
+  "manifest_sync_required": false,
+  "residual_findings": {
+    "class": "RC1 required check under CI load. Static candidates only, no failures inferred. Coordinator to track separately.",
+    "uvicorn_subprocess_port_rebind": [
+      "services/control-plane/bff/http_smoke_test.py",
+      "services/control-plane/bff/tests/test_operations_consultation_ports.py",
+      "services/control-plane/bff/tests/test_workshop_request_authorization.py",
+      "services/evolution/test_l12_evo_001_process_recovery.py",
+      "services/evolution/tests/test_postmortem_evolution_decision_e2e.py",
+      "services/memory/test_lesson_governance_api.py",
+      "services/postmortems/test_evochain_003_http_chain.py",
+      "services/registry/test_owner_durability_real_process.py"
+    ],
+    "related_in_process_candidates_bind_zero_and_uvicorn_config_port": [
+      "services/consultation/test_workflow_executor.py",
+      "services/consultation/tests/test_current_provider_handoff.py",
+      "services/consultation/tests/test_persona_meetings.py",
+      "services/consultation/tests/test_persona_panel_integration.py",
+      "services/control-plane/bff/tests/test_agora_servant_production_write_owner.py",
+      "services/knowledge/test_case_file_integration.py",
+      "services/memory/test_hindsight_integration.py",
+      "services/memory/test_lesson_governance_api.py",
+      "services/openclaw-gateway-adapter/test_memory_llm_bridge.py",
+      "services/openclaw-gateway-adapter/test_persona_tool_broker.py",
+      "services/openclaw-gateway-adapter/tests/persona_tool_runtime_schema_probe.py",
+      "services/openclaw-gateway-adapter/tests/test_committee_memory_identity.py",
+      "services/openclaw-gateway-adapter/tests/test_persona_tool_broker_memory_credential.py",
+      "services/openclaw-gateway-adapter/tests/test_persona_tool_r1_native_call_and_child_return.py",
+      "services/persona/test_persona_cycle_controller.py",
+      "services/persona/test_regime_originals.py",
+      "services/persona/test_tool_capability_requests.py",
+      "services/persona/test_tool_experience.py",
+      "services/persona/test_tool_lifecycle_governance.py",
+      "services/persona/test_tool_usage_measurements.py",
+      "services/persona/tests/test_trade_lesson_loop_integration.py",
+      "services/research-worker-gateway/tests/test_research_worker_gateway_mcp_sandbox.py",
+      "services/research/tests/test_p2c_backtest_experiment_workflow.py",
+      "services/research/tests/test_retrain_executor_real_auth.py",
+      "services/source_ingestion/tests/test_controller_worker.py",
+      "services/source_ingestion/tests/test_l12_dist_001_transactional_distillation.py",
+      "services/source_ingestion/tests/test_l12_mfc_r4_distill_001.py",
+      "services/training-session/tests/test_consultation_client.py",
+      "services/training-session/tests/test_http_service.py",
+      "services/training-session/tests/test_teaching_evaluation_readback.py"
+    ]
+  },
+  "follow_up": "Antigravity independent review and same-head CI. Recheck the #9641 failure after integration. Hosted acceptance belongs to the operator."
+}
