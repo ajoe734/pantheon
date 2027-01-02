@@ -41,6 +41,7 @@ DEFAULT_STORE_ROOT = "/data/source-ingest/market_data_store"
 SUPPORTED_SCHEMAS = ("daily_bars_manifest.v1", "daily_bars_manifest.v2")
 MIN_INSTRUMENTS = 2  # the backtest backends need at least two instruments in a dataset
 MAX_DATASET_SYMBOLS = 60  # records are Python objects (about 0.55 MiB per symbol over 483 days): one dataset must fit a 256 MiB service
+DEFAULT_MARKET_WINDOW_DAYS = 800  # newest stored trading days, bounded by DailyBarsReader.read_range
 LIQUIDITY_SELECTION_RULE = "most_liquid_by_median_traded_value_of_newest_days"
 _READ_CHUNK = 20  # symbols per read; keeps the transient row dicts of one read small (DailyBarsReader allows 500)
 _LISTING_BATCH_DAYS = 8  # list_symbols caches one symbol set per day; clear it between batches
@@ -85,7 +86,7 @@ class GovernedMarketDatasetError(RuntimeError):
 class MarketPolicy:
     """Eligibility of the market boundary. Gate thresholds, survivorship and trial counting are elsewhere."""
 
-    window_days: int = 800  # newest stored trading days the dataset covers: all of them, up to the reader's range limit
+    window_days: int = DEFAULT_MARKET_WINDOW_DAYS
     min_history_days: int = 60  # fewer stored bars than this in the window = too short
     liquidity_days: int = 20  # liquidity is the median traded value of the newest stored days
     min_liquidity_observations: int = 10  # fewer observed traded values than this = unverifiable liquidity
