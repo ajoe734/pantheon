@@ -202,6 +202,23 @@ def store_from_records(root: Path, records: list[dict], *, seed_corporate_action
     return root
 
 
+def test_settled_window_rolls_before_snapshot_and_pit_verification(tmp_path):
+    from services.source_ingestion.daily_bars_reader import MAX_RANGE_DAYS
+
+    policy = gmd.settled_market_policy()
+    assert policy.window_days == gmd.DEFAULT_MARKET_WINDOW_DAYS == MAX_RANGE_DAYS == 800
+    assert (policy.min_history_days, policy.min_history_calendar_days) == (480, 730)
+    days = build_store(tmp_path, days=policy.window_days + 5)
+    dataset = gmd.load_settled_market_dataset(
+        strategy_id="rolling", as_of=NOW, env={gmd.STORE_ROOT_ENV: str(tmp_path)})
+    boundary = dataset["market_boundary"]
+    assert boundary["trade_days"] == policy.window_days
+    assert (boundary["window_start"], boundary["window_end"]) == (days[5], days[-1])
+    assert sorted({r["date"] for r in dataset["records"]}) == days[5:]
+    assert len(dataset["records"]) == 2 * policy.window_days
+    assert dataset["dataset_id"] == boundary["snapshot_id"]
+
+
 def test_boundary_includes_market_and_names_every_exclusion(tmp_path):
     build_store(tmp_path, symbols=("2330.TW", "2317.TW", "2412.TW"), skip={"2412.TW": trading_days(30)[-3]},
                 short=("9999.TW",), low_tv=("1101.TW",))
